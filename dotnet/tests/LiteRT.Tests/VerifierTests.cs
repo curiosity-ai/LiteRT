@@ -38,7 +38,7 @@ public class VerifierTests
     [Theory]
     [InlineData("add")]
     [InlineData("conv2d_same")]
-    [InlineData("while_static")]
+    [InlineData("if_static")]
     [InlineData("q_e2e_cnn")]
     public void CorruptedModelsFailCleanly(string name)
     {
@@ -71,12 +71,22 @@ public class VerifierTests
                 try
                 {
                     using var interp = new InterpreterBuilder(model, new BuiltinOpResolver()).Build();
-                    if (interp.AllocateTensors() == TfLiteStatus.Ok) interp.Invoke();
+                    if (interp.AllocateTensors() == TfLiteStatus.Ok)
+                    {
+                        // Deterministic inputs (arena memory is uninitialized).
+                        foreach (int i in interp.Inputs) ClearTensor(interp.Tensor(i));
+                        interp.Invoke();
+                    }
                 }
                 catch (TfLiteException) { }
                 catch (InvalidDataException) { }
             }
         }
         Assert.True(rejected > 0);
+    }
+
+    private static unsafe void ClearTensor(TfLiteTensor t)
+    {
+        if (t.Data != null && t.Bytes > 0) System.Runtime.InteropServices.NativeMemory.Clear(t.Data, (nuint)t.Bytes);
     }
 }

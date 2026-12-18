@@ -100,6 +100,9 @@ internal static unsafe class HybridUtil
                 scalingFactor = (float)scale;
                 offset = nudged;
                 float inv = 1.0f / scalingFactor;
+                // Port note: this follows the repository source, TfLiteRound(offset + v * inv). The
+                // ai-edge-litert 2.5 wheel used for goldens behaves like TfLiteRound(v * inv) + offset,
+                // which differs only when offset + v * inv rounds to an exact .5 (see to-do.md).
                 for (int i = 0; i < size; i++)
                     dst[i] = (byte)(Math.Clamp(Round(offset + values[i] * inv), kMin, kMax) + 128);
             }
@@ -202,6 +205,7 @@ internal static unsafe class HybridConv
     {
         public readonly HybridGemmData Gemm = new();
         public bool PerChannel;
+        public int Groups = 1;
         public float FilterScale;
         public byte* Image; // quantized image (q + 128)
         public long ImageCapacity;
@@ -218,7 +222,7 @@ internal static unsafe class HybridConv
         }
     }
 
-    private static byte* Ensure(ref byte* p, ref long cap, long need)
+    private static byte* EnsureBuffer(ref byte* p, ref long cap, long need)
     {
         if (need > cap)
         {
@@ -232,8 +236,19 @@ internal static unsafe class HybridConv
     public static void Prepare(TfLiteTensor filter, int groups, Data d)
     {
         EnsureMsg(filter.Type == TfLiteType.Int8, $"Hybrid CONV_2D with {filter.Type.GetName()} weights is not supported yet by the C# port.");
-        EnsureMsg(groups == 1, "Group convolution currently not supported for hybrid kernel.");
         var a = filter.Quantization.Affine;
+        d.Groups = groups;
+        if (groups != 1)
+        {
+            // Grouped hybrid convolution requires per-channel scales and runs the reference kernel.
+            Ensure(a != null);
+            EnsureEq(a!.QuantizedDimension, 0);
+            EnsureEq(a.Scale.Length, filter.Dims[0]);
+            d.PerChannel = true;
+            d.FilterScale = a.Scale[0];
+            d.Gemm.PerChannelScale = a.Scale;
+            return;
+        }
         d.PerChannel = false;
         d.FilterScale = filter.Params.Scale;
         if (a != null && a.Scale.Length > 1)
@@ -248,6 +263,11 @@ internal static unsafe class HybridConv
     public static void Eval(TfLiteContext c, TfLiteConvParams p, TfLitePaddingValues pad, TfLiteTensor input, TfLiteTensor filter,
         TfLiteTensor? bias, TfLiteTensor output, Data d)
     {
+        if (d.Groups != 1)
+        {
+            EvalGroupedReference(p, pad, input, filter, bias, output, d);
+            return;
+        }
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
         int fh = filter.Dims[1], fw = filter.Dims[2];
         int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
@@ -261,8 +281,8 @@ internal static unsafe class HybridConv
         int kp = w.Kp;
         int imageSize = inH * inW * inC;
         int rows = outH * outW;
-        byte* image = Ensure(ref d.Image, ref d.ImageCapacity, imageSize);
-        byte* col = Ensure(ref d.Col, ref d.ColCapacity, (long)rows * kp);
+        byte* image = EnsureBuffer(ref d.Image, ref d.ImageCapacity, imageSize);
+        byte* col = EnsureBuffer(ref d.Col, ref d.ColCapacity, (long)rows * kp);
         d.Gemm.EnsureRows(batches, kp);
         CalculateActivationRange(p.Activation, out float actMin, out float actMax);
         bool pointwise = fh == 1 && fw == 1 && p.StrideHeight == 1 && p.StrideWidth == 1;
@@ -314,6 +334,48 @@ internal static unsafe class HybridConv
                 };
                 GemmInt8.Run(rows, outC, col, kp, w, in epi, c.CpuBackendContext);
             }
+        }
+    }
+
+    /// <summary>reference_ops::HybridConvPerChannel (used upstream for grouped hybrid convolutions).</summary>
+    private static void EvalGroupedReference(TfLiteConvParams p, TfLitePaddingValues pad, TfLiteTensor input, TfLiteTensor filter,
+        TfLiteTensor? bias, TfLiteTensor output, Data d)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int outC = filter.Dims[0], fh = filter.Dims[1], fw = filter.Dims[2], fIn = filter.Dims[3];
+        int outH = output.Dims[1], outW = output.Dims[2];
+        int groups = inC / fIn, perGroup = outC / groups;
+        int imageSize = inH * inW * inC;
+        byte* image = EnsureBuffer(ref d.Image, ref d.ImageCapacity, imageSize);
+        float[] pcs = d.Gemm.PerChannelScale!;
+        CalculateActivationRange(p.Activation, out float actMin, out float actMax);
+        sbyte* w = (sbyte*)filter.Data;
+        float* bp = bias != null ? (float*)bias.Data : null;
+        for (int b = 0; b < batches; b++)
+        {
+            HybridUtil.QuantizeRow((float*)input.Data + (long)b * imageSize, imageSize, image, imageSize, asymmetric: true,
+                out float sf, out int zp);
+            float* o = (float*)output.Data + (long)b * outH * outW * outC;
+            for (int oy = 0; oy < outH; oy++)
+                for (int ox = 0; ox < outW; ox++)
+                    for (int oc = 0; oc < outC; oc++)
+                    {
+                        int g = oc / perGroup;
+                        int ix0 = ox * p.StrideWidth - pad.Width, iy0 = oy * p.StrideHeight - pad.Height;
+                        int acc = 0;
+                        for (int ky = 0; ky < fh; ky++)
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int ix = ix0 + p.DilationWidthFactor * kx, iy = iy0 + p.DilationHeightFactor * ky;
+                                if ((uint)ix >= (uint)inW || (uint)iy >= (uint)inH) continue;
+                                byte* x = image + ((long)iy * inW + ix) * inC + g * fIn;
+                                sbyte* f = w + (((long)oc * fh + ky) * fw + kx) * fIn;
+                                for (int ic = 0; ic < fIn; ic++) acc += f[ic] * (x[ic] - 128 - zp);
+                            }
+                        float v = acc * pcs[oc] * sf;
+                        if (bp != null) v += bp[oc];
+                        o[((long)oy * outW + ox) * outC + oc] = ActivationFunctionWithMinMax(v, actMin, actMax);
+                    }
         }
     }
 }

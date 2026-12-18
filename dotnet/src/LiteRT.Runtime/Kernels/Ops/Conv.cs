@@ -15,9 +15,11 @@ public static unsafe class ConvKernel
         public int Im2ColId = -1;
         public PackedMatrix[] Packed = [];
         public nint PackedSource;
+        public QuantConv.Data? Quant;
         public void Dispose()
         {
             foreach (var p in Packed) p.Dispose();
+            Quant?.Dispose();
         }
     }
 
@@ -48,11 +50,21 @@ public static unsafe class ConvKernel
         data.Groups = inputChannel / filterInputChannel;
         EnsureEq(filter.Dims[0] % data.Groups, 0);
 
+        var bias = hasBias ? GetInput(context, node, 2) : null;
         if (input.Type != TfLiteType.Float32)
-            Fail($"CONV_2D: type {input.Type.GetName()} is not supported yet by the C# port.");
+        {
+            int ow0 = 0, oh0 = 0;
+            data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
+                p.DilationWidthFactor, input.Dims[1], input.Dims[2], filter.Dims[1], filter.Dims[2], p.Padding, out oh0, out ow0);
+            data.Quant ??= new QuantConv.Data();
+            var rs = context.ResizeTensor(output, [input.Dims[0], oh0, ow0, filter.Dims[0]]);
+            if (rs != TfLiteStatus.Ok) return rs;
+            QuantConv.Prepare(input, filter, bias, output, p, data.Groups, data.Quant);
+            node.Temporaries = [];
+            return TfLiteStatus.Ok;
+        }
         EnsureTypesEq(filter.Type, TfLiteType.Float32);
         output.Type = TfLiteType.Float32;
-        var bias = hasBias ? GetInput(context, node, 2) : null;
         if (bias != null)
         {
             EnsureTypesEq(bias.Type, TfLiteType.Float32);
@@ -121,6 +133,11 @@ public static unsafe class ConvKernel
         var bias = hasBias ? GetInput(context, node, 2) : null;
         var output = GetOutput(context, node, 0);
 
+        if (input.Type != TfLiteType.Float32)
+        {
+            QuantConv.Eval(context, input, filter, output, p, data.Padding, data.Quant!);
+            return TfLiteStatus.Ok;
+        }
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
         int fh = filter.Dims[1], fw = filter.Dims[2], fc = filter.Dims[3];
         int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];

@@ -54,7 +54,26 @@ public class GoldenTests(ITestOutputHelper output)
             var actual = interpreter.OutputTensor(o);
             Assert.Equal(expected.Shape, actual.Dims);
             Compare(name, o, expected, actual);
+            if (io.TryGetValue($"output_opt_{o}", out var optimized))
+                CompareWithinOneLsb(name, o, optimized, actual);
         }
+    }
+
+    /// <summary>Quantized outputs vs. upstream's optimized kernels: allow +-1 LSB (rounding differences
+    /// between SIMD requantization paths); float outputs use the normal tolerance.</summary>
+    private void CompareWithinOneLsb(string name, int index, NpyArray optimized, TfLiteTensor actual)
+    {
+        var act = new NpyArray(optimized.Dtype, optimized.Shape, actual.AsBytes().ToArray());
+        if (optimized.Kind == 'f') return;
+        long maxDiff = 0, mismatches = 0;
+        for (long i = 0; i < optimized.Count; i++)
+        {
+            long d = (long)Math.Abs(optimized.Get(i) - act.Get(i));
+            maxDiff = Math.Max(maxDiff, d);
+            if (d != 0) mismatches++;
+        }
+        output.WriteLine($"{name}[{index}] vs optimized kernels: {mismatches} elements differ, max diff {maxDiff}");
+        Assert.True(maxDiff <= 1, $"{name} output {index}: differs from upstream optimized kernels by {maxDiff} > 1 LSB");
     }
 
     private void Compare(string name, int index, NpyArray expected, TfLiteTensor actual)

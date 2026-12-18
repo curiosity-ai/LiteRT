@@ -13,7 +13,7 @@ namespace LiteRT.Runtime.Kernels.Ops;
 
 public static unsafe class DepthwiseConvKernel
 {
-    private sealed class OpData { public TfLitePaddingValues Padding; public int DepthMultiplier; }
+    private sealed class OpData { public TfLitePaddingValues Padding; public int DepthMultiplier; public QuantDepthwise.Data? Quant; }
 
     public static TfLiteRegistration Register() => new()
     {
@@ -40,11 +40,13 @@ public static unsafe class DepthwiseConvKernel
         Ensure(p.StrideHeight > 0 && p.StrideHeight <= short.MaxValue);
         Ensure(input.Dims[1] > 0 && input.Dims[2] > 0 && input.Dims[3] > 0);
         Ensure(filter.Dims[1] > 0 && filter.Dims[2] > 0 && filter.Dims[3] > 0);
-        if (input.Type != TfLiteType.Float32)
-            Fail($"DEPTHWISE_CONV_2D: type {input.Type.GetName()} is not supported yet by the C# port.");
-        output.Type = TfLiteType.Float32;
-        EnsureTypesEq(filter.Type, TfLiteType.Float32);
         EnsureEq(filter.Dims[0], 1);
+        bool quantized = input.Type != TfLiteType.Float32;
+        if (!quantized)
+        {
+            output.Type = TfLiteType.Float32;
+            EnsureTypesEq(filter.Type, TfLiteType.Float32);
+        }
         int inputChannels = input.Dims[3];
         int outputChannels = filter.Dims[3];
         EnsureEq(outputChannels % inputChannels, 0);
@@ -52,9 +54,14 @@ public static unsafe class DepthwiseConvKernel
         if (hasBias)
         {
             var bias = GetInput(context, node, 2);
-            EnsureTypesEq(bias.Type, TfLiteType.Float32);
+            if (!quantized) EnsureTypesEq(bias.Type, TfLiteType.Float32);
             EnsureEq(NumDimensions(bias), 1);
             EnsureEq(filter.Dims[3], bias.Dims[0]);
+        }
+        if (quantized)
+        {
+            data.Quant ??= new QuantDepthwise.Data();
+            QuantDepthwise.Prepare(input, filter, hasBias ? GetInput(context, node, 2) : null, output, p, data.Quant);
         }
         data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
             p.DilationWidthFactor, input.Dims[1], input.Dims[2], filter.Dims[1], filter.Dims[2], p.Padding,
@@ -71,6 +78,11 @@ public static unsafe class DepthwiseConvKernel
         bool hasBias = node.Inputs.Length == 3 && node.Inputs[2] >= 0;
         var bias = hasBias ? GetInput(context, node, 2) : null;
         var output = GetOutput(context, node, 0);
+        if (input.Type != TfLiteType.Float32)
+        {
+            QuantDepthwise.Eval(input, filter, bias, output, p, data.Padding, data.DepthMultiplier, data.Quant!, context.CpuBackendContext);
+            return TfLiteStatus.Ok;
+        }
         CalculateActivationRange(p.Activation, out float min, out float max);
         DepthwiseConvFloat(input, filter, bias, output, p, data.Padding, data.DepthMultiplier, min, max, context.CpuBackendContext);
         return TfLiteStatus.Ok;

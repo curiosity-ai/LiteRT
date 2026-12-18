@@ -11,7 +11,12 @@ public static unsafe class FullyConnectedKernel
         public readonly PackedMatrix Packed = new();
         public bool PackedIsConstant;
         public nint PackedSource;
-        public void Dispose() => Packed.Dispose();
+        public QuantGemmData? Quant;
+        public void Dispose()
+        {
+            Packed.Dispose();
+            Quant?.Dispose();
+        }
     }
 
     public static TfLiteRegistration Register() => new()
@@ -64,11 +69,13 @@ public static unsafe class FullyConnectedKernel
         }
         else
         {
-            Fail($"FULLY_CONNECTED: input type {input.Type.GetName()} with filter {filter.Type.GetName()} is not supported yet by the C# port.");
+            data.Quant ??= new QuantGemmData();
+            QuantFullyConnected.Prepare(context, node, input, filter, bias, output, p, data.Quant);
         }
 
         // Pack constant weights once (port of the ruy prepacked-weights cache).
-        if (IsConstantTensor(filter))
+        if (input.Type != TfLiteType.Float32) { }
+        else if (IsConstantTensor(filter))
         {
             if (!data.PackedIsConstant || data.PackedSource != (nint)filter.Data)
             {
@@ -111,6 +118,11 @@ public static unsafe class FullyConnectedKernel
             var o = output.AsSpan<float>();
             int units = filter.Dims[0];
             for (int i = 0; i < o.Length; i++) o[i] = bias != null ? ((float*)bias.Data)[i % units] : 0f;
+            return TfLiteStatus.Ok;
+        }
+        if (input.Type != TfLiteType.Float32)
+        {
+            QuantFullyConnected.Eval(context, input, filter, output, data.Quant!);
             return TfLiteStatus.Ok;
         }
         int k = filter.Dims[1];

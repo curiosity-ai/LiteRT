@@ -5,9 +5,11 @@ upstream LiteRT runtime (ai-edge-litert), for the C# port's golden tests.
 Usage: make_golden.py <output_dir> [case_name_filter]
 
 Each case writes <name>.tflite and <name>.npz (input_<i> / output_<i> arrays, in subgraph
-input/output order). Reference outputs come from the builtin kernels with default delegates
+input/output order). Float cases record the builtin optimized kernels with default delegates
 disabled (OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES), i.e. the kernels being ported,
-not XNNPACK.
+not XNNPACK. Quantized cases (name prefix "q_") record the reference kernels
+(OpResolverType.BUILTIN_REF) as output_<i> -- the bit-exact target -- and the optimized
+kernels as output_opt_<i>.
 """
 import os
 import sys
@@ -86,10 +88,8 @@ def order_inputs(model_bytes, inputs):
 ARG_NAMES = None
 
 
-def run_reference(model_bytes, inputs):
-    interp = litert.Interpreter(
-        model_content=model_bytes,
-        experimental_op_resolver_type=litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES)
+def run_reference(model_bytes, inputs, resolver=litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES):
+    interp = litert.Interpreter(model_content=model_bytes, experimental_op_resolver_type=resolver)
     details = interp.get_input_details()
     for d, x in zip(details, inputs):
         if list(d["shape"]) != list(x.shape):
@@ -107,10 +107,17 @@ def emit(out_dir, name, model_bytes, inputs, arg_names=None):
     global ARG_NAMES
     ARG_NAMES = arg_names
     inputs = order_inputs(model_bytes, inputs)
-    outputs = run_reference(model_bytes, inputs)
+    arrays = {f"input_{i}": x for i, x in enumerate(inputs)}
+    if name.startswith("q_"):
+        # Quantized cases: the bit-exact target is the reference kernels (build-flag independent);
+        # the optimized kernels' outputs are kept for a +-1 LSB cross-check.
+        outputs = run_reference(model_bytes, inputs, litert.OpResolverType.BUILTIN_REF)
+        optimized = run_reference(model_bytes, inputs)
+        arrays.update({f"output_opt_{i}": y for i, y in enumerate(optimized)})
+    else:
+        outputs = run_reference(model_bytes, inputs)
     with open(os.path.join(out_dir, name + ".tflite"), "wb") as f:
         f.write(model_bytes)
-    arrays = {f"input_{i}": x for i, x in enumerate(inputs)}
     arrays.update({f"output_{i}": y for i, y in enumerate(outputs)})
     np.savez(os.path.join(out_dir, name + ".npz"), **arrays)
 
@@ -376,6 +383,100 @@ def _():
     y = L.Dense(32)(y)
     out = L.Add()([x, y])
     return convert_keras(tf.keras.Model(inp, out)), [randn(1, 8, 32)]
+
+
+# ---------------------------------------------------------------- int8 (full-integer PTQ)
+def rep_data(*shapes, n=16):
+    def gen():
+        for _ in range(n):
+            yield [randn(*s) for s in shapes]
+    return gen
+
+
+def qkeras(name, build, in_shape, float_io=False):
+    @case(name)
+    def _():
+        m = build()
+        conv = tf.lite.TFLiteConverter.from_keras_model(m)
+        conv.optimizations = [tf.lite.Optimize.DEFAULT]
+        conv.representative_dataset = rep_data(in_shape)
+        conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+        if not float_io:
+            conv.inference_input_type = tf.int8
+            conv.inference_output_type = tf.int8
+        model = conv.convert()
+        x = randn(*in_shape)
+        if not float_io:
+            d = litert.Interpreter(model_content=model).get_input_details()[0]
+            scale, zp = d["quantization"]
+            x = np.clip(np.round(x / scale) + zp, -128, 127).astype(np.int8)
+        return model, [x]
+
+
+def seq(in_shape, *layers):
+    return lambda: tf.keras.Sequential([tf.keras.Input(in_shape[1:], batch_size=in_shape[0]), *layers])
+
+
+L = tf.keras.layers
+qkeras("q_conv2d", seq((1, 9, 9, 3), L.Conv2D(8, 3, padding="same", activation="relu")), (1, 9, 9, 3))
+qkeras("q_conv2d_stride2_valid", seq((1, 12, 11, 4), L.Conv2D(6, 3, strides=2)), (1, 12, 11, 4))
+qkeras("q_conv2d_1x1", seq((1, 8, 8, 16), L.Conv2D(24, 1, activation="relu6")), (1, 8, 8, 16))
+qkeras("q_depthwise", seq((1, 10, 10, 16), L.DepthwiseConv2D(3, padding="same")), (1, 10, 10, 16))
+qkeras("q_depthwise_mult2", seq((1, 8, 8, 5), L.DepthwiseConv2D(3, depth_multiplier=2, strides=2)), (1, 8, 8, 5))
+qkeras("q_fully_connected", seq((2, 40), L.Dense(24, activation="relu")), (2, 40))
+qkeras("q_avg_pool", seq((1, 9, 9, 8), L.AveragePooling2D(3, 2, padding="same")), (1, 9, 9, 8))
+qkeras("q_max_pool", seq((1, 8, 8, 8), L.MaxPooling2D(2)), (1, 8, 8, 8))
+qkeras("q_softmax", seq((3, 20), L.Dense(20), L.Softmax()), (3, 20))
+qkeras("q_logistic", seq((3, 20), L.Dense(20, activation="sigmoid")), (3, 20))
+qkeras("q_tanh", seq((3, 20), L.Dense(20, activation="tanh")), (3, 20))
+qkeras("q_float_io", seq((2, 16), L.Dense(8)), (2, 16), float_io=True)
+
+
+@case("q_add_mul_mean")
+def _():
+    inp = tf.keras.Input((6, 6, 8), batch_size=1)
+    a = L.Conv2D(8, 1)(inp)
+    b = L.Conv2D(8, 3, padding="same")(inp)
+    x = L.Add()([a, b])
+    x = L.Multiply()([x, a])
+    x = L.GlobalAveragePooling2D()(x)
+    m = tf.keras.Model(inp, x)
+    conv = tf.lite.TFLiteConverter.from_keras_model(m)
+    conv.optimizations = [tf.lite.Optimize.DEFAULT]
+    conv.representative_dataset = rep_data((1, 6, 6, 8))
+    conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+    conv.inference_input_type = tf.int8
+    conv.inference_output_type = tf.int8
+    model = conv.convert()
+    d = litert.Interpreter(model_content=model).get_input_details()[0]
+    scale, zp = d["quantization"]
+    x = np.clip(np.round(randn(1, 6, 6, 8) / scale) + zp, -128, 127).astype(np.int8)
+    return model, [x]
+
+
+@case("q_e2e_cnn")
+def _():
+    inp = tf.keras.Input((32, 32, 3), batch_size=1)
+    x = L.Conv2D(16, 3, strides=2, padding="same", use_bias=False)(inp)
+    x = L.BatchNormalization(beta_initializer="random_normal", gamma_initializer="random_uniform",
+                             moving_mean_initializer="random_normal", moving_variance_initializer="ones")(x)
+    x = L.ReLU(6.0)(x)
+    y = L.DepthwiseConv2D(3, padding="same")(x)
+    y = L.ReLU(6.0)(y)
+    y = L.Conv2D(16, 1)(y)
+    x = L.Add()([x, y])
+    x = L.MaxPooling2D(2)(x)
+    x = L.Conv2D(32, 3, padding="same", activation="relu")(x)
+    x = L.Concatenate()([x, L.Conv2D(8, 1)(x)])
+    x = L.GlobalAveragePooling2D()(x)
+    x = L.Dense(10)(x)
+    out = L.Softmax()(x)
+    m = tf.keras.Model(inp, out)
+    conv = tf.lite.TFLiteConverter.from_keras_model(m)
+    conv.optimizations = [tf.lite.Optimize.DEFAULT]
+    conv.representative_dataset = rep_data((1, 32, 32, 3))
+    conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+    return conv.convert(), [randn(1, 32, 32, 3)]
 
 
 def main():

@@ -56,5 +56,7 @@ public sealed partial class BuiltinOpResolver
         add(BuiltinOperator.ResizeBilinear, ResizeKernel.Register(true));
         add(BuiltinOperator.ResizeNearestNeighbor, ResizeKernel.Register(false));
         add(BuiltinOperator.L2Normalization, L2NormKernel.Register());
+        add(BuiltinOperator.Quantize, QuantizeKernel.Register());
+        add(BuiltinOperator.Dequantize, DequantizeKernel.Register());
     }
 }

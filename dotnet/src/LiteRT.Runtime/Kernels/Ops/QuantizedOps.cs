@@ -1,0 +1,944 @@
+// Quantized (int8 / uint8) kernel paths. Each follows the arithmetic of the upstream reference
+// kernel named in its comment so outputs are bit-exact with tflite's BUILTIN_REF resolver:
+//   quantize.cc / dequantize.cc           reference_ops::AffineQuantize / Requantize / Dequantize
+//   add.cc / sub.cc / mul.cc              reference_integer_ops::Add/Sub/Mul (+ broadcast variants)
+//   fully_connected.cc / conv.cc          reference_integer_ops::FullyConnected(PerChannel) / ConvPerChannel
+//   depthwise_conv.cc                     reference_integer_ops::DepthwiseConvPerChannel
+//   pooling.cc                            reference_integer_ops::AveragePool / MaxPool
+//   activations.cc                        reference_ops::Softmax (gemmlowp), LUT logistic / tanh
+//   reduce.cc                             reference_ops::QuantizedMeanOrSum
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
+using LiteRT.Runtime.Kernels.Internal;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
+using static LiteRT.Runtime.Kernels.Internal.QuantizationUtil;
+using static LiteRT.Runtime.Kernels.KernelUtil;
+
+namespace LiteRT.Runtime.Kernels.Ops;
+
+internal static class QuantRange
+{
+    public static (int min, int max) Of(TfLiteType t) => t switch
+    {
+        TfLiteType.Int8 => (sbyte.MinValue, sbyte.MaxValue),
+        TfLiteType.UInt8 => (byte.MinValue, byte.MaxValue),
+        TfLiteType.Int16 => (short.MinValue, short.MaxValue),
+        TfLiteType.Int32 => (int.MinValue, int.MaxValue),
+        _ => throw new TfLiteException($"Not a quantized type: {t.GetName()}"),
+    };
+
+    public static bool IsQuantized8(TfLiteType t) => t is TfLiteType.Int8 or TfLiteType.UInt8;
+}
+
+/// <summary>Native scratch buffer owned by an op (allocated in Prepare, reused across invokes).</summary>
+internal sealed unsafe class NativeScratch : IDisposable
+{
+    public byte* Ptr;
+    public long Size;
+    public byte* Ensure(long size)
+    {
+        if (size > Size)
+        {
+            if (Ptr != null) NativeMemory.AlignedFree(Ptr);
+            Ptr = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(size, 64), 64);
+            Size = size;
+        }
+        return Ptr;
+    }
+    public void Dispose()
+    {
+        if (Ptr != null) NativeMemory.AlignedFree(Ptr);
+        Ptr = null;
+        Size = 0;
+    }
+    ~NativeScratch() => Dispose();
+}
+
+// ------------------------------------------------------------------- QUANTIZE / DEQUANTIZE
+public static unsafe class QuantizeKernel
+{
+    private sealed class OpData { public int Multiplier, Shift; }
+
+    public static TfLiteRegistration Register() => new()
+    {
+        Init = (c, n, b) => new OpData(),
+        Prepare = (c, n) =>
+        {
+            EnsureEq(NumInputs(n), 1);
+            EnsureEq(NumOutputs(n), 1);
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            var data = (OpData)n.UserData!;
+            EnsureEq((int)output.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
+            EnsureMsg(output.Quantization.Affine!.Scale.Length == 1, "Per-channel QUANTIZE is not supported yet by the C# port.");
+            if (input.Type == TfLiteType.Float32)
+            {
+                Ensure(output.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16);
+            }
+            else
+            {
+                Ensure(input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16);
+                Ensure(output.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16);
+                double effective = (double)input.Params.Scale / output.Params.Scale;
+                QuantizeMultiplier(effective, out data.Multiplier, out data.Shift);
+            }
+            return c.ResizeTensor(output, CopyDims(input));
+        },
+        Invoke = (c, n) =>
+        {
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            var data = (OpData)n.UserData!;
+            long count = input.NumElements;
+            var (min, max) = QuantRange.Of(output.Type);
+            int zp = output.Params.ZeroPoint;
+            if (input.Type == TfLiteType.Float32)
+            {
+                // reference_ops::AffineQuantize: round(val / (float)scale) + zp, clamped.
+                float scale = (float)(double)output.Params.Scale;
+                float* src = (float*)input.Data;
+                for (long i = 0; i < count; i++)
+                {
+                    int v = (int)TfLiteRound(src[i] / scale) + zp;
+                    Store(output, i, Math.Min(Math.Max(v, min), max));
+                }
+                return TfLiteStatus.Ok;
+            }
+            // reference_ops::Requantize
+            int inZp = input.Params.ZeroPoint;
+            for (long i = 0; i < count; i++)
+            {
+                int v = MultiplyByQuantizedMultiplier(Load(input, i) - inZp, data.Multiplier, data.Shift) + zp;
+                Store(output, i, Math.Min(Math.Max(v, min), max));
+            }
+            return TfLiteStatus.Ok;
+        },
+    };
+
+    internal static int Load(TfLiteTensor t, long i) => t.Type switch
+    {
+        TfLiteType.Int8 => ((sbyte*)t.Data)[i],
+        TfLiteType.UInt8 => t.Data[i],
+        TfLiteType.Int16 => ((short*)t.Data)[i],
+        TfLiteType.Int32 => ((int*)t.Data)[i],
+        _ => throw new TfLiteException($"Unsupported quantized type {t.Type.GetName()}"),
+    };
+
+    internal static void Store(TfLiteTensor t, long i, int v)
+    {
+        switch (t.Type)
+        {
+            case TfLiteType.Int8: ((sbyte*)t.Data)[i] = (sbyte)v; break;
+            case TfLiteType.UInt8: t.Data[i] = (byte)v; break;
+            case TfLiteType.Int16: ((short*)t.Data)[i] = (short)v; break;
+            case TfLiteType.Int32: ((int*)t.Data)[i] = v; break;
+            default: throw new TfLiteException($"Unsupported quantized type {t.Type.GetName()}");
+        }
+    }
+}
+
+public static unsafe class DequantizeKernel
+{
+    public static TfLiteRegistration Register() => new()
+    {
+        Prepare = (c, n) =>
+        {
+            EnsureEq(NumInputs(n), 1);
+            EnsureEq(NumOutputs(n), 1);
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            Ensure(input.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16 or TfLiteType.Float16);
+            output.Type = TfLiteType.Float32;
+            if (input.Type != TfLiteType.Float16)
+                EnsureMsg(input.Quantization.Affine is { Scale.Length: 1 }, "Per-channel DEQUANTIZE is not supported yet by the C# port.");
+            return c.ResizeTensor(output, CopyDims(input));
+        },
+        Invoke = (c, n) =>
+        {
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            long count = input.NumElements;
+            float* dst = (float*)output.Data;
+            if (input.Type == TfLiteType.Float16)
+            {
+                Half* h = (Half*)input.Data;
+                for (long i = 0; i < count; i++) dst[i] = (float)h[i];
+                return TfLiteStatus.Ok;
+            }
+            // reference_ops::Dequantize: (float)(double scale * (val - zp))
+            double scale = input.Params.Scale;
+            int zp = input.Params.ZeroPoint;
+            for (long i = 0; i < count; i++) dst[i] = (float)(scale * (QuantizeKernel.Load(input, i) - zp));
+            return TfLiteStatus.Ok;
+        },
+    };
+}
+
+// ------------------------------------------------------------------- ADD / SUB / MUL (int8, uint8)
+internal sealed class QuantArithParams
+{
+    public int LeftShift;
+    public int Input1Offset, Input2Offset, OutputOffset;
+    public int Input1Multiplier, Input1Shift, Input2Multiplier, Input2Shift, OutputMultiplier, OutputShift;
+    public int ActMin, ActMax;
+}
+
+internal static unsafe class QuantArith
+{
+    /// <summary>Vectorized same-shape int8 ADD/SUB/MUL, bit-exact with AddFunc/SubFunc/MulElementwise.</summary>
+    private static void EvalInt8Flat(Op op, QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        long i = 0;
+        var off1 = Vector512.Create(p.Input1Offset);
+        var off2 = Vector512.Create(p.Input2Offset);
+        var outOff = Vector512.Create(p.OutputOffset);
+        var mn = Vector512.Create(p.ActMin);
+        var mx = Vector512.Create(p.ActMax);
+        var zero = Vector512<int>.Zero;
+        static (Vector512<int> ls, Vector512<int> rs) Sh(int shift) =>
+            (Vector512.Create(shift > 0 ? shift : 0), Vector512.Create(shift > 0 ? 0 : -shift));
+        var (ols, ors) = Sh(p.OutputShift);
+        var om = Vector512.Create(p.OutputMultiplier);
+        if (op == Op.Mul)
+        {
+            for (; i <= n - 16; i += 16)
+            {
+                var x = Avx512F.ConvertToVector512Int32(Vector128.Load(a + i)) + off1;
+                var y = Avx512F.ConvertToVector512Int32(Vector128.Load(b + i)) + off2;
+                var r = Requantize.Apply(x * y, om, ols, ors) + outOff;
+                Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
+            }
+        }
+        else
+        {
+            // MultiplyByQuantizedMultiplierSmallerThanOneExp(x, m, s) == MBQM with shift s <= 0.
+            var (l1, r1) = Sh(p.Input1Shift);
+            var (l2, r2) = Sh(p.Input2Shift);
+            var m1 = Vector512.Create(p.Input1Multiplier);
+            var m2 = Vector512.Create(p.Input2Multiplier);
+            var vlsh = Vector512.Create((uint)p.LeftShift);
+            for (; i <= n - 16; i += 16)
+            {
+                var x = Avx512F.ShiftLeftLogicalVariable(Avx512F.ConvertToVector512Int32(Vector128.Load(a + i)) + off1, vlsh);
+                var y = Avx512F.ShiftLeftLogicalVariable(Avx512F.ConvertToVector512Int32(Vector128.Load(b + i)) + off2, vlsh);
+                var sx = Requantize.Apply(x, m1, l1, r1);
+                var sy = Requantize.Apply(y, m2, l2, r2);
+                var sum = op == Op.Add ? sx + sy : sx - sy;
+                var r = Requantize.Apply(sum, om, ols, ors) + outOff;
+                Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
+            }
+        }
+        _ = zero;
+        for (; i < n; i++)
+        {
+            int x = a[i], y = b[i], raw;
+            if (op == Op.Mul)
+            {
+                raw = p.OutputOffset + MultiplyByQuantizedMultiplier((p.Input1Offset + x) * (p.Input2Offset + y), p.OutputMultiplier, p.OutputShift);
+            }
+            else
+            {
+                int sc1 = MultiplyByQuantizedMultiplierSmallerThanOneExp((p.Input1Offset + x) * (1 << p.LeftShift), p.Input1Multiplier, p.Input1Shift);
+                int sc2 = MultiplyByQuantizedMultiplierSmallerThanOneExp((p.Input2Offset + y) * (1 << p.LeftShift), p.Input2Multiplier, p.Input2Shift);
+                raw = MultiplyByQuantizedMultiplierSmallerThanOneExp(op == Op.Add ? sc1 + sc2 : sc1 - sc2, p.OutputMultiplier, p.OutputShift) + p.OutputOffset;
+            }
+            o[i] = (sbyte)Math.Min(p.ActMax, Math.Max(p.ActMin, raw));
+        }
+    }
+
+    /// <summary>Port of the 8-bit "general quantized path" of add.cc / sub.cc Prepare.</summary>
+    public static QuantArithParams PrepareAddSub(TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output, TfLiteFusedActivation act)
+    {
+        var p = new QuantArithParams
+        {
+            Input1Offset = -in1.Params.ZeroPoint,
+            Input2Offset = -in2.Params.ZeroPoint,
+            OutputOffset = output.Params.ZeroPoint,
+            LeftShift = 20,
+        };
+        double twiceMax = 2 * (double)Math.Max(in1.Params.Scale, in2.Params.Scale);
+        double r1 = in1.Params.Scale / twiceMax;
+        double r2 = in2.Params.Scale / twiceMax;
+        double ro = twiceMax / ((double)(1 << p.LeftShift) * output.Params.Scale);
+        QuantizeMultiplierSmallerThanOneExp(r1, out p.Input1Multiplier, out p.Input1Shift);
+        QuantizeMultiplierSmallerThanOneExp(r2, out p.Input2Multiplier, out p.Input2Shift);
+        QuantizeMultiplierSmallerThanOneExp(ro, out p.OutputMultiplier, out p.OutputShift);
+        CalculateActivationRangeQuantized(act, output, out p.ActMin, out p.ActMax);
+        return p;
+    }
+
+    /// <summary>Port of mul.cc quantized Prepare.</summary>
+    public static QuantArithParams PrepareMul(TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output, TfLiteFusedActivation act)
+    {
+        var p = new QuantArithParams
+        {
+            Input1Offset = -in1.Params.ZeroPoint,
+            Input2Offset = -in2.Params.ZeroPoint,
+            OutputOffset = output.Params.ZeroPoint,
+        };
+        CalculateActivationRangeQuantized(act, output, out p.ActMin, out p.ActMax);
+        double real = (double)in1.Params.Scale * in2.Params.Scale / output.Params.Scale;
+        QuantizeMultiplier(real, out p.OutputMultiplier, out p.OutputShift);
+        return p;
+    }
+
+    public enum Op { Add, Sub, Mul }
+
+    public static void Eval(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
+    {
+        if (output.Type == TfLiteType.Int8 && Requantize.IsSupported && in1.NumElements == output.NumElements &&
+            in2.NumElements == output.NumElements)
+        {
+            EvalInt8Flat(op, p, (sbyte*)in1.Data, (sbyte*)in2.Data, (sbyte*)output.Data, output.NumElements);
+            return;
+        }
+        int Get(TfLiteTensor t, long i) => t.Type == TfLiteType.Int8 ? ((sbyte*)t.Data)[i] : t.Data[i];
+        bool isInt8 = output.Type == TfLiteType.Int8;
+        byte* o = output.Data;
+        BroadcastIter.ForEach2(output.Dims, in1.Dims, in2.Dims, (i, i1, i2) =>
+        {
+            int x = Get(in1, i1), y = Get(in2, i2);
+            int raw;
+            if (op == Op.Mul)
+            {
+                // reference_integer_ops::MulElementwise
+                int v1 = p.Input1Offset + x, v2 = p.Input2Offset + y;
+                raw = p.OutputOffset + MultiplyByQuantizedMultiplier(v1 * v2, p.OutputMultiplier, p.OutputShift);
+            }
+            else
+            {
+                // reference_integer_ops::AddFunc / SubFunc
+                int s1 = (p.Input1Offset + x) * (1 << p.LeftShift);
+                int s2 = (p.Input2Offset + y) * (1 << p.LeftShift);
+                int sc1 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s1, p.Input1Multiplier, p.Input1Shift);
+                int sc2 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s2, p.Input2Multiplier, p.Input2Shift);
+                int sum = op == Op.Add ? sc1 + sc2 : sc1 - sc2;
+                raw = MultiplyByQuantizedMultiplierSmallerThanOneExp(sum, p.OutputMultiplier, p.OutputShift) + p.OutputOffset;
+            }
+            int clamped = Math.Min(p.ActMax, Math.Max(p.ActMin, raw));
+            if (isInt8) ((sbyte*)o)[i] = (sbyte)clamped; else o[i] = (byte)clamped;
+        });
+    }
+}
+
+internal static unsafe partial class QuantArithVec { }
+
+// ------------------------------------------------------------------- FULLY_CONNECTED / CONV_2D (int8)
+internal sealed unsafe class QuantGemmData : IDisposable
+{
+    public readonly PackedInt8Matrix Packed = new();
+    public int[] EffectiveBias = [];
+    public int[] Multiplier = [];
+    public int[] Shift = [];
+    public int[] LeftShift = [], RightShift = [];
+    public int OutputOffset, ActMin, ActMax;
+    public readonly NativeScratch Scratch = new();
+
+    public Int8OutputStage Stage(int* eb, int* m, int* s, int* ls, int* rs) => new()
+    {
+        EffectiveBias = eb, Multiplier = m, Shift = s, LeftShift = ls, RightShift = rs,
+        OutputOffset = OutputOffset, ActMin = ActMin, ActMax = ActMax,
+    };
+    public nint PackedSource;
+    public void Dispose()
+    {
+        Packed.Dispose();
+        Scratch.Dispose();
+    }
+
+    /// <summary>Computes multipliers and effective biases. Weights must already be packed.</summary>
+    public void SetupOutputStage(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output, int n,
+        int[] multipliers, int[] shifts)
+    {
+        Multiplier = multipliers;
+        Shift = shifts;
+        LeftShift = new int[n];
+        RightShift = new int[n];
+        Requantize.SplitShifts(shifts, LeftShift, RightShift);
+        EffectiveBias = new int[n];
+        int inputOffset = -input.Params.ZeroPoint;
+        int* b = bias != null ? (int*)bias.Data : null;
+        for (int i = 0; i < n; i++)
+            EffectiveBias[i] = unchecked((b != null ? b[i] : 0) + (inputOffset - 128) * Packed.RowSums[i]);
+        OutputOffset = output.Params.ZeroPoint;
+    }
+}
+
+internal static unsafe class QuantFullyConnected
+{
+    public static void Prepare(TfLiteContext c, TfLiteNode n, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias,
+        TfLiteTensor output, TfLiteFullyConnectedParams p, QuantGemmData data)
+    {
+        EnsureMsg(input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8 && output.Type == TfLiteType.Int8,
+            $"FULLY_CONNECTED: {input.Type.GetName()} x {filter.Type.GetName()} -> {output.Type.GetName()} is not supported yet by the C# port.");
+        EnsureEq((int)input.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
+        EnsureEq((int)filter.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
+        if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Int32);
+        EnsureMsg(IsConstantTensor(filter), "Non-constant int8 FULLY_CONNECTED weights are not supported yet by the C# port.");
+        var affine = filter.Quantization.Affine!;
+        int units = filter.Dims[0];
+        var mult = new int[units];
+        var shift = new int[units];
+        if (affine.Scale.Length > 1)
+        {
+            EnsureEq(affine.QuantizedDimension, 0);
+            EnsureEq(affine.Scale.Length, units);
+            for (int i = 0; i < units; i++)
+                QuantizeMultiplier((double)input.Params.Scale * affine.Scale[i] / output.Params.Scale, out mult[i], out shift[i]);
+        }
+        else
+        {
+            double real = GetQuantizedConvolutionMultiplier(input, filter, bias, output);
+            QuantizeMultiplier(real, out int m, out int e);
+            Array.Fill(mult, m);
+            Array.Fill(shift, e);
+        }
+        CalculateActivationRangeQuantized(p.Activation, output, out data.ActMin, out data.ActMax);
+        if (data.PackedSource != (nint)filter.Data)
+        {
+            data.Packed.Pack((sbyte*)filter.Data, units, filter.Dims[1], filter.Dims[1]);
+            data.PackedSource = (nint)filter.Data;
+        }
+        data.SetupOutputStage(input, filter, bias, output, units, mult, shift);
+    }
+
+    public static void Eval(TfLiteContext c, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor output, QuantGemmData data)
+    {
+        int k = filter.Dims[1], units = filter.Dims[0];
+        int batches = (int)(input.NumElements / k);
+        int kp = data.Packed.Kp;
+        byte* a = data.Scratch.Ensure((long)batches * kp);
+        GemmInt8.ToUnsignedPadded((sbyte*)input.Data, batches, k, k, a, kp);
+        fixed (int* eb = data.EffectiveBias) fixed (int* m = data.Multiplier) fixed (int* s = data.Shift)
+        fixed (int* ls = data.LeftShift) fixed (int* rs = data.RightShift)
+        {
+            GemmInt8.Run(batches, units, a, kp, data.Packed, data.Stage(eb, m, s, ls, rs), (sbyte*)output.Data, units, c.CpuBackendContext);
+        }
+    }
+}
+
+internal static unsafe class QuantConv
+{
+    public sealed class Data : IDisposable
+    {
+        public QuantGemmData[] Groups = [];
+        public void Dispose() { foreach (var g in Groups) g.Dispose(); }
+    }
+
+    public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
+        TfLiteConvParams p, int groups, Data data)
+    {
+        EnsureMsg(input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8,
+            $"CONV_2D: {input.Type.GetName()} x {filter.Type.GetName()} is not supported yet by the C# port.");
+        EnsureMsg(IsConstantTensor(filter), "Non-constant int8 CONV_2D filters are not supported yet by the C# port.");
+        output.Type = TfLiteType.Int8;
+        if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Int32);
+        int outC = filter.Dims[0];
+        var mult = new int[outC];
+        var shift = new int[outC];
+        PopulateConvolutionQuantizationParams(input, filter, bias, output, p.Activation, out _, out _,
+            out int actMin, out int actMax, mult, shift, outC);
+        int cg = outC / groups;
+        int kg = filter.Dims[1] * filter.Dims[2] * filter.Dims[3];
+        if (data.Groups.Length != groups)
+        {
+            data.Dispose();
+            data.Groups = Enumerable.Range(0, groups).Select(_ => new QuantGemmData()).ToArray();
+        }
+        for (int g = 0; g < groups; g++)
+        {
+            var gd = data.Groups[g];
+            sbyte* w = (sbyte*)filter.Data + (long)g * cg * kg;
+            if (gd.PackedSource != (nint)w)
+            {
+                gd.Packed.Pack(w, cg, kg, kg);
+                gd.PackedSource = (nint)w;
+            }
+            var gb = bias != null ? new TfLiteTensor { Type = TfLiteType.Int32, Data = bias.Data + (long)g * cg * 4, Dims = [cg], Bytes = cg * 4 } : null;
+            gd.SetupOutputStage(input, filter, gb, output, cg, mult[(g * cg)..((g + 1) * cg)], shift[(g * cg)..((g + 1) * cg)]);
+            gd.ActMin = actMin;
+            gd.ActMax = actMax;
+        }
+    }
+
+    public static void Eval(TfLiteContext c, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor output, TfLiteConvParams p,
+        TfLitePaddingValues pad, Data data)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int fh = filter.Dims[1], fw = filter.Dims[2], fc = filter.Dims[3];
+        int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
+        int groups = data.Groups.Length, cg = outC / groups;
+        int kg = fh * fw * fc;
+        int rows = outH * outW;
+        byte padValue = (byte)(input.Params.ZeroPoint + 128);
+        bool pointwise = fh == 1 && fw == 1 && p.StrideHeight == 1 && p.StrideWidth == 1 && groups == 1;
+        var ctx = c.CpuBackendContext;
+        for (int g = 0; g < groups; g++)
+        {
+            var gd = data.Groups[g];
+            int kp = gd.Packed.Kp;
+            byte* col = gd.Scratch.Ensure((long)rows * kp);
+            for (int b = 0; b < batches; b++)
+            {
+                sbyte* inB = (sbyte*)input.Data + (long)b * inH * inW * inC;
+                if (pointwise)
+                {
+                    GemmInt8.ToUnsignedPadded(inB, rows, inC, inC, col, kp);
+                }
+                else
+                {
+                    var args = new Im2ColArgs
+                    {
+                        In = inB, Col = col, InH = inH, InW = inW, InC = inC, CStart = g * fc, Fc = fc, Fh = fh, Fw = fw,
+                        Sh = p.StrideHeight, Sw = p.StrideWidth, Dh = p.DilationHeightFactor, Dw = p.DilationWidthFactor,
+                        PadH = pad.Height, PadW = pad.Width, OutW = outW, Kg = kg, Kp = kp, PadValue = padValue,
+                    };
+                    int threads = ctx.EffectiveNumThreads;
+                    if (threads <= 1 || (long)rows * kp < 1 << 16) Im2Col(in args, 0, outH);
+                    else ctx.Execute(Math.Min(threads, outH), t => Im2Col(in args, outH * t / Math.Min(threads, outH), outH * (t + 1) / Math.Min(threads, outH)));
+                }
+                fixed (int* eb = gd.EffectiveBias) fixed (int* m = gd.Multiplier) fixed (int* s = gd.Shift)
+                fixed (int* ls = gd.LeftShift) fixed (int* rs = gd.RightShift)
+                {
+                    GemmInt8.Run(rows, cg, col, kp, gd.Packed, gd.Stage(eb, m, s, ls, rs),
+                        (sbyte*)output.Data + (long)b * rows * outC + g * cg, outC, ctx);
+                }
+            }
+        }
+    }
+
+    private struct Im2ColArgs
+    {
+        public sbyte* In;
+        public byte* Col;
+        public int InH, InW, InC, CStart, Fc, Fh, Fw, Sh, Sw, Dh, Dw, PadH, PadW, OutW, Kg, Kp;
+        public byte PadValue;
+    }
+
+    /// <summary>im2col in the (x + 128) unsigned domain; padding with the input zero point makes
+    /// out-of-image taps contribute W·(zp + input_offset) = 0, exactly as the reference kernel skips them.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static void Im2Col(in Im2ColArgs a, int y0, int y1)
+    {
+        sbyte* inB = a.In;
+        int inH = a.InH, inW = a.InW, inC = a.InC, fc = a.Fc, fh = a.Fh, fw = a.Fw, kp = a.Kp, kg = a.Kg;
+        for (int oy = y0; oy < y1; oy++)
+            for (int ox = 0; ox < a.OutW; ox++)
+            {
+                byte* dst = a.Col + ((long)oy * a.OutW + ox) * kp;
+                int iy0 = oy * a.Sh - a.PadH, ix0 = ox * a.Sw - a.PadW;
+                for (int ky = 0; ky < fh; ky++)
+                {
+                    int iy = iy0 + ky * a.Dh;
+                    for (int kx = 0; kx < fw; kx++)
+                    {
+                        int ix = ix0 + kx * a.Dw;
+                        byte* d = dst + (ky * fw + kx) * fc;
+                        if ((uint)iy < (uint)inH && (uint)ix < (uint)inW)
+                        {
+                            byte* s = (byte*)(inB + ((long)iy * inW + ix) * inC + a.CStart);
+                            int ch = 0;
+                            var flip = Vector128.Create((byte)0x80);
+                            for (; ch <= fc - 16; ch += 16) (Vector128.Load(s + ch) ^ flip).Store(d + ch);
+                            for (; ch < fc; ch++) d[ch] = (byte)(s[ch] ^ 0x80);
+                        }
+                        else
+                        {
+                            new Span<byte>(d, fc).Fill(a.PadValue);
+                        }
+                    }
+                }
+                for (int kk = kg; kk < kp; kk++) dst[kk] = 0;
+            }
+    }
+}
+
+// ------------------------------------------------------------------- DEPTHWISE_CONV_2D (int8)
+internal static unsafe class QuantDepthwise
+{
+    public sealed class Data
+    {
+        public int[] Multiplier = [], Shift = [], LeftShift = [], RightShift = [];
+        public int ActMin, ActMax;
+    }
+
+    public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
+        TfLiteDepthwiseConvParams p, Data data)
+    {
+        EnsureMsg(input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8,
+            $"DEPTHWISE_CONV_2D: {input.Type.GetName()} x {filter.Type.GetName()} is not supported yet by the C# port.");
+        output.Type = TfLiteType.Int8;
+        if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Int32);
+        int outC = filter.Dims[3];
+        data.Multiplier = new int[outC];
+        data.Shift = new int[outC];
+        PopulateConvolutionQuantizationParams(input, filter, bias, output, p.Activation, out _, out _,
+            out data.ActMin, out data.ActMax, data.Multiplier, data.Shift, outC);
+        data.LeftShift = new int[outC];
+        data.RightShift = new int[outC];
+        Requantize.SplitShifts(data.Shift, data.LeftShift, data.RightShift);
+    }
+
+    /// <summary>Port of reference_integer_ops::DepthwiseConvPerChannel (int8).</summary>
+    public static void Eval(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
+        TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int dm, Data data, CpuBackendContext ctx)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int fh = filter.Dims[1], fw = filter.Dims[2];
+        int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
+        sbyte* inp = (sbyte*)input.Data;
+        sbyte* flt = (sbyte*)filter.Data;
+        int* bs = bias != null ? (int*)bias.Data : null;
+        sbyte* outp = (sbyte*)output.Data;
+        int inputOffset = -input.Params.ZeroPoint, outputOffset = output.Params.ZeroPoint;
+        int[] mult = data.Multiplier, shift = data.Shift;
+        int actMin = data.ActMin, actMax = data.ActMax;
+        fixed (int* pmF = data.Multiplier) fixed (int* plsF = data.LeftShift) fixed (int* prsF = data.RightShift)
+        {
+        int* pm = pmF, pls = plsF, prs = prsF;
+        int sh = p.StrideHeight, sw = p.StrideWidth, dh = p.DilationHeightFactor, dw = p.DilationWidthFactor;
+        int totalRows = batches * outH;
+
+        void Rows(int r0, int r1)
+        {
+            int* acc = stackalloc int[outC];
+            for (int r = r0; r < r1; r++)
+            {
+                int b = r / outH, oy = r % outH;
+                int iy0 = oy * sh - pad.Height;
+                for (int ox = 0; ox < outW; ox++)
+                {
+                    int ix0 = ox * sw - pad.Width;
+                    new Span<int>(acc, outC).Clear();
+                    for (int ky = 0; ky < fh; ky++)
+                    {
+                        int iy = iy0 + dh * ky;
+                        if ((uint)iy >= (uint)inH) continue;
+                        for (int kx = 0; kx < fw; kx++)
+                        {
+                            int ix = ix0 + dw * kx;
+                            if ((uint)ix >= (uint)inW) continue;
+                            sbyte* ip = inp + (((long)b * inH + iy) * inW + ix) * inC;
+                            sbyte* fp = flt + ((long)ky * fw + kx) * outC;
+                            if (dm == 1)
+                            {
+                                int ch = 0;
+                                if (Avx512F.IsSupported)
+                                {
+                                    var off = Vector512.Create(inputOffset);
+                                    for (; ch <= outC - 16; ch += 16)
+                                    {
+                                        var iv = Avx512F.ConvertToVector512Int32(Vector128.Load(ip + ch)) + off;
+                                        var fv = Avx512F.ConvertToVector512Int32(Vector128.Load(fp + ch));
+                                        (Vector512.Load(acc + ch) + fv * iv).Store(acc + ch);
+                                    }
+                                }
+                                for (; ch < outC; ch++) acc[ch] += fp[ch] * (ip[ch] + inputOffset);
+                            }
+                            else
+                            {
+                                for (int ic = 0; ic < inC; ic++)
+                                    for (int m = 0; m < dm; m++)
+                                    {
+                                        int oc = m + ic * dm;
+                                        acc[oc] += fp[oc] * (ip[ic] + inputOffset);
+                                    }
+                            }
+                        }
+                    }
+                    sbyte* dst = outp + (((long)b * outH + oy) * outW + ox) * outC;
+                    int oc0 = 0;
+                    if (Requantize.IsSupported)
+                    {
+                        var off = Vector512.Create(outputOffset);
+                        var mn = Vector512.Create(actMin);
+                        var mx = Vector512.Create(actMax);
+                        for (; oc0 <= outC - 16; oc0 += 16)
+                        {
+                            var bv = bs != null ? Vector512.Load(bs + oc0) : Vector512<int>.Zero;
+                            var v = Requantize.Stage(Vector512.Load(acc + oc0), bv, Vector512.Load(pm + oc0), Vector512.Load(pls + oc0),
+                                Vector512.Load(prs + oc0), off, mn, mx);
+                            Requantize.StoreInt8(dst + oc0, v);
+                        }
+                    }
+                    for (int oc = oc0; oc < outC; oc++)
+                    {
+                        int v = acc[oc];
+                        if (bs != null) v += bs[oc];
+                        v = MultiplyByQuantizedMultiplier(v, mult[oc], shift[oc]) + outputOffset;
+                        v = Math.Max(v, actMin);
+                        v = Math.Min(v, actMax);
+                        dst[oc] = (sbyte)v;
+                    }
+                }
+            }
+        }
+
+        int threads = ctx.EffectiveNumThreads;
+        long work = (long)totalRows * outW * outC * fh * fw;
+        if (threads <= 1 || work < 1 << 15 || totalRows < 2) { Rows(0, totalRows); return; }
+        int tasks = Math.Min(threads * 2, totalRows);
+        ctx.Execute(tasks, t => Rows(totalRows * t / tasks, totalRows * (t + 1) / tasks));
+        }
+    }
+}
+
+// ------------------------------------------------------------------- POOLING (int8 / uint8)
+internal static unsafe class QuantPooling
+{
+    public static void Eval(bool isMax, TfLiteTensor input, TfLiteTensor output, TfLitePoolParams p, TfLitePaddingValues pad)
+    {
+        CalculateActivationRangeQuantized(p.Activation, output, out int actMin, out int actMax);
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], depth = input.Dims[3];
+        int outH = output.Dims[1], outW = output.Dims[2];
+        bool i8 = input.Type == TfLiteType.Int8;
+        int Get(long i) => i8 ? ((sbyte*)input.Data)[i] : input.Data[i];
+        for (int b = 0; b < batches; b++)
+            for (int oy = 0; oy < outH; oy++)
+                for (int ox = 0; ox < outW; ox++)
+                {
+                    int inX0 = ox * p.StrideWidth - pad.Width, inY0 = oy * p.StrideHeight - pad.Height;
+                    int fxs = Math.Max(0, -inX0), fxe = Math.Min(p.FilterWidth, inW - inX0);
+                    int fys = Math.Max(0, -inY0), fye = Math.Min(p.FilterHeight, inH - inY0);
+                    for (int ch = 0; ch < depth; ch++)
+                    {
+                        int acc = isMax ? (i8 ? sbyte.MinValue : byte.MinValue) : 0;
+                        int count = 0;
+                        for (int fy = fys; fy < fye; fy++)
+                            for (int fx = fxs; fx < fxe; fx++)
+                            {
+                                int v = Get((((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + ch);
+                                if (isMax) acc = Math.Max(acc, v); else acc += v;
+                                count++;
+                            }
+                        if (!isMax)
+                        {
+                            Ensure(count != 0);
+                            // Round to the closest integer value.
+                            acc = acc > 0 ? (acc + count / 2) / count : (acc - count / 2) / count;
+                        }
+                        acc = Math.Max(acc, actMin);
+                        acc = Math.Min(acc, actMax);
+                        long oi = (((long)b * outH + oy) * outW + ox) * depth + ch;
+                        if (i8) ((sbyte*)output.Data)[oi] = (sbyte)acc; else output.Data[oi] = (byte)acc;
+                    }
+                }
+    }
+}
+
+// ------------------------------------------------------------------- SOFTMAX / LOGISTIC / TANH (int8)
+internal static unsafe class QuantActivations
+{
+    public sealed class SoftmaxData
+    {
+        public int InputMultiplier, InputLeftShift, DiffMin;
+        /// <summary>When set, the optimized-kernel LUT algorithm is used (see PrepareSoftmax).</summary>
+        public float[]? Table;
+        public float OutputScale;
+        public int OutputZeroPoint;
+    }
+
+    /// <summary>Port of activations.cc SoftmaxPrepare (kReference, 8-bit).</summary>
+    public static SoftmaxData PrepareSoftmax(TfLiteTensor input, TfLiteTensor output, float beta)
+    {
+        if (input.Type == TfLiteType.Int8 && output.Type == TfLiteType.Int8)
+        {
+            EnsureEq(output.Params.ZeroPoint, -128);
+            Ensure(Math.Abs(output.Params.Scale - 1f / 256) <= 0.001f * 1f / 256);
+        }
+        const int kScaledDiffIntegerBits = 5;
+        double realMultiplier = beta * (double)input.Params.Scale * (1L << (31 - kScaledDiffIntegerBits));
+        if (!(realMultiplier > 1.0))
+        {
+            // Port note: the reference kernel CHECK-fails here (QuantizeMultiplierGreaterThanOne); the
+            // port falls back to upstream's optimized algorithm (optimized_ops::PopulateSoftmaxLookupTable
+            // + table-based Softmax), which handles tiny input scales.
+            var table = new float[256];
+            float scale = -input.Params.Scale * beta;
+            for (int val = 0; val <= 255; val++) table[255 - val] = MathF.Exp(scale * val);
+            return new SoftmaxData { Table = table, OutputScale = output.Params.Scale, OutputZeroPoint = output.Params.ZeroPoint };
+        }
+        FixedPoint.PreprocessSoftmaxScaling(beta, input.Params.Scale, kScaledDiffIntegerBits, out int mult, out int shift);
+        return new SoftmaxData
+        {
+            InputMultiplier = mult,
+            InputLeftShift = shift,
+            DiffMin = (int)(-1.0 * CalculateInputRadius(kScaledDiffIntegerBits, shift)),
+        };
+    }
+
+    /// <summary>Port of optimized_ops::Softmax (8-bit, float lookup table).</summary>
+    private static void SoftmaxLut(SoftmaxData d, TfLiteTensor input, TfLiteTensor output)
+    {
+        int depth = input.Dims[^1];
+        long outer = input.NumElements / depth;
+        bool inI8 = input.Type == TfLiteType.Int8, outI8 = output.Type == TfLiteType.Int8;
+        int clampMin = outI8 ? sbyte.MinValue : 0, clampMax = outI8 ? sbyte.MaxValue : byte.MaxValue;
+        float[] table = d.Table!;
+        for (long i = 0; i < outer; i++)
+        {
+            int In(int c) => inI8 ? ((sbyte*)input.Data)[i * depth + c] : input.Data[i * depth + c];
+            int maxVal = inI8 ? sbyte.MinValue : 0;
+            for (int c = 0; c < depth; c++) maxVal = Math.Max(maxVal, In(c));
+            int baseIdx = 255 - maxVal;
+            float sumExp = 0f;
+            for (int c = 0; c < depth; c++) sumExp += table[baseIdx + In(c)];
+            float invSumExp = 1.0f / (sumExp * d.OutputScale);
+            for (int c = 0; c < depth; c++)
+            {
+                float prob = table[baseIdx + In(c)] * invSumExp;
+                int q = outI8 ? (int)MathF.Round(prob, MidpointRounding.AwayFromZero) + d.OutputZeroPoint : (int)(prob + 0.5f);
+                q = Math.Max(Math.Min(clampMax, q), clampMin);
+                long oi = i * depth + c;
+                if (outI8) ((sbyte*)output.Data)[oi] = (sbyte)q; else output.Data[oi] = (byte)q;
+            }
+        }
+    }
+
+    /// <summary>Port of reference_ops::Softmax (8-bit, gemmlowp fixed point).</summary>
+    public static void Softmax(SoftmaxData d, TfLiteTensor input, TfLiteTensor output)
+    {
+        if (d.Table != null)
+        {
+            SoftmaxLut(d, input, output);
+            return;
+        }
+        const int kScaledDiffIntegerBits = 5, kAccumulationIntegerBits = 12;
+        int depth = input.Dims[^1];
+        long outer = input.NumElements / depth;
+        bool inI8 = input.Type == TfLiteType.Int8, outI8 = output.Type == TfLiteType.Int8;
+        int inMin = inI8 ? sbyte.MinValue : 0;
+        int outMin = outI8 ? sbyte.MinValue : 0, outMax = outI8 ? sbyte.MaxValue : byte.MaxValue;
+        int outBits = 8;
+        for (long i = 0; i < outer; i++)
+        {
+            int In(int c) => inI8 ? ((sbyte*)input.Data)[i * depth + c] : input.Data[i * depth + c];
+            int maxInRow = inMin;
+            for (int c = 0; c < depth; c++) maxInRow = Math.Max(maxInRow, In(c));
+            int sumOfExps = 0; // Q12
+            for (int c = 0; c < depth; c++)
+            {
+                int diff = In(c) - maxInRow;
+                if (diff >= d.DiffMin)
+                {
+                    int rescaled = MultiplyByQuantizedMultiplierGreaterThanOne(diff, d.InputMultiplier, d.InputLeftShift);
+                    int e = FixedPoint.ExpOnNegativeValues(rescaled, kScaledDiffIntegerBits);
+                    sumOfExps = unchecked(sumOfExps + FixedPoint.Rescale(e, 0, kAccumulationIntegerBits));
+                }
+            }
+            int shiftedScale = FixedPoint.GetReciprocal(sumOfExps, kAccumulationIntegerBits, out int numBitsOverUnit);
+            int exponent = numBitsOverUnit + 31 - outBits;
+            Ensure(0 <= exponent && exponent <= 31);
+            for (int c = 0; c < depth; c++)
+            {
+                int diff = In(c) - maxInRow;
+                int outV;
+                if (diff >= d.DiffMin)
+                {
+                    int rescaled = MultiplyByQuantizedMultiplierGreaterThanOne(diff, d.InputMultiplier, d.InputLeftShift);
+                    int e = FixedPoint.ExpOnNegativeValues(rescaled, kScaledDiffIntegerBits);
+                    int unsat = RoundingDivideByPOT(FixedPoint.Mul(shiftedScale, e), exponent);
+                    int shifted = unsat + outMin;
+                    outV = Math.Max(Math.Min(shifted, outMax), outMin);
+                }
+                else
+                {
+                    outV = outMin;
+                }
+                long oi = i * depth + c;
+                if (outI8) ((sbyte*)output.Data)[oi] = (sbyte)outV; else output.Data[oi] = (byte)outV;
+            }
+        }
+    }
+
+    /// <summary>Port of LUTPopulate&lt;int8_t/uint8_t&gt; (tflite/kernels/internal/common.h).</summary>
+    public static byte[] PopulateLut(TfLiteTensor input, TfLiteTensor output, Func<float, float> transform)
+    {
+        bool i8 = input.Type == TfLiteType.Int8;
+        float inScale = input.Params.Scale, outScale = output.Params.Scale;
+        int inZp = input.Params.ZeroPoint, outZp = output.Params.ZeroPoint;
+        var lut = new byte[256];
+        float inverseScale = 1 / outScale;
+        int maxval = i8 ? sbyte.MaxValue : byte.MaxValue, minval = i8 ? sbyte.MinValue : byte.MinValue;
+        for (int val = minval; val <= maxval; val++)
+        {
+            float dequantized = inScale * (val - inZp);
+            float transformed = transform(dequantized);
+            float rescaled = TfLiteRound(transformed * inverseScale);
+            int quantized = (int)(rescaled + outZp);
+            int clamped = Math.Max(Math.Min(maxval, quantized), minval);
+            lut[(byte)val] = i8 ? (byte)(sbyte)clamped : (byte)clamped;
+        }
+        return lut;
+    }
+
+    public static void ApplyLut(byte[] lut, TfLiteTensor input, TfLiteTensor output)
+    {
+        long n = input.NumElements;
+        byte* src = input.Data, dst = output.Data;
+        for (long i = 0; i < n; i++) dst[i] = lut[src[i]];
+    }
+}
+
+// ------------------------------------------------------------------- MEAN (int8 / uint8 / int16)
+internal static unsafe class QuantMean
+{
+    /// <summary>reduce.cc PrepareMeanOrSum: multiplier for input_scale / output_scale.</summary>
+    public static (int mult, int shift) Prepare(TfLiteTensor input, TfLiteTensor output)
+    {
+        double real = (double)input.Params.Scale / output.Params.Scale;
+        QuantizeMultiplier(real, out int m, out int e);
+        return (m, e);
+    }
+
+    /// <summary>Port of reference_ops::QuantizedMeanOrSum (compute_sum=false).</summary>
+    public static void Eval(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier, int outputShift)
+    {
+        var (kMin, kMax) = QuantRange.Of(output.Type);
+        long numOutputs = output.NumElements;
+        var tempSum = new int[Math.Max(numOutputs, 1)];
+        for (long i = 0; i < numOutputs; i++) QuantizeKernel.Store(output, i, 0);
+        foreach (int d in input.Dims) if (d == 0) return;
+        // ReduceSumImpl over raw values.
+        int rank = input.Dims.Length;
+        long total = input.NumElements;
+        Span<long> st = stackalloc long[Math.Max(rank, 1)];
+        long accS = 1;
+        for (int d = rank - 1; d >= 0; d--)
+        {
+            if (axes.Contains(d)) { st[d] = 0; continue; }
+            st[d] = accS;
+            accS *= input.Dims[d];
+        }
+        Span<int> idx = stackalloc int[Math.Max(rank, 1)];
+        long outIdx = 0;
+        for (long i = 0; i < total; i++)
+        {
+            tempSum[outIdx] = unchecked(tempSum[outIdx] + QuantizeKernel.Load(input, i));
+            for (int d = rank - 1; d >= 0; d--)
+            {
+                outIdx += st[d];
+                if (++idx[d] < input.Dims[d]) break;
+                outIdx -= st[d] * idx[d];
+                idx[d] = 0;
+            }
+        }
+        long numElementsInAxis = 1;
+        foreach (int a in axes) numElementsInAxis *= input.Dims[a];
+        if (numElementsInAxis == 0) return;
+        int shift = 63 - System.Numerics.BitOperations.LeadingZeroCount((ulong)numElementsInAxis);
+        shift = Math.Min(shift, 32);
+        shift = Math.Min(shift, 31 + outputShift);
+        int mult = (int)(((long)outputMultiplier << shift) / numElementsInAxis);
+        int sh = outputShift - shift;
+        int inZp = input.Params.ZeroPoint, outZp = output.Params.ZeroPoint;
+        for (long o = 0; o < numOutputs; o++)
+        {
+            int shifted = unchecked((int)(tempSum[o] - inZp * numElementsInAxis));
+            int v = MultiplyByQuantizedMultiplier(shifted, mult, sh) + outZp;
+            v = Math.Min(Math.Max(v, kMin), kMax);
+            QuantizeKernel.Store(output, o, v);
+        }
+    }
+}

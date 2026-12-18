@@ -47,6 +47,11 @@ public static unsafe class PoolingKernel
         var data = (OpData)node.UserData!;
         var input = GetInput(context, node, 0);
         var output = GetOutput(context, node, 0);
+        if (QuantRange.IsQuantized8(input.Type) && type != PoolType.L2)
+        {
+            QuantPooling.Eval(type == PoolType.Max, input, output, p, data.Padding);
+            return TfLiteStatus.Ok;
+        }
         if (input.Type != TfLiteType.Float32)
             return UnsupportedType(input.Type, type switch { PoolType.Average => "AVERAGE_POOL_2D", PoolType.Max => "MAX_POOL_2D", _ => "L2_POOL_2D" });
         CalculateActivationRange(p.Activation, out float min, out float max);

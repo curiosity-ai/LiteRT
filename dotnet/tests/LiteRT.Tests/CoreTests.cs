@@ -208,3 +208,86 @@ public class VectorMathTests
         Assert.True(maxErr < 1e-6, $"max tanh error {maxErr}");
     }
 }
+
+public class FixedPointTests
+{
+    [Fact]
+    public void PreprocessSoftmaxScalingMatchesUpstream()
+    {
+        (int, int) Q(double beta, double scale, int bits) { FixedPoint.PreprocessSoftmaxScaling(beta, scale, bits, out int q, out int s); return (q, s); }
+        Assert.Equal((2147483647, 31), Q(1.0, 16.0, 4));
+        Assert.Equal((1073741824, 31), Q(1.0, 8.0, 4));
+        Assert.Equal((2147483647, 31), Q(2.0, 16.0, 5));
+        Assert.Equal((1073741824, 31), Q(2.0, 8.0, 5));
+    }
+
+    [Fact]
+    public void ExpOnNegativeValuesIsAccurate()
+    {
+        for (int bits = 1; bits <= 6; bits++)
+        {
+            double scale = Math.Pow(2, 31 - bits);
+            for (double x = -Math.Min(30, Math.Pow(2, bits) - 0.01); x <= 0; x += 0.01)
+            {
+                int raw = (int)Math.Round(x * scale);
+                double got = FixedPoint.ExpOnNegativeValues(raw, bits) / Math.Pow(2, 31);
+                Assert.True(Math.Abs(got - Math.Exp(raw / scale)) < 2e-6, $"bits={bits} x={x}: {got} vs {Math.Exp(x)}");
+            }
+        }
+    }
+
+    [Fact]
+    public void LogisticTanhAreAccurate()
+    {
+        double scale = Math.Pow(2, 27); // Q4.27
+        for (double x = -7.9; x <= 7.9; x += 0.013)
+        {
+            int raw = (int)Math.Round(x * scale);
+            double lg = FixedPoint.Logistic(raw, 4) / Math.Pow(2, 31);
+            double th = FixedPoint.Tanh(raw, 4) / Math.Pow(2, 31);
+            double xr = raw / scale;
+            Assert.True(Math.Abs(lg - 1 / (1 + Math.Exp(-xr))) < 2e-6, $"logistic {x}: {lg}");
+            Assert.True(Math.Abs(th - Math.Tanh(xr)) < 4e-6, $"tanh {x}: {th}");
+        }
+    }
+
+    [Fact]
+    public void GetReciprocalIsAccurate()
+    {
+        foreach (double v in new[] { 1.0, 1.25, 3.7, 100.0, 1000.5 })
+        {
+            int raw = (int)(v * (1 << 19)); // Q12.19
+            int r = FixedPoint.GetReciprocal(raw, 12, out int bitsOver);
+            double recip = r / Math.Pow(2, 31) / Math.Pow(2, bitsOver);
+            Assert.True(Math.Abs(recip - 1.0 / v) / (1.0 / v) < 1e-6, $"{v}: {recip}");
+        }
+    }
+}
+
+public class RequantizeTests
+{
+    [Fact]
+    public void VectorRequantizeIsBitExact()
+    {
+        if (!LiteRT.Runtime.Kernels.Internal.Optimized.Requantize.IsSupported) return;
+        var rng = new Random(7);
+        int[] xs = new int[16], ms = new int[16], ls = new int[16], rs = new int[16], sh = new int[16];
+        for (int iter = 0; iter < 200000; iter++)
+        {
+            for (int i = 0; i < 16; i++)
+            {
+                double real = Math.Exp(rng.NextDouble() * 30 - 25); // ~1e-11 .. ~150
+                QuantizationUtil.QuantizeMultiplier(real, out ms[i], out sh[i]);
+                if (sh[i] > 7) sh[i] = 7;
+                int range = sh[i] > 0 ? (int.MaxValue >> sh[i]) : int.MaxValue;
+                xs[i] = iter % 7 == 0 ? (rng.Next(2) == 0 ? -range : range) : (int)(rng.NextInt64(-(long)range, (long)range + 1));
+            }
+            LiteRT.Runtime.Kernels.Internal.Optimized.Requantize.SplitShifts(sh, ls, rs);
+            var v = LiteRT.Runtime.Kernels.Internal.Optimized.Requantize.Apply(
+                System.Runtime.Intrinsics.Vector512.Create(xs), System.Runtime.Intrinsics.Vector512.Create(ms),
+                System.Runtime.Intrinsics.Vector512.Create(ls), System.Runtime.Intrinsics.Vector512.Create(rs));
+            for (int i = 0; i < 16; i++)
+                Assert.Equal(QuantizationUtil.MultiplyByQuantizedMultiplier(xs[i], ms[i], sh[i]), v[i]);
+        }
+    }
+}

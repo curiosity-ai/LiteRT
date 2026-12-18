@@ -9,7 +9,7 @@ using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
 
-internal sealed class NoopOpData
+internal class NoopOpData
 {
     /// <summary>True when the output was computed in Prepare (constant folded, PersistentRo).</summary>
     public bool Noop;

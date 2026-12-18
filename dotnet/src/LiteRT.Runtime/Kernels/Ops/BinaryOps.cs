@@ -94,6 +94,7 @@ public readonly struct FloorModOp<T> : IBinaryOp<T> where T : unmanaged, INumber
 internal sealed class BinaryOpData
 {
     public bool RequiresBroadcast;
+    public QuantArithParams? Quant;
 }
 
 /// <summary>Shared Prepare/Eval scaffolding for broadcasting binary kernels.</summary>
@@ -165,7 +166,13 @@ public static class AddKernel
     private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n)
     {
         Ensure(n.BuiltinData is TfLiteAddParams);
-        return BinaryKernel.PrepareBroadcast(c, n);
+        var s = BinaryKernel.PrepareBroadcast(c, n);
+        var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
+        var data = (BinaryOpData)n.UserData!;
+        data.Quant = null;
+        if (QuantRange.IsQuantized8(o.Type))
+            data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteAddParams)n.BuiltinData!).Activation);
+        return s;
     }
 
     private static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n)
@@ -177,6 +184,10 @@ public static class AddKernel
             case TfLiteType.Float32: BinaryKernel.Run<float, AddOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation)); break;
             case TfLiteType.Int32: BinaryKernel.Run<int, AddOp<int>>(c, a, b, o, BinaryKernel.IntClamp(p.Activation)); break;
             case TfLiteType.Int64: BinaryKernel.Run<long, AddOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
+            case TfLiteType.Int8:
+            case TfLiteType.UInt8:
+                QuantArith.Eval(QuantArith.Op.Add, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                break;
             default: return UnsupportedType(o.Type, "ADD");
         }
         return TfLiteStatus.Ok;
@@ -192,7 +203,13 @@ public static class SubKernel
     private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n)
     {
         Ensure(n.BuiltinData is TfLiteSubParams);
-        return BinaryKernel.PrepareBroadcast(c, n);
+        var s = BinaryKernel.PrepareBroadcast(c, n);
+        var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
+        var data = (BinaryOpData)n.UserData!;
+        data.Quant = null;
+        if (QuantRange.IsQuantized8(o.Type))
+            data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteSubParams)n.BuiltinData!).Activation);
+        return s;
     }
 
     private static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n)
@@ -204,6 +221,10 @@ public static class SubKernel
             case TfLiteType.Float32: BinaryKernel.Run<float, SubOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation)); break;
             case TfLiteType.Int32: BinaryKernel.Run<int, SubOp<int>>(c, a, b, o, BinaryKernel.IntClamp(p.Activation)); break;
             case TfLiteType.Int64: BinaryKernel.Run<long, SubOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
+            case TfLiteType.Int8:
+            case TfLiteType.UInt8:
+                QuantArith.Eval(QuantArith.Op.Sub, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                break;
             default: return UnsupportedType(o.Type, "SUB");
         }
         return TfLiteStatus.Ok;
@@ -219,7 +240,13 @@ public static class MulKernel
     private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n)
     {
         Ensure(n.BuiltinData is TfLiteMulParams);
-        return BinaryKernel.PrepareBroadcast(c, n);
+        var s = BinaryKernel.PrepareBroadcast(c, n);
+        var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
+        var data = (BinaryOpData)n.UserData!;
+        data.Quant = null;
+        if (QuantRange.IsQuantized8(o.Type))
+            data.Quant = QuantArith.PrepareMul(a, b, o, ((TfLiteMulParams)n.BuiltinData!).Activation);
+        return s;
     }
 
     private static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n)
@@ -231,6 +258,10 @@ public static class MulKernel
             case TfLiteType.Float32: BinaryKernel.Run<float, MulOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation)); break;
             case TfLiteType.Int32: BinaryKernel.Run<int, MulOp<int>>(c, a, b, o, BinaryKernel.IntClamp(p.Activation)); break;
             case TfLiteType.Int64: BinaryKernel.Run<long, MulOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
+            case TfLiteType.Int8:
+            case TfLiteType.UInt8:
+                QuantArith.Eval(QuantArith.Op.Mul, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                break;
             default: return UnsupportedType(o.Type, "MUL");
         }
         return TfLiteStatus.Ok;

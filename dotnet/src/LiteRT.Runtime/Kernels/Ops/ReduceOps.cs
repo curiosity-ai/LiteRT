@@ -9,9 +9,14 @@ public static unsafe class ReduceKernel
 {
     public enum ReduceType { Mean, Sum, Max, Min, Prod, Any, All }
 
+    private sealed class ReduceOpData : NoopOpData
+    {
+        public int MeanMultiplier, MeanShift;
+    }
+
     public static TfLiteRegistration Register(ReduceType type) => new()
     {
-        Init = (c, n, b) => new NoopOpData(),
+        Init = (c, n, b) => new ReduceOpData(),
         Prepare = (c, n) => Prepare(c, n, type),
         Invoke = (c, n) => ((NoopOpData)n.UserData!).Noop ? TfLiteStatus.Ok : EvalImpl(c, n, type),
     };
@@ -60,7 +65,15 @@ public static unsafe class ReduceKernel
         var data = (NoopOpData)n.UserData!;
         data.Noop = false;
         if (input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16 && input.Quantization.Type != TfLiteQuantizationType.NoQuantization)
-            Fail("Quantized reductions are not supported yet by the C# port.");
+        {
+            EnsureMsg(type == ReduceType.Mean || type == ReduceType.Max || type == ReduceType.Min,
+                $"Quantized {type} is not supported yet by the C# port.");
+            if (type == ReduceType.Mean)
+            {
+                var rd = (ReduceOpData)n.UserData!;
+                (rd.MeanMultiplier, rd.MeanShift) = QuantMean.Prepare(input, output);
+            }
+        }
         if (!IsConstantOrPersistentTensor(axis))
         {
             SetTensorToDynamic(output);
@@ -84,6 +97,13 @@ public static unsafe class ReduceKernel
             if (s != TfLiteStatus.Ok) return s;
         }
         var resolved = ResolveAxis(axis, input.Dims.Length);
+        if (type == ReduceType.Mean && input.Quantization.Type != TfLiteQuantizationType.NoQuantization &&
+            input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
+        {
+            var rd = (ReduceOpData)n.UserData!;
+            QuantMean.Eval(input, output, resolved, rd.MeanMultiplier, rd.MeanShift);
+            return TfLiteStatus.Ok;
+        }
         switch (input.Type)
         {
             case TfLiteType.Float32: Reduce<float, float>(input, output, resolved, type); break;

@@ -1,6 +1,7 @@
 // Port of litert/cc/litert_compiled_model.h / litert/runtime/compiled_model.cc (CPU path).
-// Port note: buffers are copied into / out of the interpreter's arena on Run. Upstream binds
-// host buffers zero-copy via custom tensor allocations; tracked in to-do.md.
+// Host buffers that are 64-byte aligned and large enough are bound zero-copy as custom tensor
+// allocations (like upstream's SetCustomAllocationForTensor path); other buffers are copied
+// through a model-owned staging allocation.
 using System.Diagnostics;
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
@@ -14,6 +15,9 @@ public sealed unsafe class CompiledModel : IDisposable
     private readonly DefaultErrorReporter _errors = new();
     private readonly SignatureRunner[] _runners;
     private bool _needsAllocate = true;
+    // Per (subgraph, tensor index): the memory currently bound as a custom allocation.
+    private readonly Dictionary<(Subgraph, int), (nint Ptr, long Bytes)> _bound = [];
+    private readonly Dictionary<(Subgraph, int), (nint Ptr, long Capacity)> _staging = [];
 
     private CompiledModel(Model model, Options options)
     {
@@ -112,6 +116,9 @@ public sealed unsafe class CompiledModel : IDisposable
     {
         var r = Runner(signatureIndex);
         var name = r.InputNames[inputIndex];
+        // Bound buffers may be too small for the new shapes: park them in (unbounded) staging memory
+        // until the next Run binds buffers of the right size.
+        foreach (var key in _bound.Keys.Where(k => k.Item1 == r.Subgraph).ToList()) MoveToStaging(key.Item1, key.Item2);
         Check(r.ResizeInputTensor(name, dims), "ResizeInputTensor");
         _needsAllocate = true;
     }
@@ -128,12 +135,22 @@ public sealed unsafe class CompiledModel : IDisposable
             throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Expected {r.OutputCount} outputs, got {outputs.Count}.");
         AllocateIfNeeded();
         var sw = Stopwatch.StartNew();
+        // Bind buffers (no-op when they are already bound from the previous Run).
+        bool rebound = false;
+        for (int i = 0; i < inputs.Count; i++)
+            rebound |= Bind(r, r.InputTensorIndex(i), inputs[i], isInput: true);
+        for (int i = 0; i < outputs.Count; i++)
+            rebound |= Bind(r, r.OutputTensorIndex(i), outputs[i], isInput: false);
+        if (rebound) Check(r.AllocateTensors(), "AllocateTensors");
+        if (_staging.Count > 0)
+            foreach (var key in _staging.Keys.ToList())
+                if (key.Item1 == r.Subgraph && _bound.TryGetValue(key, out var p) && p == (_staging[key].Ptr, long.MaxValue)) MoveToStaging(key.Item1, key.Item2);
         for (int i = 0; i < inputs.Count; i++)
         {
             var t = r.InputTensor(i);
             if (inputs[i].Size < t.Bytes)
                 throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Input buffer {i} is too small ({inputs[i].Size} < {t.Bytes}).");
-            if (t.Bytes > 0) Buffer.MemoryCopy(inputs[i].Pointer, t.Data, t.Bytes, t.Bytes);
+            if (t.Bytes > 0 && t.Data != inputs[i].Pointer) Buffer.MemoryCopy(inputs[i].Pointer, t.Data, t.Bytes, t.Bytes);
         }
         Check(r.Invoke(), "Invoke");
         for (int i = 0; i < outputs.Count; i++)
@@ -141,7 +158,7 @@ public sealed unsafe class CompiledModel : IDisposable
             var t = r.OutputTensor(i);
             if (outputs[i].Size < t.Bytes)
                 throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Output buffer {i} is too small ({outputs[i].Size} < {t.Bytes}).");
-            if (t.Bytes > 0) Buffer.MemoryCopy(t.Data, outputs[i].Pointer, outputs[i].Size, t.Bytes);
+            if (t.Bytes > 0 && t.Data != outputs[i].Pointer) Buffer.MemoryCopy(t.Data, outputs[i].Pointer, outputs[i].Size, t.Bytes);
             if (!outputs[i].TensorType.Layout.Equals(new Layout(t.Dims))) outputs[i].Reshape(TypeOf(t));
         }
         LastInferenceDurationNanoseconds = (long)(sw.Elapsed.TotalMilliseconds * 1e6);
@@ -164,7 +181,58 @@ public sealed unsafe class CompiledModel : IDisposable
         Run(si, ins, outs);
     }
 
+    /// <summary>
+    /// Makes <paramref name="buffer"/> the tensor's storage when possible (zero-copy). Returns true when
+    /// a binding changed (AllocateTensors must then re-validate the custom allocations).
+    /// </summary>
+    private bool Bind(SignatureRunner r, int tensorIndex, TensorBuffer buffer, bool isInput)
+    {
+        var sg = r.Subgraph;
+        var t = sg.Tensor(tensorIndex);
+        var key = (sg, tensorIndex);
+        bool known = _bound.ContainsKey(key);
+        bool bindable = (t.AllocationType == TfLiteAllocationType.ArenaRw || (known && t.AllocationType == TfLiteAllocationType.Custom))
+                        && !t.IsVariable
+                        && (isInput ? !sg.Outputs.Contains(tensorIndex) : !sg.Inputs.Contains(tensorIndex))
+                        && (nint)buffer.Pointer % 64 == 0 && buffer.Size >= t.Bytes;
+        if (bindable)
+        {
+            if (known && _bound[key] == ((nint)buffer.Pointer, buffer.Size)) return false;
+            Check(sg.SetCustomAllocationForTensor(tensorIndex, buffer.Pointer, buffer.Size), "SetCustomAllocationForTensor");
+            _bound[key] = ((nint)buffer.Pointer, buffer.Size);
+            return true;
+        }
+        if (!known) return false; // stays in the arena; data is copied
+        return MoveToStaging(sg, tensorIndex);
+    }
+
+    /// <summary>
+    /// Points a previously bound tensor at model-owned memory (its old buffer may be gone). Staging is
+    /// registered with an unbounded size and grown to the tensor size before every use.
+    /// </summary>
+    private bool MoveToStaging(Subgraph sg, int tensorIndex)
+    {
+        var key = (sg, tensorIndex);
+        long need = Math.Max(sg.Tensor(tensorIndex).Bytes, 64);
+        _staging.TryGetValue(key, out var st);
+        if (st.Ptr == 0 || st.Capacity < need)
+        {
+            if (st.Ptr != 0) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)st.Ptr);
+            st = ((nint)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)need, 64), need);
+            _staging[key] = st;
+        }
+        if (_bound.TryGetValue(key, out var cur) && cur == (st.Ptr, long.MaxValue)) return false;
+        Check(sg.SetCustomAllocationForTensor(tensorIndex, (byte*)st.Ptr, long.MaxValue), "SetCustomAllocationForTensor");
+        _bound[key] = (st.Ptr, long.MaxValue);
+        return true;
+    }
+
     public bool IsFullyAccelerated() => true;
 
-    public void Dispose() => _interpreter.Dispose();
+    public void Dispose()
+    {
+        _interpreter.Dispose();
+        foreach (var p in _staging.Values) if (p.Ptr != 0) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)p.Ptr);
+        _staging.Clear();
+    }
 }

@@ -83,4 +83,98 @@ public class CompiledModelTests
         using var model = Model.CreateFromFile(Golden("relu.tflite"));
         Assert.Throws<LiteRtException>(() => CompiledModel.Create(env, model, HardwareAccelerator.Gpu));
     }
+
+    private static unsafe byte* Ptr(TensorBuffer b) { fixed (byte* p = b.AsBytes()) return p; }
+
+    [Fact]
+    public unsafe void AlignedBuffersAreBoundZeroCopy()
+    {
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("add.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        var inputs = compiled.CreateInputBuffers();
+        var outputs = compiled.CreateOutputBuffers();
+        int n = (int)(inputs[0].Size / 4);
+        inputs[0].Write<float>(Enumerable.Range(0, n).Select(i => (float)i).ToArray());
+        inputs[1].Write<float>(Enumerable.Repeat(2f, n).ToArray());
+        compiled.Run(inputs, outputs);
+        var runner = compiled.Interpreter.GetSignatureRunner(null)!;
+        Assert.True(runner.OutputTensor(0).Data == Ptr(outputs[0]));
+        Assert.True(runner.InputTensor(0).Data == Ptr(inputs[0]) || runner.InputTensor(1).Data == Ptr(inputs[0]));
+        var r = outputs[0].ToArray<float>();
+        for (int i = 0; i < n; i++) Assert.Equal(i + 2f, r[i]);
+        // Writing the bound input buffer and re-running needs no copies and sees the new data.
+        inputs[1].Write<float>(Enumerable.Repeat(-1f, n).ToArray());
+        compiled.Run(inputs, outputs);
+        r = outputs[0].ToArray<float>();
+        for (int i = 0; i < n; i++) Assert.Equal(i - 1f, r[i]);
+    }
+
+    [Fact]
+    public unsafe void SwitchingBetweenBoundAndUnalignedBuffers()
+    {
+        var io = Npz.Load(Golden("e2e_cnn.npz"));
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("e2e_cnn.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        var expected = io["output_0"].AsFloat();
+        var aligned = (compiled.CreateInputBuffers(), compiled.CreateOutputBuffers());
+        // Unaligned host memory (offset by 4 bytes) cannot be bound and goes through staging copies.
+        var inType = compiled.GetInputTensorType(0, 0);
+        var outType = compiled.GetOutputTensorType(0, 0);
+        var inMem = new byte[inType.Bytes + 64];
+        var outMem = new byte[outType.Bytes + 64];
+        fixed (byte* ip = inMem)
+        fixed (byte* op = outMem)
+        {
+            byte* ipu = ip + ((64 - (nint)ip % 64) % 64) + 4;
+            byte* opu = op + ((64 - (nint)op % 64) % 64) + 4;
+            using var inU = TensorBuffer.CreateFromHostMemory(inType, ipu, inType.Bytes);
+            using var outU = TensorBuffer.CreateFromHostMemory(outType, opu, outType.Bytes);
+            for (int round = 0; round < 3; round++)
+            {
+                aligned.Item1[0].Write<byte>(io["input_0"].Data);
+                compiled.Run(aligned.Item1, aligned.Item2);
+                AssertClose(expected, aligned.Item2[0].ToArray<float>());
+                inU.Write<byte>(io["input_0"].Data);
+                compiled.Run([inU], [outU]);
+                AssertClose(expected, outU.ToArray<float>());
+            }
+        }
+        // The previously bound buffers can be disposed; the model keeps working with new ones.
+        foreach (var b in aligned.Item1.Concat(aligned.Item2)) b.Dispose();
+        var fresh = (compiled.CreateInputBuffers(), compiled.CreateOutputBuffers());
+        fresh.Item1[0].Write<byte>(io["input_0"].Data);
+        compiled.Run(fresh.Item1, fresh.Item2);
+        AssertClose(expected, fresh.Item2[0].ToArray<float>());
+    }
+
+    [Fact]
+    public void ResizeAfterZeroCopyRun()
+    {
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("add.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        foreach (var shape in new[] { new[] { 1, 2, 2, 2 }, [2, 3, 4, 5], [1, 1, 1, 3] })
+        {
+            compiled.ResizeInputTensor(0, shape);
+            compiled.ResizeInputTensor(1, shape);
+            var inputs = compiled.CreateInputBuffers();
+            var outputs = compiled.CreateOutputBuffers();
+            int n = shape.Aggregate(1, (a, b) => a * b);
+            inputs[0].Write<float>(Enumerable.Range(0, n).Select(i => (float)i).ToArray());
+            inputs[1].Write<float>(Enumerable.Repeat(0.25f, n).ToArray());
+            compiled.Run(inputs, outputs);
+            var r = outputs[0].ToArray<float>();
+            Assert.Equal(n, r.Length);
+            for (int i = 0; i < n; i++) Assert.Equal(i + 0.25f, r[i]);
+            foreach (var b in inputs.Concat(outputs)) b.Dispose();
+        }
+    }
+
+    private static void AssertClose(float[] expected, float[] actual)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        for (int k = 0; k < expected.Length; k++) Assert.True(Math.Abs(expected[k] - actual[k]) < 1e-4, $"[{k}]: {expected[k]} vs {actual[k]}");
+    }
 }

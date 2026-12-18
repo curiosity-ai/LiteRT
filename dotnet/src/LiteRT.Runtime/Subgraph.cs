@@ -25,6 +25,7 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     private readonly IErrorReporter _errorReporter;
     private readonly List<Subgraph> _subgraphs;
     private volatile bool _cancelled;
+    private readonly Dictionary<int, (nint Data, long Bytes)> _customAllocations = [];
     private bool _disposed;
 
     internal Subgraph(IErrorReporter errorReporter, List<Subgraph> subgraphs, CpuBackendContext cpuBackendContext, int subgraphIndex,
@@ -258,6 +259,19 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         {
             if (_memoryPlanner != null && !_memoryPlanner.HasNonPersistentMemory)
                 _memoryPlanner.AcquireNonPersistentMemory();
+            try
+            {
+                foreach (int idx in _customAllocations.Keys)
+                {
+                    if (_tensors[idx].AllocationType != TfLiteAllocationType.Custom) throw new TfLiteException("Custom allocation lost.");
+                    VerifyCustomAllocation(idx);
+                }
+            }
+            catch (TfLiteException e)
+            {
+                ReportError(e.Message);
+                return TfLiteStatus.Error;
+            }
             return TfLiteStatus.Ok;
         }
         _nextExecutionPlanIndexToPrepare = 0;
@@ -361,6 +375,14 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
             _memoryPlanner.PlanAllocations();
         }
         _memoryPlanner.ExecuteAllocations(_nextExecutionPlanIndexToPlanAllocation, lastPrepared);
+        if (_customAllocations.Count > 0)
+        {
+            // Outputs of the ops just prepared; inputs only when preparing from the start.
+            for (int pi = _nextExecutionPlanIndexToPlanAllocation; pi <= lastPrepared && pi < _executionPlan.Count; pi++)
+                foreach (int o in _nodes[_executionPlan[pi]].node.Outputs) VerifyCustomAllocation(o);
+            if (_nextExecutionPlanIndexToPlanAllocation == 0)
+                foreach (int i in _inputs) VerifyCustomAllocation(i);
+        }
         _nextExecutionPlanIndexToPlanAllocation = lastPrepared + 1;
         return TfLiteStatus.Ok;
     }
@@ -528,6 +550,40 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
             }
         }
         return ResizeInputTensor(tensorIndex, dims);
+    }
+
+    /// <summary>
+    /// Port of <c>Subgraph::SetCustomAllocationForTensor</c>: the tensor uses caller-owned memory
+    /// (kTfLiteCustom) instead of the arena. The size is checked after ops are prepared.
+    /// </summary>
+    public TfLiteStatus SetCustomAllocationForTensor(int tensorIndex, byte* data, long bytes, bool skipAlignCheck = false)
+    {
+        var t = _tensors[tensorIndex];
+        if (t.AllocationType is not (TfLiteAllocationType.ArenaRw or TfLiteAllocationType.ArenaRwPersistent
+                or TfLiteAllocationType.Custom or TfLiteAllocationType.NonCpu) || data == null)
+        {
+            ReportError($"SetCustomAllocationForTensor: tensor {tensorIndex} cannot use a custom allocation.");
+            return TfLiteStatus.Error;
+        }
+        if (!skipAlignCheck && (nint)data % TfLiteConstants.DefaultTensorAlignment != 0)
+        {
+            ReportError($"SetCustomAllocationForTensor: allocation for tensor {tensorIndex} is not {TfLiteConstants.DefaultTensorAlignment}-byte aligned.");
+            return TfLiteStatus.Error;
+        }
+        _customAllocations[tensorIndex] = ((nint)data, bytes);
+        t.AllocationType = TfLiteAllocationType.Custom;
+        t.BorrowData(data);
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Port of <c>VerifyCustomAllocationForTensor</c>.</summary>
+    private void VerifyCustomAllocation(int tensorIndex)
+    {
+        if (tensorIndex == TfLiteConstants.OptionalTensor) return;
+        var t = _tensors[tensorIndex];
+        if (t.AllocationType != TfLiteAllocationType.Custom) return;
+        if (!_customAllocations.TryGetValue(tensorIndex, out var a)) return; // custom tensors owned by control-flow kernels
+        if (a.Bytes < t.Bytes) throw new TfLiteException($"Custom allocation is too small for tensor idx: {tensorIndex}");
     }
 
     /// <summary>Port of <c>Subgraph::GetInputTensorsCount</c>.</summary>

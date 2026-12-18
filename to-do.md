@@ -49,7 +49,8 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] Cancellation (`Interpreter.Cancel`)
 - [x] FlatBuffer verifier (generated `Verify` per table + `Verifier` port; `VerifyAndBuildFrom*`; the public
       `LiteRT.Model` API always verifies; fuzz test with corrupted models)
-- [ ] Zero-copy tensor binding (`kTfLiteCustom` allocations) for CompiledModel buffers
+- [x] Zero-copy tensor binding (`SetCustomAllocationForTensor` + verification; CompiledModel binds 64-byte
+      aligned buffers, falls back to staging copies for unaligned buffers and across resizes)
 
 ## Phase 2 — Kernel infrastructure (port of `tflite/kernels/internal`)
 

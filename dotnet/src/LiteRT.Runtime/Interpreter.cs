@@ -128,6 +128,8 @@ public sealed class SignatureRunner
         _def.Outputs.FindIndex(i => i.Name == name) is int k and >= 0 ? _subgraph.Tensor(_def.Outputs[k].TensorIndex) : null;
 
     public TfLiteTensor InputTensor(int i) => _subgraph.Tensor(_def.Inputs[i].TensorIndex);
+    public int InputTensorIndex(int i) => _def.Inputs[i].TensorIndex;
+    public int OutputTensorIndex(int i) => _def.Outputs[i].TensorIndex;
     public TfLiteTensor OutputTensor(int i) => _subgraph.Tensor(_def.Outputs[i].TensorIndex);
 
     public TfLiteStatus ResizeInputTensor(string name, ReadOnlySpan<int> dims)

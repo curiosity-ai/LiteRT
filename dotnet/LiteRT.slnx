@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/LiteRT.Runtime/LiteRT.Runtime.csproj" />
+    <Project Path="src/LiteRT.Schema/LiteRT.Schema.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/LiteRT.Tests/LiteRT.Tests.csproj" />
+  </Folder>
+</Solution>

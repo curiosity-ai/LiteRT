@@ -1,0 +1,291 @@
+// Port of tflite/kernels/kernel_util.{h,cc} and the TF_LITE_ENSURE* macros.
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using LiteRT.Runtime.Kernels.Internal;
+
+namespace LiteRT.Runtime.Kernels;
+
+public static unsafe class KernelUtil
+{
+    // ---- TF_LITE_ENSURE* ----
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Ensure([DoesNotReturnIf(false)] bool condition,
+        [CallerArgumentExpression(nameof(condition))] string? expr = null)
+    {
+        if (!condition) Fail($"{expr} was not true.");
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void EnsureMsg([DoesNotReturnIf(false)] bool condition, string message)
+    {
+        if (!condition) Fail(message);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void EnsureEq<T>(T a, T b,
+        [CallerArgumentExpression(nameof(a))] string? ea = null,
+        [CallerArgumentExpression(nameof(b))] string? eb = null) where T : IEquatable<T>
+    {
+        if (!a.Equals(b)) Fail($"{ea} != {eb} ({a} != {b})");
+    }
+
+    public static void EnsureTypesEq(TfLiteType a, TfLiteType b,
+        [CallerArgumentExpression(nameof(a))] string? ea = null,
+        [CallerArgumentExpression(nameof(b))] string? eb = null)
+    {
+        if (a != b) Fail($"{ea} != {eb} ({a.GetName()} != {b.GetName()})");
+    }
+
+    [DoesNotReturn]
+    public static void Fail(string message) => throw new TfLiteException(message);
+
+    [DoesNotReturn]
+    public static TfLiteStatus UnsupportedType(TfLiteType type, string op) =>
+        throw new TfLiteException($"Type {type.GetName()} is unsupported by op {op}.");
+
+    // ---- tensor access ----
+    public static int NumInputs(TfLiteNode node) => node.Inputs.Length;
+    public static int NumOutputs(TfLiteNode node) => node.Outputs.Length;
+    public static int NumDimensions(TfLiteTensor t) => t.Dims.Length;
+    public static int SizeOfDimension(TfLiteTensor t, int dim) => t.Dims[dim];
+
+    public static TfLiteTensor GetInput(TfLiteContext context, TfLiteNode node, int index)
+    {
+        if (index < 0 || index >= node.Inputs.Length) Fail($"Input index {index} out of range.");
+        int ti = node.Inputs[index];
+        if (ti < 0 || ti >= context.TensorsSize) Fail($"Input {index} is missing or invalid.");
+        return context.GetTensor(ti);
+    }
+
+    public static TfLiteTensor? GetOptionalInputTensor(TfLiteContext context, TfLiteNode node, int index)
+    {
+        if (index < 0 || index >= node.Inputs.Length) return null;
+        int ti = node.Inputs[index];
+        return ti < 0 ? null : context.GetTensor(ti);
+    }
+
+    public static TfLiteTensor GetOutput(TfLiteContext context, TfLiteNode node, int index)
+    {
+        if (index < 0 || index >= node.Outputs.Length) Fail($"Output index {index} out of range.");
+        int ti = node.Outputs[index];
+        if (ti < 0 || ti >= context.TensorsSize) Fail($"Output {index} is missing or invalid.");
+        return context.GetTensor(ti);
+    }
+
+    public static TfLiteTensor GetTemporary(TfLiteContext context, TfLiteNode node, int index) =>
+        context.GetTensor(node.Temporaries[index]);
+
+    public static bool IsConstantTensor(TfLiteTensor t) => t.AllocationType == TfLiteAllocationType.MmapRo;
+    public static bool IsConstantOrPersistentTensor(TfLiteTensor t) =>
+        t.AllocationType is TfLiteAllocationType.MmapRo or TfLiteAllocationType.PersistentRo;
+    public static bool IsDynamicTensor(TfLiteTensor t) => t.AllocationType == TfLiteAllocationType.Dynamic;
+
+    /// <summary>Port of <c>SetTensorToDynamic</c>.</summary>
+    public static void SetTensorToDynamic(TfLiteTensor t)
+    {
+        if (t.AllocationType != TfLiteAllocationType.Dynamic)
+        {
+            t.AllocationType = TfLiteAllocationType.Dynamic;
+            t.Data = null;
+        }
+    }
+
+    /// <summary>Port of <c>SetTensorToPersistentRo</c>.</summary>
+    public static void SetTensorToPersistentRo(TfLiteTensor t)
+    {
+        if (t.AllocationType != TfLiteAllocationType.PersistentRo)
+        {
+            t.AllocationType = TfLiteAllocationType.PersistentRo;
+            t.Data = null;
+        }
+    }
+
+    public static bool HaveSameShapes(TfLiteTensor a, TfLiteTensor b) => a.Dims.AsSpan().SequenceEqual(b.Dims);
+
+    /// <summary>Port of <c>GetTensorShape</c>.</summary>
+    public static RuntimeShape GetTensorShape(TfLiteTensor? t) => t == null ? new RuntimeShape(0) : new RuntimeShape(t.Dims);
+
+    public static int[] CopyDims(TfLiteTensor t) => (int[])t.Dims.Clone();
+
+    /// <summary>Port of <c>CalculateShapeForBroadcast</c> (2 inputs).</summary>
+    public static int[] CalculateShapeForBroadcast(TfLiteTensor input1, TfLiteTensor input2)
+    {
+        int dims1 = input1.Dims.Length, dims2 = input2.Dims.Length;
+        int outDims = Math.Max(dims1, dims2);
+        var shape = new int[outDims];
+        for (int i = 0; i < outDims; ++i)
+        {
+            int d1 = i >= dims1 ? 1 : input1.Dims[dims1 - i - 1];
+            int d2 = i >= dims2 ? 1 : input2.Dims[dims2 - i - 1];
+            if (!(d1 == d2 || d1 == 1 || d2 == 1))
+                Fail($"Given shapes, [{string.Join(",", input1.Dims)}] and [{string.Join(",", input2.Dims)}], are not broadcastable.");
+            shape[outDims - i - 1] = (d1 == 0 || d2 == 0) ? 0 : Math.Max(d1, d2);
+        }
+        return shape;
+    }
+
+    /// <summary>Port of <c>CalculateShapeForBroadcast</c> (3 inputs).</summary>
+    public static int[] CalculateShapeForBroadcast(TfLiteTensor input1, TfLiteTensor input2, TfLiteTensor input3)
+    {
+        int dims1 = input1.Dims.Length, dims2 = input2.Dims.Length, dims3 = input3.Dims.Length;
+        int outDims = Math.Max(Math.Max(dims1, dims2), dims3);
+        var shape = new int[outDims];
+        for (int i = 0; i < outDims; ++i)
+        {
+            int d1 = i >= dims1 ? 1 : input1.Dims[dims1 - i - 1];
+            int d2 = i >= dims2 ? 1 : input2.Dims[dims2 - i - 1];
+            int d3 = i >= dims3 ? 1 : input3.Dims[dims3 - i - 1];
+            int min = Math.Min(Math.Min(d1, d2), d3);
+            int max = Math.Max(Math.Max(d1, d2), d3);
+            if (min == 0) max = 0;
+            if (!(d1 == 1 || d1 == max) || !(d2 == 1 || d2 == max) || !(d3 == 1 || d3 == max))
+                Fail("Given shapes are not broadcastable.");
+            shape[outDims - i - 1] = max;
+        }
+        return shape;
+    }
+
+    /// <summary>Port of <c>CalculateActivationRange&lt;float&gt;</c>.</summary>
+    public static void CalculateActivationRange(TfLiteFusedActivation activation, out float min, out float max)
+    {
+        switch (activation)
+        {
+            case TfLiteFusedActivation.Relu: min = 0; max = float.MaxValue; break;
+            case TfLiteFusedActivation.Relu6: min = 0; max = 6; break;
+            case TfLiteFusedActivation.ReluN1To1: min = -1; max = 1; break;
+            default: min = float.MinValue; max = float.MaxValue; break;
+        }
+    }
+
+    /// <summary>Port of <c>CalculateActivationRange&lt;int32_t&gt;</c> / int64.</summary>
+    public static void CalculateActivationRange(TfLiteFusedActivation activation, out int min, out int max)
+    {
+        switch (activation)
+        {
+            case TfLiteFusedActivation.Relu: min = 0; max = int.MaxValue; break;
+            case TfLiteFusedActivation.Relu6: min = 0; max = 6; break;
+            case TfLiteFusedActivation.ReluN1To1: min = -1; max = 1; break;
+            default: min = int.MinValue; max = int.MaxValue; break;
+        }
+    }
+
+    public static void CalculateActivationRange(TfLiteFusedActivation activation, out long min, out long max)
+    {
+        switch (activation)
+        {
+            case TfLiteFusedActivation.Relu: min = 0; max = long.MaxValue; break;
+            case TfLiteFusedActivation.Relu6: min = 0; max = 6; break;
+            case TfLiteFusedActivation.ReluN1To1: min = -1; max = 1; break;
+            default: min = long.MinValue; max = long.MaxValue; break;
+        }
+    }
+
+    private static int QuantizeForActivation(float scale, int zeroPoint, float f)
+    {
+        float tmp = QuantizationUtil.TfLiteRound(f / scale);
+        if (!(tmp >= int.MinValue && tmp <= int.MaxValue)) Fail("Quantized activation bound overflows int32.");
+        return zeroPoint + (int)tmp;
+    }
+
+    /// <summary>Port of <c>CalculateActivationRangeQuantized</c>.</summary>
+    public static void CalculateActivationRangeQuantized(TfLiteFusedActivation activation, TfLiteTensor output, out int actMin, out int actMax)
+    {
+        int qmin, qmax;
+        switch (output.Type)
+        {
+            case TfLiteType.UInt8: qmin = byte.MinValue; qmax = byte.MaxValue; break;
+            case TfLiteType.Int8: qmin = sbyte.MinValue; qmax = sbyte.MaxValue; break;
+            case TfLiteType.Int16: qmin = short.MinValue; qmax = short.MaxValue; break;
+            default: Fail("CalculateActivationRangeQuantized: unsupported output type"); qmin = qmax = 0; break;
+        }
+        float scale = output.Params.Scale;
+        int zp = output.Params.ZeroPoint;
+        switch (activation)
+        {
+            case TfLiteFusedActivation.Relu:
+                actMin = Math.Max(qmin, QuantizeForActivation(scale, zp, 0f));
+                actMax = qmax;
+                break;
+            case TfLiteFusedActivation.Relu6:
+                actMin = Math.Max(qmin, QuantizeForActivation(scale, zp, 0f));
+                actMax = Math.Min(qmax, QuantizeForActivation(scale, zp, 6f));
+                break;
+            case TfLiteFusedActivation.ReluN1To1:
+                actMin = Math.Max(qmin, QuantizeForActivation(scale, zp, -1f));
+                actMax = Math.Min(qmax, QuantizeForActivation(scale, zp, 1f));
+                break;
+            default:
+                actMin = qmin;
+                actMax = qmax;
+                break;
+        }
+    }
+
+    /// <summary>Port of <c>GetQuantizedConvolutionMultipler</c>.</summary>
+    public static double GetQuantizedConvolutionMultiplier(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output)
+    {
+        double inputProductScale = (double)input.Params.Scale * filter.Params.Scale;
+        if (bias != null)
+        {
+            double biasScale = bias.Params.Scale;
+            double scaleDiff = Math.Abs(inputProductScale - biasScale);
+            Ensure(scaleDiff / output.Params.Scale <= 0.02);
+        }
+        Ensure(inputProductScale >= 0);
+        return inputProductScale / output.Params.Scale;
+    }
+
+    /// <summary>Port of <c>PopulateConvolutionQuantizationParams</c>.</summary>
+    public static void PopulateConvolutionQuantizationParams(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias,
+        TfLiteTensor output, TfLiteFusedActivation activation, out int multiplier, out int shift,
+        out int outputActivationMin, out int outputActivationMax, Span<int> perChannelMultiplier, Span<int> perChannelShift,
+        int numChannels)
+    {
+        EnsureEq((int)input.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
+        EnsureEq((int)filter.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
+        var affine = filter.Quantization.Affine;
+        Ensure(affine != null);
+        bool isPerChannel = affine!.Scale.Length > 1;
+        if (isPerChannel)
+        {
+            Ensure(input.Type == TfLiteType.Int8 || input.Type == TfLiteType.Int16);
+            Ensure(filter.Type == TfLiteType.Int8 || filter.Type == TfLiteType.Int4);
+            EnsureEq(affine.Scale.Length, numChannels);
+            EnsureEq(numChannels, filter.Dims[affine.QuantizedDimension]);
+        }
+        float inputScale = input.Params.Scale;
+        float outputScale = output.Params.Scale;
+        for (int i = 0; i < numChannels; ++i)
+        {
+            float scale = isPerChannel ? affine.Scale[i] : affine.Scale[0];
+            double effective = (double)inputScale * scale / outputScale;
+            QuantizationUtil.QuantizeMultiplier(effective, out perChannelMultiplier[i], out perChannelShift[i]);
+        }
+        multiplier = 0;
+        shift = 0;
+        if (input.Type == TfLiteType.UInt8)
+        {
+            double real = GetQuantizedConvolutionMultiplier(input, filter, bias, output);
+            QuantizationUtil.QuantizeMultiplier(real, out multiplier, out int exponent);
+            shift = -exponent;
+        }
+        outputActivationMin = 0;
+        outputActivationMax = 0;
+        if (input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
+            CalculateActivationRangeQuantized(activation, output, out outputActivationMin, out outputActivationMax);
+    }
+
+    /// <summary>Port of <c>ActivationFunctionWithMinMax</c> (std::min(std::max(x, lo), hi)).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float ActivationFunctionWithMinMax(float x, float min, float max)
+    {
+        float y = x < min ? min : x;   // std::max(x, min) == (x < min) ? min : x
+        return max < y ? max : y;      // std::min(y, max) == (max < y) ? max : y
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int ActivationFunctionWithMinMax(int x, int min, int max) => Math.Min(Math.Max(x, min), max);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long ActivationFunctionWithMinMax(long x, long min, long max) => Math.Min(Math.Max(x, min), max);
+}

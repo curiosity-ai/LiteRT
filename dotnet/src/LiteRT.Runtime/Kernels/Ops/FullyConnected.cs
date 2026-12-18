@@ -1,0 +1,126 @@
+// Port of tflite/kernels/fully_connected.cc (float32 path; quantized/hybrid tracked in to-do.md).
+using LiteRT.Runtime.Kernels.Internal.Optimized;
+using static LiteRT.Runtime.Kernels.KernelUtil;
+
+namespace LiteRT.Runtime.Kernels.Ops;
+
+public static unsafe class FullyConnectedKernel
+{
+    private sealed class OpData : IDisposable
+    {
+        public readonly PackedMatrix Packed = new();
+        public bool PackedIsConstant;
+        public nint PackedSource;
+        public void Dispose() => Packed.Dispose();
+    }
+
+    public static TfLiteRegistration Register() => new()
+    {
+        Init = (c, n, b) => new OpData(),
+        Free = (c, d) => (d as OpData)?.Dispose(),
+        Prepare = Prepare,
+        Invoke = Eval,
+    };
+
+    private static TfLiteStatus Prepare(TfLiteContext context, TfLiteNode node)
+    {
+        var p = (TfLiteFullyConnectedParams)node.BuiltinData!;
+        var data = (OpData)node.UserData!;
+        Ensure(node.Inputs.Length == 2 || node.Inputs.Length == 3);
+        EnsureEq(node.Outputs.Length, 1);
+        var input = GetInput(context, node, 0);
+        var filter = GetInput(context, node, 1);
+        var bias = node.Inputs.Length == 3 ? GetOptionalInputTensor(context, node, 2) : null;
+        var output = GetOutput(context, node, 0);
+
+        long inputSize = input.NumElements;
+        EnsureEq(NumDimensions(filter), 2);
+        if (p.KeepNumDims) Ensure(NumDimensions(input) >= 1);
+        if (filter.Dims[1] == 0)
+        {
+            int[] os;
+            if (p.KeepNumDims)
+            {
+                os = CopyDims(input);
+                os[^1] = filter.Dims[0];
+            }
+            else
+            {
+                int bs = 1;
+                for (int i = 0; i < input.Dims.Length - 1; i++) bs *= input.Dims[i];
+                os = [bs, filter.Dims[0]];
+            }
+            return context.ResizeTensor(output, os);
+        }
+        int batchSize = (int)(inputSize / filter.Dims[1]);
+        int numUnits = filter.Dims[0];
+        if (bias != null) EnsureEq(bias.NumElements, (long)filter.Dims[0]);
+
+        if (input.Type == TfLiteType.Float32)
+        {
+            EnsureTypesEq(filter.Type, TfLiteType.Float32);
+            if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Float32);
+            output.Type = TfLiteType.Float32;
+        }
+        else
+        {
+            Fail($"FULLY_CONNECTED: input type {input.Type.GetName()} with filter {filter.Type.GetName()} is not supported yet by the C# port.");
+        }
+
+        // Pack constant weights once (port of the ruy prepacked-weights cache).
+        if (IsConstantTensor(filter))
+        {
+            if (!data.PackedIsConstant || data.PackedSource != (nint)filter.Data)
+            {
+                data.Packed.PackRowMajorNK((float*)filter.Data, numUnits, filter.Dims[1], filter.Dims[1]);
+                data.PackedIsConstant = true;
+                data.PackedSource = (nint)filter.Data;
+            }
+        }
+        else
+        {
+            data.PackedIsConstant = false;
+            data.Packed.EnsureCapacity(numUnits, filter.Dims[1]);
+        }
+
+        int[] outSize;
+        if (p.KeepNumDims)
+        {
+            EnsureEq(input.Dims[^1], filter.Dims[1]);
+            outSize = CopyDims(input);
+            outSize[^1] = numUnits;
+        }
+        else
+        {
+            outSize = [batchSize, numUnits];
+        }
+        return context.ResizeTensor(output, outSize);
+    }
+
+    private static TfLiteStatus Eval(TfLiteContext context, TfLiteNode node)
+    {
+        var p = (TfLiteFullyConnectedParams)node.BuiltinData!;
+        var data = (OpData)node.UserData!;
+        var input = GetInput(context, node, 0);
+        var filter = GetInput(context, node, 1);
+        var bias = node.Inputs.Length == 3 ? GetOptionalInputTensor(context, node, 2) : null;
+        var output = GetOutput(context, node, 0);
+        if (filter.Dims[1] == 0)
+        {
+            // Upstream: output is filled with the bias (or zeros).
+            var o = output.AsSpan<float>();
+            int units = filter.Dims[0];
+            for (int i = 0; i < o.Length; i++) o[i] = bias != null ? ((float*)bias.Data)[i % units] : 0f;
+            return TfLiteStatus.Ok;
+        }
+        int k = filter.Dims[1];
+        int n = filter.Dims[0];
+        int m = (int)(input.NumElements / k);
+        if (!data.PackedIsConstant)
+            data.Packed.PackRowMajorNK((float*)filter.Data, n, k, k);
+        CalculateActivationRange(p.Activation, out float min, out float max);
+        Gemm.Run(m, n, k, (float*)input.Data, k, data.Packed, (float*)output.Data, n,
+            bias != null ? (float*)bias.Data : null, min, max, context.CpuBackendContext);
+        return TfLiteStatus.Ok;
+    }
+}

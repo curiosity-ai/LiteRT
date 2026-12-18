@@ -1,0 +1,144 @@
+// Port of tflite/kernels/pooling.cc (float32 average / max / L2 pooling).
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using LiteRT.Runtime.Kernels.Internal;
+using static LiteRT.Runtime.Kernels.KernelUtil;
+
+namespace LiteRT.Runtime.Kernels.Ops;
+
+public static unsafe class PoolingKernel
+{
+    private enum PoolType { Average, Max, L2 }
+
+    private sealed class OpData { public TfLitePaddingValues Padding; }
+
+    public static TfLiteRegistration RegisterAverage() => Make(PoolType.Average);
+    public static TfLiteRegistration RegisterMax() => Make(PoolType.Max);
+    public static TfLiteRegistration RegisterL2() => Make(PoolType.L2);
+
+    private static TfLiteRegistration Make(PoolType type) => new()
+    {
+        Init = (c, n, b) => new OpData(),
+        Prepare = (c, n) => Prepare(c, n, type),
+        Invoke = (c, n) => Eval(c, n, type),
+    };
+
+    /// <summary>Port of pooling.cc <c>GenericPrepare</c>.</summary>
+    private static TfLiteStatus Prepare(TfLiteContext context, TfLiteNode node, PoolType type)
+    {
+        var p = (TfLitePoolParams)node.BuiltinData!;
+        var data = (OpData)node.UserData!;
+        EnsureEq(NumInputs(node), 1);
+        EnsureEq(NumOutputs(node), 1);
+        var output = GetOutput(context, node, 0);
+        var input = GetInput(context, node, 0);
+        EnsureEq(NumDimensions(input), 4);
+        EnsureTypesEq(input.Type, output.Type);
+        int batches = input.Dims[0], height = input.Dims[1], width = input.Dims[2], channels = input.Dims[3];
+        data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, 1, 1, height, width,
+            p.FilterHeight, p.FilterWidth, p.Padding, out int outHeight, out int outWidth);
+        p.ComputedPadding = data.Padding;
+        return context.ResizeTensor(output, [batches, outHeight, outWidth, channels]);
+    }
+
+    private static TfLiteStatus Eval(TfLiteContext context, TfLiteNode node, PoolType type)
+    {
+        var p = (TfLitePoolParams)node.BuiltinData!;
+        var data = (OpData)node.UserData!;
+        var input = GetInput(context, node, 0);
+        var output = GetOutput(context, node, 0);
+        if (input.Type != TfLiteType.Float32)
+            return UnsupportedType(input.Type, type switch { PoolType.Average => "AVERAGE_POOL_2D", PoolType.Max => "MAX_POOL_2D", _ => "L2_POOL_2D" });
+        CalculateActivationRange(p.Activation, out float min, out float max);
+        PoolFloat(type, input, output, p, data.Padding, min, max, context.CpuBackendContext);
+        return TfLiteStatus.Ok;
+    }
+
+    private static void PoolFloat(PoolType type, TfLiteTensor input, TfLiteTensor output, TfLitePoolParams p,
+        TfLitePaddingValues pad, float actMin, float actMax, CpuBackendContext ctx)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], depth = input.Dims[3];
+        int outH = output.Dims[1], outW = output.Dims[2];
+        float* inData = (float*)input.Data;
+        float* oData = (float*)output.Data;
+        int sh = p.StrideHeight, sw = p.StrideWidth, fhh = p.FilterHeight, fww = p.FilterWidth;
+
+        void Rows(int start, int end)
+        {
+            int vl = Vector<float>.Count;
+            var lo = new Vector<float>(actMin);
+            var hi = new Vector<float>(actMax);
+            for (int r = start; r < end; r++)
+            {
+                int b = r / outH, oy = r % outH;
+                for (int ox = 0; ox < outW; ox++)
+                {
+                    int inXOrigin = ox * sw - pad.Width;
+                    int inYOrigin = oy * sh - pad.Height;
+                    // Compute the boundaries of the filter region clamped so as to ensure
+                    // that the filter window fits in the input array.
+                    int fxStart = Math.Max(0, -inXOrigin);
+                    int fxEnd = Math.Min(fww, inW - inXOrigin);
+                    int fyStart = Math.Max(0, -inYOrigin);
+                    int fyEnd = Math.Min(fhh, inH - inYOrigin);
+                    float* dst = oData + (((long)b * outH + oy) * outW + ox) * depth;
+                    int count = (fxEnd - fxStart) * (fyEnd - fyStart);
+                    int c = 0;
+                    for (; c <= depth - vl; c += vl)
+                    {
+                        Vector<float> acc = type == PoolType.Max ? new Vector<float>(float.MinValue) : Vector<float>.Zero;
+                        for (int fy = fyStart; fy < fyEnd; fy++)
+                        {
+                            int iy = inYOrigin + fy;
+                            for (int fx = fxStart; fx < fxEnd; fx++)
+                            {
+                                int ix = inXOrigin + fx;
+                                var v = Unsafe.ReadUnaligned<Vector<float>>(inData + (((long)b * inH + iy) * inW + ix) * depth + c);
+                                acc = type switch
+                                {
+                                    PoolType.Max => Vector.ConditionalSelect(Vector.LessThan(acc, v), v, acc),
+                                    PoolType.L2 => acc + v * v,
+                                    _ => acc + v,
+                                };
+                            }
+                        }
+                        if (type == PoolType.Average) acc /= new Vector<float>(count);
+                        else if (type == PoolType.L2) acc = Vector.SquareRoot(acc / new Vector<float>(count));
+                        acc = Vector.ConditionalSelect(Vector.LessThan(acc, lo), lo, acc);
+                        acc = Vector.ConditionalSelect(Vector.LessThan(hi, acc), hi, acc);
+                        Unsafe.WriteUnaligned(dst + c, acc);
+                    }
+                    for (; c < depth; c++)
+                    {
+                        float acc = type == PoolType.Max ? float.MinValue : 0f;
+                        for (int fy = fyStart; fy < fyEnd; fy++)
+                        {
+                            int iy = inYOrigin + fy;
+                            for (int fx = fxStart; fx < fxEnd; fx++)
+                            {
+                                int ix = inXOrigin + fx;
+                                float v = inData[(((long)b * inH + iy) * inW + ix) * depth + c];
+                                acc = type switch
+                                {
+                                    PoolType.Max => acc < v ? v : acc,
+                                    PoolType.L2 => acc + v * v,
+                                    _ => acc + v,
+                                };
+                            }
+                        }
+                        if (type == PoolType.Average) acc /= count;
+                        else if (type == PoolType.L2) acc = MathF.Sqrt(acc / count);
+                        dst[c] = ActivationFunctionWithMinMax(acc, actMin, actMax);
+                    }
+                }
+            }
+        }
+
+        int totalRows = batches * outH;
+        long work = (long)totalRows * outW * depth * fhh * fww;
+        int threads = ctx.EffectiveNumThreads;
+        if (threads <= 1 || work < 1 << 16 || totalRows < 2) { Rows(0, totalRows); return; }
+        int tasks = Math.Min(threads, totalRows);
+        ctx.Execute(tasks, t => Rows(totalRows * t / tasks, totalRows * (t + 1) / tasks));
+    }
+}

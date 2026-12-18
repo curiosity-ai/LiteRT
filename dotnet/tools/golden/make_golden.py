@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Builds small .tflite models with TensorFlow and records reference outputs produced by the
+upstream LiteRT runtime (ai-edge-litert), for the C# port's golden tests.
+
+Usage: make_golden.py <output_dir> [case_name_filter]
+
+Each case writes <name>.tflite and <name>.npz (input_<i> / output_<i> arrays, in subgraph
+input/output order). Reference outputs come from the builtin kernels with default delegates
+disabled (OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES), i.e. the kernels being ported,
+not XNNPACK.
+"""
+import os
+import sys
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+import numpy as np
+import tensorflow as tf
+from ai_edge_litert import interpreter as litert
+
+RNG = np.random.default_rng(1234)
+CASES = {}
+
+
+def case(name):
+    def deco(fn):
+        CASES[name] = fn
+        return fn
+    return deco
+
+
+def spec(*shape, dtype=tf.float32):
+    return tf.TensorSpec(shape, dtype)
+
+
+LAST_ARG_NAMES = None
+
+
+def convert(fn, specs, quantize=None):
+    global LAST_ARG_NAMES
+    import inspect
+    LAST_ARG_NAMES = list(inspect.signature(fn).parameters)[:len(specs)] if len(specs) > 1 else None
+    concrete = tf.function(fn).get_concrete_function(*specs)
+    conv = tf.lite.TFLiteConverter.from_concrete_functions([concrete], tf.Module())
+    if quantize is not None:
+        conv.optimizations = [tf.lite.Optimize.DEFAULT]
+        conv.representative_dataset = quantize
+        conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+        conv.inference_input_type = tf.int8
+        conv.inference_output_type = tf.int8
+    return conv.convert()
+
+
+def convert_keras(model, quantize=None):
+    conv = tf.lite.TFLiteConverter.from_keras_model(model)
+    if quantize is not None:
+        conv.optimizations = [tf.lite.Optimize.DEFAULT]
+        conv.representative_dataset = quantize
+        conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+        conv.inference_input_type = tf.int8
+        conv.inference_output_type = tf.int8
+    return conv.convert()
+
+
+def randn(*shape, scale=1.0):
+    return (RNG.standard_normal(shape) * scale).astype(np.float32)
+
+
+def order_inputs(model_bytes, inputs):
+    """Reorders `inputs` (given in function-argument order) into subgraph input order, using
+    the signature def (signature input names are the function argument names, in order)."""
+    interp = litert.Interpreter(model_content=model_bytes)
+    sigs = interp._get_full_signature_list()
+    if len(inputs) <= 1 or not sigs:
+        return inputs
+    sig = next(iter(sigs.values()))
+    names = list(sig["inputs"].keys())
+    if len(names) != len(inputs):
+        return inputs
+    by_index = {}
+    for arg_pos, name in enumerate(ARG_NAMES or names):
+        by_index[sig["inputs"][name]] = inputs[arg_pos]
+    order = [d["index"] for d in interp.get_input_details()]
+    return [by_index[i] for i in order]
+
+
+ARG_NAMES = None
+
+
+def run_reference(model_bytes, inputs):
+    interp = litert.Interpreter(
+        model_content=model_bytes,
+        experimental_op_resolver_type=litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES)
+    details = interp.get_input_details()
+    for d, x in zip(details, inputs):
+        if list(d["shape"]) != list(x.shape):
+            interp.resize_tensor_input(d["index"], x.shape)
+    interp.allocate_tensors()
+    details = interp.get_input_details()
+    assert len(details) == len(inputs), (len(details), len(inputs))
+    for d, x in zip(details, inputs):
+        interp.set_tensor(d["index"], x.astype(d["dtype"]))
+    interp.invoke()
+    return [interp.get_tensor(d["index"]) for d in interp.get_output_details()]
+
+
+def emit(out_dir, name, model_bytes, inputs, arg_names=None):
+    global ARG_NAMES
+    ARG_NAMES = arg_names
+    inputs = order_inputs(model_bytes, inputs)
+    outputs = run_reference(model_bytes, inputs)
+    with open(os.path.join(out_dir, name + ".tflite"), "wb") as f:
+        f.write(model_bytes)
+    arrays = {f"input_{i}": x for i, x in enumerate(inputs)}
+    arrays.update({f"output_{i}": y for i, y in enumerate(outputs)})
+    np.savez(os.path.join(out_dir, name + ".npz"), **arrays)
+
+
+# ---------------------------------------------------------------- binary ops
+def binary(name, op, a_shape, b_shape, dtype=tf.float32, gen=None):
+    @case(name)
+    def _():
+        g = gen or (lambda s: randn(*s))
+        a, b = g(a_shape), g(b_shape)
+        if dtype != tf.float32:
+            a, b = a.astype(dtype.as_numpy_dtype), b.astype(dtype.as_numpy_dtype)
+        return convert(op, [spec(*a_shape, dtype=dtype), spec(*b_shape, dtype=dtype)]), [a, b]
+
+
+binary("add", tf.add, (2, 3, 4, 5), (2, 3, 4, 5))
+binary("add_broadcast", tf.add, (2, 3, 4, 5), (1, 1, 4, 1))
+binary("add_relu6", lambda a, b: tf.nn.relu6(a + b), (4, 37), (4, 37))
+binary("add_int32", tf.add, (3, 5), (5,), tf.int32, lambda s: RNG.integers(-100, 100, s))
+binary("sub_broadcast", tf.subtract, (3, 1, 7), (5, 1))
+binary("mul", tf.multiply, (1, 8, 8, 16), (1, 8, 8, 16))
+binary("mul_scalar", lambda a, b: a * b, (5, 9), (1,))
+binary("mul_int64", tf.multiply, (4, 6), (4, 6), tf.int64, lambda s: RNG.integers(-1000, 1000, s))
+binary("div", tf.divide, (6, 10), (6, 10), gen=lambda s: randn(*s) + np.sign(randn(*s)) * 2)
+binary("maximum", tf.maximum, (2, 33), (2, 1))
+binary("minimum", tf.minimum, (2, 33), (33,))
+binary("squared_difference", tf.math.squared_difference, (4, 9), (4, 9))
+binary("pow", tf.pow, (3, 7), (3, 7), gen=lambda s: np.abs(randn(*s)) + 0.1)
+binary("floor_div", tf.math.floordiv, (5, 6), (5, 6), gen=lambda s: randn(*s) * 10 + 0.5)
+binary("floor_mod", tf.math.floormod, (5, 6), (5, 6), gen=lambda s: randn(*s) * 10 + 0.5)
+binary("floor_div_int32", tf.math.floordiv, (4, 6), (4, 6), tf.int32,
+       lambda s: RNG.integers(1, 50, s) * RNG.choice([-1, 1], s))
+
+
+# ---------------------------------------------------------------- unary ops
+def unary(name, op, shape=(3, 17), gen=None):
+    @case(name)
+    def _():
+        x = (gen or (lambda s: randn(*s, scale=3)))(shape)
+        return convert(op, [spec(*shape)]), [x]
+
+
+pos = lambda s: np.abs(randn(*s)) + 0.05
+unary("relu", tf.nn.relu)
+unary("relu6", tf.nn.relu6, (2, 50))
+unary("relu_n1_to_1", lambda x: tf.clip_by_value(x, -1.0, 1.0))
+unary("logistic", tf.sigmoid, (4, 64))
+unary("tanh", tf.tanh, (4, 64))
+unary("hard_swish", lambda x: x * tf.nn.relu6(x + 3) / 6, (3, 40))
+unary("leaky_relu", lambda x: tf.nn.leaky_relu(x, 0.2))
+unary("elu", tf.nn.elu)
+unary("gelu", lambda x: tf.nn.gelu(x, approximate=False), (4, 32))
+unary("gelu_approx", lambda x: tf.nn.gelu(x, approximate=True), (4, 32))
+unary("softmax", tf.nn.softmax, (5, 100))
+unary("softmax_3d", tf.nn.softmax, (2, 3, 11))
+unary("log_softmax", tf.nn.log_softmax, (5, 20))
+unary("abs", tf.abs)
+unary("neg", tf.negative)
+unary("exp", tf.exp, gen=lambda s: randn(*s))
+unary("log", tf.math.log, gen=pos)
+unary("sqrt", tf.sqrt, gen=pos)
+unary("rsqrt", tf.math.rsqrt, gen=pos)
+unary("square", tf.square)
+unary("sin", tf.sin)
+unary("cos", tf.cos)
+unary("floor", tf.floor)
+unary("ceil", tf.math.ceil)
+unary("round", tf.round, gen=lambda s: np.round(randn(*s, scale=3) * 2) / 2)
+unary("sign", tf.sign)
+
+
+@case("prelu")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((6, 6, 8), batch_size=1),
+                             tf.keras.layers.PReLU(alpha_initializer=tf.keras.initializers.RandomUniform(0.1, 0.5),
+                                                   shared_axes=[1, 2])])
+    return convert_keras(m), [randn(1, 6, 6, 8)]
+
+
+# ---------------------------------------------------------------- nn ops
+@case("fully_connected")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((64,), batch_size=3), tf.keras.layers.Dense(40, activation="relu")])
+    return convert_keras(m), [randn(3, 64)]
+
+
+@case("fully_connected_keep_dims")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((5, 24), batch_size=2), tf.keras.layers.Dense(17)])
+    return convert_keras(m), [randn(2, 5, 24)]
+
+
+def conv_case(name, in_shape, filters, kernel, strides=1, padding="same", dilation=1, groups=1, act=None):
+    @case(name)
+    def _():
+        m = tf.keras.Sequential([tf.keras.Input(in_shape[1:], batch_size=in_shape[0]),
+                                 tf.keras.layers.Conv2D(filters, kernel, strides=strides, padding=padding,
+                                                        dilation_rate=dilation, groups=groups, activation=act,
+                                                        bias_initializer="random_normal")])
+        return convert_keras(m), [randn(*in_shape)]
+
+
+conv_case("conv2d_same", (1, 9, 9, 3), 8, 3)
+conv_case("conv2d_valid_stride2", (2, 11, 10, 4), 6, 3, strides=2, padding="valid", act="relu")
+conv_case("conv2d_1x1", (1, 7, 7, 16), 24, 1, act="relu6")
+conv_case("conv2d_dilated", (1, 12, 12, 3), 5, 3, dilation=2)
+conv_case("conv2d_grouped", (1, 8, 8, 8), 12, 3, groups=4)
+conv_case("conv2d_5x5_same_stride2", (1, 15, 13, 6), 7, 5, strides=2)
+
+
+def dw_case(name, in_shape, kernel, strides=1, padding="same", mult=1, dilation=1):
+    @case(name)
+    def _():
+        m = tf.keras.Sequential([tf.keras.Input(in_shape[1:], batch_size=in_shape[0]),
+                                 tf.keras.layers.DepthwiseConv2D(kernel, strides=strides, padding=padding,
+                                                                 depth_multiplier=mult, dilation_rate=dilation,
+                                                                 bias_initializer="random_normal")])
+        return convert_keras(m), [randn(*in_shape)]
+
+
+dw_case("depthwise_conv2d", (1, 10, 10, 16), 3)
+dw_case("depthwise_conv2d_stride2_valid", (2, 9, 9, 12), 3, strides=2, padding="valid")
+dw_case("depthwise_conv2d_mult2", (1, 8, 8, 5), 3, mult=2)
+dw_case("depthwise_conv2d_dilated", (1, 12, 12, 9), 3, dilation=2)
+
+
+def pool_case(name, layer, in_shape):
+    @case(name)
+    def _():
+        m = tf.keras.Sequential([tf.keras.Input(in_shape[1:], batch_size=in_shape[0]), layer])
+        return convert_keras(m), [randn(*in_shape)]
+
+
+pool_case("avg_pool_same", tf.keras.layers.AveragePooling2D(3, 2, padding="same"), (1, 9, 9, 10))
+pool_case("avg_pool_valid", tf.keras.layers.AveragePooling2D(2, 2, padding="valid"), (2, 8, 8, 3))
+pool_case("max_pool_same", tf.keras.layers.MaxPooling2D(3, 2, padding="same"), (1, 9, 9, 10))
+pool_case("max_pool_valid", tf.keras.layers.MaxPooling2D(2, 2), (1, 10, 10, 17))
+
+
+# ---------------------------------------------------------------- shape / data movement
+unary("reshape", lambda x: tf.reshape(x, (4, -1, 2)), (2, 4, 6))
+unary("squeeze", lambda x: tf.squeeze(x, axis=[1]), (3, 1, 5))
+unary("expand_dims", lambda x: tf.expand_dims(x, 1) * 2.0, (3, 5))
+unary("transpose", lambda x: tf.transpose(x, (0, 3, 1, 2)), (2, 3, 4, 5))
+unary("transpose_2d", lambda x: tf.transpose(x), (7, 13))
+unary("mean", lambda x: tf.reduce_mean(x, axis=[1, 2]), (2, 5, 6, 7))
+unary("mean_keepdims", lambda x: tf.reduce_mean(x, axis=-1, keepdims=True), (3, 4, 9))
+unary("sum", lambda x: tf.reduce_sum(x, axis=1), (4, 10, 3))
+unary("reduce_max", lambda x: tf.reduce_max(x, axis=[0, 2]), (4, 5, 6))
+unary("reduce_min", lambda x: tf.reduce_min(x, axis=-1), (4, 5, 6))
+unary("reduce_prod", lambda x: tf.reduce_prod(x, axis=1), (3, 4), gen=lambda s: randn(*s) * 0.5 + 1)
+unary("pad", lambda x: tf.pad(x, [[0, 0], [1, 2], [2, 1], [0, 0]]), (1, 4, 5, 3))
+unary("padv2", lambda x: tf.pad(x, [[1, 1], [2, 0]], constant_values=3.5), (3, 4))
+unary("mirror_pad", lambda x: tf.pad(x, [[1, 1], [2, 2]], mode="REFLECT"), (4, 5))
+unary("strided_slice", lambda x: x[:, 1:5:2, ::-1, 1], (2, 6, 5, 3))
+unary("strided_slice_shrink", lambda x: x[1, :, 2:], (3, 4, 5))
+unary("slice", lambda x: tf.slice(x, [0, 1, 2], [2, 3, -1]), (3, 5, 6))
+unary("tile", lambda x: tf.tile(x, [2, 1, 3]), (2, 3, 4))
+unary("split", lambda x: tf.split(x, 3, axis=1)[1] + 1.0, (2, 9, 4))
+unary("split_v", lambda x: tf.split(x, [2, 5, 1], axis=-1)[1] * 3.0, (3, 8))
+unary("unpack", lambda x: tf.unstack(x, axis=1)[2], (3, 4, 5))
+unary("l2_normalize", lambda x: tf.math.l2_normalize(x, axis=-1), (4, 16))
+unary("resize_bilinear", lambda x: tf.image.resize(x, (9, 7), method="bilinear"), (1, 5, 4, 3))
+unary("resize_bilinear_align", lambda x: tf.compat.v1.image.resize_bilinear(x, (9, 7), align_corners=True), (1, 5, 4, 3))
+unary("resize_nearest", lambda x: tf.image.resize(x, (8, 10), method="nearest"), (1, 4, 5, 2))
+unary("argmax", lambda x: tf.argmax(x, axis=-1), (4, 10))
+unary("argmin", lambda x: tf.argmin(x, axis=1, output_type=tf.int32), (3, 7, 2))
+unary("shape", lambda x: tf.shape(x), (2, 3, 4))
+unary("cast_to_int", lambda x: tf.cast(x * 10, tf.int32), (3, 8))
+unary("broadcast_to", lambda x: tf.broadcast_to(x, (3, 4, 5)), (4, 1))
+unary("zeros_like_plus", lambda x: tf.zeros_like(x) + x * 2, (3, 3))
+
+
+@case("concat")
+def _():
+    f = lambda a, b, c: tf.concat([a, b, c], axis=1)
+    return convert(f, [spec(2, 3, 4), spec(2, 5, 4), spec(2, 1, 4)]), [randn(2, 3, 4), randn(2, 5, 4), randn(2, 1, 4)]
+
+
+@case("pack")
+def _():
+    f = lambda a, b: tf.stack([a, b], axis=1)
+    return convert(f, [spec(3, 4), spec(3, 4)]), [randn(3, 4), randn(3, 4)]
+
+
+@case("batch_matmul")
+def _():
+    f = lambda a, b: tf.matmul(a, b)
+    return convert(f, [spec(2, 5, 8), spec(2, 8, 6)]), [randn(2, 5, 8), randn(2, 8, 6)]
+
+
+@case("batch_matmul_adj")
+def _():
+    f = lambda a, b: tf.matmul(a, b, transpose_b=True)
+    return convert(f, [spec(3, 1, 4, 7), spec(1, 2, 9, 7)]), [randn(3, 1, 4, 7), randn(1, 2, 9, 7)]
+
+
+@case("gather")
+def _():
+    f = lambda x, i: tf.gather(x, i, axis=1)
+    return (convert(f, [spec(3, 6, 2), spec(4, dtype=tf.int32)]),
+            [randn(3, 6, 2), np.array([5, 0, 2, 2], np.int32)])
+
+
+@case("comparisons_select")
+def _():
+    f = lambda a, b: tf.where(tf.logical_or(a > b, tf.logical_and(a <= -1.0, b >= 0.0)), a, b * 2.0)
+    return convert(f, [spec(4, 6), spec(4, 6)]), [randn(4, 6), randn(4, 6)]
+
+
+@case("equal_not_equal")
+def _():
+    f = lambda a, b: tf.cast(tf.equal(a, b), tf.float32) + tf.cast(tf.not_equal(a, b + 1), tf.float32) * 2.0 + \
+        tf.cast(tf.less(a, b), tf.float32) * 4.0
+    return (convert(f, [spec(3, 5, dtype=tf.int32), spec(3, 5, dtype=tf.int32)]),
+            [RNG.integers(0, 3, (3, 5)).astype(np.int32), RNG.integers(0, 3, (3, 5)).astype(np.int32)])
+
+
+@case("fill_range")
+def _():
+    f = lambda n: tf.cast(tf.range(0, n[0], 2), tf.float32) + tf.fill([1], 0.5)
+    return convert(f, [spec(1, dtype=tf.int32)]), [np.array([9], np.int32)]
+
+
+# ---------------------------------------------------------------- small end-to-end models
+@case("e2e_mlp")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((32,), batch_size=4), tf.keras.layers.Dense(64, activation="relu"),
+                             tf.keras.layers.Dense(64, activation="tanh"), tf.keras.layers.Dense(10),
+                             tf.keras.layers.Softmax()])
+    return convert_keras(m), [randn(4, 32)]
+
+
+@case("e2e_cnn")
+def _():
+    L = tf.keras.layers
+    inp = tf.keras.Input((32, 32, 3), batch_size=1)
+    x = L.Conv2D(16, 3, strides=2, padding="same", use_bias=False)(inp)
+    x = L.BatchNormalization(beta_initializer="random_normal", gamma_initializer="random_uniform",
+                             moving_mean_initializer="random_normal", moving_variance_initializer="ones")(x)
+    x = L.ReLU(6.0)(x)
+    y = L.DepthwiseConv2D(3, padding="same")(x)
+    y = L.ReLU(6.0)(y)
+    y = L.Conv2D(16, 1)(y)
+    x = L.Add()([x, y])
+    x = L.MaxPooling2D(2)(x)
+    x = L.Conv2D(32, 3, padding="same", activation="relu")(x)
+    x = L.GlobalAveragePooling2D()(x)
+    x = L.Dense(10)(x)
+    out = L.Softmax()(x)
+    return convert_keras(tf.keras.Model(inp, out)), [randn(1, 32, 32, 3)]
+
+
+@case("e2e_attention")
+def _():
+    L = tf.keras.layers
+    inp = tf.keras.Input((8, 32), batch_size=1)
+    x = L.LayerNormalization()(inp)
+    x = L.MultiHeadAttention(num_heads=4, key_dim=8)(x, x)
+    x = L.Add()([inp, x])
+    y = L.LayerNormalization()(x)
+    y = L.Dense(64, activation="gelu")(y)
+    y = L.Dense(32)(y)
+    out = L.Add()([x, y])
+    return convert_keras(tf.keras.Model(inp, out)), [randn(1, 8, 32)]
+
+
+def main():
+    out_dir = sys.argv[1]
+    filt = sys.argv[2] if len(sys.argv) > 2 else None
+    os.makedirs(out_dir, exist_ok=True)
+    failed = []
+    for name, fn in CASES.items():
+        if filt and filt not in name:
+            continue
+        try:
+            global LAST_ARG_NAMES
+            LAST_ARG_NAMES = None
+            model, inputs = fn()
+            emit(out_dir, name, model, inputs, LAST_ARG_NAMES)
+            print("ok  ", name)
+        except Exception as e:  # noqa: BLE001
+            failed.append(name)
+            print("FAIL", name, type(e).__name__, str(e).splitlines()[0][:200])
+    if failed:
+        print("failed:", failed)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

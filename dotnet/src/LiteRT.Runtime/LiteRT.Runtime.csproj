@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../LiteRT.Schema/LiteRT.Schema.csproj" />
+    <PackageReference Include="System.Numerics.Tensors" Version="11.0.1" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="LiteRT" />

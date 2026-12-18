@@ -1,0 +1,88 @@
+// Golden tests: run each model under tests/golden with the C# runtime and compare against the
+// outputs recorded from the upstream LiteRT runtime (see tools/golden/make_golden.py).
+using LiteRT.Runtime;
+using LiteRT.Runtime.Kernels;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace LiteRT.Tests;
+
+public class GoldenTests(ITestOutputHelper output)
+{
+    public static string GoldenDir => Path.Combine(AppContext.BaseDirectory, "golden");
+
+    public static IEnumerable<object[]> Cases() =>
+        Directory.EnumerateFiles(GoldenDir, "*.tflite").Select(f => new object[] { Path.GetFileNameWithoutExtension(f) }).OrderBy(c => (string)c[0]);
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void MatchesUpstream(string name) => RunCase(name, numThreads: 1);
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void MatchesUpstreamMultiThreaded(string name) => RunCase(name, numThreads: 4);
+
+    private unsafe void RunCase(string name, int numThreads)
+    {
+        var io = Npz.Load(Path.Combine(GoldenDir, name + ".npz"));
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenDir, name + ".tflite"));
+        var reporter = new DefaultErrorReporter();
+        using var interpreter = new InterpreterBuilder(model, new BuiltinOpResolver(), reporter).SetNumThreads(numThreads).Build();
+
+        int numInputs = interpreter.Inputs.Count;
+        for (int i = 0; i < numInputs; i++)
+        {
+            var arr = io[$"input_{i}"];
+            if (!interpreter.InputTensor(i).Dims.SequenceEqual(arr.Shape))
+                Assert.Equal(TfLiteStatus.Ok, interpreter.ResizeInputTensor(interpreter.Inputs[i], arr.Shape));
+        }
+        var st = interpreter.AllocateTensors();
+        Assert.True(st == TfLiteStatus.Ok, $"AllocateTensors failed: {string.Join("\n", reporter.Messages)}");
+        for (int i = 0; i < numInputs; i++)
+        {
+            var t = interpreter.InputTensor(i);
+            var arr = io[$"input_{i}"];
+            Assert.Equal(t.Bytes, arr.Data.LongLength);
+            arr.Data.CopyTo(t.AsBytes());
+        }
+        st = interpreter.Invoke();
+        Assert.True(st == TfLiteStatus.Ok, $"Invoke failed: {string.Join("\n", reporter.Messages)}");
+
+        for (int o = 0; o < interpreter.Outputs.Count; o++)
+        {
+            var expected = io[$"output_{o}"];
+            var actual = interpreter.OutputTensor(o);
+            Assert.Equal(expected.Shape, actual.Dims);
+            Compare(name, o, expected, actual);
+        }
+    }
+
+    private void Compare(string name, int index, NpyArray expected, TfLiteTensor actual)
+    {
+        Assert.Equal(expected.Data.LongLength, actual.Bytes);
+        var act = new NpyArray(expected.Dtype, expected.Shape, actual.AsBytes().ToArray());
+        if (expected.Kind != 'f')
+        {
+            // Integer / bool outputs must be bit-exact.
+            Assert.True(expected.Data.AsSpan().SequenceEqual(act.Data), $"{name} output {index}: integer output mismatch");
+            return;
+        }
+        double maxAbs = 0, maxRel = 0;
+        long worst = -1;
+        double scale = 0;
+        for (long i = 0; i < expected.Count; i++) scale = Math.Max(scale, Math.Abs(expected.Get(i)));
+        for (long i = 0; i < expected.Count; i++)
+        {
+            double e = expected.Get(i), a = act.Get(i);
+            if (double.IsNaN(e) && double.IsNaN(a)) continue;
+            double d = Math.Abs(e - a);
+            if (d > maxAbs) { maxAbs = d; worst = i; }
+            maxRel = Math.Max(maxRel, d / Math.Max(Math.Abs(e), 1e-6));
+        }
+        // Float tolerance: relative to the output's magnitude (accumulation order differs).
+        double tol = 1e-5 * Math.Max(1.0, scale) + 1e-6;
+        output.WriteLine($"{name}[{index}]: max abs err {maxAbs:g3} (tol {tol:g3}), max rel err {maxRel:g3}");
+        if (maxAbs > tol)
+            Assert.Fail($"{name} output {index}: max abs error {maxAbs} at {worst} exceeds {tol} (expected {expected.Get(worst)}, got {act.Get(worst)})");
+    }
+}

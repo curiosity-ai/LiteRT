@@ -1,0 +1,293 @@
+// Port of tflite/kernels/activations.cc (float32 paths) and gelu.cc, elu, leaky_relu,
+// hard_swish reference/optimized float implementations.
+using System.Numerics;
+using System.Numerics.Tensors;
+using LiteRT.Runtime.Kernels.Internal;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
+using static LiteRT.Runtime.Kernels.KernelUtil;
+
+namespace LiteRT.Runtime.Kernels.Ops;
+
+public readonly struct ReluOp : IUnaryOp<float>
+{
+    // reference_ops::Relu: val < 0 ? 0 : val
+    public static float Invoke(float x) => x < 0f ? 0f : x;
+    public static Vector<float> Invoke(Vector<float> x) => Vector.ConditionalSelect(Vector.LessThan(x, Vector<float>.Zero), Vector<float>.Zero, x);
+}
+
+public readonly struct ReluRangeOp<TRange> : IUnaryOp<float> where TRange : IRange
+{
+    // reference_ops::Relu6/Relu1/Relu0To1: val > upper ? upper : val < lower ? lower : val
+    public static float Invoke(float x) => x > TRange.Upper ? TRange.Upper : x < TRange.Lower ? TRange.Lower : x;
+    public static Vector<float> Invoke(Vector<float> x)
+    {
+        var up = new Vector<float>(TRange.Upper);
+        var lo = new Vector<float>(TRange.Lower);
+        return Vector.ConditionalSelect(Vector.GreaterThan(x, up), up, Vector.ConditionalSelect(Vector.LessThan(x, lo), lo, x));
+    }
+}
+
+public interface IRange
+{
+    static abstract float Lower { get; }
+    static abstract float Upper { get; }
+}
+public readonly struct Range0To6 : IRange { public static float Lower => 0f; public static float Upper => 6f; }
+public readonly struct RangeN1To1 : IRange { public static float Lower => -1f; public static float Upper => 1f; }
+public readonly struct Range0To1 : IRange { public static float Lower => 0f; public static float Upper => 1f; }
+
+public readonly struct LogisticOp : IUnaryOp<float>
+{
+    // reference_ops::Logistic<float> with the same cutoffs as Eigen's scalar_logistic_op.
+    public static float Invoke(float val)
+    {
+        const float cutoffUpper = 16.619047164916992188f;
+        const float cutoffLower = -9f;
+        if (val > cutoffUpper) return 1.0f;
+        if (val < cutoffLower) return MathF.Exp(val);
+        return 1f / (1f + MathF.Exp(-val));
+    }
+    public static Vector<float> Invoke(Vector<float> v)
+    {
+        var upper = new Vector<float>(16.619047164916992188f);
+        var lower = new Vector<float>(-9f);
+        var mid = Vector<float>.One / (Vector<float>.One + Vector.Exp(-v));
+        var r = Vector.ConditionalSelect(Vector.LessThan(v, lower), Vector.Exp(v), mid);
+        return Vector.ConditionalSelect(Vector.GreaterThan(v, upper), Vector<float>.One, r);
+    }
+}
+
+public readonly struct HardSwishOp : IUnaryOp<float>
+{
+    // optimized_ops::HardSwish scalar tail: in * min(6, max(0, in + 3)) * (1/6)
+    public static float Invoke(float x)
+    {
+        float t = x + 3f;
+        t = 0f < t ? t : 0f;     // std::max(0.0f, t)
+        t = t < 6f ? t : 6f;     // std::min(6.0f, t)
+        return x * t * (1.0f / 6.0f);
+    }
+    public static Vector<float> Invoke(Vector<float> x)
+    {
+        var t = x + new Vector<float>(3f);
+        t = Vector.ConditionalSelect(Vector.LessThan(Vector<float>.Zero, t), t, Vector<float>.Zero);
+        var six = new Vector<float>(6f);
+        t = Vector.ConditionalSelect(Vector.LessThan(t, six), t, six);
+        return x * t * new Vector<float>(1.0f / 6.0f);
+    }
+}
+
+public readonly struct EluOp : IUnaryOp<float>
+{
+    public static float Invoke(float x) => x < 0f ? MathUtil.Expm1(x) : x;
+    public static Vector<float> Invoke(Vector<float> x) => throw new NotSupportedException();
+    public static bool IsVectorizable => false;
+}
+
+public readonly struct GeluOp : IUnaryOp<float>
+{
+    // reference_ops::GeluTransform: 0.5 * x * erfc(-x / sqrt(2))
+    public static float Invoke(float x) => 0.5f * x * MathUtil.Erfc(x * (float)-0.70710678118654752440);
+    public static Vector<float> Invoke(Vector<float> x) => throw new NotSupportedException();
+    public static bool IsVectorizable => false;
+}
+
+public readonly struct GeluApproxOp : IUnaryOp<float>
+{
+    private const float SqrtTwoOverPi = 0.7978845608028654f;
+    public static float Invoke(float x) => 0.5f * x * (1f + MathF.Tanh(SqrtTwoOverPi * (x + 0.044715f * x * x * x)));
+    public static Vector<float> Invoke(Vector<float> x) => throw new NotSupportedException();
+    public static bool IsVectorizable => false;
+}
+
+internal sealed class LeakyReluOpData { public float Alpha; }
+
+/// <summary>Port of tflite/kernels/activations.cc (float paths).</summary>
+public static class ActivationsKernel
+{
+    private static TfLiteRegistration Make(KernelPrepareFn prepare, KernelInvokeFn eval, TfLiteInPlaceOp inplace = TfLiteInPlaceOp.None) =>
+        new() { Prepare = prepare, Invoke = eval, InplaceOperator = inplace };
+
+    /// <summary>Port of <c>GenericPrepare</c>.</summary>
+    internal static TfLiteStatus GenericPrepare(TfLiteContext context, TfLiteNode node)
+    {
+        EnsureEq(NumInputs(node), 1);
+        EnsureEq(NumOutputs(node), 1);
+        var input = GetInput(context, node, 0);
+        var output = GetOutput(context, node, 0);
+        EnsureTypesEq(input.Type, output.Type);
+        return context.ResizeTensor(output, CopyDims(input));
+    }
+
+    private static TfLiteStatus Unary<TOp>(TfLiteContext c, TfLiteNode n, string name) where TOp : IUnaryOp<float>
+    {
+        var input = GetInput(c, n, 0);
+        var output = GetOutput(c, n, 0);
+        if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, name);
+        Elementwise.Unary<float, TOp>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext);
+        return TfLiteStatus.Ok;
+    }
+
+    public static TfLiteRegistration RegisterRelu() => Make(GenericPrepare, (c, n) => Unary<ReluOp>(c, n, "RELU"), TfLiteInPlaceOp.Input0Shared);
+    public static TfLiteRegistration RegisterRelu6() => Make(GenericPrepare, (c, n) => Unary<ReluRangeOp<Range0To6>>(c, n, "RELU6"), TfLiteInPlaceOp.Input0Shared);
+    public static TfLiteRegistration RegisterReluN1To1() => Make(GenericPrepare, (c, n) => Unary<ReluRangeOp<RangeN1To1>>(c, n, "RELU_N1_TO_1"));
+    public static TfLiteRegistration RegisterRelu0To1() => Make(GenericPrepare, (c, n) => Unary<ReluRangeOp<Range0To1>>(c, n, "RELU_0_TO_1"));
+    public static TfLiteRegistration RegisterLogistic() => Make(GenericPrepare, (c, n) => Unary<LogisticOp>(c, n, "LOGISTIC"));
+    public static TfLiteRegistration RegisterHardSwish() => Make(GenericPrepare, (c, n) => Unary<HardSwishOp>(c, n, "HARD_SWISH"));
+    public static TfLiteRegistration RegisterElu() => Make(GenericPrepare, (c, n) => Unary<EluOp>(c, n, "ELU"));
+
+    public static TfLiteRegistration RegisterTanh() => Make(GenericPrepare, (c, n) =>
+    {
+        var input = GetInput(c, n, 0);
+        var output = GetOutput(c, n, 0);
+        if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "TANH");
+        TensorPrimitives.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>());
+        return TfLiteStatus.Ok;
+    });
+
+    public static TfLiteRegistration RegisterGelu() => Make(GenericPrepare, (c, n) =>
+    {
+        var p = (TfLiteGeluParams)n.BuiltinData!;
+        return p.Approximate ? Unary<GeluApproxOp>(c, n, "GELU") : Unary<GeluOp>(c, n, "GELU");
+    });
+
+    public static TfLiteRegistration RegisterLeakyRelu() => new()
+    {
+        Init = (c, n, b) => new LeakyReluOpData(),
+        Prepare = GenericPrepare,
+        Invoke = (c, n) =>
+        {
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            float alpha = ((TfLiteLeakyReluParams)n.BuiltinData!).Alpha;
+            if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "LEAKY_RELU");
+            var i = input.AsReadOnlySpan<float>();
+            var o = output.AsSpan<float>();
+            for (int k = 0; k < i.Length; k++)
+            {
+                float v = i[k];
+                o[k] = v > 0 ? v : v * alpha;
+            }
+            return TfLiteStatus.Ok;
+        },
+    };
+
+    // ---- PRELU ----
+    private sealed class PreluOpData { public bool RequiresBroadcast; }
+
+    public static TfLiteRegistration RegisterPrelu() => new()
+    {
+        Init = (c, n, b) => new PreluOpData(),
+        Prepare = (c, n) =>
+        {
+            EnsureEq(NumInputs(n), 2);
+            EnsureEq(NumOutputs(n), 1);
+            var input = GetInput(c, n, 0);
+            var alpha = GetInput(c, n, 1);
+            var output = GetOutput(c, n, 0);
+            output.Type = input.Type;
+            EnsureTypesEq(input.Type, alpha.Type);
+            var data = (PreluOpData)n.UserData!;
+            data.RequiresBroadcast = !HaveSameShapes(input, alpha);
+            return c.ResizeTensor(output, data.RequiresBroadcast ? CalculateShapeForBroadcast(input, alpha) : CopyDims(input));
+        },
+        Invoke = (c, n) =>
+        {
+            var input = GetInput(c, n, 0);
+            var alpha = GetInput(c, n, 1);
+            var output = GetOutput(c, n, 0);
+            if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "PRELU");
+            Elementwise.BroadcastBinary<float, PreluOp>(input.Dims, input.AsReadOnlySpan<float>(), alpha.Dims,
+                alpha.AsReadOnlySpan<float>(), output.Dims, output.AsSpan<float>(), default, c.CpuBackendContext);
+            return TfLiteStatus.Ok;
+        },
+    };
+
+    private readonly struct PreluOp : IBinaryOp<float>
+    {
+        public static float Invoke(float x, float a) => x >= 0f ? x : x * a;
+        public static Vector<float> Invoke(Vector<float> x, Vector<float> a) =>
+            Vector.ConditionalSelect(Vector.GreaterThanOrEqual(x, Vector<float>.Zero), x, x * a);
+    }
+
+    // ---- SOFTMAX / LOG_SOFTMAX ----
+    public static TfLiteRegistration RegisterSoftmax() => new()
+    {
+        Prepare = (c, n) =>
+        {
+            EnsureEq(NumInputs(n), 1);
+            EnsureEq(NumOutputs(n), 1);
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            EnsureTypesEq(input.Type, output.Type);
+            Ensure(NumDimensions(input) >= 1);
+            return c.ResizeTensor(output, CopyDims(input));
+        },
+        Invoke = (c, n) =>
+        {
+            var p = (TfLiteSoftmaxParams)n.BuiltinData!;
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "SOFTMAX");
+            int depth = input.Dims[^1];
+            int outer = depth == 0 ? 0 : (int)(input.NumElements / depth);
+            SoftmaxFloat(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), outer, depth, p.Beta, c.CpuBackendContext);
+            return TfLiteStatus.Ok;
+        },
+    };
+
+    /// <summary>Port of optimized_ops::SoftmaxImpl (float): exp((x - max) * beta) / sum.</summary>
+    internal static unsafe void SoftmaxFloat(ReadOnlySpan<float> input, Span<float> output, int outer, int depth, float beta, CpuBackendContext ctx)
+    {
+        fixed (float* pi = input) fixed (float* po = output)
+        {
+            float* ip = pi, op = po;
+            void Rows(int start, int end)
+            {
+                for (int b = start; b < end; b++)
+                {
+                    var src = new ReadOnlySpan<float>(ip + (long)b * depth, depth);
+                    var dst = new Span<float>(op + (long)b * depth, depth);
+                    float max = TensorPrimitives.Max(src);
+                    // dst = exp((src - max) * beta)
+                    TensorPrimitives.Subtract(src, max, dst);
+                    if (beta != 1f) TensorPrimitives.Multiply(dst, beta, dst);
+                    TensorPrimitives.Exp(dst, dst);
+                    float sum = TensorPrimitives.Sum(dst);
+                    TensorPrimitives.Divide(dst, sum, dst);
+                }
+            }
+            const int minBatchPerThread = 8;
+            int threads = Math.Min(Math.Max(outer / minBatchPerThread, 1), ctx.EffectiveNumThreads);
+            if (threads <= 1 || (long)outer * depth < 4096) Rows(0, outer);
+            else ctx.Execute(threads, t => Rows((int)((long)outer * t / threads), (int)((long)outer * (t + 1) / threads)));
+        }
+    }
+
+    public static TfLiteRegistration RegisterLogSoftmax() => new()
+    {
+        Prepare = GenericPrepare,
+        Invoke = (c, n) =>
+        {
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "LOG_SOFTMAX");
+            int depth = input.Dims[^1];
+            int outer = depth == 0 ? 0 : (int)(input.NumElements / depth);
+            var src = input.AsReadOnlySpan<float>();
+            var dst = output.AsSpan<float>();
+            for (int b = 0; b < outer; b++)
+            {
+                var s = src.Slice(b * depth, depth);
+                var d = dst.Slice(b * depth, depth);
+                // reference_ops::LogSoftmax (float)
+                float max = TensorPrimitives.Max(s);
+                float sum = 0f;
+                for (int k = 0; k < depth; k++) sum += MathF.Exp(s[k] - max);
+                float logSum = MathF.Log(sum);
+                for (int k = 0; k < depth; k++) d[k] = s[k] - max - logSum;
+            }
+            return TfLiteStatus.Ok;
+        },
+    };
+}

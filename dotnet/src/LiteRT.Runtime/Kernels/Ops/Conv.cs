@@ -1,0 +1,207 @@
+// Port of tflite/kernels/conv.cc (float32 path: im2col + GEMM, incl. grouped convolution).
+using LiteRT.Runtime.Kernels.Internal;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
+using static LiteRT.Runtime.Kernels.KernelUtil;
+
+namespace LiteRT.Runtime.Kernels.Ops;
+
+public static unsafe class ConvKernel
+{
+    private sealed class OpData : IDisposable
+    {
+        public TfLitePaddingValues Padding;
+        public int Groups = 1;
+        public bool NeedIm2Col;
+        public int Im2ColId = -1;
+        public PackedMatrix[] Packed = [];
+        public nint PackedSource;
+        public void Dispose()
+        {
+            foreach (var p in Packed) p.Dispose();
+        }
+    }
+
+    public static TfLiteRegistration Register() => new()
+    {
+        Init = (c, n, b) => new OpData(),
+        Free = (c, d) => (d as OpData)?.Dispose(),
+        Prepare = Prepare,
+        Invoke = Eval,
+    };
+
+    private static TfLiteStatus Prepare(TfLiteContext context, TfLiteNode node)
+    {
+        var p = (TfLiteConvParams)node.BuiltinData!;
+        var data = (OpData)node.UserData!;
+        bool hasBias = node.Inputs.Length == 3 && node.Inputs[2] >= 0;
+        Ensure(hasBias || node.Inputs.Length == 2 || node.Inputs.Length == 3);
+        EnsureEq(node.Outputs.Length, 1);
+        var output = GetOutput(context, node, 0);
+        var input = GetInput(context, node, 0);
+        var filter = GetInput(context, node, 1);
+        EnsureEq(NumDimensions(input), 4);
+        EnsureEq(NumDimensions(filter), 4);
+        int inputChannel = input.Dims[3];
+        int filterInputChannel = filter.Dims[3];
+        Ensure(filterInputChannel > 0);
+        EnsureEq(inputChannel % filterInputChannel, 0);
+        data.Groups = inputChannel / filterInputChannel;
+        EnsureEq(filter.Dims[0] % data.Groups, 0);
+
+        if (input.Type != TfLiteType.Float32)
+            Fail($"CONV_2D: type {input.Type.GetName()} is not supported yet by the C# port.");
+        EnsureTypesEq(filter.Type, TfLiteType.Float32);
+        output.Type = TfLiteType.Float32;
+        var bias = hasBias ? GetInput(context, node, 2) : null;
+        if (bias != null)
+        {
+            EnsureTypesEq(bias.Type, TfLiteType.Float32);
+            EnsureEq(bias.NumElements, (long)filter.Dims[0]);
+        }
+
+        int channelsOut = filter.Dims[0];
+        int width = input.Dims[2], height = input.Dims[1];
+        int filterWidth = filter.Dims[2], filterHeight = filter.Dims[1];
+        int batches = input.Dims[0];
+        data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
+            p.DilationWidthFactor, height, width, filterHeight, filterWidth, p.Padding, out int outHeight, out int outWidth);
+
+        // im2col is needed unless this is a plain 1x1, stride-1, non-grouped convolution.
+        bool oneByOne = filterWidth == 1 && filterHeight == 1 && p.StrideWidth == 1 && p.StrideHeight == 1 &&
+                        p.DilationWidthFactor == 1 && p.DilationHeightFactor == 1 && data.Groups == 1;
+        data.NeedIm2Col = !oneByOne;
+        if (data.NeedIm2Col)
+        {
+            if (data.Im2ColId < 0) context.AddTensors(1, out data.Im2ColId);
+            node.Temporaries = [data.Im2ColId];
+            var im2col = context.GetTensor(data.Im2ColId);
+            im2col.Type = TfLiteType.Float32;
+            im2col.AllocationType = TfLiteAllocationType.ArenaRw;
+            int k = filterHeight * filterWidth * filterInputChannel;
+            var shape = new[] { outHeight * outWidth, k };
+            if (!im2col.Dims.AsSpan().SequenceEqual(shape)) context.ResizeTensor(im2col, shape);
+            else if (im2col.Bytes == 0) context.ResizeTensor(im2col, shape);
+        }
+        else
+        {
+            node.Temporaries = [];
+        }
+
+        // Pack the filter per group.
+        int cg = channelsOut / data.Groups;
+        int kg = filterHeight * filterWidth * filterInputChannel;
+        if (data.Packed.Length != data.Groups)
+        {
+            foreach (var pm in data.Packed) pm.Dispose();
+            data.Packed = new PackedMatrix[data.Groups];
+            for (int g = 0; g < data.Groups; g++) data.Packed[g] = new PackedMatrix();
+            data.PackedSource = 0;
+        }
+        if (IsConstantTensor(filter) && data.PackedSource != (nint)filter.Data)
+        {
+            for (int g = 0; g < data.Groups; g++)
+                data.Packed[g].PackRowMajorNK((float*)filter.Data + (long)g * cg * kg, cg, kg, kg);
+            data.PackedSource = (nint)filter.Data;
+        }
+        else if (!IsConstantTensor(filter))
+        {
+            data.PackedSource = 0;
+        }
+
+        return context.ResizeTensor(output, [batches, outHeight, outWidth, channelsOut]);
+    }
+
+    private static TfLiteStatus Eval(TfLiteContext context, TfLiteNode node)
+    {
+        var p = (TfLiteConvParams)node.BuiltinData!;
+        var data = (OpData)node.UserData!;
+        var input = GetInput(context, node, 0);
+        var filter = GetInput(context, node, 1);
+        bool hasBias = node.Inputs.Length == 3 && node.Inputs[2] >= 0;
+        var bias = hasBias ? GetInput(context, node, 2) : null;
+        var output = GetOutput(context, node, 0);
+
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int fh = filter.Dims[1], fw = filter.Dims[2], fc = filter.Dims[3];
+        int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
+        int groups = data.Groups;
+        int cg = outC / groups;
+        int kg = fh * fw * fc;
+        if (data.PackedSource == 0)
+            for (int g = 0; g < groups; g++)
+                data.Packed[g].PackRowMajorNK((float*)filter.Data + (long)g * cg * kg, cg, kg, kg);
+
+        CalculateActivationRange(p.Activation, out float min, out float max);
+        float* inData = (float*)input.Data;
+        float* outData = (float*)output.Data;
+        float* biasData = bias != null ? (float*)bias.Data : null;
+        var ctx = context.CpuBackendContext;
+
+        if (!data.NeedIm2Col)
+        {
+            int m = batches * outH * outW;
+            Gemm.Run(m, outC, inC, inData, inC, data.Packed[0], outData, outC, biasData, min, max, ctx);
+            return TfLiteStatus.Ok;
+        }
+
+        float* col = (float*)GetTemporary(context, node, 0).Data;
+        int rows = outH * outW;
+        for (int b = 0; b < batches; b++)
+        {
+            float* inB = inData + (long)b * inH * inW * inC;
+            float* outB = outData + (long)b * rows * outC;
+            for (int g = 0; g < groups; g++)
+            {
+                Im2Col(inB, inH, inW, inC, g * fc, fc, fh, fw, p.StrideHeight, p.StrideWidth,
+                    p.DilationHeightFactor, p.DilationWidthFactor, data.Padding.Height, data.Padding.Width,
+                    outH, outW, col, ctx);
+                Gemm.Run(rows, cg, kg, col, kg, data.Packed[g], outB + g * cg, outC,
+                    biasData != null ? biasData + g * cg : null, min, max, ctx);
+            }
+        }
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Port of optimized_ops::Im2col / DilatedIm2col (zero padding for float).</summary>
+    internal static void Im2Col(float* input, int inH, int inW, int inC, int cStart, int cCount,
+        int fh, int fw, int strideH, int strideW, int dilH, int dilW, int padH, int padW,
+        int outH, int outW, float* col, CpuBackendContext ctx)
+    {
+        int k = fh * fw * cCount;
+        void Rows(int y0, int y1)
+        {
+            for (int oy = y0; oy < y1; oy++)
+            {
+                for (int ox = 0; ox < outW; ox++)
+                {
+                    float* dst = col + ((long)oy * outW + ox) * k;
+                    int iy0 = oy * strideH - padH;
+                    int ix0 = ox * strideW - padW;
+                    for (int ky = 0; ky < fh; ky++)
+                    {
+                        int iy = iy0 + ky * dilH;
+                        for (int kx = 0; kx < fw; kx++)
+                        {
+                            int ix = ix0 + kx * dilW;
+                            float* d = dst + (ky * fw + kx) * cCount;
+                            if ((uint)iy < (uint)inH && (uint)ix < (uint)inW)
+                            {
+                                float* s = input + (((long)iy * inW + ix) * inC) + cStart;
+                                new ReadOnlySpan<float>(s, cCount).CopyTo(new Span<float>(d, cCount));
+                            }
+                            else
+                            {
+                                new Span<float>(d, cCount).Clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        long work = (long)outH * outW * k;
+        int threads = ctx.EffectiveNumThreads;
+        if (threads <= 1 || work < 1 << 16 || outH < 2) { Rows(0, outH); return; }
+        int tasks = Math.Min(threads, outH);
+        ctx.Execute(tasks, t => Rows(outH * t / tasks, outH * (t + 1) / tasks));
+    }
+}

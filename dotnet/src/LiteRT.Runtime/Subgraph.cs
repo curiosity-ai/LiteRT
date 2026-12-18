@@ -313,9 +313,8 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     private void ReportOpError(TfLiteNode node, TfLiteRegistration reg, int nodeIndex, string message) =>
         ReportError($"Node number {nodeIndex} ({reg.OpName}) {message}.");
 
-    private TfLiteStatus PrepareOpsStartingAt(int first, List<int> plan, out int lastPrepared)
+    private TfLiteStatus PrepareOpsStartingAt(int first, List<int> plan, ref int lastPrepared)
     {
-        lastPrepared = first - 1;
         if (first == 0) _hasDynamicTensors = HasDynamicTensorImpl(_tensors, _outputs);
         for (int idx = first; idx < plan.Count; idx++)
         {
@@ -348,7 +347,8 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
 
     private TfLiteStatus PrepareOpsAndTensors()
     {
-        var s = PrepareOpsStartingAt(_nextExecutionPlanIndexToPrepare, _executionPlan, out int lastPrepared);
+        int lastPrepared = 0; // upstream initialises last_exec_plan_index_prepared to 0
+        var s = PrepareOpsStartingAt(_nextExecutionPlanIndexToPrepare, _executionPlan, ref lastPrepared);
         if (s != TfLiteStatus.Ok) return s;
         _nextExecutionPlanIndexToPrepare = lastPrepared + 1;
         if (_memoryPlanner == null)

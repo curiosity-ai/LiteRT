@@ -142,6 +142,37 @@ public unsafe struct HybridEpilogue : IInt8Epilogue
     }
 }
 
+/// <summary>
+/// Output stage of reference_integer_ops::FullyConnectedPerChannel (int8, the kReference per-channel
+/// path): <c>out = clamp((int)round(acc · (s_in·s_w[n]/s_out)) + output_offset)</c> in double precision.
+/// </summary>
+public unsafe struct FloatScaleEpilogue : IInt8Epilogue
+{
+    public sbyte* C;
+    public int Ldc;
+    public int* EffectiveBias;
+    public double* Scale;
+    public int OutputOffset, ActMin, ActMax;
+
+    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0)
+    {
+        for (int r = 0; r < rows; r++)
+        {
+            sbyte* c = C + (long)(m0 + r) * Ldc + n0;
+            int* ar = acc + r * 16;
+            for (int j = 0; j < cols; j++)
+            {
+                int n = n0 + j;
+                int a = unchecked(ar[j] + EffectiveBias[n]);
+                int v = (int)Math.Round(a * Scale[n], MidpointRounding.AwayFromZero) + OutputOffset;
+                v = Math.Max(v, ActMin);
+                v = Math.Min(v, ActMax);
+                c[j] = (sbyte)v;
+            }
+        }
+    }
+}
+
 public static unsafe class GemmInt8
 {
     public static bool UseVnni => AvxVnni.V512.IsSupported;

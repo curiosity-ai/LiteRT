@@ -333,6 +333,8 @@ internal sealed unsafe class QuantGemmData : IDisposable
     public int[] Shift = [];
     public int[] LeftShift = [], RightShift = [];
     public int OutputOffset, ActMin, ActMax;
+    /// <summary>Per-channel FC only: s_in·s_w[n]/s_out (reference float-scale requantization).</summary>
+    public double[]? FloatScale;
     public readonly NativeScratch Scratch = new();
 
     public Int8OutputStage Stage(int* eb, int* m, int* s, int* ls, int* rs) => new()
@@ -386,6 +388,10 @@ internal static unsafe class QuantFullyConnected
             EnsureEq(affine.Scale.Length, units);
             for (int i = 0; i < units; i++)
                 QuantizeMultiplier((double)input.Params.Scale * affine.Scale[i] / output.Params.Scale, out mult[i], out shift[i]);
+            // FullyConnectedPerChannelInt8 (kReference) rescales with doubles, not the multipliers.
+            data.FloatScale = new double[units];
+            for (int i = 0; i < units; i++)
+                data.FloatScale[i] = (double)input.Params.Scale * (double)affine.Scale[i] / (double)output.Params.Scale;
         }
         else
         {
@@ -410,6 +416,19 @@ internal static unsafe class QuantFullyConnected
         int kp = data.Packed.Kp;
         byte* a = data.Scratch.Ensure((long)batches * kp);
         GemmInt8.ToUnsignedPadded((sbyte*)input.Data, batches, k, k, a, kp);
+        if (data.FloatScale != null)
+        {
+            fixed (int* eb = data.EffectiveBias) fixed (double* fs = data.FloatScale)
+            {
+                var epi = new FloatScaleEpilogue
+                {
+                    C = (sbyte*)output.Data, Ldc = units, EffectiveBias = eb, Scale = fs,
+                    OutputOffset = data.OutputOffset, ActMin = data.ActMin, ActMax = data.ActMax,
+                };
+                GemmInt8.Run(batches, units, a, kp, data.Packed, in epi, c.CpuBackendContext);
+            }
+            return;
+        }
         fixed (int* eb = data.EffectiveBias) fixed (int* m = data.Multiplier) fixed (int* s = data.Shift)
         fixed (int* ls = data.LeftShift) fixed (int* rs = data.RightShift)
         {

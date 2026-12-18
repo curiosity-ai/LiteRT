@@ -126,8 +126,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [ ] ADD/SUB/MUL int16 (POT and general scale)
 - [x] FULLY_CONNECTED int8 (per-tensor and per-channel)
 - [x] FULLY_CONNECTED int16x8 (reference float-scale rounding, int32/int64 accumulators)
-- [ ] FULLY_CONNECTED uint8, int4/int2 weights, non-constant int8 weights; check int8 *per-channel* FC
-      (upstream reference uses float-scale rounding there too; no golden covers it yet)
+- [x] int8 *per-channel* FULLY_CONNECTED: reference float-scale requantization (`FloatScaleEpilogue`), golden with biases
+- [ ] FULLY_CONNECTED uint8, int4/int2 weights, non-constant int8 weights
 - [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
 - [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses vpmaddwd
 - [ ] CONV_2D / DEPTHWISE_CONV_2D uint8; vectorized int16x8 conv/FC

@@ -399,11 +399,11 @@ def rep_data(*shapes, n=16):
     return gen
 
 
-def qkeras(name, build, in_shape, float_io=False, a16=False):
+def qkeras(name, build, in_shape, float_io=False, a16=False, random_weights=False):
     @case(name)
     def _():
         m = build()
-        if a16:  # non-zero biases so the converter keeps them
+        if a16 or random_weights:  # non-zero biases so the converter keeps them
             for w in m.weights:
                 w.assign(RNG.standard_normal(w.shape).astype(np.float32) * 0.3)
         conv = tf.lite.TFLiteConverter.from_keras_model(m)
@@ -440,6 +440,7 @@ qkeras("q_softmax", seq((3, 20), L.Dense(20), L.Softmax()), (3, 20))
 qkeras("q_logistic", seq((3, 20), L.Dense(20, activation="sigmoid")), (3, 20))
 qkeras("q_tanh", seq((3, 20), L.Dense(20, activation="tanh")), (3, 20))
 qkeras("q_float_io", seq((2, 16), L.Dense(8)), (2, 16), float_io=True)
+qkeras("q_fc_per_channel_bias", seq((4, 300), L.Dense(130, activation="relu"), L.Dense(70)), (4, 300), random_weights=True)
 # 16x8 quantization (int16 activations, int8 weights); float I/O through QUANTIZE / DEQUANTIZE int16.
 qkeras("q_i16_conv", seq((1, 9, 9, 3), L.Conv2D(8, 3, padding="same", activation="relu"), L.Conv2D(6, 3, strides=2)),
        (1, 9, 9, 3), float_io=True, a16=True)

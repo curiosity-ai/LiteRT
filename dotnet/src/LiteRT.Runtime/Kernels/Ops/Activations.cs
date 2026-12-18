@@ -106,7 +106,7 @@ public readonly struct GeluApproxOp : IUnaryOp<float>
     }
 }
 
-internal sealed class LeakyReluOpData { public float Alpha; }
+internal sealed class LeakyReluOpData { public float Alpha; public QuantActivationsExtra.LeakyReluData? Quant; }
 
 /// <summary>Port of tflite/kernels/activations.cc (float paths).</summary>
 public static class ActivationsKernel
@@ -134,13 +134,46 @@ public static class ActivationsKernel
         return TfLiteStatus.Ok;
     }
 
-    public static TfLiteRegistration RegisterRelu() => Make(GenericPrepare, (c, n) => Unary<ReluOp>(c, n, "RELU"), TfLiteInPlaceOp.Input0Shared);
-    public static TfLiteRegistration RegisterRelu6() => Make(GenericPrepare, (c, n) => Unary<ReluRangeOp<Range0To6>>(c, n, "RELU6"), TfLiteInPlaceOp.Input0Shared);
-    public static TfLiteRegistration RegisterReluN1To1() => Make(GenericPrepare, (c, n) => Unary<ReluRangeOp<RangeN1To1>>(c, n, "RELU_N1_TO_1"));
-    public static TfLiteRegistration RegisterRelu0To1() => Make(GenericPrepare, (c, n) => Unary<ReluRangeOp<Range0To1>>(c, n, "RELU_0_TO_1"));
+    private sealed class ReluOpData { public QuantActivationsExtra.ReluData? Quant; }
+
+    /// <summary>RELU family: float kernels, or QuantizedReluX for uint8 / int8 / int16.</summary>
+    private static TfLiteRegistration MakeRelu(string name, float actMin, float actMax, KernelInvokeFn floatEval, TfLiteInPlaceOp inplace) => new()
+    {
+        Init = (c, n, b) => new ReluOpData(),
+        Prepare = (c, n) =>
+        {
+            var s = GenericPrepare(c, n);
+            var input = GetInput(c, n, 0);
+            var d = (ReluOpData)n.UserData!;
+            d.Quant = QuantActivationsExtra.IsQuantized(input.Type) ? QuantActivationsExtra.PrepareRelu(input, GetOutput(c, n, 0)) : null;
+            return s;
+        },
+        Invoke = (c, n) =>
+        {
+            if (((ReluOpData)n.UserData!).Quant is { } q)
+            {
+                QuantActivationsExtra.ReluX(q, actMin, actMax, GetInput(c, n, 0), GetOutput(c, n, 0));
+                return TfLiteStatus.Ok;
+            }
+            return floatEval(c, n);
+        },
+        InplaceOperator = inplace,
+    };
+
+    public static TfLiteRegistration RegisterRelu() =>
+        MakeRelu("RELU", 0f, float.PositiveInfinity, (c, n) => Unary<ReluOp>(c, n, "RELU"), TfLiteInPlaceOp.Input0Shared);
+    public static TfLiteRegistration RegisterRelu6() =>
+        MakeRelu("RELU6", 0f, 6f, (c, n) => Unary<ReluRangeOp<Range0To6>>(c, n, "RELU6"), TfLiteInPlaceOp.Input0Shared);
+    public static TfLiteRegistration RegisterReluN1To1() =>
+        MakeRelu("RELU_N1_TO_1", -1f, 1f, (c, n) => Unary<ReluRangeOp<RangeN1To1>>(c, n, "RELU_N1_TO_1"), TfLiteInPlaceOp.None);
+    public static TfLiteRegistration RegisterRelu0To1() =>
+        MakeRelu("RELU_0_TO_1", 0f, 1f, (c, n) => Unary<ReluRangeOp<Range0To1>>(c, n, "RELU_0_TO_1"), TfLiteInPlaceOp.None);
     private sealed class LutData { public byte[]? Lut; public Int16Kernels.TanhLogisticData? Int16; }
 
-    private static TfLiteRegistration MakeLut(string name, Func<float, float> transform, KernelInvokeFn floatEval) => new()
+    private static TfLiteRegistration MakeLut(string name, Func<float, float> transform, KernelInvokeFn floatEval) =>
+        MakeLut(name, (_, _) => transform, floatEval);
+
+    private static TfLiteRegistration MakeLut(string name, Func<TfLiteContext, TfLiteNode, Func<float, float>> transformFor, KernelInvokeFn floatEval) => new()
     {
         Init = (c, n, b) => new LutData(),
         Prepare = (c, n) =>
@@ -151,12 +184,12 @@ public static class ActivationsKernel
             var d = (LutData)n.UserData!;
             d.Lut = null;
             d.Int16 = null;
-            if (input.Type == TfLiteType.Int16)
+            if (input.Type == TfLiteType.Int16 && name is "TANH" or "LOGISTIC")
                 d.Int16 = Int16Kernels.PrepareTanhLogistic(input, output, tanh: name == "TANH");
             else if (QuantRange.IsQuantized8(input.Type))
             {
                 if (name == "LOGISTIC") Ensure(output.Params.Scale == 1f / 256);
-                d.Lut = QuantActivations.PopulateLut(input, output, transform);
+                d.Lut = QuantActivations.PopulateLut(input, output, transformFor(c, n));
             }
             return s;
         },
@@ -179,8 +212,33 @@ public static class ActivationsKernel
 
     public static TfLiteRegistration RegisterLogistic() =>
         MakeLut("LOGISTIC", v => 1.0f / (1.0f + MathF.Exp(-v)), (c, n) => Unary<LogisticOp>(c, n, "LOGISTIC"));
-    public static TfLiteRegistration RegisterHardSwish() => Make(GenericPrepare, (c, n) => Unary<HardSwishOp>(c, n, "HARD_SWISH"));
-    public static TfLiteRegistration RegisterElu() => Make(GenericPrepare, (c, n) => Unary<EluOp>(c, n, "ELU"));
+    private sealed class HardSwishOpData { public QuantActivationsExtra.HardSwishData? Quant; }
+
+    public static TfLiteRegistration RegisterHardSwish() => new()
+    {
+        Init = (c, n, b) => new HardSwishOpData(),
+        Prepare = (c, n) =>
+        {
+            var s = GenericPrepare(c, n);
+            var output = GetOutput(c, n, 0);
+            ((HardSwishOpData)n.UserData!).Quant = QuantRange.IsQuantized8(output.Type)
+                ? QuantActivationsExtra.PrepareHardSwish(GetInput(c, n, 0), output) : null;
+            return s;
+        },
+        Invoke = (c, n) =>
+        {
+            if (((HardSwishOpData)n.UserData!).Quant is { } q)
+            {
+                QuantActivationsExtra.HardSwish(q, GetInput(c, n, 0), GetOutput(c, n, 0));
+                return TfLiteStatus.Ok;
+            }
+            return Unary<HardSwishOp>(c, n, "HARD_SWISH");
+        },
+    };
+
+    // EluPrepare: int8 LUT of (x < 0 ? expm1(x) : x).
+    public static TfLiteRegistration RegisterElu() =>
+        MakeLut("ELU", v => v < 0f ? MathUtil.Expm1(v) : v, (c, n) => Unary<EluOp>(c, n, "ELU"));
 
     public static TfLiteRegistration RegisterTanh() => MakeLut("TANH", MathF.Tanh, (c, n) =>
     {
@@ -191,21 +249,36 @@ public static class ActivationsKernel
         return TfLiteStatus.Ok;
     });
 
-    public static TfLiteRegistration RegisterGelu() => Make(GenericPrepare, (c, n) =>
-    {
-        var p = (TfLiteGeluParams)n.BuiltinData!;
-        return p.Approximate ? Unary<GeluApproxOp>(c, n, "GELU") : Unary<GeluOp>(c, n, "GELU");
-    });
+    // GeluPrepare: uint8 / int8 LUT of GeluTransform{,Approximate}.
+    public static TfLiteRegistration RegisterGelu() => MakeLut("GELU",
+        (c, n) => ((TfLiteGeluParams)n.BuiltinData!).Approximate ? GeluApproxOp.Invoke : GeluOp.Invoke,
+        (c, n) =>
+        {
+            var p = (TfLiteGeluParams)n.BuiltinData!;
+            return p.Approximate ? Unary<GeluApproxOp>(c, n, "GELU") : Unary<GeluOp>(c, n, "GELU");
+        });
 
     public static TfLiteRegistration RegisterLeakyRelu() => new()
     {
         Init = (c, n, b) => new LeakyReluOpData(),
-        Prepare = GenericPrepare,
+        Prepare = (c, n) =>
+        {
+            var s = GenericPrepare(c, n);
+            var input = GetInput(c, n, 0);
+            ((LeakyReluOpData)n.UserData!).Quant = QuantActivationsExtra.IsQuantized(input.Type)
+                ? QuantActivationsExtra.PrepareLeakyRelu(input, GetOutput(c, n, 0), ((TfLiteLeakyReluParams)n.BuiltinData!).Alpha) : null;
+            return s;
+        },
         Invoke = (c, n) =>
         {
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
             float alpha = ((TfLiteLeakyReluParams)n.BuiltinData!).Alpha;
+            if (((LeakyReluOpData)n.UserData!).Quant is { } q)
+            {
+                QuantActivationsExtra.LeakyRelu(q, input, output);
+                return TfLiteStatus.Ok;
+            }
             if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "LEAKY_RELU");
             var i = input.AsReadOnlySpan<float>();
             var o = output.AsSpan<float>();
@@ -219,7 +292,7 @@ public static class ActivationsKernel
     };
 
     // ---- PRELU ----
-    private sealed class PreluOpData { public bool RequiresBroadcast; }
+    private sealed class PreluOpData { public bool RequiresBroadcast; public QuantActivationsExtra.PreluData? Quant; }
 
     public static TfLiteRegistration RegisterPrelu() => new()
     {
@@ -235,6 +308,7 @@ public static class ActivationsKernel
             EnsureTypesEq(input.Type, alpha.Type);
             var data = (PreluOpData)n.UserData!;
             data.RequiresBroadcast = !HaveSameShapes(input, alpha);
+            data.Quant = QuantActivationsExtra.IsQuantized(input.Type) ? QuantActivationsExtra.PreparePrelu(input, alpha, output) : null;
             return c.ResizeTensor(output, data.RequiresBroadcast ? CalculateShapeForBroadcast(input, alpha) : CopyDims(input));
         },
         Invoke = (c, n) =>
@@ -242,6 +316,11 @@ public static class ActivationsKernel
             var input = GetInput(c, n, 0);
             var alpha = GetInput(c, n, 1);
             var output = GetOutput(c, n, 0);
+            if (((PreluOpData)n.UserData!).Quant is { } q)
+            {
+                QuantActivationsExtra.Prelu(q, input, alpha, output);
+                return TfLiteStatus.Ok;
+            }
             if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "PRELU");
             Elementwise.BroadcastBinary<float, PreluOp>(input.Dims, input.AsReadOnlySpan<float>(), alpha.Dims,
                 alpha.AsReadOnlySpan<float>(), output.Dims, output.AsSpan<float>(), default, c.CpuBackendContext);

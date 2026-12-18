@@ -1,0 +1,234 @@
+// Quantized (uint8 / int8 / int16) activations from tflite/kernels/activations.cc:
+// QuantizedReluX (reference_ops::ReluX), HardSwish (reference_ops::HardSwish, hard_swish.h),
+// QuantizeLeakyRelu (reference_ops::QuantizeLeakyRelu), PRELU (reference_ops::BroadcastPrelu4DSlow).
+using LiteRT.Runtime.Kernels.Internal;
+using static LiteRT.Runtime.Kernels.KernelUtil;
+using static LiteRT.Runtime.Kernels.Internal.QuantizationUtil;
+
+namespace LiteRT.Runtime.Kernels.Ops;
+
+internal static unsafe class QuantActivationsExtra
+{
+    private static (int Min, int Max) TypeRange(TfLiteType t) => t switch
+    {
+        TfLiteType.Int8 => (sbyte.MinValue, sbyte.MaxValue),
+        TfLiteType.UInt8 => (byte.MinValue, byte.MaxValue),
+        TfLiteType.Int16 => (short.MinValue, short.MaxValue),
+        _ => throw new TfLiteException($"Unsupported quantized type {t.GetName()}"),
+    };
+
+    public static bool IsQuantized(TfLiteType t) => t is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16;
+
+    // ------------------------------------------------------------------- RELU family
+    public sealed class ReluData { public int Multiplier, Shift; }
+
+    /// <summary>ReluPrepare (quantized part).</summary>
+    public static ReluData PrepareRelu(TfLiteTensor input, TfLiteTensor output)
+    {
+        var d = new ReluData();
+        QuantizeMultiplier((double)input.Params.Scale / output.Params.Scale, out d.Multiplier, out d.Shift);
+        if (input.Type == TfLiteType.Int16)
+        {
+            EnsureEq(input.Params.ZeroPoint, 0);
+            EnsureEq(output.Params.ZeroPoint, 0);
+        }
+        return d;
+    }
+
+    /// <summary>QuantizedReluX + reference_ops::ReluX(ReluParams).</summary>
+    public static void ReluX(ReluData d, float actMin, float actMax, TfLiteTensor input, TfLiteTensor output)
+    {
+        var (tmin, tmax) = TypeRange(input.Type);
+        int qmin = Math.Max(tmin, output.Params.ZeroPoint + (int)MathF.Round(actMin / output.Params.Scale, MidpointRounding.AwayFromZero));
+        int qmax = float.IsPositiveInfinity(actMax) ? tmax
+            : Math.Min(tmax, output.Params.ZeroPoint + (int)MathF.Round(actMax / output.Params.Scale, MidpointRounding.AwayFromZero));
+        int inOff = input.Params.ZeroPoint, outOff = output.Params.ZeroPoint;
+        long n = input.NumElements;
+        for (long i = 0; i < n; i++)
+        {
+            int v = outOff + MultiplyByQuantizedMultiplier(QuantizeKernel.Load(input, i) - inOff, d.Multiplier, d.Shift);
+            v = Math.Max(qmin, v);
+            v = Math.Min(qmax, v);
+            QuantizeKernel.Store(output, i, v);
+        }
+    }
+
+    // ------------------------------------------------------------------- HARD_SWISH
+    public sealed class HardSwishData
+    {
+        public int InputZeroPoint, OutputZeroPoint;
+        public short OutputMultiplierFixedpointInt16, ReluishMultiplierFixedpointInt16;
+        public int OutputMultiplierExponent, ReluishMultiplierExponent;
+    }
+
+    private static short DownScaleInt32ToInt16Multiplier(int m)
+    {
+        const int kRoundingOffset = 1 << 15;
+        if (m >= int.MaxValue - kRoundingOffset) return short.MaxValue;
+        return (short)((m + kRoundingOffset) >> 16);
+    }
+
+    /// <summary>HardSwishPrepare (uint8 / int8).</summary>
+    public static HardSwishData PrepareHardSwish(TfLiteTensor input, TfLiteTensor output)
+    {
+        Ensure(input.Params.ZeroPoint >= short.MinValue && input.Params.ZeroPoint <= short.MaxValue);
+        Ensure(output.Params.ZeroPoint >= short.MinValue && output.Params.ZeroPoint <= short.MaxValue);
+        var d = new HardSwishData { InputZeroPoint = input.Params.ZeroPoint, OutputZeroPoint = output.Params.ZeroPoint };
+        float inputScale = input.Params.Scale;
+        float hiresInputScale = (1.0f / 128.0f) * inputScale;
+        float reluishScale = 3.0f / 32768.0f;
+        float outputScale = output.Params.Scale;
+        float outputMultiplier = hiresInputScale / outputScale;
+        QuantizeMultiplier(outputMultiplier, out int om32, out d.OutputMultiplierExponent);
+        d.OutputMultiplierFixedpointInt16 = DownScaleInt32ToInt16Multiplier(om32);
+        Ensure(d.OutputMultiplierExponent <= 0);
+        float reluishMultiplier = hiresInputScale / reluishScale;
+        QuantizeMultiplier(reluishMultiplier, out int rm32, out d.ReluishMultiplierExponent);
+        d.ReluishMultiplierFixedpointInt16 = DownScaleInt32ToInt16Multiplier(rm32);
+        return d;
+    }
+
+    private static short SaturatingLeftShift(short value, int amount)
+    {
+        long r = (long)value * (1 << amount);
+        r = Math.Min(r, short.MaxValue);
+        r = Math.Max(r, short.MinValue);
+        return (short)r;
+    }
+
+    /// <summary>reference_ops::SaturatingDoublingHighMul (non-rounding, int16).</summary>
+    private static short SaturatingDoublingHighMul(short a, short b)
+    {
+        bool overflow = a == b && a == short.MinValue;
+        int ab = a * b;
+        short high = (short)(ab / (1 << 15));
+        return overflow ? short.MaxValue : high;
+    }
+
+    /// <summary>reference_ops::HardSwish (quantized).</summary>
+    public static void HardSwish(HardSwishData d, TfLiteTensor input, TfLiteTensor output)
+    {
+        var (tmin, tmax) = TypeRange(input.Type);
+        long n = input.NumElements;
+        for (long i = 0; i < n; i++)
+        {
+            short inputValue = unchecked((short)(QuantizeKernel.Load(input, i) - d.InputZeroPoint));
+            short hires = unchecked((short)(inputValue * (1 << 7)));
+            short preshift = SaturatingRoundingDoublingHighMul(hires, d.OutputMultiplierFixedpointInt16);
+            short reluish = hires;
+            if (d.ReluishMultiplierExponent > 0) reluish = SaturatingLeftShift(reluish, d.ReluishMultiplierExponent - 1);
+            reluish = SaturatingRoundingDoublingHighMul(reluish, d.ReluishMultiplierFixedpointInt16);
+            if (d.ReluishMultiplierExponent > 0) reluish = SaturatingLeftShift(reluish, 1);
+            if (d.ReluishMultiplierExponent < 0) reluish = RoundingDivideByPOT(reluish, -d.ReluishMultiplierExponent);
+            reluish = unchecked((short)((reluish + (1 << 15)) >> 1));
+            short preshiftOutput = SaturatingDoublingHighMul(reluish, preshift);
+            short outputValue = RoundingDivideByPOT(preshiftOutput, -d.OutputMultiplierExponent);
+            outputValue = unchecked((short)(outputValue + d.OutputZeroPoint));
+            int v = Math.Min((int)outputValue, tmax);
+            v = Math.Max(v, tmin);
+            QuantizeKernel.Store(output, i, v);
+        }
+    }
+
+    // ------------------------------------------------------------------- LEAKY_RELU
+    public sealed class LeakyReluData { public int MultiplierAlpha, ShiftAlpha, MultiplierIdentity, ShiftIdentity; }
+
+    public static LeakyReluData PrepareLeakyRelu(TfLiteTensor input, TfLiteTensor output, float alpha)
+    {
+        var d = new LeakyReluData();
+        double alphaMultiplier = (double)input.Params.Scale * (double)alpha / (double)output.Params.Scale;
+        QuantizeMultiplier(alphaMultiplier, out d.MultiplierAlpha, out d.ShiftAlpha);
+        double identity = (double)input.Params.Scale / (double)output.Params.Scale;
+        QuantizeMultiplier(identity, out d.MultiplierIdentity, out d.ShiftIdentity);
+        if (input.Type == TfLiteType.Int16)
+        {
+            EnsureEq(input.Params.ZeroPoint, 0);
+            EnsureEq(output.Params.ZeroPoint, 0);
+        }
+        return d;
+    }
+
+    /// <summary>reference_ops::QuantizeLeakyRelu.</summary>
+    public static void LeakyRelu(LeakyReluData d, TfLiteTensor input, TfLiteTensor output)
+    {
+        var (tmin, tmax) = TypeRange(input.Type);
+        bool negAlpha = d.MultiplierAlpha < 0;
+        int safeAlpha = negAlpha ? -d.MultiplierAlpha : d.MultiplierAlpha;
+        int inOff = input.Params.ZeroPoint, outOff = output.Params.ZeroPoint;
+        long n = input.NumElements;
+        for (long i = 0; i < n; i++)
+        {
+            int x = QuantizeKernel.Load(input, i) - inOff;
+            int v = outOff;
+            if (x >= 0) v += MultiplyByQuantizedMultiplier(x, d.MultiplierIdentity, d.ShiftIdentity);
+            else
+            {
+                int s = MultiplyByQuantizedMultiplier(x, safeAlpha, d.ShiftAlpha);
+                v += negAlpha ? -s : s;
+            }
+            QuantizeKernel.Store(output, i, Math.Min(tmax, Math.Max(tmin, v)));
+        }
+    }
+
+    // ------------------------------------------------------------------- PRELU
+    public sealed class PreluData { public int Multiplier1, Shift1, Multiplier2, Shift2; }
+
+    public static PreluData PreparePrelu(TfLiteTensor input, TfLiteTensor alpha, TfLiteTensor output)
+    {
+        var d = new PreluData();
+        QuantizeMultiplier((double)input.Params.Scale / (double)output.Params.Scale, out d.Multiplier1, out d.Shift1);
+        QuantizeMultiplier((double)input.Params.Scale * (double)alpha.Params.Scale / (double)output.Params.Scale,
+            out d.Multiplier2, out d.Shift2);
+        return d;
+    }
+
+    /// <summary>reference_ops::BroadcastPrelu4DSlow / Prelu (quantized), with N-d broadcasting.</summary>
+    public static void Prelu(PreluData d, TfLiteTensor input, TfLiteTensor alpha, TfLiteTensor output)
+    {
+        var (tmin, tmax) = TypeRange(input.Type);
+        int inOff = -input.Params.ZeroPoint, aOff = -alpha.Params.ZeroPoint, outOff = output.Params.ZeroPoint;
+        int rank = output.Dims.Length;
+        var inS = BroadcastStridesFor(input.Dims, output.Dims);
+        var aS = BroadcastStridesFor(alpha.Dims, output.Dims);
+        Span<int> idx = stackalloc int[Math.Max(rank, 1)];
+        long n = output.NumElements;
+        long ii = 0, ai = 0;
+        for (long o = 0; o < n; o++)
+        {
+            int x = inOff + QuantizeKernel.Load(input, ii);
+            int v;
+            if (x >= 0) v = MultiplyByQuantizedMultiplier(x, d.Multiplier1, d.Shift1);
+            else
+            {
+                int a = aOff + QuantizeKernel.Load(alpha, ai);
+                v = MultiplyByQuantizedMultiplier(x * a, d.Multiplier2, d.Shift2);
+            }
+            v += outOff;
+            QuantizeKernel.Store(output, o, Math.Min(tmax, Math.Max(tmin, v)));
+            for (int k = rank - 1; k >= 0; k--)
+            {
+                ii += inS[k];
+                ai += aS[k];
+                if (++idx[k] < output.Dims[k]) break;
+                ii -= inS[k] * output.Dims[k];
+                ai -= aS[k] * output.Dims[k];
+                idx[k] = 0;
+            }
+        }
+    }
+
+    /// <summary>Element strides of <paramref name="dims"/> aligned to <paramref name="outDims"/> (0 on broadcast axes).</summary>
+    private static long[] BroadcastStridesFor(int[] dims, int[] outDims)
+    {
+        int rank = outDims.Length;
+        var s = new long[rank];
+        long stride = 1;
+        for (int k = rank - 1, j = dims.Length - 1; k >= 0; k--, j--)
+        {
+            int dim = j >= 0 ? dims[j] : 1;
+            s[k] = dim == 1 ? 0 : stride;
+            stride *= dim;
+        }
+        return s;
+    }
+}

@@ -135,7 +135,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] pooling int16
 - [x] SOFTMAX int8/uint8 (reference gemmlowp path; LUT fallback for tiny scales), LOGISTIC/TANH int8/uint8 (LUT)
 - [x] int16 softmax / logistic / tanh
-- [ ] HARD_SWISH, LEAKY_RELU, RELU*, ELU, GELU quantized
+- [x] Quantized RELU / RELU6 / RELU_N1_TO_1 / RELU_0_TO_1 (uint8/int8/int16), HARD_SWISH, LEAKY_RELU, PRELU,
+      ELU and GELU (int8 LUTs); goldens for all but ELU (the converter keeps ELU in float)
 - [x] CONCATENATION (equal params, as upstream int8), RESHAPE/TRANSPOSE/PAD (type-agnostic), MEAN int8/uint8/int16
 - [ ] quantized SUM / REDUCE_PROD, uint8 concat with rescaling
 - [ ] BATCH_MATMUL int8/int16

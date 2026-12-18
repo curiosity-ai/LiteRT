@@ -423,6 +423,11 @@ def qkeras(name, build, in_shape, float_io=False, a16=False, random_weights=Fals
         return model, [x]
 
 
+def _relu_family_model():
+    inp = tf.keras.Input((3, 4, 8), batch_size=2)
+    return tf.keras.Model(inp, [L.ReLU()(inp), L.ReLU(max_value=6.0)(inp), L.Activation(lambda x: tf.clip_by_value(x, -1.0, 1.0))(inp)])
+
+
 def seq(in_shape, *layers):
     return lambda: tf.keras.Sequential([tf.keras.Input(in_shape[1:], batch_size=in_shape[0]), *layers])
 
@@ -441,6 +446,13 @@ qkeras("q_logistic", seq((3, 20), L.Dense(20, activation="sigmoid")), (3, 20))
 qkeras("q_tanh", seq((3, 20), L.Dense(20, activation="tanh")), (3, 20))
 qkeras("q_float_io", seq((2, 16), L.Dense(8)), (2, 16), float_io=True)
 qkeras("q_fc_per_channel_bias", seq((4, 300), L.Dense(130, activation="relu"), L.Dense(70)), (4, 300), random_weights=True)
+qkeras("q_relu_family", lambda: _relu_family_model(), (2, 3, 4, 8))
+qkeras("q_hard_swish", seq((3, 40), L.Activation("hard_swish")), (3, 40))
+qkeras("q_leaky_relu", seq((3, 40), L.LeakyReLU(negative_slope=0.2)), (3, 40))
+qkeras("q_prelu", seq((2, 5, 5, 6), L.PReLU(shared_axes=[1, 2])), (2, 5, 5, 6), random_weights=True)
+qkeras("q_elu", seq((3, 40), L.ELU()), (3, 40))
+qkeras("q_gelu", seq((3, 40), L.Activation("gelu")), (3, 40))
+qkeras("q_gelu_approx", seq((3, 40), L.Activation(lambda x: tf.nn.gelu(x, approximate=True))), (3, 40))
 # 16x8 quantization (int16 activations, int8 weights); float I/O through QUANTIZE / DEQUANTIZE int16.
 qkeras("q_i16_conv", seq((1, 9, 9, 3), L.Conv2D(8, 3, padding="same", activation="relu"), L.Conv2D(6, 3, strides=2)),
        (1, 9, 9, 3), float_io=True, a16=True)

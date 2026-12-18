@@ -407,6 +407,26 @@ public static class BuiltinOptionsParser
                 }
                 return p;
             }
+            case BuiltinOperator.If:
+            {
+                var o = op.BuiltinOptionsAsIfOptions;
+                return o.IsNull ? new TfLiteIfParams() : new TfLiteIfParams { ThenSubgraphIndex = o.ThenSubgraphIndex, ElseSubgraphIndex = o.ElseSubgraphIndex };
+            }
+            case BuiltinOperator.While:
+            {
+                var o = op.BuiltinOptionsAsWhileOptions;
+                return o.IsNull ? new TfLiteWhileParams() : new TfLiteWhileParams { CondSubgraphIndex = o.CondSubgraphIndex, BodySubgraphIndex = o.BodySubgraphIndex };
+            }
+            case BuiltinOperator.CallOnce:
+            {
+                var o = op.BuiltinOptionsAsCallOnceOptions;
+                return o.IsNull ? new TfLiteCallOnceParams() : new TfLiteCallOnceParams { InitSubgraphIndex = o.InitSubgraphIndex };
+            }
+            case BuiltinOperator.VarHandle:
+            {
+                var o = op.BuiltinOptionsAsVarHandleOptions;
+                return o.IsNull ? new TfLiteVarHandleParams() : new TfLiteVarHandleParams { Container = o.Container, SharedName = o.SharedName };
+            }
             case BuiltinOperator.ReverseSequence:
             {
                 var p = new TfLiteReverseSequenceParams();

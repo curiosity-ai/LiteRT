@@ -39,8 +39,9 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] `OpResolver` / `BuiltinOpResolver` / custom op registration
 - [x] `Interpreter` public surface (inputs/outputs, tensor access, SetNumThreads)
 - [x] `SignatureRunner`
-- [ ] Variable tensors / resource variables (VAR_HANDLE, READ/ASSIGN_VARIABLE)
-- [ ] Control flow subgraphs (WHILE, IF, CALL_ONCE, STABLEHLO_COMPOSITE)
+- [x] Resource variables (VAR_HANDLE, READ/ASSIGN_VARIABLE; shared per-interpreter `InterpreterResources`)
+- [x] Control flow subgraphs (WHILE static/dynamic incl. read-only-input elision, IF static/dynamic, CALL_ONCE)
+- [ ] STABLEHLO_COMPOSITE; WHILE lazy preparation (`ShouldOptimizeMemoryForLargeTensors`)
 - [ ] Sparse tensors (DENSIFY, sparse FC)
 - [ ] String tensors (`string_util`)
 - [~] External buffers / buffers beyond 2 GB (`Buffer.offset/size` handled; `external_buffer` not)

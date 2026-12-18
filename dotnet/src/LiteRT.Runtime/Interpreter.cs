@@ -4,6 +4,7 @@ namespace LiteRT.Runtime;
 public sealed class Interpreter : IDisposable
 {
     private readonly List<Subgraph> _subgraphs = [];
+    private readonly Resource.InterpreterResources _resources = new();
     private readonly IErrorReporter _errorReporter;
     private readonly CpuBackendContext _cpuBackendContext = new();
     private List<SignatureDef> _signatureDefs = [];
@@ -19,7 +20,7 @@ public sealed class Interpreter : IDisposable
     internal void AddSubgraphs(int count)
     {
         for (int i = 0; i < count; i++)
-            _subgraphs.Add(new Subgraph(_errorReporter, _subgraphs, _cpuBackendContext, _subgraphs.Count));
+            _subgraphs.Add(new Subgraph(_errorReporter, _subgraphs, _cpuBackendContext, _subgraphs.Count, _resources));
     }
 
     internal void SetSignatureDefs(List<SignatureDef> defs) => _signatureDefs = defs;
@@ -96,6 +97,7 @@ public sealed class Interpreter : IDisposable
     public void Dispose()
     {
         foreach (var s in _subgraphs) s.Dispose();
+        _resources.Dispose();
         _cpuBackendContext.Dispose();
     }
 }

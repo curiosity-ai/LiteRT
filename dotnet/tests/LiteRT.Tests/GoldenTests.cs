@@ -45,8 +45,13 @@ public class GoldenTests(ITestOutputHelper output)
             Assert.Equal(t.Bytes, arr.Data.LongLength);
             arr.Data.CopyTo(t.AsBytes());
         }
-        st = interpreter.Invoke();
-        Assert.True(st == TfLiteStatus.Ok, $"Invoke failed: {string.Join("\n", reporter.Messages)}");
+        // Stateful cases (resource variables) record the outputs after `invokes` invocations.
+        int invokes = io.TryGetValue("invokes", out var inv) ? BitConverter.ToInt32(inv.Data, 0) : 1;
+        for (int k = 0; k < invokes; k++)
+        {
+            st = interpreter.Invoke();
+            Assert.True(st == TfLiteStatus.Ok, $"Invoke failed: {string.Join("\n", reporter.Messages)}");
+        }
 
         for (int o = 0; o < interpreter.Outputs.Count; o++)
         {

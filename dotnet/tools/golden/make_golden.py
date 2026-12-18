@@ -88,7 +88,10 @@ def order_inputs(model_bytes, inputs):
 ARG_NAMES = None
 
 
-def run_reference(model_bytes, inputs, resolver=litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES):
+INVOKES = {}
+
+
+def run_reference(model_bytes, inputs, resolver=litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES, invokes=1):
     interp = litert.Interpreter(model_content=model_bytes, experimental_op_resolver_type=resolver)
     details = interp.get_input_details()
     for d, x in zip(details, inputs):
@@ -99,7 +102,8 @@ def run_reference(model_bytes, inputs, resolver=litert.OpResolverType.BUILTIN_WI
     assert len(details) == len(inputs), (len(details), len(inputs))
     for d, x in zip(details, inputs):
         interp.set_tensor(d["index"], x.astype(d["dtype"]))
-    interp.invoke()
+    for _ in range(invokes):
+        interp.invoke()
     return [interp.get_tensor(d["index"]) for d in interp.get_output_details()]
 
 
@@ -115,7 +119,9 @@ def emit(out_dir, name, model_bytes, inputs, arg_names=None):
         optimized = run_reference(model_bytes, inputs)
         arrays.update({f"output_opt_{i}": y for i, y in enumerate(optimized)})
     else:
-        outputs = run_reference(model_bytes, inputs)
+        outputs = run_reference(model_bytes, inputs, invokes=INVOKES.get(name, 1))
+    if INVOKES.get(name, 1) != 1:
+        arrays["invokes"] = np.array(INVOKES[name], np.int32)
     with open(os.path.join(out_dir, name + ".tflite"), "wb") as f:
         f.write(model_bytes)
     arrays.update({f"output_{i}": y for i, y in enumerate(outputs)})
@@ -623,6 +629,71 @@ def _():
     f = lambda x: tf.raw_ops.Bucketize(input=x, boundaries=[-1.0, 0.0, 0.5, 2.0])
     return convert(f, [spec(4, 5)]), [randn(4, 5, scale=1.5)]
 
+
+
+# ---------------------------------------------------------------- control flow & resource variables
+@case("while_static")
+def _():
+    INVOKES["while_static"] = 2
+    def f(x, n):
+        i0 = tf.constant(0)
+        _, y = tf.while_loop(lambda i, y: i < n[0], lambda i, y: (i + 1, y * 0.75 + 1.0), [i0, x])
+        return y
+    return convert(f, [spec(2, 3), spec(1, dtype=tf.int32)]), [randn(2, 3), np.array([5], np.int32)]
+
+
+@case("while_dynamic")
+def _():
+    INVOKES["while_dynamic"] = 2
+    def f(x):
+        i0 = tf.constant(0)
+        _, y = tf.while_loop(lambda i, y: i < 3, lambda i, y: (i + 1, tf.concat([y, y * 2.0], 0)), [i0, x],
+                             shape_invariants=[i0.shape, tf.TensorShape([None, 2])])
+        return y
+    return convert(f, [spec(1, 2)]), [randn(1, 2)]
+
+
+@case("if_static")
+def _():
+    INVOKES["if_static"] = 2
+    f = lambda p, a, b: tf.cond(p[0] > 0.0, lambda: a * 2.0 + b, lambda: a - b)
+    return convert(f, [spec(1), spec(2, 3), spec(2, 3)]), [np.array([-1.0], np.float32), randn(2, 3), randn(2, 3)]
+
+
+@case("if_static_then")
+def _():
+    INVOKES["if_static_then"] = 2
+    f = lambda p, a, b: tf.cond(p[0] > 0.0, lambda: a * 2.0 + b, lambda: a - b)
+    return convert(f, [spec(1), spec(2, 3), spec(2, 3)]), [np.array([1.0], np.float32), randn(2, 3), randn(2, 3)]
+
+
+@case("if_dynamic")
+def _():
+    INVOKES["if_dynamic"] = 2
+    f = lambda p, a: tf.cond(p[0] > 0.0, lambda: tf.concat([a, a], 0), lambda: a * 3.0)
+    return convert(f, [spec(1), spec(2, 3)]), [np.array([1.0], np.float32), randn(2, 3)]
+
+
+def _resource_model():
+    class M(tf.Module):
+        def __init__(self):
+            super().__init__()
+            self.v = tf.Variable(tf.ones([2, 3]) * 0.5)
+
+        @tf.function(input_signature=[tf.TensorSpec([2, 3], tf.float32)])
+        def __call__(self, x):
+            self.v.assign(self.v * 0.5 + x)
+            return self.v.read_value() + 1.0
+    m = M()
+    conv = tf.lite.TFLiteConverter.from_concrete_functions([m.__call__.get_concrete_function()], m)
+    conv.experimental_enable_resource_variables = True
+    return conv.convert()
+
+
+@case("resource_variable")
+def _():
+    INVOKES["resource_variable"] = 3
+    return _resource_model(), [randn(2, 3)]
 
 
 def main():

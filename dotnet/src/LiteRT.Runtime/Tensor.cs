@@ -122,11 +122,45 @@ public sealed unsafe class TfLiteTensor
         void* p = NativeMemory.AlignedAlloc((nuint)Math.Max(numBytes, 1), TfLiteConstants.DefaultTensorAlignment);
         if (Data != null)
         {
-            Buffer.MemoryCopy(Data, p, numBytes, Math.Min(numBytes, _dynamicCapacity));
-            NativeMemory.AlignedFree(Data);
+            // Port note: Data may be borrowed (control-flow ops share buffers between subgraphs);
+            // only memory this tensor allocated itself is freed.
+            long keep = _dynamicCapacity > 0 ? _dynamicCapacity : Math.Max(Bytes, 0);
+            Buffer.MemoryCopy(Data, p, numBytes, Math.Min(numBytes, keep));
+            if (_dynamicCapacity > 0) NativeMemory.AlignedFree(Data);
         }
         Data = (byte*)p;
         _dynamicCapacity = numBytes;
+    }
+
+    /// <summary>
+    /// Points this tensor at memory owned by someone else (the <c>tensor->data = other->data</c>
+    /// assignments in the control-flow kernels), releasing any memory it owned.
+    /// </summary>
+    internal void BorrowData(byte* data)
+    {
+        if (_dynamicCapacity > 0 && Data != null && Data != data) NativeMemory.AlignedFree(Data);
+        _dynamicCapacity = 0;
+        Data = data;
+    }
+
+    /// <summary>Port of <c>TfLiteTensorResizeMaybeCopy(num_bytes, tensor, preserve_data=false)</c>.</summary>
+    internal void ResizeMaybeCopy(long numBytes)
+    {
+        if (AllocationType != TfLiteAllocationType.Dynamic && AllocationType != TfLiteAllocationType.PersistentRo) return;
+        Realloc(numBytes);
+        Bytes = numBytes;
+    }
+
+    /// <summary>Port of <c>TfLiteTensorCopy</c>.</summary>
+    internal static TfLiteStatus Copy(TfLiteTensor? src, TfLiteTensor? dst)
+    {
+        if (src == null || dst == null) return TfLiteStatus.Ok;
+        if (src.Bytes != dst.Bytes) return TfLiteStatus.Error;
+        if (ReferenceEquals(src, dst)) return TfLiteStatus.Ok;
+        dst.Type = src.Type;
+        dst.Dims = (int[])src.Dims.Clone();
+        if (src.Bytes > 0) Buffer.MemoryCopy(src.Data, dst.Data, dst.Bytes, src.Bytes);
+        return TfLiteStatus.Ok;
     }
 
     /// <summary>Port of <c>TfLiteTensorDataFree</c>.</summary>

@@ -84,6 +84,12 @@ public sealed partial class BuiltinOpResolver
         add(BuiltinOperator.UnsortedSegmentMax, SegmentKernels.RegisterUnsorted(SegmentKernels.Kind.Max));
         add(BuiltinOperator.UnsortedSegmentMin, SegmentKernels.RegisterUnsorted(SegmentKernels.Kind.Min));
         add(BuiltinOperator.Bucketize, SegmentKernels.RegisterBucketize());
+        add(BuiltinOperator.If, IfKernel.Register());
+        add(BuiltinOperator.While, WhileKernel.Register());
+        add(BuiltinOperator.CallOnce, CallOnceKernel.Register());
+        add(BuiltinOperator.VarHandle, ResourceVariableKernels.RegisterVarHandle());
+        add(BuiltinOperator.ReadVariable, ResourceVariableKernels.RegisterReadVariable());
+        add(BuiltinOperator.AssignVariable, ResourceVariableKernels.RegisterAssignVariable());
         add(BuiltinOperator.Dequantize, DequantizeKernel.Register());
     }
 }

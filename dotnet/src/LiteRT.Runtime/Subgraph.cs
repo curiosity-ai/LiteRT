@@ -27,8 +27,10 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     private volatile bool _cancelled;
     private bool _disposed;
 
-    internal Subgraph(IErrorReporter errorReporter, List<Subgraph> subgraphs, CpuBackendContext cpuBackendContext, int subgraphIndex)
+    internal Subgraph(IErrorReporter errorReporter, List<Subgraph> subgraphs, CpuBackendContext cpuBackendContext, int subgraphIndex,
+        Resource.InterpreterResources? resources = null)
     {
+        Resources = resources ?? new Resource.InterpreterResources();
         _errorReporter = errorReporter;
         _subgraphs = subgraphs;
         CpuBackendContext = cpuBackendContext;
@@ -37,6 +39,8 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     }
 
     public int SubgraphIndex { get; }
+    /// <summary>Resources, resource ids and CALL_ONCE status shared by all subgraphs of an interpreter.</summary>
+    internal Resource.InterpreterResources Resources { get; }
     public string Name { get; set; } = "";
     public TfLiteContext Context => _context;
     public CpuBackendContext CpuBackendContext { get; }
@@ -524,6 +528,48 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
             }
         }
         return ResizeInputTensor(tensorIndex, dims);
+    }
+
+    /// <summary>Port of <c>Subgraph::GetInputTensorsCount</c>.</summary>
+    internal int[] GetInputTensorsCount()
+    {
+        var count = new int[_tensors.Count];
+        foreach (int nodeIndex in _executionPlan)
+            foreach (int i in _nodes[nodeIndex].node.Inputs)
+                if (i != TfLiteConstants.OptionalTensor) count[i]++;
+        foreach (int o in _outputs) if (o != TfLiteConstants.OptionalTensor) count[o]++;
+        return count;
+    }
+
+    /// <summary>Port of <c>Subgraph::RemoveUnusedInputs</c>: unused inputs become optional.</summary>
+    internal void RemoveUnusedInputs()
+    {
+        var count = GetInputTensorsCount();
+        for (int k = 0; k < _inputs.Count; k++)
+        {
+            int ti = _inputs[k];
+            if (ti == TfLiteConstants.OptionalTensor) continue;
+            if (count[ti] == 0)
+            {
+                _tensors[ti].Bytes = 0;
+                _inputs[k] = TfLiteConstants.OptionalTensor;
+            }
+        }
+    }
+
+    /// <summary>Port of <c>Subgraph::ReleaseMemory</c>.</summary>
+    public TfLiteStatus ReleaseMemory()
+    {
+        _state = State.Uninvokable;
+        ReleaseNonPersistentMemory();
+        foreach (var list in new[] { _inputs, _outputs })
+            foreach (int ti in list)
+            {
+                if (ti == TfLiteConstants.OptionalTensor) continue;
+                var t = _tensors[ti];
+                if (t.AllocationType == TfLiteAllocationType.Dynamic && t.Data != null) t.FreeData();
+            }
+        return TfLiteStatus.Ok;
     }
 
     public TfLiteStatus ReleaseNonPersistentMemory()

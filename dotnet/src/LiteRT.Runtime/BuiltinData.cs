@@ -112,3 +112,7 @@ public sealed class TfLiteRankParams { }
 public sealed class TfLiteTopKV2Params { }
 public sealed class TfLiteReverseSequenceParams { public int SeqDim, BatchDim; }
 public sealed class TfLiteBucketizeParams { public float[] Boundaries = []; }
+public sealed class TfLiteIfParams { public int ThenSubgraphIndex, ElseSubgraphIndex; }
+public sealed class TfLiteWhileParams { public int CondSubgraphIndex, BodySubgraphIndex; }
+public sealed class TfLiteCallOnceParams { public int InitSubgraphIndex; }
+public sealed class TfLiteVarHandleParams { public string? Container, SharedName; }

@@ -452,6 +452,9 @@ qkeras("q_transpose_conv", seq((1, 5, 6, 4), L.Conv2DTranspose(6, 3, strides=2, 
        (1, 5, 6, 4), random_weights=True)
 qkeras("q_conv_groups_dw", seq((1, 9, 9, 8), L.Conv2D(16, 3, padding="same", groups=8, activation="relu")), (1, 9, 9, 8),
        random_weights=True)
+qkeras("q_pool_wide", seq((1, 9, 9, 80), L.AveragePooling2D(3, 2, padding="same"), L.MaxPooling2D(2, padding="same")),
+       (1, 9, 9, 80))
+qkeras("q_mean_spatial", seq((2, 5, 7, 40), L.GlobalAveragePooling2D()), (2, 5, 7, 40))
 qkeras("q_relu_family", lambda: _relu_family_model(), (2, 3, 4, 8))
 qkeras("q_hard_swish", seq((3, 40), L.Activation("hard_swish")), (3, 40))
 qkeras("q_leaky_relu", seq((3, 40), L.LeakyReLU(negative_slope=0.2)), (3, 40))

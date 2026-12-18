@@ -930,6 +930,11 @@ internal static unsafe class QuantPooling
         CalculateActivationRangeQuantized(p.Activation, output, out int actMin, out int actMax);
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], depth = input.Dims[3];
         int outH = output.Dims[1], outW = output.Dims[2];
+        if (input.Type == TfLiteType.Int8 && Avx512F.IsSupported && Avx512BW.IsSupported)
+        {
+            PoolInt8(isMax, input, output, p, pad, actMin, actMax);
+            return;
+        }
         int typeMin = input.Type switch { TfLiteType.Int8 => sbyte.MinValue, TfLiteType.Int16 => short.MinValue, _ => byte.MinValue };
         for (int b = 0; b < batches; b++)
             for (int oy = 0; oy < outH; oy++)
@@ -959,6 +964,83 @@ internal static unsafe class QuantPooling
                         acc = Math.Min(acc, actMax);
                         long oi = (((long)b * outH + oy) * outW + ox) * depth + ch;
                         QuantizeKernel.Store(output, oi, acc);
+                    }
+                }
+    }
+
+    /// <summary>
+    /// int8 Max/AveragePool (reference_integer_ops::MaxPool / AveragePool) vectorized across channels:
+    /// max is exact; the average keeps the reference rounding ((acc ± count/2) / count) per channel.
+    /// </summary>
+    private static void PoolInt8(bool isMax, TfLiteTensor input, TfLiteTensor output, TfLitePoolParams p, TfLitePaddingValues pad,
+        int actMin, int actMax)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], depth = input.Dims[3];
+        int outH = output.Dims[1], outW = output.Dims[2];
+        sbyte* inp = (sbyte*)input.Data, outp = (sbyte*)output.Data;
+        int* acc = stackalloc int[64];
+        new Span<int>(acc, 64).Clear();
+        for (int b = 0; b < batches; b++)
+            for (int oy = 0; oy < outH; oy++)
+                for (int ox = 0; ox < outW; ox++)
+                {
+                    int inX0 = ox * p.StrideWidth - pad.Width, inY0 = oy * p.StrideHeight - pad.Height;
+                    int fxs = Math.Max(0, -inX0), fxe = Math.Min(p.FilterWidth, inW - inX0);
+                    int fys = Math.Max(0, -inY0), fye = Math.Min(p.FilterHeight, inH - inY0);
+                    int count = (fye - fys) * (fxe - fxs);
+                    sbyte* dst = outp + (((long)b * outH + oy) * outW + ox) * depth;
+                    for (int c0 = 0; c0 < depth; c0 += 64)
+                    {
+                        int cl = Math.Min(64, depth - c0);
+                                                if (isMax)
+                        {
+                            if (cl < 64)
+                            {
+                                for (int c = 0; c < cl; c++)
+                                {
+                                    int mv = sbyte.MinValue;
+                                    for (int fy = fys; fy < fye; fy++)
+                                        for (int fx = fxs; fx < fxe; fx++)
+                                            mv = Math.Max(mv, inp[(((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + c0 + c]);
+                                    dst[c0 + c] = (sbyte)Math.Min(Math.Max(mv, actMin), actMax);
+                                }
+                                continue;
+                            }
+                            var m = Vector512.Create(sbyte.MinValue);
+                            for (int fy = fys; fy < fye; fy++)
+                                for (int fx = fxs; fx < fxe; fx++)
+                                    m = Vector512.Max(m, Vector512.Load(inp + (((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + c0));
+                            m = Vector512.Min(Vector512.Max(m, Vector512.Create((sbyte)actMin)), Vector512.Create((sbyte)actMax));
+                            m.Store(dst + c0);
+                        }
+                        else
+                        {
+                            Ensure(count != 0);
+                            var a0 = Vector512<int>.Zero; var a1 = a0; var a2 = a0; var a3 = a0;
+                            for (int fy = fys; fy < fye; fy++)
+                                for (int fx = fxs; fx < fxe; fx++)
+                                {
+                                    sbyte* src = inp + (((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + c0;
+                                    if (cl == 64)
+                                    {
+                                        a0 += Avx512F.ConvertToVector512Int32(Vector128.Load(src));
+                                        a1 += Avx512F.ConvertToVector512Int32(Vector128.Load(src + 16));
+                                        a2 += Avx512F.ConvertToVector512Int32(Vector128.Load(src + 32));
+                                        a3 += Avx512F.ConvertToVector512Int32(Vector128.Load(src + 48));
+                                    }
+                                    else for (int c = 0; c < cl; c++) acc[c] += src[c];
+                                }
+                            if (cl == 64) { a0.Store(acc); a1.Store(acc + 16); a2.Store(acc + 32); a3.Store(acc + 48); }
+                            for (int c = 0; c < cl; c++)
+                            {
+                                int v = acc[c];
+                                v = v > 0 ? (v + count / 2) / count : (v - count / 2) / count;
+                                v = Math.Max(v, actMin);
+                                v = Math.Min(v, actMax);
+                                dst[c0 + c] = (sbyte)v;
+                                acc[c] = 0;
+                            }
+                        }
                     }
                 }
     }
@@ -1152,17 +1234,69 @@ internal static unsafe class QuantMean
         return (m, e);
     }
 
+    [ThreadStatic] private static int[]? _tempSum;
+
+    /// <summary>
+    /// Sum pass when the reduced axes form one contiguous block: the input is [outer, R, inner] and the
+    /// int32 sums are accumulated with SIMD across `inner` (same integer sums as ReduceSumImpl).
+    /// </summary>
+    private static bool TrySumContiguousAxes(TfLiteTensor input, List<int> axes, int[] tempSum)
+    {
+        int rank = input.Dims.Length;
+        if (axes.Count == 0) return false;
+        var sorted = axes.Distinct().Order().ToArray();
+        for (int k = 1; k < sorted.Length; k++) if (sorted[k] != sorted[k - 1] + 1) return false;
+        long outer = 1, r = 1, inner = 1;
+        for (int d = 0; d < sorted[0]; d++) outer *= input.Dims[d];
+        foreach (int a in sorted) r *= input.Dims[a];
+        for (int d = sorted[^1] + 1; d < rank; d++) inner *= input.Dims[d];
+        sbyte* x = (sbyte*)input.Data;
+        fixed (int* acc = tempSum)
+        {
+            for (long o = 0; o < outer; o++)
+            {
+                int* dst = acc + o * inner;
+                sbyte* src = x + o * r * inner;
+                if (inner == 1)
+                {
+                    // Row sum.
+                    long i = 0;
+                    var vs = Vector512<int>.Zero;
+                    if (Avx512F.IsSupported)
+                        for (; i <= r - 16; i += 16) vs += Avx512F.ConvertToVector512Int32(Vector128.Load(src + i));
+                    int sum = Vector512.Sum(vs);
+                    for (; i < r; i++) sum += src[i];
+                    dst[0] = sum;
+                    continue;
+                }
+                for (long j = 0; j < r; j++)
+                {
+                    sbyte* row = src + j * inner;
+                    long c = 0;
+                    if (Avx512F.IsSupported)
+                        for (; c <= inner - 16; c += 16)
+                            (Vector512.Load(dst + c) + Avx512F.ConvertToVector512Int32(Vector128.Load(row + c))).Store(dst + c);
+                    for (; c < inner; c++) dst[c] += row[c];
+                }
+            }
+        }
+        return true;
+    }
+
     /// <summary>Port of reference_ops::QuantizedMeanOrSum (compute_sum=false).</summary>
     public static void Eval(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier, int outputShift)
     {
         var (kMin, kMax) = QuantRange.Of(output.Type);
         long numOutputs = output.NumElements;
-        var tempSum = new int[Math.Max(numOutputs, 1)];
+        if (_tempSum == null || _tempSum.Length < Math.Max(numOutputs, 1)) _tempSum = new int[Math.Max(numOutputs, 1)];
+        var tempSum = _tempSum;
+        Array.Clear(tempSum, 0, (int)Math.Max(numOutputs, 1));
         for (long i = 0; i < numOutputs; i++) QuantizeKernel.Store(output, i, 0);
         foreach (int d in input.Dims) if (d == 0) return;
         // ReduceSumImpl over raw values.
         int rank = input.Dims.Length;
         long total = input.NumElements;
+        if (input.Type == TfLiteType.Int8 && TrySumContiguousAxes(input, axes, tempSum)) goto Requantize;
         Span<long> st = stackalloc long[Math.Max(rank, 1)];
         long accS = 1;
         for (int d = rank - 1; d >= 0; d--)
@@ -1184,6 +1318,7 @@ internal static unsafe class QuantMean
                 idx[d] = 0;
             }
         }
+    Requantize:
         long numElementsInAxis = 1;
         foreach (int a in axes) numElementsInAxis *= input.Dims[a];
         if (numElementsInAxis == 0) return;

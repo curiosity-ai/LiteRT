@@ -30,9 +30,17 @@ internal static class DynamicShape
 }
 
 // ------------------------------------------------------------------- TRANSPOSE_CONV (float)
-public static unsafe class TransposeConvKernel
+public static unsafe partial class TransposeConvKernel
 {
-    private sealed class OpData { public TfLitePaddingValues Padding; public float[]? FilterT; public nint FilterSource; }
+    private sealed class OpData
+    {
+        public TfLitePaddingValues Padding;
+        public float[]? FilterT;
+        public nint FilterSource;
+        public int[]? Mult, Shift;
+        public int ActMin, ActMax;
+        public int[] Scratch = [];
+    }
 
     private static int[] OutShape(TfLiteTensor shapeT) => ShapeHelpers.ReadInts(shapeT);
 
@@ -52,11 +60,25 @@ public static unsafe class TransposeConvKernel
             EnsureEq(NumDimensions(input), 4);
             EnsureEq(NumDimensions(weights), 4);
             Ensure(outShape.Type is TfLiteType.Int32);
-            EnsureMsg(input.Type == TfLiteType.Float32 && weights.Type == TfLiteType.Float32,
-                $"TRANSPOSE_CONV: {input.Type.GetName()} is not supported yet by the C# port.");
-            output.Type = TfLiteType.Float32;
+            bool int8 = input.Type == TfLiteType.Int8 && weights.Type == TfLiteType.Int8;
+            EnsureMsg(int8 || (input.Type == TfLiteType.Float32 && weights.Type == TfLiteType.Float32),
+                $"TRANSPOSE_CONV: {input.Type.GetName()} x {weights.Type.GetName()} is not supported yet by the C# port.");
             EnsureEq(input.Dims[3], weights.Dims[3]);
-            if (hasBias) EnsureEq(GetInput(c, n, 3).NumElements, (long)weights.Dims[0]);
+            var biasT = hasBias ? GetInput(c, n, 3) : null;
+            if (biasT != null) EnsureEq(biasT.NumElements, (long)weights.Dims[0]);
+            if (int8)
+            {
+                output.Type = TfLiteType.Int8;
+                if (biasT != null) { EnsureTypesEq(biasT.Type, TfLiteType.Int32); EnsureEq(biasT.Params.ZeroPoint, 0); }
+                var d = (OpData)n.UserData!;
+                int oc = weights.Dims[0];
+                d.Mult = new int[oc];
+                d.Shift = new int[oc];
+                var pp = (TfLiteTransposeConvParams)n.BuiltinData!;
+                PopulateConvolutionQuantizationParams(input, weights, biasT, output, pp.Activation, out _, out _,
+                    out d.ActMin, out d.ActMax, d.Mult, d.Shift, oc);
+            }
+            else output.Type = TfLiteType.Float32;
             return DynamicShape.Prepare(c, output, IsConstantOrPersistentTensor(outShape), () => OutShape(outShape));
         },
         Invoke = (c, n) =>
@@ -77,6 +99,11 @@ public static unsafe class TransposeConvKernel
                 p.Padding, out int compH, out int compW);
             EnsureEq(compH, input.Dims[1]);
             EnsureEq(compW, input.Dims[2]);
+            if (input.Type == TfLiteType.Int8)
+            {
+                EvalInt8(data, input, weights, bias, output, p);
+                return TfLiteStatus.Ok;
+            }
             // Transposed filter [fh, fw, inC, outC] so the scatter inner loop is contiguous over outC.
             if (data.FilterT == null || data.FilterSource != (nint)weights.Data || !IsConstantTensor(weights))
             {
@@ -144,6 +171,58 @@ public static unsafe class TransposeConvKernel
             return TfLiteStatus.Ok;
         },
     };
+}
+
+public static unsafe partial class TransposeConvKernel
+{
+    /// <summary>reference_integer_ops::TransposeConv (int8, per-channel): int32 scatter, then requantize.</summary>
+    private static void EvalInt8(OpData d, TfLiteTensor input, TfLiteTensor weights, TfLiteTensor? bias, TfLiteTensor output,
+        TfLiteTransposeConvParams p)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int outC = weights.Dims[0], fh = weights.Dims[1], fw = weights.Dims[2];
+        int outH = output.Dims[1], outW = output.Dims[2];
+        long total = output.NumElements;
+        if (d.Scratch.Length < total) d.Scratch = new int[total];
+        var scratch = d.Scratch.AsSpan(0, (int)total);
+        scratch.Clear();
+        int inOff = -input.Params.ZeroPoint, outOff = output.Params.ZeroPoint;
+        sbyte* x = (sbyte*)input.Data;
+        sbyte* w = (sbyte*)weights.Data;
+        for (int b = 0; b < batches; b++)
+            for (int iy = 0; iy < inH; iy++)
+                for (int ix = 0; ix < inW; ix++)
+                    for (int ic = 0; ic < inC; ic++)
+                    {
+                        int oy0 = iy * p.StrideHeight - d.Padding.Height, ox0 = ix * p.StrideWidth - d.Padding.Width;
+                        int iv = x[(((long)b * inH + iy) * inW + ix) * inC + ic] + inOff;
+                        for (int ky = 0; ky < fh; ky++)
+                        {
+                            int oy = oy0 + ky;
+                            if ((uint)oy >= (uint)outH) continue;
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int ox = ox0 + kx;
+                                if ((uint)ox >= (uint)outW) continue;
+                                long ob = (((long)b * outH + oy) * outW + ox) * outC;
+                                for (int oc = 0; oc < outC; oc++)
+                                    scratch[(int)(ob + oc)] += iv * w[(((long)oc * fh + ky) * fw + kx) * inC + ic];
+                            }
+                        }
+                    }
+        int* bs = bias != null ? (int*)bias.Data : null;
+        sbyte* o = (sbyte*)output.Data;
+        for (long i = 0; i < total; i++)
+        {
+            int oc = (int)(i % outC);
+            int acc = scratch[(int)i];
+            if (bs != null) acc += bs[oc];
+            acc = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.Mult![oc], d.Shift![oc]) + outOff;
+            acc = Math.Max(acc, d.ActMin);
+            acc = Math.Min(acc, d.ActMax);
+            o[i] = (sbyte)acc;
+        }
+    }
 }
 
 // ------------------------------------------------------------------- SPACE_TO_DEPTH / DEPTH_TO_SPACE

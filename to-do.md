@@ -104,7 +104,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] ARG_MAX, ARG_MIN
 - [x] L2_NORMALIZATION
 - [x] BROADCAST_TO
-- [x] TRANSPOSE_CONV (float; int8/int16 to do)
+- [x] TRANSPOSE_CONV (float, int8 per-channel; int16 to do)
 - [x] SPACE_TO_DEPTH, DEPTH_TO_SPACE, SPACE_TO_BATCH_ND, BATCH_TO_SPACE_ND
 - [x] GATHER_ND, SCATTER_ND, ONE_HOT, CUMSUM, TOPK_V2, WHERE, REVERSE_V2
 - [x] DYNAMIC_UPDATE_SLICE, EMBEDDING_LOOKUP (no golden: the converter emits GATHER; hybrid to do), ADD_N, BROADCAST_ARGS

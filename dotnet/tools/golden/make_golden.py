@@ -446,6 +446,8 @@ qkeras("q_logistic", seq((3, 20), L.Dense(20, activation="sigmoid")), (3, 20))
 qkeras("q_tanh", seq((3, 20), L.Dense(20, activation="tanh")), (3, 20))
 qkeras("q_float_io", seq((2, 16), L.Dense(8)), (2, 16), float_io=True)
 qkeras("q_fc_per_channel_bias", seq((4, 300), L.Dense(130, activation="relu"), L.Dense(70)), (4, 300), random_weights=True)
+qkeras("q_transpose_conv", seq((1, 5, 6, 4), L.Conv2DTranspose(6, 3, strides=2, padding="same", activation="relu")),
+       (1, 5, 6, 4), random_weights=True)
 qkeras("q_relu_family", lambda: _relu_family_model(), (2, 3, 4, 8))
 qkeras("q_hard_swish", seq((3, 40), L.Activation("hard_swish")), (3, 40))
 qkeras("q_leaky_relu", seq((3, 40), L.LeakyReLU(negative_slope=0.2)), (3, 40))

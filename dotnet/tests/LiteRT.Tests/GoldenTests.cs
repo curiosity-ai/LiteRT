@@ -11,8 +11,22 @@ public class GoldenTests(ITestOutputHelper output)
 {
     public static string GoldenDir => Path.Combine(AppContext.BaseDirectory, "golden");
 
-    public static IEnumerable<object[]> Cases() =>
-        Directory.EnumerateFiles(GoldenDir, "*.tflite").Select(f => new object[] { Path.GetFileNameWithoutExtension(f) }).OrderBy(c => (string)c[0]);
+    /// <summary>
+    /// Optional extra golden directory (same layout as tests/golden) for large models that are not
+    /// committed, e.g. Keras applications: set LITERT_EXTRA_GOLDEN_DIR. Its cases are named "x/&lt;name&gt;".
+    /// </summary>
+    public static string? ExtraDir => System.Environment.GetEnvironmentVariable("LITERT_EXTRA_GOLDEN_DIR");
+
+    public static IEnumerable<object[]> Cases()
+    {
+        var names = Directory.EnumerateFiles(GoldenDir, "*.tflite").Select(Path.GetFileNameWithoutExtension).ToList();
+        if (ExtraDir is { Length: > 0 } extra && Directory.Exists(extra))
+            names.AddRange(Directory.EnumerateFiles(extra, "*.tflite").Select(f => "x/" + Path.GetFileNameWithoutExtension(f)));
+        return names.Order().Select(n => new object[] { n! });
+    }
+
+    private static string CasePath(string name, string ext) =>
+        name.StartsWith("x/") ? Path.Combine(ExtraDir!, name[2..] + ext) : Path.Combine(GoldenDir, name + ext);
 
     [Theory]
     [MemberData(nameof(Cases))]
@@ -24,8 +38,8 @@ public class GoldenTests(ITestOutputHelper output)
 
     private unsafe void RunCase(string name, int numThreads)
     {
-        var io = Npz.Load(Path.Combine(GoldenDir, name + ".npz"));
-        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenDir, name + ".tflite"));
+        var io = Npz.Load(CasePath(name, ".npz"));
+        using var model = FlatBufferModel.BuildFromFile(CasePath(name, ".tflite"));
         var reporter = new DefaultErrorReporter();
         using var interpreter = new InterpreterBuilder(model, new BuiltinOpResolver(), reporter).SetNumThreads(numThreads).Build();
 

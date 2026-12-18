@@ -231,6 +231,8 @@ conv_case("conv2d_valid_stride2", (2, 11, 10, 4), 6, 3, strides=2, padding="vali
 conv_case("conv2d_1x1", (1, 7, 7, 16), 24, 1, act="relu6")
 conv_case("conv2d_dilated", (1, 12, 12, 3), 5, 3, dilation=2)
 conv_case("conv2d_grouped", (1, 8, 8, 8), 12, 3, groups=4)
+conv_case("conv2d_groups_dw", (1, 9, 9, 6), 12, 3, strides=2, groups=6, act="relu")
+conv_case("conv2d_groups_dw_7x7", (2, 10, 10, 8), 8, 7, groups=8)
 conv_case("conv2d_5x5_same_stride2", (1, 15, 13, 6), 7, 5, strides=2)
 
 
@@ -448,6 +450,8 @@ qkeras("q_float_io", seq((2, 16), L.Dense(8)), (2, 16), float_io=True)
 qkeras("q_fc_per_channel_bias", seq((4, 300), L.Dense(130, activation="relu"), L.Dense(70)), (4, 300), random_weights=True)
 qkeras("q_transpose_conv", seq((1, 5, 6, 4), L.Conv2DTranspose(6, 3, strides=2, padding="same", activation="relu")),
        (1, 5, 6, 4), random_weights=True)
+qkeras("q_conv_groups_dw", seq((1, 9, 9, 8), L.Conv2D(16, 3, padding="same", groups=8, activation="relu")), (1, 9, 9, 8),
+       random_weights=True)
 qkeras("q_relu_family", lambda: _relu_family_model(), (2, 3, 4, 8))
 qkeras("q_hard_swish", seq((3, 40), L.Activation("hard_swish")), (3, 40))
 qkeras("q_leaky_relu", seq((3, 40), L.LeakyReLU(negative_slope=0.2)), (3, 40))
@@ -467,6 +471,34 @@ def _attention_block():
 
 
 qkeras("q_e2e_attention", _attention_block, (1, 8, 32), float_io=True, random_weights=True)
+@case("q_broadcast_binary")
+def _():
+    def f(a, b, c, d):
+        return (a * b, a + c, a - d, tf.math.squared_difference(a, c), a * 0.75 + d, c * d)
+    specs = [spec(2, 3, 4, 8), spec(1, 3, 1, 8), spec(8), spec(2, 1, 4, 1)]
+    concrete = tf.function(f).get_concrete_function(*specs)
+    conv = tf.lite.TFLiteConverter.from_concrete_functions([concrete], tf.Module())
+    conv.optimizations = [tf.lite.Optimize.DEFAULT]
+    conv.representative_dataset = rep_data((2, 3, 4, 8), (1, 3, 1, 8), (8,), (2, 1, 4, 1))
+    conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+    global LAST_ARG_NAMES
+    LAST_ARG_NAMES = ["a", "b", "c", "d"]
+    return conv.convert(), [randn(2, 3, 4, 8), randn(1, 3, 1, 8), randn(8), randn(2, 1, 4, 1)]
+
+
+@case("q_broadcast_long_rows")
+def _():
+    f = lambda a, b: (a * b, a - b)
+    concrete = tf.function(f).get_concrete_function(spec(3, 2500), spec(1, 2500))
+    conv = tf.lite.TFLiteConverter.from_concrete_functions([concrete], tf.Module())
+    conv.optimizations = [tf.lite.Optimize.DEFAULT]
+    conv.representative_dataset = rep_data((3, 2500), (1, 2500))
+    conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+    global LAST_ARG_NAMES
+    LAST_ARG_NAMES = ["a", "b"]
+    return conv.convert(), [randn(3, 2500), randn(1, 2500)]
+
+
 # 16x8 quantization (int16 activations, int8 weights); float I/O through QUANTIZE / DEQUANTIZE int16.
 qkeras("q_i16_conv", seq((1, 9, 9, 3), L.Conv2D(8, 3, padding="same", activation="relu"), L.Conv2D(6, 3, strides=2)),
        (1, 9, 9, 3), float_io=True, a16=True)

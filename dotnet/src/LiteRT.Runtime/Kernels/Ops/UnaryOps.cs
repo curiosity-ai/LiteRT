@@ -73,7 +73,18 @@ public static unsafe class UnaryKernels
     public static TfLiteRegistration RegisterExp() => Float<ExpF>("EXP");
     public static TfLiteRegistration RegisterLog() => Float<LogF>("LOG");
     public static TfLiteRegistration RegisterSqrt() => Float<SqrtF>("SQRT");
-    private sealed class RsqrtData { public int Multiplier, Shift, InputOffset, OutputOffset; public bool Quantized; }
+    private static sbyte RsqrtInt8(RsqrtData d, int raw)
+    {
+        const int kShift = 20;
+        int value = raw - d.InputOffset;
+        if (value <= 0) return sbyte.MaxValue; // value < 0 is rejected before lookup
+        Internal.FixedPoint.GetInvSqrtQuantizedMultiplierExp(value, -1, out int invMult, out int invShift);
+        int data = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(1, invMult, invShift + kShift);
+        int outv = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(data, d.Multiplier, d.Shift - kShift) + d.OutputOffset;
+        return (sbyte)Math.Min(Math.Max(outv, sbyte.MinValue), sbyte.MaxValue);
+    }
+
+    private sealed class RsqrtData { public int Multiplier, Shift, InputOffset, OutputOffset; public bool Quantized; public byte[] Lut = new byte[256]; }
 
     /// <summary>elementwise.cc RSQRT: float, or int8 via GetInvSqrtQuantizedMultiplierExp (RsqrtEvalQuantizedInt8).</summary>
     public static TfLiteRegistration RegisterRsqrt() => new()
@@ -95,6 +106,9 @@ public static unsafe class UnaryKernels
                 float inScale = input.Quantization.Affine.Scale[0], outScale = output.Quantization.Affine.Scale[0];
                 double scale = 1.0 / (Math.Sqrt((double)inScale) * (double)outScale);
                 Internal.QuantizationUtil.QuantizeMultiplier(scale, out d.Multiplier, out d.Shift);
+                // Tabulate RsqrtEvalQuantizedInt8's per-element function (inputs below the zero point are rejected in Eval).
+                for (int raw = sbyte.MinValue; raw <= sbyte.MaxValue; raw++)
+                    d.Lut[(byte)(sbyte)raw] = (byte)RsqrtInt8(d, raw);
             }
             return s;
         },
@@ -110,20 +124,11 @@ public static unsafe class UnaryKernels
                 return TfLiteStatus.Ok;
             }
             sbyte* src = (sbyte*)input.Data;
-            sbyte* dst = (sbyte*)output.Data;
             long cnt = input.NumElements;
-            for (long i = 0; i < cnt; i++)
-                EnsureMsg(src[i] >= d.InputOffset, "Rsqrt is only defined for positive values");
-            const int kShift = 20;
-            for (long i = 0; i < cnt; i++)
-            {
-                int value = src[i] - d.InputOffset;
-                if (value == 0) { dst[i] = sbyte.MaxValue; continue; }
-                Internal.FixedPoint.GetInvSqrtQuantizedMultiplierExp(value, -1, out int invMult, out int invShift);
-                int data = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(1, invMult, invShift + kShift);
-                int outv = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(data, d.Multiplier, d.Shift - kShift) + d.OutputOffset;
-                dst[i] = (sbyte)Math.Min(Math.Max(outv, sbyte.MinValue), sbyte.MaxValue);
-            }
+            sbyte minIn = sbyte.MaxValue;
+            for (long i = 0; i < cnt; i++) if (src[i] < minIn) minIn = src[i];
+            EnsureMsg(cnt == 0 || minIn >= d.InputOffset, "Rsqrt is only defined for positive values");
+            QuantActivations.ApplyLut(d.Lut, input, output);
             return TfLiteStatus.Ok;
         },
     };

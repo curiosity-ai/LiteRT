@@ -20,12 +20,76 @@ public static unsafe class ConvKernel
         public int[]? Int16Mult, Int16Shift;
         public int ActMin, ActMax;
         public bool Int16Acc32;
+        // Grouped convolution with one input channel per group == depthwise convolution.
+        public TfLiteTensor? DwFilter;
+        public nint DwFilterSource;
+        public TfLiteDepthwiseConvParams? DwParams;
+        public QuantDepthwise.Data? DwQuant;
+        public int DwMultiplier;
         public void Dispose()
         {
+            this.FreeDwFilter();
             foreach (var p in Packed) p.Dispose();
             Quant?.Dispose();
             Hybrid?.Dispose();
         }
+    }
+
+    private static void FreeDwFilter(this OpData d)
+    {
+        if (d.DwFilter != null && d.DwFilter.Data != null) System.Runtime.InteropServices.NativeMemory.AlignedFree(d.DwFilter.Data);
+        d.DwFilter = null;
+        d.DwFilterSource = 0;
+    }
+
+    /// <summary>
+    /// Port note: upstream runs grouped convolutions through the (reference) grouped GEMM path. A grouped
+    /// convolution with one input channel per group is exactly a depthwise convolution (same per-channel
+    /// arithmetic), so it is executed by the depthwise kernels with the filter transposed from
+    /// [outC, kh, kw, 1] to [1, kh, kw, outC]; results are identical (bit-exact for int8).
+    /// </summary>
+    private static bool TryPrepareAsDepthwise(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
+        TfLiteConvParams p, OpData d)
+    {
+        d.DwParams = null;
+        if (d.Groups <= 1 || filter.Dims[3] != 1 || !IsConstantTensor(filter)) return false;
+        bool f32 = input.Type == TfLiteType.Float32 && filter.Type == TfLiteType.Float32;
+        bool i8 = input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8;
+        if (!f32 && !i8) return false;
+        int outC = filter.Dims[0], fh = filter.Dims[1], fw = filter.Dims[2];
+        if (d.DwFilterSource != (nint)filter.Data)
+        {
+            d.FreeDwFilter();
+            int es = f32 ? 4 : 1;
+            byte* buf = (byte*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)Math.Max(outC * fh * fw * es, 64), 64);
+            for (int oc = 0; oc < outC; oc++)
+                for (int t = 0; t < fh * fw; t++)
+                    Buffer.MemoryCopy(filter.Data + ((long)oc * fh * fw + t) * es, buf + ((long)t * outC + oc) * es, es, es);
+            var q = filter.Quantization;
+            if (q.Affine is { } a)
+                q.Params = new TfLiteAffineQuantization { Scale = a.Scale, ZeroPoint = a.ZeroPoint, QuantizedDimension = 3 };
+            d.DwFilter = new TfLiteTensor
+            {
+                Type = filter.Type, Dims = [1, fh, fw, outC], Data = buf, Bytes = (long)outC * fh * fw * es,
+                AllocationType = TfLiteAllocationType.MmapRo, Params = filter.Params, Quantization = q,
+            };
+            d.DwFilterSource = (nint)filter.Data;
+        }
+        d.DwMultiplier = outC / input.Dims[3];
+        d.DwParams = new TfLiteDepthwiseConvParams
+        {
+            Padding = p.Padding, StrideHeight = p.StrideHeight, StrideWidth = p.StrideWidth, DepthMultiplier = d.DwMultiplier,
+            Activation = p.Activation, DilationHeightFactor = p.DilationHeightFactor, DilationWidthFactor = p.DilationWidthFactor,
+        };
+        if (i8)
+        {
+            output.Type = TfLiteType.Int8;
+            d.DwQuant ??= new QuantDepthwise.Data();
+            d.DwQuant.FilterSource = 0;
+            QuantDepthwise.Prepare(input, d.DwFilter!, bias, output, d.DwParams, d.DwQuant);
+        }
+        else output.Type = TfLiteType.Float32;
+        return true;
     }
 
     public static TfLiteRegistration Register() => new()
@@ -56,6 +120,13 @@ public static unsafe class ConvKernel
         EnsureEq(filter.Dims[0] % data.Groups, 0);
 
         var bias = hasBias ? GetInput(context, node, 2) : null;
+        if (TryPrepareAsDepthwise(input, filter, bias, output, p, data))
+        {
+            data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
+                p.DilationWidthFactor, input.Dims[1], input.Dims[2], filter.Dims[1], filter.Dims[2], p.Padding, out int dh, out int dw);
+            node.Temporaries = [];
+            return context.ResizeTensor(output, [input.Dims[0], dh, dw, filter.Dims[0]]);
+        }
         if (input.Type == TfLiteType.Float32 && filter.Type is TfLiteType.Int8 or TfLiteType.Int4)
         {
             // Hybrid (dynamic-range quantized) convolution.
@@ -164,6 +235,19 @@ public static unsafe class ConvKernel
         var bias = hasBias ? GetInput(context, node, 2) : null;
         var output = GetOutput(context, node, 0);
 
+        if (data.DwParams != null)
+        {
+            if (input.Type == TfLiteType.Int8)
+                QuantDepthwise.Eval(input, data.DwFilter!, bias, output, data.DwParams, data.Padding, data.DwMultiplier, data.DwQuant!,
+                    context.CpuBackendContext);
+            else
+            {
+                CalculateActivationRange(p.Activation, out float dmin, out float dmax);
+                DepthwiseConvKernel.DepthwiseConvFloat(input, data.DwFilter!, bias, output, data.DwParams, data.Padding, data.DwMultiplier,
+                    dmin, dmax, context.CpuBackendContext);
+            }
+            return TfLiteStatus.Ok;
+        }
         if (input.Type == TfLiteType.Float32 && filter.Type != TfLiteType.Float32)
         {
             HybridConv.Eval(context, p, data.Padding, input, filter, bias, output, data.Hybrid!);

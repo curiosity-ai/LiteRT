@@ -9,6 +9,27 @@ namespace LiteRT.Runtime.Kernels.Ops;
 
 internal static unsafe class QuantActivationsExtra
 {
+    /// <summary>
+    /// Tabulates an elementwise 8-bit kernel: runs <paramref name="eval"/> once on all 256 input bytes,
+    /// so the lookup gives exactly the reference kernel's results (Port note: upstream evaluates the
+    /// fixed-point formula per element; the table is a performance-only change).
+    /// </summary>
+    public static byte[]? BuildLut(TfLiteTensor input, TfLiteTensor output, Action<TfLiteTensor, TfLiteTensor> eval)
+    {
+        if (!(input.Type is TfLiteType.Int8 or TfLiteType.UInt8) || output.Type != input.Type) return null;
+        var lut = new byte[256];
+        var inBytes = new byte[256];
+        for (int i = 0; i < 256; i++) inBytes[i] = (byte)i;
+        fixed (byte* ip = inBytes)
+        fixed (byte* op = lut)
+        {
+            var ti = new TfLiteTensor { Type = input.Type, Dims = [256], Data = ip, Bytes = 256, Params = input.Params, Quantization = input.Quantization };
+            var to = new TfLiteTensor { Type = output.Type, Dims = [256], Data = op, Bytes = 256, Params = output.Params, Quantization = output.Quantization };
+            eval(ti, to);
+        }
+        return lut;
+    }
+
     private static (int Min, int Max) TypeRange(TfLiteType t) => t switch
     {
         TfLiteType.Int8 => (sbyte.MinValue, sbyte.MaxValue),

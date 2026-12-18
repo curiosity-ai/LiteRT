@@ -187,6 +187,92 @@ internal sealed class QuantArithParams
 internal static unsafe class QuantArith
 {
     /// <summary>Vectorized same-shape int8 ADD/SUB/MUL, bit-exact with AddFunc/SubFunc/MulElementwise.</summary>
+    /// <summary>
+    /// Broadcasting driver for the vectorized int8 kernels: dimensions are coalesced, then each innermost
+    /// run is processed contiguously (a broadcast scalar operand is expanded into a small buffer).
+    /// Element-wise arithmetic is unchanged, so results equal the reference broadcast kernels.
+    /// </summary>
+    private static void EvalInt8Broadcast(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
+    {
+        int rank = output.Dims.Length;
+        long total = output.NumElements;
+        if (total == 0) return;
+        if (in1.NumElements == total && in2.NumElements == total)
+        {
+            EvalInt8Flat(op, p, (sbyte*)in1.Data, (sbyte*)in2.Data, (sbyte*)output.Data, total);
+            return;
+        }
+        Span<long> dims = stackalloc long[Math.Max(rank, 1)];
+        Span<long> s1 = stackalloc long[Math.Max(rank, 1)];
+        Span<long> s2 = stackalloc long[Math.Max(rank, 1)];
+        Span<long> t1 = stackalloc long[Math.Max(rank, 1)];
+        Span<long> t2 = stackalloc long[Math.Max(rank, 1)];
+        Strides(in1.Dims, output.Dims, t1);
+        Strides(in2.Dims, output.Dims, t2);
+        // Coalesce from the innermost dimension outwards.
+        int nd = 0;
+        for (int k = rank - 1; k >= 0; k--)
+        {
+            long d = output.Dims[k];
+            if (d == 1) continue;
+            if (nd > 0 && t1[k] == s1[nd - 1] * dims[nd - 1] && t2[k] == s2[nd - 1] * dims[nd - 1])
+            {
+                dims[nd - 1] *= d;
+                continue;
+            }
+            dims[nd] = d; s1[nd] = t1[k]; s2[nd] = t2[k];
+            nd++;
+        }
+        if (nd == 0) { dims[0] = 1; s1[0] = 1; s2[0] = 1; nd = 1; }
+        // Now index 0 is the innermost run.
+        long inner = dims[0];
+        long a1 = s1[0], a2 = s2[0];
+        const int Chunk = 1024;
+        sbyte* tmp = stackalloc sbyte[Chunk];
+        Span<long> idx = stackalloc long[nd];
+        idx.Clear();
+        long outer = total / inner;
+        long o1 = 0, o2 = 0;
+        sbyte* x = (sbyte*)in1.Data, y = (sbyte*)in2.Data, o = (sbyte*)output.Data;
+        for (long r = 0; r < outer; r++)
+        {
+            sbyte* dst = o + r * inner;
+            if (a1 == 1 && a2 == 1) EvalInt8Flat(op, p, x + o1, y + o2, dst, inner);
+            else
+            {
+                for (long c0 = 0; c0 < inner; c0 += Chunk)
+                {
+                    int len = (int)Math.Min(Chunk, inner - c0);
+                    sbyte* pa = a1 == 1 ? x + o1 + c0 : tmp;
+                    sbyte* pb = a2 == 1 ? y + o2 + c0 : tmp;
+                    if (a1 == 0) new Span<sbyte>(tmp, len).Fill(x[o1]);
+                    if (a2 == 0) new Span<sbyte>(tmp, len).Fill(y[o2]);
+                    if (a1 == 0 && a2 == 0) { EvalInt8Flat(op, p, x + o1, y + o2, dst + c0, 1); new Span<sbyte>(dst + c0, len).Fill(dst[c0]); }
+                    else EvalInt8Flat(op, p, pa, pb, dst + c0, len);
+                }
+            }
+            for (int k = 1; k < nd; k++)
+            {
+                o1 += s1[k]; o2 += s2[k];
+                if (++idx[k] < dims[k]) break;
+                o1 -= s1[k] * dims[k]; o2 -= s2[k] * dims[k];
+                idx[k] = 0;
+            }
+        }
+    }
+
+    private static void Strides(int[] inDims, int[] outDims, Span<long> s)
+    {
+        int rank = outDims.Length;
+        long stride = 1;
+        for (int k = rank - 1, j = inDims.Length - 1; k >= 0; k--, j--)
+        {
+            int d = j >= 0 ? inDims[j] : 1;
+            s[k] = d == 1 ? 0 : stride;
+            stride *= d;
+        }
+    }
+
     private static void EvalInt8Flat(Op op, QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
     {
         long i = 0;
@@ -225,6 +311,7 @@ internal static unsafe class QuantArith
                 var sx = Requantize.Apply(x, m1, l1, r1);
                 var sy = Requantize.Apply(y, m2, l2, r2);
                 var sum = op == Op.Add ? sx + sy : sx - sy;
+                if (op == Op.SquaredDiff) sum *= sum;
                 var r = Requantize.Apply(sum, om, ols, ors) + outOff;
                 Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
             }
@@ -316,10 +403,9 @@ internal static unsafe class QuantArith
 
     public static void Eval(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
     {
-        if (op != Op.SquaredDiff && output.Type == TfLiteType.Int8 && Requantize.IsSupported && in1.NumElements == output.NumElements &&
-            in2.NumElements == output.NumElements)
+        if (output.Type == TfLiteType.Int8 && Requantize.IsSupported)
         {
-            EvalInt8Flat(op, p, (sbyte*)in1.Data, (sbyte*)in2.Data, (sbyte*)output.Data, output.NumElements);
+            EvalInt8Broadcast(op, p, in1, in2, output);
             return;
         }
         int Get(TfLiteTensor t, long i) => t.Type == TfLiteType.Int8 ? ((sbyte*)t.Data)[i] : t.Data[i];
@@ -1024,11 +1110,34 @@ internal static unsafe class QuantActivations
         return lut;
     }
 
-    public static void ApplyLut(byte[] lut, TfLiteTensor input, TfLiteTensor output)
+    public static void ApplyLut(byte[] lut, TfLiteTensor input, TfLiteTensor output) =>
+        ApplyLut(lut, input.Data, output.Data, input.NumElements);
+
+    /// <summary>
+    /// 8-bit table lookup (optimized_integer_ops::LookupTable). With AVX-512 VBMI the 256-entry table is
+    /// held in four registers: two vpermi2b lookups (7-bit index) and a blend on the index's top bit.
+    /// </summary>
+    public static void ApplyLut(byte[] lut, byte* src, byte* dst, long n)
     {
-        long n = input.NumElements;
-        byte* src = input.Data, dst = output.Data;
-        for (long i = 0; i < n; i++) dst[i] = lut[src[i]];
+        long i = 0;
+        if (System.Runtime.Intrinsics.X86.Avx512Vbmi.IsSupported && n >= 64)
+        {
+            fixed (byte* t = lut)
+            {
+                var t0 = Vector512.Load(t); var t1 = Vector512.Load(t + 64);
+                var t2 = Vector512.Load(t + 128); var t3 = Vector512.Load(t + 192);
+                var hi = Vector512.Create((byte)0x80);
+                for (; i <= n - 64; i += 64)
+                {
+                    var idx = Vector512.Load(src + i);
+                    var lo = System.Runtime.Intrinsics.X86.Avx512Vbmi.PermuteVar64x8x2(t0, idx, t1);
+                    var up = System.Runtime.Intrinsics.X86.Avx512Vbmi.PermuteVar64x8x2(t2, idx, t3);
+                    var mask = Vector512.Equals(idx & hi, hi);
+                    Vector512.ConditionalSelect(mask, up, lo).Store(dst + i);
+                }
+            }
+        }
+        for (; i < n; i++) dst[i] = lut[src[i]];
     }
 }
 

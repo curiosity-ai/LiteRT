@@ -106,7 +106,7 @@ public readonly struct GeluApproxOp : IUnaryOp<float>
     }
 }
 
-internal sealed class LeakyReluOpData { public float Alpha; public QuantActivationsExtra.LeakyReluData? Quant; }
+internal sealed class LeakyReluOpData { public float Alpha; public QuantActivationsExtra.LeakyReluData? Quant; public byte[]? Lut; }
 
 /// <summary>Port of tflite/kernels/activations.cc (float paths).</summary>
 public static class ActivationsKernel
@@ -134,7 +134,7 @@ public static class ActivationsKernel
         return TfLiteStatus.Ok;
     }
 
-    private sealed class ReluOpData { public QuantActivationsExtra.ReluData? Quant; }
+    private sealed class ReluOpData { public QuantActivationsExtra.ReluData? Quant; public byte[]? Lut; }
 
     /// <summary>RELU family: float kernels, or QuantizedReluX for uint8 / int8 / int16.</summary>
     private static TfLiteRegistration MakeRelu(string name, float actMin, float actMax, KernelInvokeFn floatEval, TfLiteInPlaceOp inplace) => new()
@@ -146,11 +146,20 @@ public static class ActivationsKernel
             var input = GetInput(c, n, 0);
             var d = (ReluOpData)n.UserData!;
             d.Quant = QuantActivationsExtra.IsQuantized(input.Type) ? QuantActivationsExtra.PrepareRelu(input, GetOutput(c, n, 0)) : null;
+            d.Lut = d.Quant is { } q0
+                ? QuantActivationsExtra.BuildLut(input, GetOutput(c, n, 0), (i, o) => QuantActivationsExtra.ReluX(q0, actMin, actMax, i, o))
+                : null;
             return s;
         },
         Invoke = (c, n) =>
         {
-            if (((ReluOpData)n.UserData!).Quant is { } q)
+            var rd = (ReluOpData)n.UserData!;
+            if (rd.Lut != null)
+            {
+                QuantActivations.ApplyLut(rd.Lut, GetInput(c, n, 0), GetOutput(c, n, 0));
+                return TfLiteStatus.Ok;
+            }
+            if (rd.Quant is { } q)
             {
                 QuantActivationsExtra.ReluX(q, actMin, actMax, GetInput(c, n, 0), GetOutput(c, n, 0));
                 return TfLiteStatus.Ok;
@@ -212,7 +221,7 @@ public static class ActivationsKernel
 
     public static TfLiteRegistration RegisterLogistic() =>
         MakeLut("LOGISTIC", v => 1.0f / (1.0f + MathF.Exp(-v)), (c, n) => Unary<LogisticOp>(c, n, "LOGISTIC"));
-    private sealed class HardSwishOpData { public QuantActivationsExtra.HardSwishData? Quant; }
+    private sealed class HardSwishOpData { public QuantActivationsExtra.HardSwishData? Quant; public byte[]? Lut; }
 
     public static TfLiteRegistration RegisterHardSwish() => new()
     {
@@ -221,12 +230,19 @@ public static class ActivationsKernel
         {
             var s = GenericPrepare(c, n);
             var output = GetOutput(c, n, 0);
-            ((HardSwishOpData)n.UserData!).Quant = QuantRange.IsQuantized8(output.Type)
-                ? QuantActivationsExtra.PrepareHardSwish(GetInput(c, n, 0), output) : null;
+            var hd = (HardSwishOpData)n.UserData!;
+            hd.Quant = QuantRange.IsQuantized8(output.Type) ? QuantActivationsExtra.PrepareHardSwish(GetInput(c, n, 0), output) : null;
+            hd.Lut = hd.Quant is { } q0
+                ? QuantActivationsExtra.BuildLut(GetInput(c, n, 0), output, (i, o) => QuantActivationsExtra.HardSwish(q0, i, o)) : null;
             return s;
         },
         Invoke = (c, n) =>
         {
+            if (((HardSwishOpData)n.UserData!).Lut is { } lut)
+            {
+                QuantActivations.ApplyLut(lut, GetInput(c, n, 0), GetOutput(c, n, 0));
+                return TfLiteStatus.Ok;
+            }
             if (((HardSwishOpData)n.UserData!).Quant is { } q)
             {
                 QuantActivationsExtra.HardSwish(q, GetInput(c, n, 0), GetOutput(c, n, 0));
@@ -265,8 +281,11 @@ public static class ActivationsKernel
         {
             var s = GenericPrepare(c, n);
             var input = GetInput(c, n, 0);
-            ((LeakyReluOpData)n.UserData!).Quant = QuantActivationsExtra.IsQuantized(input.Type)
+            var ld = (LeakyReluOpData)n.UserData!;
+            ld.Quant = QuantActivationsExtra.IsQuantized(input.Type)
                 ? QuantActivationsExtra.PrepareLeakyRelu(input, GetOutput(c, n, 0), ((TfLiteLeakyReluParams)n.BuiltinData!).Alpha) : null;
+            ld.Lut = ld.Quant is { } q0
+                ? QuantActivationsExtra.BuildLut(input, GetOutput(c, n, 0), (i, o) => QuantActivationsExtra.LeakyRelu(q0, i, o)) : null;
             return s;
         },
         Invoke = (c, n) =>
@@ -274,6 +293,11 @@ public static class ActivationsKernel
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
             float alpha = ((TfLiteLeakyReluParams)n.BuiltinData!).Alpha;
+            if (((LeakyReluOpData)n.UserData!).Lut is { } lut)
+            {
+                QuantActivations.ApplyLut(lut, input, output);
+                return TfLiteStatus.Ok;
+            }
             if (((LeakyReluOpData)n.UserData!).Quant is { } q)
             {
                 QuantActivationsExtra.LeakyRelu(q, input, output);

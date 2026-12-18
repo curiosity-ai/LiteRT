@@ -1,0 +1,290 @@
+// Ports of tflite/kernels/reduce.cc (MEAN, SUM, REDUCE_MAX/MIN/PROD/ANY/ALL for float/int
+// types) and tflite/kernels/arg_min_max.cc.
+using System.Numerics;
+using static LiteRT.Runtime.Kernels.KernelUtil;
+
+namespace LiteRT.Runtime.Kernels.Ops;
+
+public static unsafe class ReduceKernel
+{
+    public enum ReduceType { Mean, Sum, Max, Min, Prod, Any, All }
+
+    public static TfLiteRegistration Register(ReduceType type) => new()
+    {
+        Init = (c, n, b) => new NoopOpData(),
+        Prepare = (c, n) => Prepare(c, n, type),
+        Invoke = (c, n) => ((NoopOpData)n.UserData!).Noop ? TfLiteStatus.Ok : EvalImpl(c, n, type),
+    };
+
+    /// <summary>Port of ResolveAxis: normalises negatives, removes duplicates (first wins).</summary>
+    internal static List<int> ResolveAxis(TfLiteTensor axis, int rank)
+    {
+        var raw = ShapeHelpers.ReadInts(axis);
+        var resolved = new List<int>();
+        foreach (int a in raw)
+        {
+            int cur = a < 0 ? a + rank : a;
+            EnsureMsg(cur >= 0 && cur < rank || (rank == 0 && (cur == 0 || cur == -1)), $"Invalid axis {a} for rank {rank}");
+            if (rank == 0) continue;
+            if (!resolved.Contains(cur)) resolved.Add(cur);
+        }
+        return resolved;
+    }
+
+    private static int[] OutputShape(TfLiteTensor input, TfLiteTensor axis, bool keepDims)
+    {
+        int rank = input.Dims.Length;
+        var resolved = ResolveAxis(axis, rank);
+        if (rank == 0) return [];
+        if (keepDims)
+        {
+            var s = new int[rank];
+            for (int i = 0; i < rank; i++) s[i] = resolved.Contains(i) ? 1 : input.Dims[i];
+            return s;
+        }
+        var list = new List<int>();
+        for (int i = 0; i < rank; i++) if (!resolved.Contains(i)) list.Add(input.Dims[i]);
+        return list.ToArray();
+    }
+
+    private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n, ReduceType type)
+    {
+        EnsureEq(NumInputs(n), 2);
+        EnsureEq(NumOutputs(n), 1);
+        var p = (TfLiteReducerParams)n.BuiltinData!;
+        var input = GetInput(c, n, 0);
+        var axis = GetInput(c, n, 1);
+        var output = GetOutput(c, n, 0);
+        Ensure(axis.Type is TfLiteType.Int32 or TfLiteType.Int64);
+        output.Type = input.Type;
+        var data = (NoopOpData)n.UserData!;
+        data.Noop = false;
+        if (input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16 && input.Quantization.Type != TfLiteQuantizationType.NoQuantization)
+            Fail("Quantized reductions are not supported yet by the C# port.");
+        if (!IsConstantOrPersistentTensor(axis))
+        {
+            SetTensorToDynamic(output);
+            return TfLiteStatus.Ok;
+        }
+        var shape = OutputShape(input, axis, p.KeepDims);
+        if (IsConstantOrPersistentTensor(input))
+            return ShapeHelpers.FoldConstant(c, n, output, shape, (cc, nn) => EvalImpl(cc, nn, type), data);
+        return c.ResizeTensor(output, shape);
+    }
+
+    private static TfLiteStatus EvalImpl(TfLiteContext c, TfLiteNode n, ReduceType type)
+    {
+        var p = (TfLiteReducerParams)n.BuiltinData!;
+        var input = GetInput(c, n, 0);
+        var axis = GetInput(c, n, 1);
+        var output = GetOutput(c, n, 0);
+        if (IsDynamicTensor(output))
+        {
+            var s = c.ResizeTensor(output, OutputShape(input, axis, p.KeepDims));
+            if (s != TfLiteStatus.Ok) return s;
+        }
+        var resolved = ResolveAxis(axis, input.Dims.Length);
+        switch (input.Type)
+        {
+            case TfLiteType.Float32: Reduce<float, float>(input, output, resolved, type); break;
+            case TfLiteType.Int32: Reduce<int, long>(input, output, resolved, type); break;
+            case TfLiteType.Int64: Reduce<long, long>(input, output, resolved, type); break;
+            case TfLiteType.Int8: Reduce<sbyte, int>(input, output, resolved, type); break;
+            case TfLiteType.UInt8: Reduce<byte, int>(input, output, resolved, type); break;
+            case TfLiteType.Int16: Reduce<short, int>(input, output, resolved, type); break;
+            case TfLiteType.Bool: ReduceBool(input, output, resolved, type); break;
+            default: return UnsupportedType(input.Type, type.ToString());
+        }
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>For each input element (row-major), the flat index of the output it reduces into.</summary>
+    private static void OutputIndexStrides(TfLiteTensor input, List<int> axes, Span<long> strides)
+    {
+        int rank = input.Dims.Length;
+        long acc = 1;
+        for (int d = rank - 1; d >= 0; d--)
+        {
+            if (axes.Contains(d)) { strides[d] = 0; continue; }
+            strides[d] = acc;
+            acc *= input.Dims[d];
+        }
+    }
+
+    /// <summary>Port of reference_ops::ReduceGeneric / Mean: accumulates in input order.</summary>
+    private static void Reduce<T, TAcc>(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type)
+        where T : unmanaged, INumber<T>, IMinMaxValue<T> where TAcc : unmanaged, INumber<TAcc>
+    {
+        int rank = input.Dims.Length;
+        long outCount = output.NumElements;
+        T* inp = (T*)input.Data;
+        T* outp = (T*)output.Data;
+        if (type == ReduceType.Mean || type == ReduceType.Sum)
+        {
+            var acc = new TAcc[outCount];
+            ReduceLoop(input, axes, (i, o) => acc[o] += TAcc.CreateTruncating(inp[i]));
+            if (type == ReduceType.Sum)
+            {
+                for (long o = 0; o < outCount; o++) outp[o] = T.CreateTruncating(acc[o]);
+            }
+            else
+            {
+                long num = 1;
+                foreach (int a in axes) num *= input.Dims[a];
+                if (num == 0) num = 1;
+                for (long o = 0; o < outCount; o++)
+                {
+                    if (typeof(T) == typeof(float)) outp[o] = T.CreateTruncating(float.CreateTruncating(acc[o]) / num);
+                    else outp[o] = T.CreateTruncating(acc[o] / TAcc.CreateTruncating(num));
+                }
+            }
+            return;
+        }
+        T init = type switch
+        {
+            ReduceType.Max => T.MinValue,
+            ReduceType.Min => T.MaxValue,
+            _ => T.One,
+        };
+        if (typeof(T) == typeof(float) && type == ReduceType.Max) init = T.CreateTruncating(float.MinValue);
+        for (long o = 0; o < outCount; o++) outp[o] = init;
+        switch (type)
+        {
+            case ReduceType.Max: ReduceLoop(input, axes, (i, o) => { T v = inp[i]; if (v > outp[o]) outp[o] = v; }); break;
+            case ReduceType.Min: ReduceLoop(input, axes, (i, o) => { T v = inp[i]; if (v < outp[o]) outp[o] = v; }); break;
+            case ReduceType.Prod: ReduceLoop(input, axes, (i, o) => outp[o] *= inp[i]); break;
+            default: Fail($"{type} is not supported for {input.Type.GetName()}"); break;
+        }
+    }
+
+    private static void ReduceBool(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type)
+    {
+        byte* inp = input.Data;
+        byte* outp = output.Data;
+        long outCount = output.NumElements;
+        if (type == ReduceType.Any)
+        {
+            for (long o = 0; o < outCount; o++) outp[o] = 0;
+            ReduceLoop(input, axes, (i, o) => { if (inp[i] != 0) outp[o] = 1; });
+        }
+        else if (type == ReduceType.All)
+        {
+            for (long o = 0; o < outCount; o++) outp[o] = 1;
+            ReduceLoop(input, axes, (i, o) => { if (inp[i] == 0) outp[o] = 0; });
+        }
+        else Fail($"{type} is not supported for bool");
+    }
+
+    private static void ReduceLoop(TfLiteTensor input, List<int> axes, Action<long, long> body)
+    {
+        int rank = input.Dims.Length;
+        long total = input.NumElements;
+        if (rank == 0) { if (total > 0) body(0, 0); return; }
+        Span<long> st = stackalloc long[rank];
+        OutputIndexStrides(input, axes, st);
+        Span<int> idx = stackalloc int[rank];
+        long outIdx = 0;
+        for (long i = 0; i < total; i++)
+        {
+            body(i, outIdx);
+            for (int d = rank - 1; d >= 0; d--)
+            {
+                outIdx += st[d];
+                if (++idx[d] < input.Dims[d]) break;
+                outIdx -= st[d] * idx[d];
+                idx[d] = 0;
+            }
+        }
+    }
+}
+
+/// <summary>Port of tflite/kernels/arg_min_max.cc.</summary>
+public static unsafe class ArgMinMaxKernel
+{
+    private static int AxisValue(TfLiteTensor axis, int rank)
+    {
+        EnsureEq(axis.NumElements, 1L);
+        int a = (int)ShapeHelpers.ReadScalarInt(axis);
+        if (a < 0) a += rank;
+        Ensure(a >= 0 && a < rank);
+        return a;
+    }
+
+    private static TfLiteStatus ResizeOutput(TfLiteContext c, TfLiteTensor input, TfLiteTensor axisT, TfLiteTensor output)
+    {
+        int axis = AxisValue(axisT, input.Dims.Length);
+        var shape = new int[input.Dims.Length - 1];
+        for (int i = 0, j = 0; i < input.Dims.Length; i++) if (i != axis) shape[j++] = input.Dims[i];
+        return c.ResizeTensor(output, shape);
+    }
+
+    public static TfLiteRegistration Register(bool isArgMax) => new()
+    {
+        Prepare = (c, n) =>
+        {
+            EnsureEq(NumInputs(n), 2);
+            EnsureEq(NumOutputs(n), 1);
+            var input = GetInput(c, n, 0);
+            var axis = GetInput(c, n, 1);
+            EnsureEq(axis.NumElements, 1L);
+            Ensure(axis.Type is TfLiteType.Int32 or TfLiteType.Int64);
+            var output = GetOutput(c, n, 0);
+            output.Type = isArgMax ? ((TfLiteArgMaxParams)n.BuiltinData!).OutputType : ((TfLiteArgMinParams)n.BuiltinData!).OutputType;
+            Ensure(output.Type is TfLiteType.Int32 or TfLiteType.Int64);
+            if (IsConstantOrPersistentTensor(axis)) return ResizeOutput(c, input, axis, output);
+            SetTensorToDynamic(output);
+            return TfLiteStatus.Ok;
+        },
+        Invoke = (c, n) =>
+        {
+            var input = GetInput(c, n, 0);
+            var axisT = GetInput(c, n, 1);
+            var output = GetOutput(c, n, 0);
+            if (IsDynamicTensor(output))
+            {
+                var s = ResizeOutput(c, input, axisT, output);
+                if (s != TfLiteStatus.Ok) return s;
+            }
+            int axis = AxisValue(axisT, input.Dims.Length);
+            switch (input.Type)
+            {
+                case TfLiteType.Float32: ArgMinMax<float>(input, output, axis, isArgMax); break;
+                case TfLiteType.Int32: ArgMinMax<int>(input, output, axis, isArgMax); break;
+                case TfLiteType.Int64: ArgMinMax<long>(input, output, axis, isArgMax); break;
+                case TfLiteType.Int8: ArgMinMax<sbyte>(input, output, axis, isArgMax); break;
+                case TfLiteType.UInt8: ArgMinMax<byte>(input, output, axis, isArgMax); break;
+                case TfLiteType.Bool: ArgMinMax<byte>(input, output, axis, isArgMax); break;
+                default: return UnsupportedType(input.Type, isArgMax ? "ARG_MAX" : "ARG_MIN");
+            }
+            return TfLiteStatus.Ok;
+        },
+    };
+
+    /// <summary>Port of reference_ops::ArgMinMax (first occurrence wins on ties).</summary>
+    private static void ArgMinMax<T>(TfLiteTensor input, TfLiteTensor output, int axis, bool isMax) where T : unmanaged, INumber<T>
+    {
+        long outer = 1, inner = 1;
+        for (int i = 0; i < axis; i++) outer *= input.Dims[i];
+        for (int i = axis + 1; i < input.Dims.Length; i++) inner *= input.Dims[i];
+        int axisSize = input.Dims[axis];
+        T* data = (T*)input.Data;
+        for (long o = 0; o < outer; o++)
+            for (long k = 0; k < inner; k++)
+            {
+                T best = data[o * axisSize * inner + k];
+                int bestIdx = 0;
+                for (int a = 1; a < axisSize; a++)
+                {
+                    T v = data[(o * axisSize + a) * inner + k];
+                    if (isMax ? v > best : v < best)
+                    {
+                        best = v;
+                        bestIdx = a;
+                    }
+                }
+                long oi = o * inner + k;
+                if (output.Type == TfLiteType.Int32) ((int*)output.Data)[oi] = bestIdx;
+                else ((long*)output.Data)[oi] = bestIdx;
+            }
+    }
+}

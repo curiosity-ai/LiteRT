@@ -138,7 +138,7 @@ public static class ActivationsKernel
     public static TfLiteRegistration RegisterRelu6() => Make(GenericPrepare, (c, n) => Unary<ReluRangeOp<Range0To6>>(c, n, "RELU6"), TfLiteInPlaceOp.Input0Shared);
     public static TfLiteRegistration RegisterReluN1To1() => Make(GenericPrepare, (c, n) => Unary<ReluRangeOp<RangeN1To1>>(c, n, "RELU_N1_TO_1"));
     public static TfLiteRegistration RegisterRelu0To1() => Make(GenericPrepare, (c, n) => Unary<ReluRangeOp<Range0To1>>(c, n, "RELU_0_TO_1"));
-    private sealed class LutData { public byte[]? Lut; }
+    private sealed class LutData { public byte[]? Lut; public Int16Kernels.TanhLogisticData? Int16; }
 
     private static TfLiteRegistration MakeLut(string name, Func<float, float> transform, KernelInvokeFn floatEval) => new()
     {
@@ -150,7 +150,10 @@ public static class ActivationsKernel
             var output = GetOutput(c, n, 0);
             var d = (LutData)n.UserData!;
             d.Lut = null;
-            if (QuantRange.IsQuantized8(input.Type))
+            d.Int16 = null;
+            if (input.Type == TfLiteType.Int16)
+                d.Int16 = Int16Kernels.PrepareTanhLogistic(input, output, tanh: name == "TANH");
+            else if (QuantRange.IsQuantized8(input.Type))
             {
                 if (name == "LOGISTIC") Ensure(output.Params.Scale == 1f / 256);
                 d.Lut = QuantActivations.PopulateLut(input, output, transform);
@@ -160,6 +163,11 @@ public static class ActivationsKernel
         Invoke = (c, n) =>
         {
             var d = (LutData)n.UserData!;
+            if (d.Int16 != null)
+            {
+                Int16Kernels.TanhLogistic(d.Int16, GetInput(c, n, 0), GetOutput(c, n, 0), tanh: name == "TANH");
+                return TfLiteStatus.Ok;
+            }
             if (d.Lut != null)
             {
                 QuantActivations.ApplyLut(d.Lut, GetInput(c, n, 0), GetOutput(c, n, 0));
@@ -249,7 +257,7 @@ public static class ActivationsKernel
     }
 
     // ---- SOFTMAX / LOG_SOFTMAX ----
-    private sealed class SoftmaxOpData { public QuantActivations.SoftmaxData? Quant; }
+    private sealed class SoftmaxOpData { public QuantActivations.SoftmaxData? Quant; public Int16Kernels.SoftmaxData? Int16; }
 
     public static TfLiteRegistration RegisterSoftmax() => new()
     {
@@ -266,6 +274,9 @@ public static class ActivationsKernel
             d.Quant = QuantRange.IsQuantized8(input.Type)
                 ? QuantActivations.PrepareSoftmax(input, output, ((TfLiteSoftmaxParams)n.BuiltinData!).Beta)
                 : null;
+            d.Int16 = input.Type == TfLiteType.Int16
+                ? Int16Kernels.PrepareSoftmax(input, output, ((TfLiteSoftmaxParams)n.BuiltinData!).Beta)
+                : null;
             return c.ResizeTensor(output, CopyDims(input));
         },
         Invoke = (c, n) =>
@@ -273,6 +284,11 @@ public static class ActivationsKernel
             var p = (TfLiteSoftmaxParams)n.BuiltinData!;
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
+            if (((SoftmaxOpData)n.UserData!).Int16 is { } q16)
+            {
+                Int16Kernels.Softmax(q16, input, output);
+                return TfLiteStatus.Ok;
+            }
             if (((SoftmaxOpData)n.UserData!).Quant is { } q)
             {
                 QuantActivations.Softmax(q, input, output);

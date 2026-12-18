@@ -17,6 +17,9 @@ public static unsafe class ConvKernel
         public nint PackedSource;
         public QuantConv.Data? Quant;
         public HybridConv.Data? Hybrid;
+        public int[]? Int16Mult, Int16Shift;
+        public int ActMin, ActMax;
+        public bool Int16Acc32;
         public void Dispose()
         {
             foreach (var p in Packed) p.Dispose();
@@ -70,9 +73,23 @@ public static unsafe class ConvKernel
             int ow0 = 0, oh0 = 0;
             data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
                 p.DilationWidthFactor, input.Dims[1], input.Dims[2], filter.Dims[1], filter.Dims[2], p.Padding, out oh0, out ow0);
-            data.Quant ??= new QuantConv.Data();
             var rs = context.ResizeTensor(output, [input.Dims[0], oh0, ow0, filter.Dims[0]]);
             if (rs != TfLiteStatus.Ok) return rs;
+            if (input.Type == TfLiteType.Int16)
+            {
+                EnsureMsg(filter.Type == TfLiteType.Int8, $"CONV_2D int16 x {filter.Type.GetName()} is not supported yet by the C# port.");
+                output.Type = TfLiteType.Int16;
+                if (bias != null) Ensure(bias.Type is TfLiteType.Int32 or TfLiteType.Int64);
+                int oc = filter.Dims[0];
+                data.Int16Mult = new int[oc];
+                data.Int16Shift = new int[oc];
+                PopulateConvolutionQuantizationParams(input, filter, bias, output, p.Activation, out _, out _,
+                    out data.ActMin, out data.ActMax, data.Int16Mult, data.Int16Shift, oc);
+                data.Int16Acc32 = Int16Kernels.UseInt32Accumulator(bias, p.QuantizedBiasType);
+                node.Temporaries = [];
+                return TfLiteStatus.Ok;
+            }
+            data.Quant ??= new QuantConv.Data();
             QuantConv.Prepare(input, filter, bias, output, p, data.Groups, data.Quant);
             node.Temporaries = [];
             return TfLiteStatus.Ok;
@@ -150,6 +167,12 @@ public static unsafe class ConvKernel
         if (input.Type == TfLiteType.Float32 && filter.Type != TfLiteType.Float32)
         {
             HybridConv.Eval(context, p, data.Padding, input, filter, bias, output, data.Hybrid!);
+            return TfLiteStatus.Ok;
+        }
+        if (input.Type == TfLiteType.Int16)
+        {
+            Int16Kernels.Conv(input, filter, bias, output, p, data.Padding, data.Int16Mult!, data.Int16Shift!, data.ActMin, data.ActMax,
+                data.Int16Acc32);
             return TfLiteStatus.Ok;
         }
         if (input.Type != TfLiteType.Float32)

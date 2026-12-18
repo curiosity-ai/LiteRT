@@ -778,7 +778,7 @@ internal static unsafe class QuantDepthwise
 
 internal static unsafe partial class QuantDepthwiseVec { }
 
-// ------------------------------------------------------------------- POOLING (int8 / uint8)
+// ------------------------------------------------------------------- POOLING (int8 / uint8 / int16)
 internal static unsafe class QuantPooling
 {
     public static void Eval(bool isMax, TfLiteTensor input, TfLiteTensor output, TfLitePoolParams p, TfLitePaddingValues pad)
@@ -786,8 +786,7 @@ internal static unsafe class QuantPooling
         CalculateActivationRangeQuantized(p.Activation, output, out int actMin, out int actMax);
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], depth = input.Dims[3];
         int outH = output.Dims[1], outW = output.Dims[2];
-        bool i8 = input.Type == TfLiteType.Int8;
-        int Get(long i) => i8 ? ((sbyte*)input.Data)[i] : input.Data[i];
+        int typeMin = input.Type switch { TfLiteType.Int8 => sbyte.MinValue, TfLiteType.Int16 => short.MinValue, _ => byte.MinValue };
         for (int b = 0; b < batches; b++)
             for (int oy = 0; oy < outH; oy++)
                 for (int ox = 0; ox < outW; ox++)
@@ -797,12 +796,12 @@ internal static unsafe class QuantPooling
                     int fys = Math.Max(0, -inY0), fye = Math.Min(p.FilterHeight, inH - inY0);
                     for (int ch = 0; ch < depth; ch++)
                     {
-                        int acc = isMax ? (i8 ? sbyte.MinValue : byte.MinValue) : 0;
+                        int acc = isMax ? typeMin : 0;
                         int count = 0;
                         for (int fy = fys; fy < fye; fy++)
                             for (int fx = fxs; fx < fxe; fx++)
                             {
-                                int v = Get((((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + ch);
+                                int v = QuantizeKernel.Load(input, (((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + ch);
                                 if (isMax) acc = Math.Max(acc, v); else acc += v;
                                 count++;
                             }
@@ -815,7 +814,7 @@ internal static unsafe class QuantPooling
                         acc = Math.Max(acc, actMin);
                         acc = Math.Min(acc, actMax);
                         long oi = (((long)b * outH + oy) * outW + ox) * depth + ch;
-                        if (i8) ((sbyte*)output.Data)[oi] = (sbyte)acc; else output.Data[oi] = (byte)acc;
+                        QuantizeKernel.Store(output, oi, acc);
                     }
                 }
     }

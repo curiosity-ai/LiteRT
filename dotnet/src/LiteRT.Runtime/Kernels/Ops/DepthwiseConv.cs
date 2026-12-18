@@ -13,7 +13,7 @@ namespace LiteRT.Runtime.Kernels.Ops;
 
 public static unsafe class DepthwiseConvKernel
 {
-    private sealed class OpData { public TfLitePaddingValues Padding; public int DepthMultiplier; public QuantDepthwise.Data? Quant; public HybridDepthwise.Data? Hybrid; }
+    private sealed class OpData { public TfLitePaddingValues Padding; public int DepthMultiplier; public QuantDepthwise.Data? Quant; public HybridDepthwise.Data? Hybrid; public int[]? Mult16, Shift16; public int ActMin, ActMax; }
 
     public static TfLiteRegistration Register() => new()
     {
@@ -65,7 +65,18 @@ public static unsafe class DepthwiseConvKernel
             EnsureEq(NumDimensions(bias), 1);
             EnsureEq(filter.Dims[3], bias.Dims[0]);
         }
-        if (quantized)
+        if (input.Type == TfLiteType.Int16)
+        {
+            EnsureMsg(filter.Type == TfLiteType.Int8, $"DEPTHWISE_CONV_2D int16 x {filter.Type.GetName()} is not supported yet by the C# port.");
+            output.Type = TfLiteType.Int16;
+            var b16 = hasBias ? GetInput(context, node, 2) : null;
+            if (b16 != null) EnsureTypesEq(b16.Type, TfLiteType.Int64);
+            data.Mult16 = new int[outputChannels];
+            data.Shift16 = new int[outputChannels];
+            PopulateConvolutionQuantizationParams(input, filter, b16, output, p.Activation, out _, out _,
+                out data.ActMin, out data.ActMax, data.Mult16, data.Shift16, outputChannels);
+        }
+        else if (quantized)
         {
             data.Quant ??= new QuantDepthwise.Data();
             QuantDepthwise.Prepare(input, filter, hasBias ? GetInput(context, node, 2) : null, output, p, data.Quant);
@@ -88,6 +99,12 @@ public static unsafe class DepthwiseConvKernel
         if (input.Type == TfLiteType.Float32 && filter.Type != TfLiteType.Float32)
         {
             HybridDepthwise.Eval(p, data.Padding, data.DepthMultiplier, input, filter, bias, output, data.Hybrid!);
+            return TfLiteStatus.Ok;
+        }
+        if (input.Type == TfLiteType.Int16)
+        {
+            Int16Kernels.Depthwise(input, filter, bias, output, p, data.Padding, data.DepthMultiplier, data.Mult16!, data.Shift16!,
+                data.ActMin, data.ActMax);
             return TfLiteStatus.Ok;
         }
         if (input.Type != TfLiteType.Float32)

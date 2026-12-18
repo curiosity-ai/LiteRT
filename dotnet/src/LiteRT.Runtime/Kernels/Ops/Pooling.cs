@@ -47,7 +47,7 @@ public static unsafe class PoolingKernel
         var data = (OpData)node.UserData!;
         var input = GetInput(context, node, 0);
         var output = GetOutput(context, node, 0);
-        if (QuantRange.IsQuantized8(input.Type) && type != PoolType.L2)
+        if ((QuantRange.IsQuantized8(input.Type) || input.Type == TfLiteType.Int16) && type != PoolType.L2)
         {
             QuantPooling.Eval(type == PoolType.Max, input, output, p, data.Padding);
             return TfLiteStatus.Ok;

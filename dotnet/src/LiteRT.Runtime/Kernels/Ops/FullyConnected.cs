@@ -13,6 +13,8 @@ public static unsafe class FullyConnectedKernel
         public nint PackedSource;
         public QuantGemmData? Quant;
         public HybridGemmData? Hybrid;
+        public bool Int16, Int16Acc32;
+        public int ActMin, ActMax;
         public void Dispose()
         {
             Packed.Dispose();
@@ -77,6 +79,16 @@ public static unsafe class FullyConnectedKernel
             if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Float32);
             output.Type = TfLiteType.Float32;
         }
+        else if (input.Type == TfLiteType.Int16)
+        {
+            // 16x8: int16 activations, int8 weights (reference kernels).
+            EnsureMsg(filter.Type == TfLiteType.Int8, $"FULLY_CONNECTED int16 x {filter.Type.GetName()} is not supported yet by the C# port.");
+            output.Type = TfLiteType.Int16;
+            if (bias != null) Ensure(bias.Type is TfLiteType.Int32 or TfLiteType.Int64);
+            data.Int16 = true;
+            data.Int16Acc32 = Int16Kernels.UseInt32Accumulator(bias, p.QuantizedBiasType);
+            CalculateActivationRangeQuantized(p.Activation, output, out data.ActMin, out data.ActMax);
+        }
         else
         {
             data.Quant ??= new QuantGemmData();
@@ -133,6 +145,11 @@ public static unsafe class FullyConnectedKernel
         if (data.Hybrid != null && filter.Type != TfLiteType.Float32 && input.Type == TfLiteType.Float32)
         {
             HybridFullyConnected.Eval(context, p, input, filter, bias, output, data.Hybrid);
+            return TfLiteStatus.Ok;
+        }
+        if (data.Int16)
+        {
+            Int16Kernels.FullyConnected(input, filter, bias, output, data.Int16Acc32, data.ActMin, data.ActMax);
             return TfLiteStatus.Ok;
         }
         if (input.Type != TfLiteType.Float32)

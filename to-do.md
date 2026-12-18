@@ -61,7 +61,7 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] gemmlowp `FixedPoint` (exp_on_negative_values, logistic, tanh, one_over_one_plus_x,
       GetReciprocal, PreprocessSoftmaxScaling) — accuracy + upstream-value tests
 - [x] LUT helpers for int8 activations (`LUTPopulate<int8/uint8>`)
-- [ ] int16 LUT (`LUTPopulateInt16`)
+- [x] int16 LUT (`LUTPopulateInt16<double>`, `LUTLookup`) for int16 softmax
 - [x] CPU backend context: persistent spin-then-block worker pool (pthreadpool-like),
       deterministic task partitioning
 - [x] Float GEMM: packed weights, AVX-512 8x32 micro-kernel (masked edges), Vector<T>
@@ -125,13 +125,17 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] ADD/SUB/MUL int8, uint8 (broadcast; vectorized same-shape int8 path)
 - [ ] ADD/SUB/MUL int16 (POT and general scale)
 - [x] FULLY_CONNECTED int8 (per-tensor and per-channel)
-- [ ] FULLY_CONNECTED uint8, int16x8, int4/int2 weights, non-constant int8 weights
+- [x] FULLY_CONNECTED int16x8 (reference float-scale rounding, int32/int64 accumulators)
+- [ ] FULLY_CONNECTED uint8, int4/int2 weights, non-constant int8 weights; check int8 *per-channel* FC
+      (upstream reference uses float-scale rounding there too; no golden covers it yet)
 - [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
-- [ ] CONV_2D / DEPTHWISE_CONV_2D uint8, int16x8; faster int8 depthwise (vpmaddwd)
+- [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses vpmaddwd
+- [ ] CONV_2D / DEPTHWISE_CONV_2D uint8; vectorized int16x8 conv/FC
 - [x] AVERAGE/MAX_POOL int8/uint8
-- [ ] pooling int16
+- [x] pooling int16
 - [x] SOFTMAX int8/uint8 (reference gemmlowp path; LUT fallback for tiny scales), LOGISTIC/TANH int8/uint8 (LUT)
-- [ ] HARD_SWISH, LEAKY_RELU, RELU*, ELU, GELU quantized; int16 softmax/logistic/tanh
+- [x] int16 softmax / logistic / tanh
+- [ ] HARD_SWISH, LEAKY_RELU, RELU*, ELU, GELU quantized
 - [x] CONCATENATION (equal params, as upstream int8), RESHAPE/TRANSPOSE/PAD (type-agnostic), MEAN int8/uint8/int16
 - [ ] quantized SUM / REDUCE_PROD, uint8 concat with rescaling
 - [ ] BATCH_MATMUL int8/int16

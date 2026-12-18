@@ -1125,6 +1125,25 @@ public static unsafe class TransposeKernel
             Transpose2D((uint*)input.Data, (uint*)output.Data, input.Dims[0], input.Dims[1]);
             return;
         }
+        if (perm[rank - 1] == rank - 1 && rank > 1)
+        {
+            // The innermost axis is preserved: copy contiguous rows.
+            long row = (long)outDims[rank - 1] * es;
+            long rowsTotal = total / outDims[rank - 1];
+            Span<int> ri = stackalloc int[rank];
+            for (long o = 0; o < rowsTotal; o++)
+            {
+                long off = 0;
+                for (int d = 0; d < rank - 1; d++) off += ri[d] * st[d];
+                Buffer.MemoryCopy(input.Data + off * es, output.Data + o * row, row, row);
+                for (int d = rank - 2; d >= 0; d--)
+                {
+                    if (++ri[d] < outDims[d]) break;
+                    ri[d] = 0;
+                }
+            }
+            return;
+        }
         // Generic: iterate output in row-major order with an inner loop over the last dimension.
         int innerDim = rank - 1;
         long inner = outDims[innerDim];

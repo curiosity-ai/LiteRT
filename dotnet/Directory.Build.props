@@ -6,7 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <EnablePreviewFeatures>true</EnablePreviewFeatures>
     <Deterministic>true</Deterministic>
     <Optimize Condition="'$(Configuration)' == 'Release'">true</Optimize>
     <TieredPGO>true</TieredPGO>

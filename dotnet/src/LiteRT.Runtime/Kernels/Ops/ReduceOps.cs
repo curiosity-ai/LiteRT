@@ -119,6 +119,7 @@ public static unsafe class ReduceKernel
         long outCount = output.NumElements;
         T* inp = (T*)input.Data;
         T* outp = (T*)output.Data;
+        if (typeof(T) == typeof(float) && TryReduceContiguousFloat(input, output, axes, type)) return;
         if (type == ReduceType.Mean || type == ReduceType.Sum)
         {
             var acc = new TAcc[outCount];
@@ -155,6 +156,58 @@ public static unsafe class ReduceKernel
             case ReduceType.Prod: ReduceLoop(input, axes, (i, o) => outp[o] *= inp[i]); break;
             default: Fail($"{type} is not supported for {input.Type.GetName()}"); break;
         }
+    }
+
+    /// <summary>
+    /// Fast path when the reduced axes form one contiguous block: the input is viewed as
+    /// [outer, reduced, inner] and reduced along the middle axis with SIMD over `inner` (or over
+    /// the reduced axis when inner == 1). Accumulation is in float, like the reference kernel.
+    /// </summary>
+    private static bool TryReduceContiguousFloat(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type)
+    {
+        if (type is not (ReduceType.Mean or ReduceType.Sum or ReduceType.Max or ReduceType.Min) || axes.Count == 0) return false;
+        int lo = axes.Min(), hi = axes.Max();
+        if (hi - lo + 1 != axes.Count) return false;
+        long outer = 1, red = 1, inner = 1;
+        for (int i = 0; i < lo; i++) outer *= input.Dims[i];
+        for (int i = lo; i <= hi; i++) red *= input.Dims[i];
+        for (int i = hi + 1; i < input.Dims.Length; i++) inner *= input.Dims[i];
+        if (red == 0 || inner > int.MaxValue || red > int.MaxValue) return false;
+        float* inp = (float*)input.Data;
+        float* outp = (float*)output.Data;
+        if (inner == 1)
+        {
+            for (long o = 0; o < outer; o++)
+            {
+                var row = new ReadOnlySpan<float>(inp + o * red, (int)red);
+                outp[o] = type switch
+                {
+                    ReduceType.Max => System.Numerics.Tensors.TensorPrimitives.Max(row),
+                    ReduceType.Min => System.Numerics.Tensors.TensorPrimitives.Min(row),
+                    ReduceType.Sum => System.Numerics.Tensors.TensorPrimitives.Sum(row),
+                    _ => System.Numerics.Tensors.TensorPrimitives.Sum(row) / red,
+                };
+            }
+            return true;
+        }
+        int n = (int)inner;
+        for (long o = 0; o < outer; o++)
+        {
+            var dst = new Span<float>(outp + o * n, n);
+            new ReadOnlySpan<float>(inp + o * red * n, n).CopyTo(dst);
+            for (long r = 1; r < red; r++)
+            {
+                var src = new ReadOnlySpan<float>(inp + (o * red + r) * n, n);
+                switch (type)
+                {
+                    case ReduceType.Max: System.Numerics.Tensors.TensorPrimitives.Max(dst, src, dst); break;
+                    case ReduceType.Min: System.Numerics.Tensors.TensorPrimitives.Min(dst, src, dst); break;
+                    default: System.Numerics.Tensors.TensorPrimitives.Add(dst, src, dst); break;
+                }
+            }
+            if (type == ReduceType.Mean) System.Numerics.Tensors.TensorPrimitives.Divide(dst, (float)red, dst);
+        }
+        return true;
     }
 
     private static void ReduceBool(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type)

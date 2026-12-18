@@ -1,24 +1,33 @@
 // Port of tflite/kernels/cpu_backend_context.{h,cc} and cpu_backend_threadpool.h.
-// Port note: ruy/gemmlowp thread pools are replaced by a small dedicated pool with
-// deterministic task partitioning; GEMM is provided by Kernels/Internal/Optimized.
+// Port note: ruy/gemmlowp/pthreadpool thread pools are replaced by WorkerPool, a persistent
+// spin-then-block fork-join pool. Task partitioning is deterministic in *what* each task
+// computes, so results never depend on which thread ran a task.
 namespace LiteRT.Runtime;
 
 public sealed class CpuBackendContext : IDisposable
 {
     private int _maxNumThreads = -1;
-    private readonly ThreadPoolExecutor _pool = new();
+    private WorkerPool? _pool;
 
     /// <summary>-1 means "use all logical cores" (upstream default for CompiledModel CPU).</summary>
     public int MaxNumThreads
     {
         get => _maxNumThreads;
-        set => _maxNumThreads = value;
+        set
+        {
+            _maxNumThreads = value;
+            if (_pool != null && _pool.Size != EffectiveNumThreads)
+            {
+                _pool.Dispose();
+                _pool = null;
+            }
+        }
     }
 
     public int EffectiveNumThreads => _maxNumThreads <= 0 ? Environment.ProcessorCount : _maxNumThreads;
 
-    /// <summary>Port of <c>cpu_backend_threadpool::Execute</c>: runs <paramref name="taskCount"/>
-    /// tasks, using up to <see cref="EffectiveNumThreads"/> threads.</summary>
+    /// <summary>Port of <c>cpu_backend_threadpool::Execute</c>: runs tasks 0..taskCount-1 using up to
+    /// <see cref="EffectiveNumThreads"/> threads (the calling thread participates).</summary>
     public void Execute(int taskCount, Action<int> task)
     {
         if (taskCount <= 0) return;
@@ -27,62 +36,117 @@ public sealed class CpuBackendContext : IDisposable
             for (int i = 0; i < taskCount; i++) task(i);
             return;
         }
-        _pool.Run(taskCount, Math.Min(taskCount, EffectiveNumThreads), task);
+        _pool ??= new WorkerPool(EffectiveNumThreads);
+        _pool.Run(taskCount, task);
     }
 
-    public void Dispose() => _pool.Dispose();
+    public void Dispose()
+    {
+        _pool?.Dispose();
+        _pool = null;
+    }
 }
 
 /// <summary>
-/// A lightweight fork-join executor. The calling thread participates; tasks are claimed via
-/// an interlocked counter so partitioning is deterministic in *what* each task computes
-/// (results never depend on which thread ran a task).
+/// Persistent fork-join pool: <c>Size - 1</c> worker threads plus the caller. Workers spin briefly
+/// waiting for a new job generation before blocking, giving microsecond dispatch latency for
+/// back-to-back kernel launches (like pthreadpool / ruy).
 /// </summary>
-internal sealed class ThreadPoolExecutor : IDisposable
+internal sealed class WorkerPool : IDisposable
 {
-    public void Run(int taskCount, int parallelism, Action<int> task)
-    {
-        int next = -1;
-        ExceptionHolder? error = null;
-        void Worker()
-        {
-            try
-            {
-                int i;
-                while ((i = Interlocked.Increment(ref next)) < taskCount)
-                    task(i);
-            }
-            catch (Exception e)
-            {
-                Interlocked.CompareExchange(ref error, new ExceptionHolder(e), null);
-            }
-        }
+    private const int SpinIterations = 4000;
+    private readonly Thread[] _threads;
+    private readonly SemaphoreSlim _wake = new(0);
+    private volatile int _generation;
+    private volatile bool _shutdown;
+    private Action<int>? _task;
+    private int _taskCount;
+    private int _next;
+    private int _pending;
+    private int _sleepers;
+    private Exception? _error;
+    private readonly object _runLock = new();
 
-        if (parallelism <= 1)
+    public WorkerPool(int size)
+    {
+        Size = size;
+        _threads = new Thread[size - 1];
+        for (int i = 0; i < _threads.Length; i++)
         {
-            Worker();
+            _threads[i] = new Thread(WorkerLoop) { IsBackground = true, Name = $"LiteRT worker {i + 1}" };
+            _threads[i].Start();
         }
-        else
+    }
+
+    public int Size { get; }
+
+    public void Run(int taskCount, Action<int> task)
+    {
+        lock (_runLock)
         {
-            using var countdown = new CountdownEvent(parallelism - 1);
-            for (int t = 0; t < parallelism - 1; t++)
+            _task = task;
+            _taskCount = taskCount;
+            _next = -1;
+            _error = null;
+            Volatile.Write(ref _pending, _threads.Length);
+            Interlocked.Increment(ref _generation);
+            int sleepers = Volatile.Read(ref _sleepers);
+            if (sleepers > 0) _wake.Release(sleepers);
+            Work();
+            var sw = new SpinWait();
+            while (Volatile.Read(ref _pending) > 0) sw.SpinOnce(-1);
+            _task = null;
+            if (_error is { } e) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(e);
+        }
+    }
+
+    private void Work()
+    {
+        var task = _task!;
+        int count = _taskCount;
+        try
+        {
+            int i;
+            while ((i = Interlocked.Increment(ref _next)) < count) task(i);
+        }
+        catch (Exception e)
+        {
+            Interlocked.CompareExchange(ref _error, e, null);
+            Volatile.Write(ref _next, count);
+        }
+    }
+
+    private void WorkerLoop()
+    {
+        int seen = 0;
+        while (true)
+        {
+            int spins = 0;
+            while (_generation == seen && !_shutdown)
             {
-                ThreadPool.UnsafeQueueUserWorkItem(static s =>
+                if (++spins < SpinIterations)
                 {
-                    var (w, c) = s;
-                    try { w(); } finally { c.Signal(); }
-                }, ((Action)Worker, countdown), preferLocal: false);
+                    if ((spins & 63) == 0) Thread.Yield();
+                    else Thread.SpinWait(20);
+                    continue;
+                }
+                Interlocked.Increment(ref _sleepers);
+                if (_generation == seen && !_shutdown) _wake.Wait(10);
+                Interlocked.Decrement(ref _sleepers);
+                spins = 0;
             }
-            Worker();
-            countdown.Wait();
+            if (_shutdown) return;
+            seen = _generation;
+            Work();
+            Interlocked.Decrement(ref _pending);
         }
-        if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.Exception);
     }
 
-    private sealed class ExceptionHolder(Exception e)
+    public void Dispose()
     {
-        public Exception Exception { get; } = e;
+        _shutdown = true;
+        _wake.Release(_threads.Length);
+        foreach (var t in _threads) t.Join();
+        _wake.Dispose();
     }
-
-    public void Dispose() { }
 }

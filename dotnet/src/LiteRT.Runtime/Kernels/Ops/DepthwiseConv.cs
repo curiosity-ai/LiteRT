@@ -5,6 +5,7 @@
 // up to FMA contraction.
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using LiteRT.Runtime.Kernels.Internal;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
@@ -75,96 +76,200 @@ public static unsafe class DepthwiseConvKernel
         return TfLiteStatus.Ok;
     }
 
+    private struct DwArgs
+    {
+        public float* In, Filter, Bias, Out;
+        public int InH, InW, InC, Fh, Fw, OutH, OutW, OutC;
+        public int Sh, Sw, Dh, Dw, PadH, PadW, DepthMultiplier;
+        public float ActMin, ActMax;
+    }
+
     internal static void DepthwiseConvFloat(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
         TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int depthMultiplier, float actMin, float actMax, CpuBackendContext ctx)
     {
-        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
-        int fh = filter.Dims[1], fw = filter.Dims[2];
-        int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
-        float* inData = (float*)input.Data;
-        float* fData = (float*)filter.Data;
-        float* bData = bias != null ? (float*)bias.Data : null;
-        float* oData = (float*)output.Data;
-        int sh = p.StrideHeight, sw = p.StrideWidth, dh = p.DilationHeightFactor, dw = p.DilationWidthFactor;
-        int padH = pad.Height, padW = pad.Width;
-        int dm = depthMultiplier;
-
-        void Rows(int start, int end)
+        var a = new DwArgs
         {
-            int vl = Vector<float>.Count;
-            var lo = new Vector<float>(actMin);
-            var hi = new Vector<float>(actMax);
-            for (int r = start; r < end; r++)
-            {
-                int b = r / outH, oy = r % outH;
-                float* inB = inData + (long)b * inH * inW * inC;
-                for (int ox = 0; ox < outW; ox++)
-                {
-                    float* dst = oData + (((long)b * outH + oy) * outW + ox) * outC;
-                    int iy0 = oy * sh - padH;
-                    int ix0 = ox * sw - padW;
-                    if (dm == 1)
-                    {
-                        int c = 0;
-                        for (; c <= outC - vl; c += vl)
-                        {
-                            var acc = Vector<float>.Zero;
-                            for (int ky = 0; ky < fh; ky++)
-                            {
-                                int iy = iy0 + dh * ky;
-                                if ((uint)iy >= (uint)inH) continue;
-                                for (int kx = 0; kx < fw; kx++)
-                                {
-                                    int ix = ix0 + dw * kx;
-                                    if ((uint)ix >= (uint)inW) continue;
-                                    var iv = Unsafe.ReadUnaligned<Vector<float>>(inB + ((long)iy * inW + ix) * inC + c);
-                                    var fv = Unsafe.ReadUnaligned<Vector<float>>(fData + ((long)ky * fw + kx) * outC + c);
-                                    acc += iv * fv;
-                                }
-                            }
-                            if (bData != null) acc += Unsafe.ReadUnaligned<Vector<float>>(bData + c);
-                            acc = Vector.ConditionalSelect(Vector.LessThan(acc, lo), lo, acc);
-                            acc = Vector.ConditionalSelect(Vector.LessThan(hi, acc), hi, acc);
-                            Unsafe.WriteUnaligned(dst + c, acc);
-                        }
-                        for (; c < outC; c++) dst[c] = Scalar(c, c);
-                    }
-                    else
-                    {
-                        for (int ic = 0; ic < inC; ic++)
-                            for (int m = 0; m < dm; m++)
-                            {
-                                int oc = m + ic * dm;
-                                dst[oc] = Scalar(ic, oc);
-                            }
-                    }
+            In = (float*)input.Data, Filter = (float*)filter.Data, Bias = bias != null ? (float*)bias.Data : null, Out = (float*)output.Data,
+            InH = input.Dims[1], InW = input.Dims[2], InC = input.Dims[3], Fh = filter.Dims[1], Fw = filter.Dims[2],
+            OutH = output.Dims[1], OutW = output.Dims[2], OutC = output.Dims[3],
+            Sh = p.StrideHeight, Sw = p.StrideWidth, Dh = p.DilationHeightFactor, Dw = p.DilationWidthFactor,
+            PadH = pad.Height, PadW = pad.Width, DepthMultiplier = depthMultiplier, ActMin = actMin, ActMax = actMax,
+        };
+        int totalRows = input.Dims[0] * a.OutH;
+        long work = (long)totalRows * a.OutW * a.OutC * a.Fh * a.Fw;
+        int threads = ctx.EffectiveNumThreads;
+        if (threads <= 1 || work < 1 << 15 || totalRows < 2)
+        {
+            Rows(in a, 0, totalRows);
+            return;
+        }
+        int tasks = Math.Min(threads * 2, totalRows);
+        ctx.Execute(tasks, t => Rows(in a, (int)((long)totalRows * t / tasks), (int)((long)totalRows * (t + 1) / tasks)));
+    }
 
-                    float Scalar(int ic, int oc)
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Rows(in DwArgs a, int start, int end)
+    {
+        float* inData = a.In, fData = a.Filter, bData = a.Bias, oData = a.Out;
+        int inH = a.InH, inW = a.InW, inC = a.InC, fh = a.Fh, fw = a.Fw, outH = a.OutH, outW = a.OutW, outC = a.OutC;
+        int sh = a.Sh, sw = a.Sw, dh = a.Dh, dw = a.Dw, padH = a.PadH, padW = a.PadW, dm = a.DepthMultiplier;
+        float actMin = a.ActMin, actMax = a.ActMax;
+        bool v512 = Vector512.IsHardwareAccelerated;
+        var lo512 = Vector512.Create(actMin); var hi512 = Vector512.Create(actMax);
+        var lo256 = Vector256.Create(actMin); var hi256 = Vector256.Create(actMax);
+        for (int r = start; r < end; r++)
+        {
+            int b = r / outH, oy = r % outH;
+            float* inB = inData + (long)b * inH * inW * inC;
+            int iy0 = oy * sh - padH;
+            // valid filter rows for this output row
+            int kyStart = 0, kyEnd = fh;
+            while (kyStart < fh && iy0 + dh * kyStart < 0) kyStart++;
+            while (kyEnd > kyStart && iy0 + dh * (kyEnd - 1) >= inH) kyEnd--;
+            int c3 = 0;
+            if (dm == 1 && fh == 3 && fw == 3 && kyStart == 0 && kyEnd == 3 && v512)
+            {
+                c3 = Row3x3(inB, fData, bData, oData + ((long)b * outH + oy) * outW * outC, iy0, inW, inC, outW, outC, sw, dh, dw, padW, lo512, hi512);
+                if (c3 == outC) continue;
+            }
+            for (int ox = 0; ox < outW; ox++)
+            {
+                float* dst = oData + (((long)b * outH + oy) * outW + ox) * outC;
+                int ix0 = ox * sw - padW;
+                int kxStart = 0, kxEnd = fw;
+                while (kxStart < fw && ix0 + dw * kxStart < 0) kxStart++;
+                while (kxEnd > kxStart && ix0 + dw * (kxEnd - 1) >= inW) kxEnd--;
+                if (dm == 1)
+                {
+                    int c = c3;
+                    if (v512)
                     {
-                        float total = 0f;
-                        for (int ky = 0; ky < fh; ky++)
+                        for (; c <= outC - 16; c += 16)
                         {
-                            int iy = iy0 + dh * ky;
-                            if ((uint)iy >= (uint)inH) continue;
-                            for (int kx = 0; kx < fw; kx++)
+                            var acc = Vector512<float>.Zero;
+                            for (int ky = kyStart; ky < kyEnd; ky++)
                             {
-                                int ix = ix0 + dw * kx;
-                                if ((uint)ix >= (uint)inW) continue;
-                                total += inB[((long)iy * inW + ix) * inC + ic] * fData[((long)ky * fw + kx) * outC + oc];
+                                float* irow = inB + ((long)(iy0 + dh * ky) * inW) * inC + c;
+                                float* frow = fData + (long)ky * fw * outC + c;
+                                for (int kx = kxStart; kx < kxEnd; kx++)
+                                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(irow + (long)(ix0 + dw * kx) * inC), Vector512.Load(frow + (long)kx * outC), acc);
                             }
+                            if (bData != null) acc += Vector512.Load(bData + c);
+                            acc = Vector512.ConditionalSelect(Vector512.LessThan(acc, lo512), lo512, acc);
+                            acc = Vector512.ConditionalSelect(Vector512.LessThan(hi512, acc), hi512, acc);
+                            acc.Store(dst + c);
                         }
-                        float bv = bData != null ? bData[oc] : 0f;
-                        return ActivationFunctionWithMinMax(total + bv, actMin, actMax);
                     }
+                    for (; c <= outC - 8; c += 8)
+                    {
+                        var acc = Vector256<float>.Zero;
+                        for (int ky = kyStart; ky < kyEnd; ky++)
+                        {
+                            float* irow = inB + ((long)(iy0 + dh * ky) * inW) * inC + c;
+                            float* frow = fData + (long)ky * fw * outC + c;
+                            for (int kx = kxStart; kx < kxEnd; kx++)
+                                acc = Vector256.FusedMultiplyAdd(Vector256.Load(irow + (long)(ix0 + dw * kx) * inC), Vector256.Load(frow + (long)kx * outC), acc);
+                        }
+                        if (bData != null) acc += Vector256.Load(bData + c);
+                        acc = Vector256.ConditionalSelect(Vector256.LessThan(acc, lo256), lo256, acc);
+                        acc = Vector256.ConditionalSelect(Vector256.LessThan(hi256, acc), hi256, acc);
+                        acc.Store(dst + c);
+                    }
+                    for (; c < outC; c++)
+                        dst[c] = Scalar(inB, fData, bData, c, c, iy0, ix0, kyStart, kyEnd, kxStart, kxEnd, inW, inC, fw, outC, dh, dw, actMin, actMax);
+                }
+                else
+                {
+                    for (int ic = 0; ic < inC; ic++)
+                        for (int m = 0; m < dm; m++)
+                        {
+                            int oc = m + ic * dm;
+                            dst[oc] = Scalar(inB, fData, bData, ic, oc, iy0, ix0, kyStart, kyEnd, kxStart, kxEnd, inW, inC, fw, outC, dh, dw, actMin, actMax);
+                        }
                 }
             }
         }
+    }
 
-        int totalRows = batches * outH;
-        long work = (long)totalRows * outW * outC * fh * fw;
-        int threads = ctx.EffectiveNumThreads;
-        if (threads <= 1 || work < 1 << 16 || totalRows < 2) { Rows(0, totalRows); return; }
-        int tasks = Math.Min(threads, totalRows);
-        ctx.Execute(tasks, t => Rows(totalRows * t / tasks, totalRows * (t + 1) / tasks));
+    /// <summary>
+    /// Register-blocked 3x3 depthwise row (all 3 filter rows valid): for each 16-channel block the 9
+    /// filter vectors stay in registers while sweeping the output row. Returns the number of channels
+    /// processed (a multiple of 16); the caller handles the remainder.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int Row3x3(float* inB, float* fData, float* bData, float* dstRow, int iy0, int inW, int inC, int outW, int outC,
+        int sw, int dh, int dw, int padW, Vector512<float> lo, Vector512<float> hi)
+    {
+        int c = 0;
+        long rowStride = (long)inW * inC;
+        for (; c <= outC - 16; c += 16)
+        {
+            float* f = fData + c;
+            var f0 = Vector512.Load(f); var f1 = Vector512.Load(f + outC); var f2 = Vector512.Load(f + 2 * outC);
+            var f3 = Vector512.Load(f + 3 * outC); var f4 = Vector512.Load(f + 4 * outC); var f5 = Vector512.Load(f + 5 * outC);
+            var f6 = Vector512.Load(f + 6 * outC); var f7 = Vector512.Load(f + 7 * outC); var f8 = Vector512.Load(f + 8 * outC);
+            var bias = bData != null ? Vector512.Load(bData + c) : Vector512<float>.Zero;
+            float* r0 = inB + (long)iy0 * rowStride + c;
+            float* r1 = r0 + dh * rowStride;
+            float* r2 = r1 + dh * rowStride;
+            long dx = (long)dw * inC;
+            for (int ox = 0; ox < outW; ox++)
+            {
+                int ix0 = ox * sw - padW;
+                Vector512<float> acc;
+                if (ix0 >= 0 && ix0 + 2 * dw < inW)
+                {
+                    long o = (long)ix0 * inC;
+                    acc = Vector512.Load(r0 + o) * f0;
+                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + o + dx), f1, acc);
+                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + o + 2 * dx), f2, acc);
+                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o), f3, acc);
+                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o + dx), f4, acc);
+                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o + 2 * dx), f5, acc);
+                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o), f6, acc);
+                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o + dx), f7, acc);
+                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o + 2 * dx), f8, acc);
+                }
+                else
+                {
+                    acc = Vector512<float>.Zero;
+                    for (int kx = 0; kx < 3; kx++)
+                    {
+                        int ix = ix0 + dw * kx;
+                        if ((uint)ix >= (uint)inW) continue;
+                        long o = (long)ix * inC;
+                        var g0 = kx == 0 ? f0 : kx == 1 ? f1 : f2;
+                        var g1 = kx == 0 ? f3 : kx == 1 ? f4 : f5;
+                        var g2 = kx == 0 ? f6 : kx == 1 ? f7 : f8;
+                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + o), g0, acc);
+                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o), g1, acc);
+                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o), g2, acc);
+                    }
+                }
+                acc += bias;
+                acc = Vector512.ConditionalSelect(Vector512.LessThan(acc, lo), lo, acc);
+                acc = Vector512.ConditionalSelect(Vector512.LessThan(hi, acc), hi, acc);
+                acc.Store(dstRow + (long)ox * outC + c);
+            }
+        }
+        return c;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float Scalar(float* inB, float* fData, float* bData, int ic, int oc, int iy0, int ix0, int kyStart, int kyEnd,
+        int kxStart, int kxEnd, int inW, int inC, int fw, int outC, int dh, int dw, float actMin, float actMax)
+    {
+        float total = 0f;
+        for (int ky = kyStart; ky < kyEnd; ky++)
+        {
+            int iy = iy0 + dh * ky;
+            for (int kx = kxStart; kx < kxEnd; kx++)
+            {
+                int ix = ix0 + dw * kx;
+                total += inB[((long)iy * inW + ix) * inC + ic] * fData[((long)ky * fw + kx) * outC + oc];
+            }
+        }
+        float bv = bData != null ? bData[oc] : 0f;
+        return ActivationFunctionWithMinMax(total + bv, actMin, actMax);
     }
 }

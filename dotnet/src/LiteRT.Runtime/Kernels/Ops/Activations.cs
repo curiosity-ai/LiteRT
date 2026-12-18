@@ -86,18 +86,24 @@ public readonly struct EluOp : IUnaryOp<float>
 
 public readonly struct GeluOp : IUnaryOp<float>
 {
-    // reference_ops::GeluTransform: 0.5 * x * erfc(-x / sqrt(2))
+    // reference_ops::GeluTransform: 0.5 * x * erfc(-x / sqrt(2)) == 0.5 * x * (1 + erf(x / sqrt(2))).
     public static float Invoke(float x) => 0.5f * x * MathUtil.Erfc(x * (float)-0.70710678118654752440);
-    public static Vector<float> Invoke(Vector<float> x) => throw new NotSupportedException();
-    public static bool IsVectorizable => false;
+    public static Vector<float> Invoke(Vector<float> x)
+    {
+        var half = new Vector<float>(0.5f);
+        return half * x * (Vector<float>.One + VectorMath.Erf(x * new Vector<float>(0.70710678118654752440f)));
+    }
 }
 
 public readonly struct GeluApproxOp : IUnaryOp<float>
 {
     private const float SqrtTwoOverPi = 0.7978845608028654f;
     public static float Invoke(float x) => 0.5f * x * (1f + MathF.Tanh(SqrtTwoOverPi * (x + 0.044715f * x * x * x)));
-    public static Vector<float> Invoke(Vector<float> x) => throw new NotSupportedException();
-    public static bool IsVectorizable => false;
+    public static Vector<float> Invoke(Vector<float> x)
+    {
+        var inner = new Vector<float>(SqrtTwoOverPi) * (x + new Vector<float>(0.044715f) * x * x * x);
+        return new Vector<float>(0.5f) * x * (Vector<float>.One + VectorMath.Tanh(inner));
+    }
 }
 
 internal sealed class LeakyReluOpData { public float Alpha; }

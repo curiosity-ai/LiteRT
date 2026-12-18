@@ -11,6 +11,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/LiteRT.Runtime/LiteRT.Runtime.csproj" />
+    <ProjectReference Include="../../src/LiteRT/LiteRT.csproj" />
   </ItemGroup>
   <ItemGroup>
     <None Include="../golden/**" LinkBase="golden" CopyToOutputDirectory="PreserveNewest" />

@@ -6,6 +6,7 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace LiteRT.Runtime.Kernels.Internal.Optimized;
 
@@ -85,62 +86,87 @@ public sealed unsafe class PackedMatrix : IDisposable
 
 public static unsafe class Gemm
 {
-    public static readonly int VL = Vector<float>.Count;
-    /// <summary>Panel width: two SIMD vectors.</summary>
-    public static readonly int NR = 2 * Vector<float>.Count;
-    public const int MR = 6;
+    /// <summary>True when the AVX-512 (Vector512) micro-kernel is used.</summary>
+    public static readonly bool Use512 = Vector512.IsHardwareAccelerated;
+    /// <summary>Panel width (columns of W per packed panel): two SIMD vectors.</summary>
+    public static readonly int NR = Use512 ? 32 : 2 * Vector<float>.Count;
+    /// <summary>Rows per micro-tile.</summary>
+    public static readonly int MR = Use512 ? 8 : 6;
 
     /// <summary>C[m, n] = clamp(Σ_k A[m,k]·W[n,k] + bias[n], min, max).</summary>
     public static void Run(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
         float* bias, float actMin, float actMax, CpuBackendContext? ctx)
     {
         if (m == 0 || n == 0) return;
-        int panels = w.Panels;
-        int rowBlocks = (m + MR - 1) / MR;
-        // Partition work over (rowBlock, panel) tiles; choose granularity to give each thread
-        // a reasonable amount of work.
+        var args = new Args
+        {
+            M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax,
+            Panels = w.Panels, RowBlocks = (m + MR - 1) / MR,
+        };
+        // Tile order: when A is small enough to stay cache resident, sweep panel-major so each packed
+        // W panel is loaded once; otherwise sweep row-block-major so each A block is loaded once.
+        args.PanelMajor = (long)m * k * sizeof(float) <= (1 << 20);
+        long totalTiles = (long)args.RowBlocks * args.Panels;
         long flops = 2L * m * n * k;
         int threads = ctx?.EffectiveNumThreads ?? 1;
-        if (flops < 1 << 18) threads = 1;
-        if (threads <= 1)
+        if (threads <= 1 || flops < (1 << 17) || totalTiles == 1)
         {
-            for (int rb = 0; rb < rowBlocks; rb++)
-                for (int p = 0; p < panels; p++)
-                    Tile(rb, p, m, n, k, a, lda, w, c, ldc, bias, actMin, actMax);
+            RunTiles(in args, 0, totalTiles);
             return;
         }
-        int totalTiles = rowBlocks * panels;
-        int tasks = Math.Min(totalTiles, threads * 4);
-        ctx!.Execute(tasks, t =>
-        {
-            long start = (long)totalTiles * t / tasks;
-            long end = (long)totalTiles * (t + 1) / tasks;
-            for (long i = start; i < end; i++)
-            {
-                // Iterate panels fastest within a row block so A rows stay in cache.
-                int rb = (int)(i / panels), p = (int)(i % panels);
-                Tile(rb, p, m, n, k, a, lda, w, c, ldc, bias, actMin, actMax);
-            }
-        });
+        int tasks = (int)Math.Min(totalTiles, threads * 4L);
+        ctx!.Execute(tasks, t => RunTiles(in args, totalTiles * t / tasks, totalTiles * (t + 1) / tasks));
+    }
+
+    private struct Args
+    {
+        public int M, N, K, Lda, Ldc, Panels, RowBlocks;
+        public float* A, W, C, Bias;
+        public float ActMin, ActMax;
+        public bool PanelMajor;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void Tile(int rb, int p, int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
-        float* bias, float actMin, float actMax)
+    private static void RunTiles(in Args g, long start, long end)
     {
-        int nr = NR;
-        int m0 = rb * MR;
-        int rows = Math.Min(MR, m - m0);
-        int n0 = p * nr;
-        int cols = Math.Min(nr, n - n0);
-        float* bp = w.Data + (long)p * k * nr;
-        float* ap = a + (long)m0 * lda;
-        float* cp = c + (long)m0 * ldc + n0;
-        float* biasP = bias != null ? bias + n0 : null;
-        if (rows == MR && cols == nr)
-            Kernel6(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax);
-        else
-            KernelEdge(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax);
+        int nr = NR, mr = MR;
+        int m = g.M, n = g.N, k = g.K, lda = g.Lda, ldc = g.Ldc;
+        float* a = g.A, w = g.W, c = g.C, bias = g.Bias;
+        float actMin = g.ActMin, actMax = g.ActMax;
+        for (long i = start; i < end; i++)
+        {
+            int rb, p;
+            if (g.PanelMajor) { p = (int)(i / g.RowBlocks); rb = (int)(i % g.RowBlocks); }
+            else { rb = (int)(i / g.Panels); p = (int)(i % g.Panels); }
+            int m0 = rb * mr;
+            int rows = Math.Min(mr, m - m0);
+            int n0 = p * nr;
+            int cols = Math.Min(nr, n - n0);
+            float* bp = w + (long)p * k * nr;
+            float* ap = a + (long)m0 * lda;
+            float* cp = c + (long)m0 * ldc + n0;
+            float* biasP = bias != null ? bias + n0 : null;
+            if (Use512)
+            {
+                if (rows == mr) Kernel8x32(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols);
+                else KernelEdge512(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax);
+            }
+            else if (rows == mr && cols == nr)
+            {
+                Kernel6(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax);
+            }
+            else
+            {
+                KernelEdge(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<float> Clamp(Vector512<float> x, Vector512<float> lo, Vector512<float> hi)
+    {
+        x = Vector512.ConditionalSelect(Vector512.LessThan(x, lo), lo, x);
+        return Vector512.ConditionalSelect(Vector512.LessThan(hi, x), hi, x);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -151,10 +177,107 @@ public static unsafe class Gemm
         return Vector.ConditionalSelect(Vector.LessThan(hi, x), hi, x);
     }
 
+    private static readonly Vector512<float> LaneIndex = Vector512.Create(0f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Kernel8x32(int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax, int cols)
+    {
+        Vector512<float> c00 = default, c01 = default, c10 = default, c11 = default, c20 = default, c21 = default, c30 = default, c31 = default;
+        Vector512<float> c40 = default, c41 = default, c50 = default, c51 = default, c60 = default, c61 = default, c70 = default, c71 = default;
+        float* a0 = a, a1 = a + lda, a2 = a + 2 * lda, a3 = a + 3 * lda;
+        float* a4 = a + 4 * lda, a5 = a + 5 * lda, a6 = a + 6 * lda, a7 = a + 7 * lda;
+        for (int kk = 0; kk < k; kk++)
+        {
+            var b0 = Vector512.Load(b);
+            var b1 = Vector512.Load(b + 16);
+            b += 32;
+            var av = Vector512.Create(a0[kk]); c00 = Vector512.FusedMultiplyAdd(av, b0, c00); c01 = Vector512.FusedMultiplyAdd(av, b1, c01);
+            av = Vector512.Create(a1[kk]); c10 = Vector512.FusedMultiplyAdd(av, b0, c10); c11 = Vector512.FusedMultiplyAdd(av, b1, c11);
+            av = Vector512.Create(a2[kk]); c20 = Vector512.FusedMultiplyAdd(av, b0, c20); c21 = Vector512.FusedMultiplyAdd(av, b1, c21);
+            av = Vector512.Create(a3[kk]); c30 = Vector512.FusedMultiplyAdd(av, b0, c30); c31 = Vector512.FusedMultiplyAdd(av, b1, c31);
+            av = Vector512.Create(a4[kk]); c40 = Vector512.FusedMultiplyAdd(av, b0, c40); c41 = Vector512.FusedMultiplyAdd(av, b1, c41);
+            av = Vector512.Create(a5[kk]); c50 = Vector512.FusedMultiplyAdd(av, b0, c50); c51 = Vector512.FusedMultiplyAdd(av, b1, c51);
+            av = Vector512.Create(a6[kk]); c60 = Vector512.FusedMultiplyAdd(av, b0, c60); c61 = Vector512.FusedMultiplyAdd(av, b1, c61);
+            av = Vector512.Create(a7[kk]); c70 = Vector512.FusedMultiplyAdd(av, b0, c70); c71 = Vector512.FusedMultiplyAdd(av, b1, c71);
+        }
+        var lo = Vector512.Create(actMin);
+        var hi = Vector512.Create(actMax);
+        if (cols < 32)
+        {
+            // Partial panel: masked bias loads and masked stores (packed W is zero padded).
+            var m0 = Vector512.LessThan(LaneIndex, Vector512.Create((float)cols));
+            var m1 = Vector512.LessThan(LaneIndex, Vector512.Create((float)(cols - 16)));
+            Vector512<float> pb0 = default, pb1 = default;
+            if (bias != null)
+            {
+                pb0 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, m0, Vector512<float>.Zero);
+                pb1 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias + 16, m1, Vector512<float>.Zero);
+            }
+            StoreMasked(c, c00, c01, pb0, pb1, lo, hi, m0, m1); c += ldc;
+            StoreMasked(c, c10, c11, pb0, pb1, lo, hi, m0, m1); c += ldc;
+            StoreMasked(c, c20, c21, pb0, pb1, lo, hi, m0, m1); c += ldc;
+            StoreMasked(c, c30, c31, pb0, pb1, lo, hi, m0, m1); c += ldc;
+            StoreMasked(c, c40, c41, pb0, pb1, lo, hi, m0, m1); c += ldc;
+            StoreMasked(c, c50, c51, pb0, pb1, lo, hi, m0, m1); c += ldc;
+            StoreMasked(c, c60, c61, pb0, pb1, lo, hi, m0, m1); c += ldc;
+            StoreMasked(c, c70, c71, pb0, pb1, lo, hi, m0, m1);
+            return;
+        }
+        Vector512<float> bias0 = default, bias1 = default;
+        if (bias != null) { bias0 = Vector512.Load(bias); bias1 = Vector512.Load(bias + 16); }
+        Clamp(c00 + bias0, lo, hi).Store(c); Clamp(c01 + bias1, lo, hi).Store(c + 16); c += ldc;
+        Clamp(c10 + bias0, lo, hi).Store(c); Clamp(c11 + bias1, lo, hi).Store(c + 16); c += ldc;
+        Clamp(c20 + bias0, lo, hi).Store(c); Clamp(c21 + bias1, lo, hi).Store(c + 16); c += ldc;
+        Clamp(c30 + bias0, lo, hi).Store(c); Clamp(c31 + bias1, lo, hi).Store(c + 16); c += ldc;
+        Clamp(c40 + bias0, lo, hi).Store(c); Clamp(c41 + bias1, lo, hi).Store(c + 16); c += ldc;
+        Clamp(c50 + bias0, lo, hi).Store(c); Clamp(c51 + bias1, lo, hi).Store(c + 16); c += ldc;
+        Clamp(c60 + bias0, lo, hi).Store(c); Clamp(c61 + bias1, lo, hi).Store(c + 16); c += ldc;
+        Clamp(c70 + bias0, lo, hi).Store(c); Clamp(c71 + bias1, lo, hi).Store(c + 16);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreMasked(float* c, Vector512<float> v0, Vector512<float> v1, Vector512<float> b0, Vector512<float> b1,
+        Vector512<float> lo, Vector512<float> hi, Vector512<float> m0, Vector512<float> m1)
+    {
+        System.Runtime.Intrinsics.X86.Avx512F.MaskStore(c, m0, Clamp(v0 + b0, lo, hi));
+        System.Runtime.Intrinsics.X86.Avx512F.MaskStore(c + 16, m1, Clamp(v1 + b1, lo, hi));
+    }
+
+    /// <summary>Fewer than MR rows (AVX-512): one row at a time with masked stores.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void KernelEdge512(int rows, int cols, int k, float* a, int lda, float* b, float* c, int ldc,
+        float* bias, float actMin, float actMax)
+    {
+        var lo = Vector512.Create(actMin);
+        var hi = Vector512.Create(actMax);
+        var m0 = Vector512.LessThan(LaneIndex, Vector512.Create((float)cols));
+        var m1 = Vector512.LessThan(LaneIndex, Vector512.Create((float)(cols - 16)));
+        Vector512<float> pb0 = default, pb1 = default;
+        if (bias != null)
+        {
+            pb0 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, m0, Vector512<float>.Zero);
+            pb1 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias + 16, m1, Vector512<float>.Zero);
+        }
+        for (int r = 0; r < rows; r++)
+        {
+            float* ar = a + (long)r * lda;
+            float* bb = b;
+            Vector512<float> acc0 = default, acc1 = default;
+            for (int kk = 0; kk < k; kk++)
+            {
+                var av = Vector512.Create(ar[kk]);
+                acc0 = Vector512.FusedMultiplyAdd(av, Vector512.Load(bb), acc0);
+                acc1 = Vector512.FusedMultiplyAdd(av, Vector512.Load(bb + 16), acc1);
+                bb += 32;
+            }
+            StoreMasked(c + (long)r * ldc, acc0, acc1, pb0, pb1, lo, hi, m0, m1);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Kernel6(int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax)
     {
-        int vl = VL;
+        int vl = Vector<float>.Count;
         Vector<float> c00 = default, c01 = default, c10 = default, c11 = default, c20 = default, c21 = default;
         Vector<float> c30 = default, c31 = default, c40 = default, c41 = default, c50 = default, c51 = default;
         float* a0 = a, a1 = a + lda, a2 = a + 2 * lda, a3 = a + 3 * lda, a4 = a + 4 * lda, a5 = a + 5 * lda;
@@ -205,25 +328,39 @@ public static unsafe class Gemm
     private static void KernelEdge(int rows, int cols, int k, float* a, int lda, float* b, float* c, int ldc,
         float* bias, float actMin, float actMax)
     {
-        int vl = VL;
-        int nr = 2 * vl;
+        int nr = NR;
         float* tmp = stackalloc float[nr];
-        var lo = new Vector<float>(actMin);
-        var hi = new Vector<float>(actMax);
         for (int r = 0; r < rows; r++)
         {
             float* ar = a + (long)r * lda;
-            Vector<float> acc0 = default, acc1 = default;
             float* bb = b;
-            for (int kk = 0; kk < k; kk++)
+            if (Use512)
             {
-                var av = new Vector<float>(ar[kk]);
-                acc0 = Vector.FusedMultiplyAdd(av, Unsafe.ReadUnaligned<Vector<float>>(bb), acc0);
-                acc1 = Vector.FusedMultiplyAdd(av, Unsafe.ReadUnaligned<Vector<float>>(bb + vl), acc1);
-                bb += nr;
+                Vector512<float> acc0 = default, acc1 = default;
+                for (int kk = 0; kk < k; kk++)
+                {
+                    var av = Vector512.Create(ar[kk]);
+                    acc0 = Vector512.FusedMultiplyAdd(av, Vector512.Load(bb), acc0);
+                    acc1 = Vector512.FusedMultiplyAdd(av, Vector512.Load(bb + 16), acc1);
+                    bb += nr;
+                }
+                acc0.Store(tmp);
+                acc1.Store(tmp + 16);
             }
-            Unsafe.WriteUnaligned(tmp, acc0);
-            Unsafe.WriteUnaligned(tmp + vl, acc1);
+            else
+            {
+                int vl = Vector<float>.Count;
+                Vector<float> acc0 = default, acc1 = default;
+                for (int kk = 0; kk < k; kk++)
+                {
+                    var av = new Vector<float>(ar[kk]);
+                    acc0 = Vector.FusedMultiplyAdd(av, Unsafe.ReadUnaligned<Vector<float>>(bb), acc0);
+                    acc1 = Vector.FusedMultiplyAdd(av, Unsafe.ReadUnaligned<Vector<float>>(bb + vl), acc1);
+                    bb += nr;
+                }
+                Unsafe.WriteUnaligned(tmp, acc0);
+                Unsafe.WriteUnaligned(tmp + vl, acc1);
+            }
             float* cr = c + (long)r * ldc;
             for (int j = 0; j < cols; j++)
             {

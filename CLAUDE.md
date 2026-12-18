@@ -24,20 +24,22 @@ lives entirely under `dotnet/`. The task backlog and phase plan are in
 ```
 dotnet/
   LiteRT.slnx                  solution
+  build.sh                     installs the SDK if needed, builds, runs tests
   Directory.Build.props        net11.0, LangVersion preview, unsafe, nullable, warnings-as-errors
   src/LiteRT.Schema/           zero-copy FlatBuffer reader for .tflite (Generated/ is GENERATED)
-  src/LiteRT.Runtime/          port of tflite/: tensors, Subgraph, ArenaPlanner, Interpreter,
-                               InterpreterBuilder, op resolver, quantization utils, kernels
-    Kernels/                   one file per builtin op (mirrors tflite/kernels/<op>.cc)
-    Kernels/Internal/          ports of tflite/kernels/internal (reference + optimized helpers)
+  src/LiteRT.Runtime/          port of tflite/: tensors, Subgraph, ArenaPlanner (Memory/),
+                               Interpreter, InterpreterBuilder, op resolver, builtin options
+    Kernels/Ops/               builtin kernels, grouped like tflite/kernels/*.cc
+    Kernels/Internal/          ports of tflite/kernels/internal (shapes, padding,
+                               quantization utils, math helpers)
+    Kernels/Internal/Optimized/  SIMD GEMM, broadcasting elementwise engine
   src/LiteRT/                  public LiteRT API (port of litert/cc): Environment, Model,
-                               CompiledModel, TensorBuffer, Options
-  tests/LiteRT.Tests/          xUnit tests: unit tests + golden tests vs. upstream runtime
+                               Signature, CompiledModel, TensorBuffer, Options
+  tests/LiteRT.Tests/          xUnit: golden tests vs. upstream, ported upstream unit tests, API tests
   tests/golden/                generated golden models + I/O (committed, small)
   tools/gen_schema.py          schema.fbs -> C# reader generator
-  tools/golden/                Python scripts that build test models (TF) and record
-                               reference outputs with the upstream runtime (ai-edge-litert)
-  bench/LiteRT.Benchmarks/     BenchmarkDotNet micro/macro benchmarks
+  tools/golden/make_golden.py  builds test models (TF) and records upstream outputs (ai-edge-litert)
+  tools/LiteRT.BenchmarkModel/ port of benchmark_model (latency, arena, allocations, per-op profile)
 ```
 
 Upstream ↔ port mapping (keep names recognisable so diffs are reviewable):
@@ -45,15 +47,14 @@ Upstream ↔ port mapping (keep names recognisable so diffs are reviewable):
 | Upstream (C++)                                   | Port (C#)                                   |
 |--------------------------------------------------|---------------------------------------------|
 | `tflite/converter/schema/schema.fbs`             | `LiteRT.Schema/Generated/Schema.g.cs`        |
-| `tflite/core/c/common.h` (`TfLiteTensor`, …)     | `LiteRT.Runtime/Tensor.cs`, `TfLiteType.cs`  |
+| `tflite/core/c/common.h` (`TfLiteTensor`, …)     | `LiteRT.Runtime/Tensor.cs`, `Types.cs`       |
 | `tflite/core/subgraph.cc`                        | `LiteRT.Runtime/Subgraph.cs`                 |
 | `tflite/arena_planner.cc`, `simple_memory_arena.cc` | `LiteRT.Runtime/Memory/*.cs`              |
 | `tflite/core/interpreter{,_builder}.cc`          | `LiteRT.Runtime/Interpreter*.cs`             |
-| `tflite/core/api/flatbuffer_conversions.cc`      | `LiteRT.Runtime/BuiltinOptions*.cs`          |
-| `tflite/kernels/<op>.cc`                         | `LiteRT.Runtime/Kernels/<Op>.cs`             |
-| `tflite/kernels/internal/reference/*.h`          | `LiteRT.Runtime/Kernels/Internal/Reference/` |
+| `tflite/core/api/flatbuffer_conversions.cc`      | `LiteRT.Runtime/BuiltinOptionsParser.cs`, `BuiltinData.cs` |
+| `tflite/kernels/<op>.cc`                         | `LiteRT.Runtime/Kernels/Ops/*.cs`            |
 | `tflite/kernels/internal/optimized/*.h`          | `LiteRT.Runtime/Kernels/Internal/Optimized/` |
-| `tflite/kernels/internal/quantization_util.cc`, `common.h` | `Kernels/Internal/QuantizationUtil.cs`, `FixedPoint.cs` |
+| `tflite/kernels/internal/quantization_util.cc`, `common.h` | `Kernels/Internal/QuantizationUtil.cs` |
 | `litert/cc/litert_*.h`                           | `LiteRT/*.cs`                               |
 
 ## Build & test
@@ -63,8 +64,18 @@ The .NET 11 SDK is not preinstalled in cloud containers:
 ```bash
 curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 11.0 --quality preview --install-dir $HOME/.dotnet
 export PATH=$HOME/.dotnet:$PATH DOTNET_CLI_TELEMETRY_OPTOUT=1
-cd dotnet && dotnet build -c Release && dotnet test -c Release
+cd dotnet && dotnet build -c Release LiteRT.slnx && dotnet test -c Release tests/LiteRT.Tests
+# or simply: dotnet/build.sh
 ```
+
+Benchmarking (always warm up: tiered JIT makes the first ~100 invokes slower):
+
+```bash
+dotnet run -c Release --project dotnet/tools/LiteRT.BenchmarkModel -- --graph=model.tflite --num_threads=4 --enable_op_profiling=true
+```
+
+Compare against upstream with the same venv used for golden data (`OpResolverType.AUTO`
+= XNNPACK, `BUILTIN_WITHOUT_DEFAULT_DELEGATES` = the builtin kernels being ported).
 
 Regenerating the schema reader (only when `schema.fbs` changes):
 
@@ -90,6 +101,11 @@ runtime, run it, and compare. Never edit golden outputs by hand.
   OpData, `kReference`/`kGenericOptimized` kernel variants, error checks). When
   deviating for .NET reasons, leave a `// Port note:` comment explaining why.
 - Each ported file starts with a header naming the upstream file(s) it ports.
+- Hot loops must not read captured closure variables: copy kernel arguments into a
+  struct / locals and call a static worker (closure fields defeat register allocation).
+  Mark inner kernels `[MethodImpl(MethodImplOptions.AggressiveOptimization)]`.
+- Golden models must be generated with default delegates disabled
+  (`BUILTIN_WITHOUT_DEFAULT_DELEGATES`) so outputs come from the kernels being ported.
 - Keep a reference implementation for every optimized kernel; tests must check
   optimized == reference (bit-exact for integer paths).
 - Tensor storage is unmanaged, 64-byte aligned arena memory (like TFLite);

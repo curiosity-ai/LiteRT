@@ -19,7 +19,9 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
       runs them through upstream LiteRT, writes `.tflite` + `.npz`
 - [x] `.npz`/`.npy` reader in tests; golden test runner (xUnit theory over cases)
 - [ ] CI-style script `dotnet/build.sh` (install SDK if missing, build, test)
-- [ ] BenchmarkDotNet project with a per-op and a per-model suite
+- [x] `tools/LiteRT.BenchmarkModel`: port of `benchmark_model` (latency, arena size,
+      managed allocations per invoke, per-op-type profile)
+- [ ] BenchmarkDotNet micro-benchmarks per kernel
 
 ## Phase 1 — Core runtime (port of `tflite/core`)
 
@@ -41,9 +43,11 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [ ] Control flow subgraphs (WHILE, IF, CALL_ONCE, STABLEHLO_COMPOSITE)
 - [ ] Sparse tensors (DENSIFY, sparse FC)
 - [ ] String tensors (`string_util`)
-- [ ] External buffers / buffers beyond 2 GB (offset/size in `Buffer` table)
+- [~] External buffers / buffers beyond 2 GB (`Buffer.offset/size` handled; `external_buffer` not)
 - [ ] Profiler hooks (`tflite/profiling`) → `IProfiler` + EventSource
-- [ ] Cancellation (`Interpreter.Cancel`)
+- [x] Cancellation (`Interpreter.Cancel`)
+- [ ] FlatBuffer verifier (bounds-check untrusted models before use)
+- [ ] Zero-copy tensor binding (`kTfLiteCustom` allocations) for CompiledModel buffers
 
 ## Phase 2 — Kernel infrastructure (port of `tflite/kernels/internal`)
 
@@ -53,9 +57,11 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
       `CalculateActivationRange*`, `PopulateConvolutionQuantizationParams`
 - [ ] gemmlowp `FixedPoint` (exp_on_negative_values, logistic, tanh, one_over_one_plus_x)
 - [ ] LUT helpers (`reference/integer_ops/lut.h`) for int8/int16 activations
-- [x] CPU backend context: thread pool (`CpuBackendThreadpool`) via `Parallel.For`
-      with deterministic partitioning
-- [x] Float GEMM: blocked, SIMD (Vector256/512 FMA), multithreaded
+- [x] CPU backend context: persistent spin-then-block worker pool (pthreadpool-like),
+      deterministic task partitioning
+- [x] Float GEMM: packed weights, AVX-512 8x32 micro-kernel (masked edges), Vector<T>
+      6x16 fallback, cache-aware tile order, multithreaded
+- [x] Vectorized erf / tanh (`VectorMath`)
 - [ ] Integer GEMM (int8×int8→int32, uint8, int16×int8) with AVX2 / AVX-VNNI /
       AdvSimd dot-product paths (ruy equivalent)
 - [ ] Hybrid (float activations × int8 weights) GEMM + `tensor_utils`
@@ -93,9 +99,10 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] BROADCAST_TO
 - [ ] TRANSPOSE_CONV
 - [ ] SPACE_TO_DEPTH, DEPTH_TO_SPACE, SPACE_TO_BATCH_ND, BATCH_TO_SPACE_ND
-- [ ] GATHER_ND, SCATTER_ND, ONE_HOT, CUMSUM, TOPK_V2, WHERE, REVERSE_V2, MIRROR_PAD
-- [ ] DYNAMIC_UPDATE_SLICE, EMBEDDING_LOOKUP, ADD_N, RANK, BROADCAST_ARGS
-- [ ] LOCAL_RESPONSE_NORMALIZATION, L2_POOL_2D, LOG, ATAN2
+- [ ] GATHER_ND, SCATTER_ND, ONE_HOT, CUMSUM, TOPK_V2, WHERE, REVERSE_V2
+- [ ] DYNAMIC_UPDATE_SLICE, EMBEDDING_LOOKUP, ADD_N, BROADCAST_ARGS
+- [x] L2_POOL_2D, LOG, RANK, MIRROR_PAD, REDUCE_ANY/ALL
+- [ ] LOCAL_RESPONSE_NORMALIZATION, ATAN2
 - [ ] CONV_3D, CONV_3D_TRANSPOSE, MATRIX_DIAG, MATRIX_SET_DIAG, REVERSE_SEQUENCE
 - [ ] SEGMENT_SUM, UNSORTED_SEGMENT_*, UNIQUE, BUCKETIZE, SPARSE_TO_DENSE
 - [ ] NON_MAX_SUPPRESSION_V4/V5, DETECTION_POSTPROCESS (custom)
@@ -123,16 +130,15 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 
 ## Phase 4 — LiteRT API & end-to-end CPU validation
 
-- [x] `Environment`, `Model`, `CompiledModel` (CPU accelerator), `TensorBuffer`
-      (host memory), `Options` / `CpuOptions` (num threads)
+- [x] `Environment`, `Model`, `Signature`, `CompiledModel` (CPU accelerator),
+      `TensorBuffer` (host memory), `Options` / `CpuOptions` (num threads)
 - [ ] `TensorBufferRequirements`, buffer types, `Event`
-- [ ] Signature-based run (`Run(signatureKey, inputMap, outputMap)`) — done for
-      default signature, needs named-map overload
+- [x] Signature-based run by index, key, and name-keyed maps
 - [ ] Custom op API (`litert_custom_op_kernel.h`)
-- [ ] End-to-end golden models: MobileNetV2 (float + int8), ResNet-ish CNN,
-      small Transformer encoder, small decoder LLM block, LSTM model
-- [ ] Performance pass vs. upstream (`benchmark_model` equivalent): within 1.5×
-      of upstream XNNPACK-free CPU path on x64 for the end-to-end set
+- [~] End-to-end golden models: small CNN, MLP, attention block (float) done;
+      MobileNetV2 int8, decoder LLM block, LSTM model to do
+- [~] Performance pass vs. upstream (see table below): float path done, quantized
+      path to do; multi-thread scaling on small ops still behind XNNPACK
 - [ ] Memory pass: arena size within 5% of upstream (`ArenaPlanner` parity)
 - [ ] NuGet packaging, AOT/trimming compatibility (`IsAotCompatible`)
 
@@ -162,8 +168,31 @@ Vulkan). Plan:
 
 ## Validation status
 
-Golden suite: `dotnet/tests/golden` — see `tools/golden/make_golden.py` for
-the list of cases. Run `dotnet test` to verify.
+- Golden suite (`dotnet/tests/golden`, generated by `tools/golden/make_golden.py`):
+  101 cases covering every implemented op plus 3 small end-to-end models, run at 1
+  and 4 threads. All pass; worst float deviation from upstream is < 1e-6 absolute.
+  Integer/bool outputs are compared bit-exactly.
+- Ported upstream unit tests: `simple_memory_arena_test`, `quantization_util_test`
+  (QuantizeMultiplier*, MultiplyByQuantizedMultiplier*, CalculateInputRadius).
+- `CompiledModel` API tests (run, resize, error paths).
+- `dotnet test` → 232 passing.
+
+## Performance status (CPU, float32)
+
+Median latency, Intel Xeon (Sapphire Rapids, 4 vCPU, AVX-512), `tools/LiteRT.BenchmarkModel`
+vs. `ai-edge-litert` 2.5 (same machine, interleaved runs):
+
+| Model | Threads | Upstream builtin kernels | Upstream + XNNPACK | C# port |
+|---|---|---|---|---|
+| MobileNetV2 224 | 1 | 31.2 ms | 8.2–8.5 ms | 9.4–9.9 ms |
+| MobileNetV2 224 | 4 | 26.4 ms | 2.7–3.0 ms | 4.0–4.1 ms |
+| Transformer (4 layers, 128x256) | 1 | 47.0 ms | 10.1 ms | 10.1 ms |
+| Transformer (4 layers, 128x256) | 4 | 49.6 ms | 4.0–4.4 ms | 4.5–5.4 ms |
+
+Next perf items: multi-thread efficiency of medium GEMMs and depthwise conv, fused
+softmax, BatchMatMul without per-batch repacking, im2col-free 3x3 conv, NUMA-agnostic
+thread pinning. Benchmarks need warm-up (tiered JIT): the tool runs 100 warm-up
+invocations by default.
 
 ## Known deviations from upstream
 
@@ -174,3 +203,14 @@ the list of cases. Run `dotnet test` to verify.
   bit-exact (integer).
 - XNNPACK delegate is not ported; the port's built-in optimized kernels play
   its role.
+- Kernel errors are thrown as `TfLiteException` and converted to `TfLiteStatus` at the
+  op boundary (upstream returns statuses through `TF_LITE_ENSURE*`).
+- The op resolver registers each implemented op for versions 1..16; kernels validate
+  types/options themselves.
+- Read-only tensors are never copied for alignment (model bytes are 64-byte aligned
+  or memory-mapped); kernels use unaligned-safe loads.
+- DIV int32 rejects zero denominators (upstream: undefined behaviour).
+- Float transcendental ops use .NET/SIMD implementations (`Vector.Exp`, minimax erf,
+  `TensorPrimitives`) instead of Eigen; results stay within the golden tolerance.
+- The LiteRT C# API throws `LiteRtException` instead of returning `Expected<T>`;
+  `CompiledModel.Run` copies host buffers into the arena (zero-copy binding is a TODO).

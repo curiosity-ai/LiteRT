@@ -561,7 +561,10 @@ internal static unsafe class QuantDepthwise
     {
         public int[] Multiplier = [], Shift = [], LeftShift = [], RightShift = [];
         public int ActMin, ActMax;
-        /// <summary>Filter widened to int32 [fh*fw, outC] (constant filters only).</summary>
+        /// <summary>
+        /// Filter widened to int32 [fh*fw, outC] with zero high halves (constant filters only), so that
+        /// vpmaddwd on (x + input_offset, which fits int16) computes exactly (x + offset)·f per lane.
+        /// </summary>
         public int[]? Filter32;
         public nint FilterSource;
     }
@@ -585,7 +588,7 @@ internal static unsafe class QuantDepthwise
         {
             long n = filter.NumElements;
             data.Filter32 = new int[n];
-            for (long i = 0; i < n; i++) data.Filter32[i] = ((sbyte*)filter.Data)[i];
+            for (long i = 0; i < n; i++) data.Filter32[i] = (ushort)(short)((sbyte*)filter.Data)[i];
             data.FilterSource = (nint)filter.Data;
         }
     }
@@ -634,7 +637,8 @@ internal static unsafe class QuantDepthwise
                         for (int kx = kxs; kx < kxe; kx++)
                         {
                             var iv = Avx512F.ConvertToVector512Int32(Vector128.Load(irow + (long)(ix0 + a.Dw * kx) * inC)) + off;
-                            acc += Vector512.Load(frow + (long)kx * outC) * iv;
+                            // lo16(iv)·lo16(f) + hi16(iv)·0: one vpmaddwd instead of vpmulld.
+                            acc += Avx512BW.MultiplyAddAdjacent(iv.AsInt16(), Vector512.Load(frow + (long)kx * outC).AsInt16());
                         }
                     }
                     var bv = bs != null ? Vector512.Load(bs + c) : Vector512<int>.Zero;
@@ -665,7 +669,7 @@ internal static unsafe class QuantDepthwise
         int sh = p.StrideHeight, sw = p.StrideWidth, dh = p.DilationHeightFactor, dw = p.DilationWidthFactor;
         int totalRows = batches * outH;
 
-        if (dm == 1 && Requantize.IsSupported && data.Filter32 != null && outC % 16 == 0)
+        if (dm == 1 && Requantize.IsSupported && Avx512BW.IsSupported && data.Filter32 != null && outC % 16 == 0)
         {
             var a = new DwArgs
             {

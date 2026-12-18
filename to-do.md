@@ -55,15 +55,19 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] `QuantizationUtil`: `QuantizeMultiplier`, `MultiplyByQuantizedMultiplier*`,
       `SaturatingRoundingDoublingHighMul`, `RoundingDivideByPOT`,
       `CalculateActivationRange*`, `PopulateConvolutionQuantizationParams`
-- [ ] gemmlowp `FixedPoint` (exp_on_negative_values, logistic, tanh, one_over_one_plus_x)
-- [ ] LUT helpers (`reference/integer_ops/lut.h`) for int8/int16 activations
+- [x] gemmlowp `FixedPoint` (exp_on_negative_values, logistic, tanh, one_over_one_plus_x,
+      GetReciprocal, PreprocessSoftmaxScaling) — accuracy + upstream-value tests
+- [x] LUT helpers for int8 activations (`LUTPopulate<int8/uint8>`)
+- [ ] int16 LUT (`LUTPopulateInt16`)
 - [x] CPU backend context: persistent spin-then-block worker pool (pthreadpool-like),
       deterministic task partitioning
 - [x] Float GEMM: packed weights, AVX-512 8x32 micro-kernel (masked edges), Vector<T>
       6x16 fallback, cache-aware tile order, multithreaded
 - [x] Vectorized erf / tanh (`VectorMath`)
-- [ ] Integer GEMM (int8×int8→int32, uint8, int16×int8) with AVX2 / AVX-VNNI /
-      AdvSimd dot-product paths (ruy equivalent)
+- [x] Int8 GEMM (int8×int8→int32) with AVX-512 VNNI 8×16 micro-kernel + portable fallback;
+      accumulators equal the reference kernel's (bit-exact)
+- [x] AVX-512 `MultiplyByQuantizedMultiplier` (bit-exact with scalar double rounding)
+- [ ] uint8 / int16×int8 GEMM; AVX2-VNNI (256-bit) and AdvSimd dot-product paths
 - [ ] Hybrid (float activations × int8 weights) GEMM + `tensor_utils`
 - [ ] Float16 / BFloat16 conversion helpers (`Half`, `BFloat16`)
 - [ ] Int4 / Int2 packing helpers
@@ -111,13 +115,20 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [ ] BITCAST, BITWISE_XOR, RIGHT_SHIFT, DILATE, REDUCE_WINDOW
 
 ### 3b. Quantized (int8 / uint8 / int16) — bit-exact
-- [ ] QUANTIZE, DEQUANTIZE (incl. per-channel, blockwise)
-- [ ] ADD/SUB/MUL int8, uint8, int16
-- [ ] FULLY_CONNECTED int8/uint8/int16x8, per-channel, int4 weights
-- [ ] CONV_2D / DEPTHWISE_CONV_2D int8 per-channel, uint8, int16x8
-- [ ] AVERAGE/MAX_POOL int8/uint8/int16
-- [ ] SOFTMAX, LOGISTIC, TANH, HARD_SWISH, LEAKY_RELU int8/int16 (LUT / fixed-point)
-- [ ] CONCATENATION/RESHAPE/TRANSPOSE/PAD/MEAN quantized
+- [x] QUANTIZE (float→int8/uint8/int16, requantize), DEQUANTIZE (int8/uint8/int16/fp16)
+- [ ] per-channel / blockwise QUANTIZE & DEQUANTIZE
+- [x] ADD/SUB/MUL int8, uint8 (broadcast; vectorized same-shape int8 path)
+- [ ] ADD/SUB/MUL int16 (POT and general scale)
+- [x] FULLY_CONNECTED int8 (per-tensor and per-channel)
+- [ ] FULLY_CONNECTED uint8, int16x8, int4/int2 weights, non-constant int8 weights
+- [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
+- [ ] CONV_2D / DEPTHWISE_CONV_2D uint8, int16x8; faster int8 depthwise (vpmaddwd)
+- [x] AVERAGE/MAX_POOL int8/uint8
+- [ ] pooling int16
+- [x] SOFTMAX int8/uint8 (reference gemmlowp path; LUT fallback for tiny scales), LOGISTIC/TANH int8/uint8 (LUT)
+- [ ] HARD_SWISH, LEAKY_RELU, RELU*, ELU, GELU quantized; int16 softmax/logistic/tanh
+- [x] CONCATENATION (equal params, as upstream int8), RESHAPE/TRANSPOSE/PAD (type-agnostic), MEAN int8/uint8/int16
+- [ ] quantized SUM / REDUCE_PROD, uint8 concat with rescaling
 - [ ] BATCH_MATMUL int8/int16
 - [ ] Hybrid ops (dynamic-range quantized FC/Conv/BatchMatMul/LSTM)
 
@@ -175,7 +186,10 @@ Vulkan). Plan:
 - Ported upstream unit tests: `simple_memory_arena_test`, `quantization_util_test`
   (QuantizeMultiplier*, MultiplyByQuantizedMultiplier*, CalculateInputRadius).
 - `CompiledModel` API tests (run, resize, error paths).
-- `dotnet test` → 232 passing.
+- Quantized golden cases (prefix `q_`, 14 cases incl. an int8 CNN): outputs are compared
+  **bit-exactly** against upstream's reference kernels (`BUILTIN_REF`) and within ±1 LSB of
+  upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
+- `dotnet test` → 265 passing.
 
 ## Performance status (CPU, float32)
 
@@ -188,6 +202,16 @@ vs. `ai-edge-litert` 2.5 (same machine, interleaved runs):
 | MobileNetV2 224 | 4 | 26.4 ms | 2.7–3.0 ms | 4.0–4.1 ms |
 | Transformer (4 layers, 128x256) | 1 | 47.0 ms | 10.1 ms | 10.1 ms |
 | Transformer (4 layers, 128x256) | 4 | 49.6 ms | 4.0–4.4 ms | 4.5–5.4 ms |
+
+Int8 (full-integer MobileNetV2, same machine):
+
+| Model | Threads | Upstream builtin kernels | Upstream + XNNPACK | C# port |
+|---|---|---|---|---|
+| MobileNetV2 int8 | 1 | 18.0 ms | 4.0 ms | 12.1 ms |
+| MobileNetV2 int8 | 4 | 18–39 ms | 1.9 ms | 5.1 ms |
+
+Next int8 perf items: depthwise via `vpmaddwd` instead of `vpmulld`, 8×32 int8 GEMM tiles,
+cheaper output stage for small-K GEMMs, vectorized int8 pooling and mean.
 
 Next perf items: multi-thread efficiency of medium GEMMs and depthwise conv, fused
 softmax, BatchMatMul without per-batch repacking, im2col-free 3x3 conv, NUMA-agnostic

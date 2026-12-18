@@ -561,6 +561,9 @@ internal static unsafe class QuantDepthwise
     {
         public int[] Multiplier = [], Shift = [], LeftShift = [], RightShift = [];
         public int ActMin, ActMax;
+        /// <summary>Filter widened to int32 [fh*fw, outC] (constant filters only).</summary>
+        public int[]? Filter32;
+        public nint FilterSource;
     }
 
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
@@ -578,6 +581,68 @@ internal static unsafe class QuantDepthwise
         data.LeftShift = new int[outC];
         data.RightShift = new int[outC];
         Requantize.SplitShifts(data.Shift, data.LeftShift, data.RightShift);
+        if (IsConstantTensor(filter) && data.FilterSource != (nint)filter.Data)
+        {
+            long n = filter.NumElements;
+            data.Filter32 = new int[n];
+            for (long i = 0; i < n; i++) data.Filter32[i] = ((sbyte*)filter.Data)[i];
+            data.FilterSource = (nint)filter.Data;
+        }
+    }
+
+    private struct DwArgs
+    {
+        public sbyte* In, Out;
+        public int* Filter, Bias, Mult, Ls, Rs;
+        public int InH, InW, InC, Fh, Fw, OutH, OutW, OutC, Sh, Sw, Dh, Dw, PadH, PadW, InputOffset, OutputOffset, ActMin, ActMax;
+    }
+
+    /// <summary>Vectorized depthwise (depth multiplier 1, channels % 16 == 0): int32 accumulators stay in
+    /// registers per 16-channel block; arithmetic identical to the reference kernel.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static void RowsVec(in DwArgs a, int r0, int r1)
+    {
+        sbyte* inp = a.In, outp = a.Out;
+        int* flt = a.Filter, bs = a.Bias;
+        int inH = a.InH, inW = a.InW, inC = a.InC, fh = a.Fh, fw = a.Fw, outH = a.OutH, outW = a.OutW, outC = a.OutC;
+        var off = Vector512.Create(a.InputOffset);
+        var outOff = Vector512.Create(a.OutputOffset);
+        var mn = Vector512.Create(a.ActMin);
+        var mx = Vector512.Create(a.ActMax);
+        for (int r = r0; r < r1; r++)
+        {
+            int b = r / outH, oy = r % outH;
+            int iy0 = oy * a.Sh - a.PadH;
+            int kys = 0, kye = fh;
+            while (kys < fh && iy0 + a.Dh * kys < 0) kys++;
+            while (kye > kys && iy0 + a.Dh * (kye - 1) >= inH) kye--;
+            sbyte* inB = inp + (long)b * inH * inW * inC;
+            for (int ox = 0; ox < outW; ox++)
+            {
+                int ix0 = ox * a.Sw - a.PadW;
+                int kxs = 0, kxe = fw;
+                while (kxs < fw && ix0 + a.Dw * kxs < 0) kxs++;
+                while (kxe > kxs && ix0 + a.Dw * (kxe - 1) >= inW) kxe--;
+                sbyte* dst = outp + (((long)b * outH + oy) * outW + ox) * outC;
+                for (int c = 0; c < outC; c += 16)
+                {
+                    var acc = Vector512<int>.Zero;
+                    for (int ky = kys; ky < kye; ky++)
+                    {
+                        sbyte* irow = inB + ((long)(iy0 + a.Dh * ky) * inW) * inC + c;
+                        int* frow = flt + (long)ky * fw * outC + c;
+                        for (int kx = kxs; kx < kxe; kx++)
+                        {
+                            var iv = Avx512F.ConvertToVector512Int32(Vector128.Load(irow + (long)(ix0 + a.Dw * kx) * inC)) + off;
+                            acc += Vector512.Load(frow + (long)kx * outC) * iv;
+                        }
+                    }
+                    var bv = bs != null ? Vector512.Load(bs + c) : Vector512<int>.Zero;
+                    var v = Requantize.Stage(acc, bv, Vector512.Load(a.Mult + c), Vector512.Load(a.Ls + c), Vector512.Load(a.Rs + c), outOff, mn, mx);
+                    Requantize.StoreInt8(dst + c, v);
+                }
+            }
+        }
     }
 
     /// <summary>Port of reference_integer_ops::DepthwiseConvPerChannel (int8).</summary>
@@ -599,6 +664,29 @@ internal static unsafe class QuantDepthwise
         int* pm = pmF, pls = plsF, prs = prsF;
         int sh = p.StrideHeight, sw = p.StrideWidth, dh = p.DilationHeightFactor, dw = p.DilationWidthFactor;
         int totalRows = batches * outH;
+
+        if (dm == 1 && Requantize.IsSupported && data.Filter32 != null && outC % 16 == 0)
+        {
+            var a = new DwArgs
+            {
+                In = inp, Bias = bs, Out = outp, InH = inH, InW = inW, InC = inC, Fh = fh, Fw = fw, OutH = outH, OutW = outW, OutC = outC,
+                Sh = sh, Sw = sw, Dh = dh, Dw = dw, PadH = pad.Height, PadW = pad.Width, InputOffset = inputOffset, OutputOffset = outputOffset,
+                ActMin = actMin, ActMax = actMax,
+            };
+            fixed (int* f32 = data.Filter32) fixed (int* qm = data.Multiplier) fixed (int* qls = data.LeftShift) fixed (int* qrs = data.RightShift)
+            {
+                a.Filter = f32; a.Mult = qm; a.Ls = qls; a.Rs = qrs;
+                int thr = ctx.EffectiveNumThreads;
+                long wk = (long)totalRows * outW * outC * fh * fw;
+                if (thr <= 1 || wk < 1 << 15 || totalRows < 2) RowsVec(in a, 0, totalRows);
+                else
+                {
+                    int tk = Math.Min(thr * 2, totalRows);
+                    ctx.Execute(tk, t => RowsVec(in a, totalRows * t / tk, totalRows * (t + 1) / tk));
+                }
+            }
+            return;
+        }
 
         void Rows(int r0, int r1)
         {
@@ -683,6 +771,8 @@ internal static unsafe class QuantDepthwise
         }
     }
 }
+
+internal static unsafe partial class QuantDepthwiseVec { }
 
 // ------------------------------------------------------------------- POOLING (int8 / uint8)
 internal static unsafe class QuantPooling

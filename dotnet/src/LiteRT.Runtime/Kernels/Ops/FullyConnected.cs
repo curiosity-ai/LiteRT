@@ -1,4 +1,4 @@
-// Port of tflite/kernels/fully_connected.cc (float32 path; quantized/hybrid tracked in to-do.md).
+// Port of tflite/kernels/fully_connected.cc (float32 path; int8 in QuantizedOps.cs, hybrid in HybridOps.cs).
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
@@ -12,10 +12,12 @@ public static unsafe class FullyConnectedKernel
         public bool PackedIsConstant;
         public nint PackedSource;
         public QuantGemmData? Quant;
+        public HybridGemmData? Hybrid;
         public void Dispose()
         {
             Packed.Dispose();
             Quant?.Dispose();
+            Hybrid?.Dispose();
         }
     }
 
@@ -61,7 +63,15 @@ public static unsafe class FullyConnectedKernel
         int numUnits = filter.Dims[0];
         if (bias != null) EnsureEq(bias.NumElements, (long)filter.Dims[0]);
 
-        if (input.Type == TfLiteType.Float32)
+        bool hybrid = input.Type == TfLiteType.Float32 && filter.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int4;
+        if (hybrid)
+        {
+            if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Float32);
+            output.Type = TfLiteType.Float32;
+            data.Hybrid ??= new HybridGemmData();
+            HybridFullyConnected.Prepare(filter, data.Hybrid);
+        }
+        else if (input.Type == TfLiteType.Float32)
         {
             EnsureTypesEq(filter.Type, TfLiteType.Float32);
             if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Float32);
@@ -74,7 +84,7 @@ public static unsafe class FullyConnectedKernel
         }
 
         // Pack constant weights once (port of the ruy prepacked-weights cache).
-        if (input.Type != TfLiteType.Float32) { }
+        if (input.Type != TfLiteType.Float32 || hybrid) { }
         else if (IsConstantTensor(filter))
         {
             if (!data.PackedIsConstant || data.PackedSource != (nint)filter.Data)
@@ -118,6 +128,11 @@ public static unsafe class FullyConnectedKernel
             var o = output.AsSpan<float>();
             int units = filter.Dims[0];
             for (int i = 0; i < o.Length; i++) o[i] = bias != null ? ((float*)bias.Data)[i % units] : 0f;
+            return TfLiteStatus.Ok;
+        }
+        if (data.Hybrid != null && filter.Type != TfLiteType.Float32 && input.Type == TfLiteType.Float32)
+        {
+            HybridFullyConnected.Eval(context, p, input, filter, bias, output, data.Hybrid);
             return TfLiteStatus.Ok;
         }
         if (input.Type != TfLiteType.Float32)

@@ -736,6 +736,50 @@ def _():
     return _tf_keras_lstm(2, 5, 3, 6, activation="relu", return_sequences=True), [randn(2, 5, 3)]
 
 
+# ---------------------------------------------------------------- dynamic-range ("hybrid") and fp16 weights
+def convert_keras_drq(model, fp16=False):
+    for w in model.weights:  # non-zero biases so the converter keeps them
+        w.assign(RNG.standard_normal(w.shape).astype(np.float32) * 0.2)
+    conv = tf.lite.TFLiteConverter.from_keras_model(model)
+    conv.optimizations = [tf.lite.Optimize.DEFAULT]
+    if fp16:
+        conv.target_spec.supported_types = [tf.float16]
+    return conv.convert()
+
+
+@case("hybrid_fc")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((300,), batch_size=3), tf.keras.layers.Dense(64, activation="relu"),
+                             tf.keras.layers.Dense(40)])
+    return convert_keras_drq(m), [randn(3, 300)]
+
+
+@case("hybrid_fc_zero_row")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((256,), batch_size=2), tf.keras.layers.Dense(33)])
+    x = randn(2, 256)
+    x[1] = 0
+    return convert_keras_drq(m), [x]
+
+
+@case("hybrid_conv")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((9, 9, 32), batch_size=2),
+                             tf.keras.layers.Conv2D(48, 3, padding="same", activation="relu"),
+                             tf.keras.layers.Conv2D(40, 3, strides=2, padding="valid"),
+                             tf.keras.layers.DepthwiseConv2D(3, depth_multiplier=32, padding="same", activation="relu6"),
+                             tf.keras.layers.Conv2D(36, 1)])
+    return convert_keras_drq(m), [randn(2, 9, 9, 32)]
+
+
+@case("fp16_weights_cnn")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((8, 8, 3), batch_size=1),
+                             tf.keras.layers.Conv2D(16, 3, padding="same", activation="relu"),
+                             tf.keras.layers.Flatten(), tf.keras.layers.Dense(10)])
+    return convert_keras_drq(m, fp16=True), [randn(1, 8, 8, 3)]
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None

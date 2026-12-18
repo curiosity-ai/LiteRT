@@ -16,10 +16,12 @@ public static unsafe class ConvKernel
         public PackedMatrix[] Packed = [];
         public nint PackedSource;
         public QuantConv.Data? Quant;
+        public HybridConv.Data? Hybrid;
         public void Dispose()
         {
             foreach (var p in Packed) p.Dispose();
             Quant?.Dispose();
+            Hybrid?.Dispose();
         }
     }
 
@@ -51,6 +53,18 @@ public static unsafe class ConvKernel
         EnsureEq(filter.Dims[0] % data.Groups, 0);
 
         var bias = hasBias ? GetInput(context, node, 2) : null;
+        if (input.Type == TfLiteType.Float32 && filter.Type is TfLiteType.Int8 or TfLiteType.Int4)
+        {
+            // Hybrid (dynamic-range quantized) convolution.
+            output.Type = TfLiteType.Float32;
+            if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Float32);
+            data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
+                p.DilationWidthFactor, input.Dims[1], input.Dims[2], filter.Dims[1], filter.Dims[2], p.Padding, out int hh, out int hw);
+            data.Hybrid ??= new HybridConv.Data();
+            HybridConv.Prepare(filter, data.Groups, data.Hybrid);
+            node.Temporaries = [];
+            return context.ResizeTensor(output, [input.Dims[0], hh, hw, filter.Dims[0]]);
+        }
         if (input.Type != TfLiteType.Float32)
         {
             int ow0 = 0, oh0 = 0;
@@ -133,6 +147,11 @@ public static unsafe class ConvKernel
         var bias = hasBias ? GetInput(context, node, 2) : null;
         var output = GetOutput(context, node, 0);
 
+        if (input.Type == TfLiteType.Float32 && filter.Type != TfLiteType.Float32)
+        {
+            HybridConv.Eval(context, p, data.Padding, input, filter, bias, output, data.Hybrid!);
+            return TfLiteStatus.Ok;
+        }
         if (input.Type != TfLiteType.Float32)
         {
             QuantConv.Eval(context, input, filter, output, p, data.Padding, data.Quant!);

@@ -13,7 +13,7 @@ namespace LiteRT.Runtime.Kernels.Ops;
 
 public static unsafe class DepthwiseConvKernel
 {
-    private sealed class OpData { public TfLitePaddingValues Padding; public int DepthMultiplier; public QuantDepthwise.Data? Quant; }
+    private sealed class OpData { public TfLitePaddingValues Padding; public int DepthMultiplier; public QuantDepthwise.Data? Quant; public HybridDepthwise.Data? Hybrid; }
 
     public static TfLiteRegistration Register() => new()
     {
@@ -42,7 +42,14 @@ public static unsafe class DepthwiseConvKernel
         Ensure(filter.Dims[1] > 0 && filter.Dims[2] > 0 && filter.Dims[3] > 0);
         EnsureEq(filter.Dims[0], 1);
         bool quantized = input.Type != TfLiteType.Float32;
-        if (!quantized)
+        bool hybrid = !quantized && filter.Type != TfLiteType.Float32;
+        if (hybrid)
+        {
+            output.Type = TfLiteType.Float32;
+            HybridDepthwise.Prepare(filter);
+            data.Hybrid ??= new HybridDepthwise.Data();
+        }
+        else if (!quantized)
         {
             output.Type = TfLiteType.Float32;
             EnsureTypesEq(filter.Type, TfLiteType.Float32);
@@ -78,6 +85,11 @@ public static unsafe class DepthwiseConvKernel
         bool hasBias = node.Inputs.Length == 3 && node.Inputs[2] >= 0;
         var bias = hasBias ? GetInput(context, node, 2) : null;
         var output = GetOutput(context, node, 0);
+        if (input.Type == TfLiteType.Float32 && filter.Type != TfLiteType.Float32)
+        {
+            HybridDepthwise.Eval(p, data.Padding, data.DepthMultiplier, input, filter, bias, output, data.Hybrid!);
+            return TfLiteStatus.Ok;
+        }
         if (input.Type != TfLiteType.Float32)
         {
             QuantDepthwise.Eval(input, filter, bias, output, p, data.Padding, data.DepthMultiplier, data.Quant!, context.CpuBackendContext);

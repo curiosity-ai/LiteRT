@@ -70,7 +70,7 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
       accumulators equal the reference kernel's (bit-exact)
 - [x] AVX-512 `MultiplyByQuantizedMultiplier` (bit-exact with scalar double rounding)
 - [ ] uint8 / int16×int8 GEMM; AVX2-VNNI (256-bit) and AdvSimd dot-product paths
-- [ ] Hybrid (float activations × int8 weights) GEMM + `tensor_utils`
+- [x] Hybrid (float activations × int8 weights) GEMM (`HybridEpilogue` on `GemmInt8`) + quantize helpers
 - [ ] Float16 / BFloat16 conversion helpers (`Half`, `BFloat16`)
 - [ ] Int4 / Int2 packing helpers
 
@@ -134,7 +134,9 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] CONCATENATION (equal params, as upstream int8), RESHAPE/TRANSPOSE/PAD (type-agnostic), MEAN int8/uint8/int16
 - [ ] quantized SUM / REDUCE_PROD, uint8 concat with rescaling
 - [ ] BATCH_MATMUL int8/int16
-- [ ] Hybrid ops (dynamic-range quantized FC/Conv/BatchMatMul/LSTM)
+- [x] Hybrid FULLY_CONNECTED (EvalHybridDense, sym/asym inputs, per-channel), CONV_2D (EvalHybrid +
+      EvalHybridPerChannel) and DEPTHWISE_CONV_2D (EvalHybridPerChannel) on the VNNI int8 GEMM; fp16 weights golden
+- [ ] Hybrid BATCH_MATMUL, LSTM, SVDF, EMBEDDING_LOOKUP; int4 / sparse hybrid weights
 
 ### 3c. Recurrent & misc
 - [x] UNIDIRECTIONAL_SEQUENCE_LSTM float (port of lstm_eval EvalFloat: CIFG, peephole, layer norm, projection,

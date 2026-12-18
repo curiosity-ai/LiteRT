@@ -86,6 +86,62 @@ public unsafe struct Int8OutputStage
     public int ActMin, ActMax;
 }
 
+/// <summary>Consumes a tile of raw accumulators acc[r*16 + j] = Σ_k (A[m0+r,k]+128)·W[n0+j,k].</summary>
+public unsafe interface IInt8Epilogue
+{
+    void Apply(int rows, int cols, int* acc, int m0, int n0);
+}
+
+/// <summary>
+/// Hybrid (float activations × int8 weights) output, port of the int8
+/// MatrixBatchVectorMultiplyAccumulate in portable/sse tensor_utils:
+/// <c>dot = Σ w·q − row_sums[n]·input_offset[b]; result[b,n] += dot · (scaling_factor[b] · per_channel_scale[n])</c>.
+/// </summary>
+public unsafe struct HybridEpilogue : IInt8Epilogue
+{
+    public float* Result;
+    public int Ldc;
+    public float* ScalingFactors;
+    public float* PerChannelScale; // null for per-tensor (already folded into ScalingFactors)
+    public int* InputOffsets;
+    public int* RowSums;
+    /// <summary>GEMM rows sharing one scaling factor / offset (1 for FC; pixels per image for conv).</summary>
+    public int RowsPerBatch;
+    /// <summary>
+    /// false: result += dot·scale (FC, result pre-filled with the bias).
+    /// true: result = clamp(dot·scale + bias) (HybridConv / HybridConvPerChannel).
+    /// </summary>
+    public bool Store;
+    public float* Bias;
+    public float ActMin, ActMax;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0)
+    {
+        for (int r = 0; r < rows; r++)
+        {
+            int row = m0 + r;
+            int b = row / RowsPerBatch;
+            float sf = ScalingFactors[b];
+            int off = InputOffsets[b] + 128; // + 128 undoes the unsigned shift of the activations
+            float* res = Result + (long)row * Ldc + n0;
+            int* ar = acc + r * 16;
+            for (int j = 0; j < cols; j++)
+            {
+                int n = n0 + j;
+                int dot = unchecked(ar[j] - RowSums[n] * off);
+                float scale = PerChannelScale != null ? sf * PerChannelScale[n] : sf;
+                if (Store)
+                {
+                    float v = dot * scale + (Bias != null ? Bias[n] : 0f);
+                    res[j] = Math.Max(Math.Min(v, ActMax), ActMin);
+                }
+                else res[j] += dot * scale;
+            }
+        }
+    }
+}
+
 public static unsafe class GemmInt8
 {
     public static bool UseVnni => AvxVnni.V512.IsSupported;
@@ -97,33 +153,47 @@ public static unsafe class GemmInt8
     /// with zero padding up to Kp.
     /// </summary>
     public static void Run(int m, int n, byte* a, int lda, PackedInt8Matrix w, in Int8OutputStage stage,
-        sbyte* c, int ldc, CpuBackendContext? ctx)
+        sbyte* c, int ldc, CpuBackendContext? ctx) =>
+        Run(m, n, a, lda, w, new RequantEpilogue { Stage = stage, C = c, Ldc = ldc }, ctx);
+
+    /// <summary>Σ_k Ŵ·Â for every tile, handed to <typeparamref name="TEpi"/> (requantize or hybrid float output).</summary>
+    public static void Run<TEpi>(int m, int n, byte* a, int lda, PackedInt8Matrix w, in TEpi epi, CpuBackendContext? ctx)
+        where TEpi : struct, IInt8Epilogue
     {
         if (m == 0 || n == 0) return;
-        var g = new Args { M = m, N = n, A = a, Lda = lda, W = w.Data, Kp = w.Kp, Panels = w.Panels, Stage = stage, C = c, Ldc = ldc };
+        var g = new Args { M = m, N = n, A = a, Lda = lda, W = w.Data, Kp = w.Kp, Panels = w.Panels };
         int rowBlocks = (m + MR - 1) / MR;
         long tiles = (long)rowBlocks * g.Panels;
         long work = (long)m * n * w.Kp;
         int threads = ctx?.EffectiveNumThreads ?? 1;
         if (threads <= 1 || work < (1 << 18) || tiles == 1)
         {
-            RunTiles(in g, 0, tiles);
+            RunTiles(in g, in epi, 0, tiles);
             return;
         }
         int tasks = (int)Math.Min(tiles, threads * 4L);
-        ctx!.Execute(tasks, t => RunTiles(in g, tiles * t / tasks, tiles * (t + 1) / tasks));
+        var e = epi;
+        ctx!.Execute(tasks, t => RunTiles(in g, in e, tiles * t / tasks, tiles * (t + 1) / tasks));
     }
 
     private struct Args
     {
-        public int M, N, Lda, Kp, Panels, Ldc;
+        public int M, N, Lda, Kp, Panels;
         public byte* A;
-        public sbyte* W, C;
+        public sbyte* W;
+    }
+
+    private struct RequantEpilogue : IInt8Epilogue
+    {
         public Int8OutputStage Stage;
+        public sbyte* C;
+        public int Ldc;
+        public readonly void Apply(int rows, int cols, int* acc, int m0, int n0) =>
+            OutputStage(rows, cols, acc, n0, in Stage, C + (long)m0 * Ldc + n0, Ldc);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void RunTiles(in Args g, long start, long end)
+    private static void RunTiles<TEpi>(in Args g, in TEpi epi, long start, long end) where TEpi : struct, IInt8Epilogue
     {
         int* acc = stackalloc int[MR * PackedInt8Matrix.Panel];
         for (long i = start; i < end; i++)
@@ -137,7 +207,7 @@ public static unsafe class GemmInt8
             byte* ap = g.A + (long)m0 * g.Lda;
             if (UseVnni) TileVnni(rows, g.Kp, ap, g.Lda, bp, acc);
             else TileScalar(rows, g.Kp, ap, g.Lda, bp, acc);
-            OutputStage(rows, cols, acc, n0, in g.Stage, g.C + (long)m0 * g.Ldc + n0, g.Ldc);
+            epi.Apply(rows, cols, acc, m0, n0);
         }
     }
 

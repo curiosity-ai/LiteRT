@@ -1,0 +1,417 @@
+// Hybrid (dynamic-range quantized) kernels: float activations × int8 weights.
+// Ports of EvalHybridDense (tflite/kernels/fully_connected.cc) and the tensor_utils helpers it uses
+// (BatchQuantizeFloats / SymmetricQuantizeFloats / AsymmetricQuantizeFloats in
+// tflite/kernels/internal/reference/portable_tensor_utils.cc).
+using System.Runtime.InteropServices;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
+using static LiteRT.Runtime.Kernels.KernelUtil;
+
+namespace LiteRT.Runtime.Kernels.Ops;
+
+/// <summary>Scratch and packed weights of a hybrid GEMM (allocated in Prepare / first Eval).</summary>
+internal sealed unsafe class HybridGemmData : IDisposable
+{
+    public readonly PackedInt8Matrix Packed = new();
+    public nint PackedSource;
+    public byte* QuantizedInput; // (q + 128) as unsigned, rows padded to Kp
+    public long QuantizedCapacity;
+    public float[] ScalingFactors = [];
+    public int[] InputOffsets = [];
+    public float[]? PerChannelScale;
+
+    public void EnsureRows(int rows, int kp)
+    {
+        long need = (long)rows * kp;
+        if (need > QuantizedCapacity)
+        {
+            if (QuantizedInput != null) NativeMemory.AlignedFree(QuantizedInput);
+            QuantizedInput = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(need, 64), 64);
+            QuantizedCapacity = need;
+        }
+        if (ScalingFactors.Length < rows) { ScalingFactors = new float[rows]; InputOffsets = new int[rows]; }
+    }
+
+    public void Dispose()
+    {
+        Packed.Dispose();
+        if (QuantizedInput != null) NativeMemory.AlignedFree(QuantizedInput);
+        QuantizedInput = null;
+        QuantizedCapacity = 0;
+    }
+}
+
+internal static unsafe class HybridUtil
+{
+    private static int Round(float v) => (int)MathF.Round(v, MidpointRounding.AwayFromZero); // TfLiteRound
+
+    /// <summary>
+    /// BatchQuantizeFloats for one row, writing q + 128 (unsigned) followed by zero padding to
+    /// <paramref name="kp"/> (a zero activation contributes 128·w, which the epilogue removes via row sums;
+    /// padding contributes nothing because the packed weights are zero there).
+    /// </summary>
+    public static void QuantizeRow(float* values, int size, byte* dst, int kp, bool asymmetric, out float scalingFactor, out int offset)
+    {
+        float mn = values[0], mx = values[0];
+        for (int i = 1; i < size; i++)
+        {
+            float v = values[i];
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+        if (!asymmetric)
+        {
+            // PortableSymmetricQuantizeFloats
+            offset = 0;
+            const int kScale = 127;
+            float range = MathF.Max(MathF.Abs(mn), MathF.Abs(mx));
+            if (range == 0)
+            {
+                new Span<byte>(dst, size).Fill(128);
+                scalingFactor = 1;
+            }
+            else
+            {
+                scalingFactor = range / kScale;
+                float inv = kScale / range;
+                for (int i = 0; i < size; i++)
+                    dst[i] = (byte)(Math.Clamp(Round(values[i] * inv), -kScale, kScale) + 128);
+            }
+        }
+        else
+        {
+            // PortableAsymmetricQuantizeFloats
+            const int kMin = -128, kMax = 127;
+            double rmin = Math.Min(0.0f, mn), rmax = Math.Max(0.0f, mx);
+            if (rmin == rmax)
+            {
+                new Span<byte>(dst, size).Fill(128);
+                scalingFactor = 1;
+                offset = 0;
+            }
+            else
+            {
+                double scale = (rmax - rmin) / (kMax - (double)kMin);
+                double zpFromMin = kMin - rmin / scale;
+                double zpFromMax = kMax - rmax / scale;
+                double zpFromMinErr = Math.Abs((double)kMin) + Math.Abs(rmin / scale);
+                double zpFromMaxErr = Math.Abs((double)kMax) + Math.Abs(rmax / scale);
+                double zp = zpFromMinErr < zpFromMaxErr ? zpFromMin : zpFromMax;
+                int nudged = zp <= kMin ? kMin : zp >= kMax ? kMax : (sbyte)Math.Round(zp, MidpointRounding.AwayFromZero);
+                scalingFactor = (float)scale;
+                offset = nudged;
+                float inv = 1.0f / scalingFactor;
+                for (int i = 0; i < size; i++)
+                    dst[i] = (byte)(Math.Clamp(Round(offset + values[i] * inv), kMin, kMax) + 128);
+            }
+        }
+        for (int i = size; i < kp; i++) dst[i] = 0;
+    }
+
+    /// <summary>Per-channel scales when the filter is per-channel quantized along dim 0, else null.</summary>
+    public static float[]? PerChannelScales(TfLiteTensor filter)
+    {
+        if (filter.Quantization.Affine is not { } a || a.Scale.Length <= 1) return null;
+        EnsureEq(a.QuantizedDimension, 0);
+        EnsureEq(a.Scale.Length, filter.Dims[0]);
+        return a.Scale;
+    }
+
+    /// <summary>
+    /// result[b, n] (pre-filled with bias) += hybrid GEMM of float rows <paramref name="input"/>[b, k]
+    /// against the int8 matrix packed in <paramref name="d"/>.
+    /// </summary>
+    public static void Run(HybridGemmData d, float* input, int batches, int k, float filterScale, bool asymmetric,
+        float* result, int ldResult, CpuBackendContext ctx)
+    {
+        var w = d.Packed;
+        d.EnsureRows(batches, w.Kp);
+        for (int b = 0; b < batches; b++)
+        {
+            QuantizeRow(input + (long)b * k, k, d.QuantizedInput + (long)b * w.Kp, w.Kp, asymmetric, out float sf, out int off);
+            // Per-tensor: scaling_factors[b] *= filter->params.scale (EvalHybridDense).
+            d.ScalingFactors[b] = d.PerChannelScale == null ? sf * filterScale : sf;
+            d.InputOffsets[b] = off;
+        }
+        fixed (float* sfp = d.ScalingFactors)
+        fixed (int* offp = d.InputOffsets)
+        fixed (int* rs = w.RowSums)
+        fixed (float* pcs = d.PerChannelScale)
+        {
+            var epi = new HybridEpilogue
+            {
+                Result = result, Ldc = ldResult, ScalingFactors = sfp, InputOffsets = offp, RowSums = rs,
+                PerChannelScale = d.PerChannelScale != null ? pcs : null, RowsPerBatch = 1,
+            };
+            GemmInt8.Run(batches, w.N, d.QuantizedInput, w.Kp, w, in epi, ctx);
+        }
+    }
+
+    public static bool IsZeroVector(float* v, long n)
+    {
+        for (long i = 0; i < n; i++) if (v[i] != 0) return false;
+        return true;
+    }
+}
+
+/// <summary>Port of EvalHybridDense (dense int8 weights; int4/int2 and sparse weights are not ported).</summary>
+internal static unsafe class HybridFullyConnected
+{
+    public static void Prepare(TfLiteTensor filter, HybridGemmData d)
+    {
+        EnsureMsg(filter.Type == TfLiteType.Int8, $"Hybrid FULLY_CONNECTED with {filter.Type.GetName()} weights is not supported yet by the C# port.");
+        d.PerChannelScale = HybridUtil.PerChannelScales(filter);
+    }
+
+    public static void Eval(TfLiteContext c, TfLiteFullyConnectedParams p, TfLiteTensor input, TfLiteTensor filter,
+        TfLiteTensor? bias, TfLiteTensor output, HybridGemmData d)
+    {
+        int inputSize = filter.Dims[1];
+        long total = input.NumElements;
+        int batches = (int)(total / inputSize);
+        int units = filter.Dims[0];
+        float* o = (float*)output.Data;
+        if (bias != null)
+        {
+            var bs = new ReadOnlySpan<float>(bias.Data, units);
+            for (int b = 0; b < batches; b++) bs.CopyTo(new Span<float>(o + (long)b * units, units));
+        }
+        else new Span<float>(o, batches * units).Clear();
+        if (!HybridUtil.IsZeroVector((float*)input.Data, total))
+        {
+            if (d.PackedSource != (nint)filter.Data || !IsConstantTensor(filter))
+            {
+                d.Packed.Pack((sbyte*)filter.Data, units, inputSize, inputSize);
+                d.PackedSource = (nint)filter.Data;
+            }
+            HybridUtil.Run(d, (float*)input.Data, batches, inputSize, filter.Params.Scale, p.AsymmetricQuantizeInputs, o, units,
+                c.CpuBackendContext);
+        }
+        LstmEvalFloat.ApplyActivationToVector(o, batches * units, p.Activation, o);
+    }
+}
+
+/// <summary>
+/// Ports of conv.cc EvalHybridPerChannel (asymmetric input quantization, per-channel filter scales)
+/// and EvalHybrid (symmetric input quantization, per-tensor filter scale), both via
+/// optimized_ops::HybridConv{,PerChannel}: im2col on the quantized image, int8 GEMM,
+/// <c>out = clamp((acc − row_sums·zp) · scale + bias)</c>.
+/// </summary>
+internal static unsafe class HybridConv
+{
+    public sealed class Data : IDisposable
+    {
+        public readonly HybridGemmData Gemm = new();
+        public bool PerChannel;
+        public float FilterScale;
+        public byte* Image; // quantized image (q + 128)
+        public long ImageCapacity;
+        public byte* Col;
+        public long ColCapacity;
+
+        public void Dispose()
+        {
+            Gemm.Dispose();
+            if (Image != null) NativeMemory.AlignedFree(Image);
+            if (Col != null) NativeMemory.AlignedFree(Col);
+            Image = Col = null;
+            ImageCapacity = ColCapacity = 0;
+        }
+    }
+
+    private static byte* Ensure(ref byte* p, ref long cap, long need)
+    {
+        if (need > cap)
+        {
+            if (p != null) NativeMemory.AlignedFree(p);
+            p = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(need, 64), 64);
+            cap = need;
+        }
+        return p;
+    }
+
+    public static void Prepare(TfLiteTensor filter, int groups, Data d)
+    {
+        EnsureMsg(filter.Type == TfLiteType.Int8, $"Hybrid CONV_2D with {filter.Type.GetName()} weights is not supported yet by the C# port.");
+        EnsureMsg(groups == 1, "Group convolution currently not supported for hybrid kernel.");
+        var a = filter.Quantization.Affine;
+        d.PerChannel = false;
+        d.FilterScale = filter.Params.Scale;
+        if (a != null && a.Scale.Length > 1)
+        {
+            d.FilterScale = a.Scale[0];
+            for (int i = 1; i < a.Scale.Length; i++)
+                if (a.Scale[i] != a.Scale[0]) { d.PerChannel = true; break; }
+        }
+        d.Gemm.PerChannelScale = d.PerChannel ? HybridUtil.PerChannelScales(filter) : null;
+    }
+
+    public static void Eval(TfLiteContext c, TfLiteConvParams p, TfLitePaddingValues pad, TfLiteTensor input, TfLiteTensor filter,
+        TfLiteTensor? bias, TfLiteTensor output, Data d)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int fh = filter.Dims[1], fw = filter.Dims[2];
+        int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
+        int k = fh * fw * inC;
+        var w = d.Gemm.Packed;
+        if (d.Gemm.PackedSource != (nint)filter.Data || !IsConstantTensor(filter))
+        {
+            w.Pack((sbyte*)filter.Data, outC, k, k);
+            d.Gemm.PackedSource = (nint)filter.Data;
+        }
+        int kp = w.Kp;
+        int imageSize = inH * inW * inC;
+        int rows = outH * outW;
+        byte* image = Ensure(ref d.Image, ref d.ImageCapacity, imageSize);
+        byte* col = Ensure(ref d.Col, ref d.ColCapacity, (long)rows * kp);
+        d.Gemm.EnsureRows(batches, kp);
+        CalculateActivationRange(p.Activation, out float actMin, out float actMax);
+        bool pointwise = fh == 1 && fw == 1 && p.StrideHeight == 1 && p.StrideWidth == 1;
+        for (int b = 0; b < batches; b++)
+        {
+            float* src = (float*)input.Data + (long)b * imageSize;
+            HybridUtil.QuantizeRow(src, imageSize, image, imageSize, asymmetric: d.PerChannel, out float sf, out int zp);
+            d.Gemm.ScalingFactors[b] = d.PerChannel ? sf : sf * d.FilterScale;
+            d.Gemm.InputOffsets[b] = zp;
+            byte padValue = (byte)(zp + 128);
+            for (int oy = 0; oy < outH; oy++)
+                for (int ox = 0; ox < outW; ox++)
+                {
+                    byte* dst = col + ((long)oy * outW + ox) * kp;
+                    if (pointwise)
+                    {
+                        Buffer.MemoryCopy(image + ((long)oy * inW + ox) * inC, dst, inC, inC);
+                    }
+                    else
+                    {
+                        int iy0 = oy * p.StrideHeight - pad.Height, ix0 = ox * p.StrideWidth - pad.Width;
+                        for (int ky = 0; ky < fh; ky++)
+                        {
+                            int iy = iy0 + ky * p.DilationHeightFactor;
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int ix = ix0 + kx * p.DilationWidthFactor;
+                                byte* dd = dst + (ky * fw + kx) * inC;
+                                if ((uint)iy < (uint)inH && (uint)ix < (uint)inW)
+                                    Buffer.MemoryCopy(image + ((long)iy * inW + ix) * inC, dd, inC, inC);
+                                else
+                                    new Span<byte>(dd, inC).Fill(padValue);
+                            }
+                        }
+                    }
+                    for (int kk = k; kk < kp; kk++) dst[kk] = 0;
+                }
+            fixed (float* sfp = d.Gemm.ScalingFactors)
+            fixed (int* offp = d.Gemm.InputOffsets)
+            fixed (int* rs = w.RowSums)
+            fixed (float* pcs = d.Gemm.PerChannelScale)
+            {
+                var epi = new HybridEpilogue
+                {
+                    Result = (float*)output.Data + (long)b * rows * outC, Ldc = outC,
+                    ScalingFactors = sfp + b, InputOffsets = offp + b, RowSums = rs, RowsPerBatch = int.MaxValue,
+                    PerChannelScale = d.PerChannel ? pcs : null, Store = true,
+                    Bias = bias != null ? (float*)bias.Data : null, ActMin = actMin, ActMax = actMax,
+                };
+                GemmInt8.Run(rows, outC, col, kp, w, in epi, c.CpuBackendContext);
+            }
+        }
+    }
+}
+
+/// <summary>
+/// Port of depthwise_conv.cc EvalHybridPerChannel (reference_integer_ops::DepthwiseConvHybridPerChannel):
+/// <c>acc = Σ w·(q − zp)</c> over in-image taps, <c>out = clamp(acc · (per_channel_scale · scaling_factor) + bias)</c>.
+/// </summary>
+internal static unsafe class HybridDepthwise
+{
+    public sealed class Data
+    {
+        public int[] Filter32 = []; // [fh*fw, outC]
+        public nint FilterSource;
+        public int[] Input32 = [];  // (q − zp) expanded to output channels [H*W, outC]
+        public byte[] Quantized = [];
+        public int[] Acc = [];
+    }
+
+    public static void Prepare(TfLiteTensor filter)
+    {
+        EnsureMsg(filter.Type == TfLiteType.Int8, $"Hybrid DEPTHWISE_CONV_2D with {filter.Type.GetName()} weights is not supported yet by the C# port.");
+        var a = filter.Quantization.Affine;
+        EnsureMsg(a != null && a.Scale.Length == filter.Dims[3], "Hybrid DEPTHWISE_CONV_2D requires per-channel filter scales.");
+        EnsureEq(a!.QuantizedDimension, 3);
+    }
+
+    public static void Eval(TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int depthMultiplier, TfLiteTensor input,
+        TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output, Data d)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int fh = filter.Dims[1], fw = filter.Dims[2];
+        int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
+        float[] pcs = filter.Quantization.Affine!.Scale;
+        if (d.FilterSource != (nint)filter.Data || !IsConstantTensor(filter))
+        {
+            int taps = fh * fw;
+            if (d.Filter32.Length != taps * outC) d.Filter32 = new int[taps * outC];
+            for (int i = 0; i < taps * outC; i++) d.Filter32[i] = ((sbyte*)filter.Data)[i];
+            d.FilterSource = (nint)filter.Data;
+        }
+        int imageSize = inH * inW * inC;
+        if (d.Input32.Length < inH * inW * outC) d.Input32 = new int[inH * inW * outC];
+        if (d.Quantized.Length < imageSize) d.Quantized = new byte[imageSize];
+        if (d.Acc.Length < outC) d.Acc = new int[outC];
+        var q = d.Quantized;
+        CalculateActivationRange(p.Activation, out float actMin, out float actMax);
+        float* biasP = bias != null ? (float*)bias.Data : null;
+        var acc = d.Acc;
+        fixed (byte* qp = q)
+        fixed (int* in32 = d.Input32)
+        fixed (int* f32 = d.Filter32)
+        fixed (int* accp = acc)
+        {
+            for (int b = 0; b < batches; b++)
+            {
+                float* src = (float*)input.Data + (long)b * imageSize;
+                HybridUtil.QuantizeRow(src, imageSize, qp, imageSize, asymmetric: true, out float sf, out int zp);
+                for (int px = 0; px < inH * inW; px++)
+                    for (int oc = 0; oc < outC; oc++)
+                        in32[(long)px * outC + oc] = qp[(long)px * inC + oc / depthMultiplier] - 128 - zp;
+                float* outB = (float*)output.Data + (long)b * outH * outW * outC;
+                for (int oy = 0; oy < outH; oy++)
+                    for (int ox = 0; ox < outW; ox++)
+                    {
+                        new Span<int>(accp, outC).Clear();
+                        int iy0 = oy * p.StrideHeight - pad.Height, ix0 = ox * p.StrideWidth - pad.Width;
+                        for (int ky = 0; ky < fh; ky++)
+                        {
+                            int iy = iy0 + ky * p.DilationHeightFactor;
+                            if ((uint)iy >= (uint)inH) continue;
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int ix = ix0 + kx * p.DilationWidthFactor;
+                                if ((uint)ix >= (uint)inW) continue;
+                                int* iv = in32 + ((long)iy * inW + ix) * outC;
+                                int* fv = f32 + (ky * fw + kx) * outC;
+                                int ch = 0;
+                                for (; ch <= outC - System.Numerics.Vector<int>.Count; ch += System.Numerics.Vector<int>.Count)
+                                {
+                                    var a = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Numerics.Vector<int>>(accp + ch);
+                                    a += System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Numerics.Vector<int>>(fv + ch) *
+                                         System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Numerics.Vector<int>>(iv + ch);
+                                    System.Runtime.CompilerServices.Unsafe.WriteUnaligned(accp + ch, a);
+                                }
+                                for (; ch < outC; ch++) accp[ch] += fv[ch] * iv[ch];
+                            }
+                        }
+                        float* o = outB + ((long)oy * outW + ox) * outC;
+                        for (int oc = 0; oc < outC; oc++)
+                        {
+                            float v = accp[oc];
+                            v *= pcs[oc] * sf;
+                            if (biasP != null) v += biasP[oc];
+                            o[oc] = ActivationFunctionWithMinMax(v, actMin, actMax);
+                        }
+                    }
+            }
+        }
+    }
+}

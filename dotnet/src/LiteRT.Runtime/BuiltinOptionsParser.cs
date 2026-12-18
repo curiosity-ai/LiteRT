@@ -427,6 +427,21 @@ public static class BuiltinOptionsParser
                 var o = op.BuiltinOptionsAsVarHandleOptions;
                 return o.IsNull ? new TfLiteVarHandleParams() : new TfLiteVarHandleParams { Container = o.Container, SharedName = o.SharedName };
             }
+            case BuiltinOperator.UnidirectionalSequenceLstm:
+            {
+                var p = new TfLiteUnidirectionalSequenceLSTMParams();
+                var o = op.BuiltinOptionsAsUnidirectionalSequenceLSTMOptions;
+                if (!o.IsNull)
+                {
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.CellClip = o.CellClip;
+                    p.ProjClip = o.ProjClip;
+                    p.TimeMajor = o.TimeMajor;
+                    p.AsymmetricQuantizeInputs = o.AsymmetricQuantizeInputs;
+                    p.DiagonalRecurrentTensors = o.DiagonalRecurrentTensors;
+                }
+                return p;
+            }
             case BuiltinOperator.ReverseSequence:
             {
                 var p = new TfLiteReverseSequenceParams();

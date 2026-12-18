@@ -136,7 +136,10 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [ ] Hybrid ops (dynamic-range quantized FC/Conv/BatchMatMul/LSTM)
 
 ### 3c. Recurrent & misc
-- [ ] LSTM, UNIDIRECTIONAL_SEQUENCE_LSTM, BIDIRECTIONAL_SEQUENCE_LSTM
+- [x] UNIDIRECTIONAL_SEQUENCE_LSTM float (port of lstm_eval EvalFloat: CIFG, peephole, layer norm, projection,
+      diagonal recurrent; goldens cover the plain Keras LSTM; Keras 3 LSTMs lower to WHILE and are covered too)
+- [ ] LSTM tests for CIFG / peephole / layer-norm / projection variants (needs hand-built models)
+- [ ] LSTM (non-sequence), BIDIRECTIONAL_SEQUENCE_LSTM, hybrid and int8x8_16 LSTM
 - [ ] RNN, UNIDIRECTIONAL/BIDIRECTIONAL_SEQUENCE_RNN, SVDF
 - [ ] HASHTABLE*, LSH_PROJECTION, SKIP_GRAM, EMBEDDING_LOOKUP_SPARSE
 - [ ] StableHLO ops (ADD, MULTIPLY, MAXIMUM, MINIMUM, AND, SHIFT_LEFT, PAD, GATHER, SCATTER, REDUCE_WINDOW, RNG_BIT_GENERATOR, CASE, COMPOSITE)

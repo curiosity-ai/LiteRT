@@ -116,3 +116,9 @@ public sealed class TfLiteIfParams { public int ThenSubgraphIndex, ElseSubgraphI
 public sealed class TfLiteWhileParams { public int CondSubgraphIndex, BodySubgraphIndex; }
 public sealed class TfLiteCallOnceParams { public int InitSubgraphIndex; }
 public sealed class TfLiteVarHandleParams { public string? Container, SharedName; }
+public sealed class TfLiteUnidirectionalSequenceLSTMParams
+{
+    public TfLiteFusedActivation Activation;
+    public float CellClip, ProjClip;
+    public bool TimeMajor, AsymmetricQuantizeInputs, DiagonalRecurrentTensors;
+}

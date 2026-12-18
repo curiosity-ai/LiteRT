@@ -696,6 +696,46 @@ def _():
     return _resource_model(), [randn(2, 3)]
 
 
+# ---------------------------------------------------------------- recurrent
+@case("while_keras_lstm_seq")
+def _():
+    INVOKES["while_keras_lstm_seq"] = 2
+    m = tf.keras.Sequential([tf.keras.Input((6, 5), batch_size=3), tf.keras.layers.LSTM(8, return_sequences=True)])
+    return convert_keras(m), [randn(3, 6, 5)]
+
+
+@case("while_keras_lstm_last")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((4, 7), batch_size=1), tf.keras.layers.LSTM(16, activation="relu"),
+                             tf.keras.layers.Dense(3)])
+    return convert_keras(m), [randn(1, 4, 7)]
+
+
+def _tf_keras_lstm(batch, time, feat, units, **kw):
+    import tf_keras
+    m = tf_keras.Sequential([tf_keras.Input((time, feat), batch_size=batch), tf_keras.layers.LSTM(units, **kw)])
+    for w in m.weights:  # non-trivial biases / recurrent weights
+        w.assign(RNG.standard_normal(w.shape).astype(np.float32) * 0.4)
+    conv = tf.lite.TFLiteConverter.from_keras_model(m)
+    return conv.convert()
+
+
+@case("lstm_seq")
+def _():
+    INVOKES["lstm_seq"] = 2
+    return _tf_keras_lstm(3, 6, 5, 8, return_sequences=True), [randn(3, 6, 5)]
+
+
+@case("lstm_last")
+def _():
+    return _tf_keras_lstm(1, 4, 7, 16), [randn(1, 4, 7)]
+
+
+@case("while_keras_lstm_relu")
+def _():
+    return _tf_keras_lstm(2, 5, 3, 6, activation="relu", return_sequences=True), [randn(2, 5, 3)]
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None

@@ -1,0 +1,176 @@
+# LiteRT → C# (.NET 11) port — plan & backlog
+
+Conventions and layout: see [`CLAUDE.md`](CLAUDE.md). Check items off in the
+same commit that lands them; add newly discovered work where it belongs.
+
+Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
+
+---
+
+## Phase 0 — Foundations
+
+- [x] Write `CLAUDE.md` and this plan
+- [x] Install .NET 11 SDK; create `dotnet/` solution, `Directory.Build.props`
+- [x] Reference toolchain: Python venv with `tensorflow-cpu` + `ai-edge-litert`
+      (upstream runtime) for golden data
+- [x] `tools/gen_schema.py`: generate a zero-copy C# reader for every table /
+      enum / union in `schema.fbs`
+- [x] Golden-data pipeline: `tools/golden/make_golden.py` builds models with TF,
+      runs them through upstream LiteRT, writes `.tflite` + `.npz`
+- [x] `.npz`/`.npy` reader in tests; golden test runner (xUnit theory over cases)
+- [ ] CI-style script `dotnet/build.sh` (install SDK if missing, build, test)
+- [ ] BenchmarkDotNet project with a per-op and a per-model suite
+
+## Phase 1 — Core runtime (port of `tflite/core`)
+
+- [x] `TfLiteType` / element sizes / schema `TensorType` mapping
+- [x] `Tensor` (shape, dims_signature, type, quantization (per-tensor & per-axis),
+      allocation type: MmapRo / ArenaRw / ArenaRwPersistent / Dynamic / Custom)
+- [x] `Model` loading from file/bytes (memory-backed, buffers referenced zero-copy)
+- [x] `InterpreterBuilder`: op codes (deprecated_builtin_code handling), tensors,
+      buffers, quantization, subgraphs, signature defs
+- [x] Builtin options parsing (`flatbuffer_conversions.cc`) — for implemented ops
+- [x] `Subgraph`: AllocateTensors / Prepare / Invoke / ResizeInputTensor,
+      dynamic tensors, re-prepare on shape change
+- [x] `SimpleMemoryArena` + `ArenaPlanner` (greedy-by-size offsets, 64B alignment,
+      tensor lifetime analysis, persistent arena)
+- [x] `OpResolver` / `BuiltinOpResolver` / custom op registration
+- [x] `Interpreter` public surface (inputs/outputs, tensor access, SetNumThreads)
+- [x] `SignatureRunner`
+- [ ] Variable tensors / resource variables (VAR_HANDLE, READ/ASSIGN_VARIABLE)
+- [ ] Control flow subgraphs (WHILE, IF, CALL_ONCE, STABLEHLO_COMPOSITE)
+- [ ] Sparse tensors (DENSIFY, sparse FC)
+- [ ] String tensors (`string_util`)
+- [ ] External buffers / buffers beyond 2 GB (offset/size in `Buffer` table)
+- [ ] Profiler hooks (`tflite/profiling`) → `IProfiler` + EventSource
+- [ ] Cancellation (`Interpreter.Cancel`)
+
+## Phase 2 — Kernel infrastructure (port of `tflite/kernels/internal`)
+
+- [x] `RuntimeShape`, broadcast helpers (`NdArrayDesc`, `ProcessBroadcastShapes`)
+- [x] `QuantizationUtil`: `QuantizeMultiplier`, `MultiplyByQuantizedMultiplier*`,
+      `SaturatingRoundingDoublingHighMul`, `RoundingDivideByPOT`,
+      `CalculateActivationRange*`, `PopulateConvolutionQuantizationParams`
+- [ ] gemmlowp `FixedPoint` (exp_on_negative_values, logistic, tanh, one_over_one_plus_x)
+- [ ] LUT helpers (`reference/integer_ops/lut.h`) for int8/int16 activations
+- [x] CPU backend context: thread pool (`CpuBackendThreadpool`) via `Parallel.For`
+      with deterministic partitioning
+- [x] Float GEMM: blocked, SIMD (Vector256/512 FMA), multithreaded
+- [ ] Integer GEMM (int8×int8→int32, uint8, int16×int8) with AVX2 / AVX-VNNI /
+      AdvSimd dot-product paths (ruy equivalent)
+- [ ] Hybrid (float activations × int8 weights) GEMM + `tensor_utils`
+- [ ] Float16 / BFloat16 conversion helpers (`Half`, `BFloat16`)
+- [ ] Int4 / Int2 packing helpers
+
+## Phase 3 — Builtin kernels (CPU)
+
+Each op: [reference] [optimized] [golden test] [quantized]. Order is by
+model coverage (MobileNet/ResNet/Transformers/LLM first).
+
+### 3a. Float32 core set
+- [x] ADD, SUB, MUL, DIV (with broadcast + fused activation)
+- [x] RELU, RELU6, RELU_N1_TO_1, RELU_0_TO_1, LOGISTIC, TANH, HARD_SWISH, LEAKY_RELU, ELU, GELU, PRELU
+- [x] FULLY_CONNECTED (float, keep_num_dims)
+- [x] CONV_2D (float; im2col + GEMM; padding/stride/dilation)
+- [x] DEPTHWISE_CONV_2D (float)
+- [x] AVERAGE_POOL_2D, MAX_POOL_2D
+- [x] RESHAPE, SQUEEZE, EXPAND_DIMS
+- [x] SOFTMAX (float), LOG_SOFTMAX
+- [x] CONCATENATION
+- [x] MEAN, SUM, REDUCE_MAX, REDUCE_MIN, REDUCE_PROD
+- [x] PAD, PADV2
+- [x] TRANSPOSE
+- [x] BATCH_MATMUL (float)
+- [x] Unary math: ABS, NEG, EXP, LOG, SQRT, RSQRT, SQUARE, SIN, COS, FLOOR, CEIL, ROUND, SIGN
+- [x] MAXIMUM, MINIMUM, SQUARED_DIFFERENCE, POW, FLOOR_DIV, FLOOR_MOD
+- [x] STRIDED_SLICE, SLICE, GATHER
+- [x] SHAPE, CAST, FILL, RANGE, ZEROS_LIKE
+- [x] EQUAL, NOT_EQUAL, LESS, LESS_EQUAL, GREATER, GREATER_EQUAL, LOGICAL_AND/OR/NOT, SELECT, SELECT_V2
+- [x] SPLIT, SPLIT_V, PACK, UNPACK, TILE
+- [x] RESIZE_BILINEAR, RESIZE_NEAREST_NEIGHBOR
+- [x] ARG_MAX, ARG_MIN
+- [x] L2_NORMALIZATION
+- [x] BROADCAST_TO
+- [ ] TRANSPOSE_CONV
+- [ ] SPACE_TO_DEPTH, DEPTH_TO_SPACE, SPACE_TO_BATCH_ND, BATCH_TO_SPACE_ND
+- [ ] GATHER_ND, SCATTER_ND, ONE_HOT, CUMSUM, TOPK_V2, WHERE, REVERSE_V2, MIRROR_PAD
+- [ ] DYNAMIC_UPDATE_SLICE, EMBEDDING_LOOKUP, ADD_N, RANK, BROADCAST_ARGS
+- [ ] LOCAL_RESPONSE_NORMALIZATION, L2_POOL_2D, LOG, ATAN2
+- [ ] CONV_3D, CONV_3D_TRANSPOSE, MATRIX_DIAG, MATRIX_SET_DIAG, REVERSE_SEQUENCE
+- [ ] SEGMENT_SUM, UNSORTED_SEGMENT_*, UNIQUE, BUCKETIZE, SPARSE_TO_DENSE
+- [ ] NON_MAX_SUPPRESSION_V4/V5, DETECTION_POSTPROCESS (custom)
+- [ ] RANDOM_UNIFORM, RANDOM_STANDARD_NORMAL, MULTINOMIAL (Philox — match upstream)
+- [ ] RFFT2D, COMPLEX_ABS, REAL, IMAG
+- [ ] BITCAST, BITWISE_XOR, RIGHT_SHIFT, DILATE, REDUCE_WINDOW
+
+### 3b. Quantized (int8 / uint8 / int16) — bit-exact
+- [ ] QUANTIZE, DEQUANTIZE (incl. per-channel, blockwise)
+- [ ] ADD/SUB/MUL int8, uint8, int16
+- [ ] FULLY_CONNECTED int8/uint8/int16x8, per-channel, int4 weights
+- [ ] CONV_2D / DEPTHWISE_CONV_2D int8 per-channel, uint8, int16x8
+- [ ] AVERAGE/MAX_POOL int8/uint8/int16
+- [ ] SOFTMAX, LOGISTIC, TANH, HARD_SWISH, LEAKY_RELU int8/int16 (LUT / fixed-point)
+- [ ] CONCATENATION/RESHAPE/TRANSPOSE/PAD/MEAN quantized
+- [ ] BATCH_MATMUL int8/int16
+- [ ] Hybrid ops (dynamic-range quantized FC/Conv/BatchMatMul/LSTM)
+
+### 3c. Recurrent & misc
+- [ ] LSTM, UNIDIRECTIONAL_SEQUENCE_LSTM, BIDIRECTIONAL_SEQUENCE_LSTM
+- [ ] RNN, UNIDIRECTIONAL/BIDIRECTIONAL_SEQUENCE_RNN, SVDF
+- [ ] HASHTABLE*, LSH_PROJECTION, SKIP_GRAM, EMBEDDING_LOOKUP_SPARSE
+- [ ] StableHLO ops (ADD, MULTIPLY, MAXIMUM, MINIMUM, AND, SHIFT_LEFT, PAD, GATHER, SCATTER, REDUCE_WINDOW, RNG_BIT_GENERATOR, CASE, COMPOSITE)
+- [ ] Float16 / BFloat16 tensor support where upstream supports it
+
+## Phase 4 — LiteRT API & end-to-end CPU validation
+
+- [x] `Environment`, `Model`, `CompiledModel` (CPU accelerator), `TensorBuffer`
+      (host memory), `Options` / `CpuOptions` (num threads)
+- [ ] `TensorBufferRequirements`, buffer types, `Event`
+- [ ] Signature-based run (`Run(signatureKey, inputMap, outputMap)`) — done for
+      default signature, needs named-map overload
+- [ ] Custom op API (`litert_custom_op_kernel.h`)
+- [ ] End-to-end golden models: MobileNetV2 (float + int8), ResNet-ish CNN,
+      small Transformer encoder, small decoder LLM block, LSTM model
+- [ ] Performance pass vs. upstream (`benchmark_model` equivalent): within 1.5×
+      of upstream XNNPACK-free CPU path on x64 for the end-to-end set
+- [ ] Memory pass: arena size within 5% of upstream (`ArenaPlanner` parity)
+- [ ] NuGet packaging, AOT/trimming compatibility (`IsAotCompatible`)
+
+## Phase 5 — GPU (after CPU is complete)
+
+Upstream GPU path is ML Drift (`ml_drift_delegate/`, OpenCL / Metal / WebGPU /
+Vulkan). Plan:
+
+- [ ] Survey `ml_drift_delegate` op set and kernel-generation model
+- [ ] Choose backend: candidates are Vulkan compute via Silk.NET (cross-vendor),
+      OpenCL via Silk.NET.OpenCL (closest to ML Drift's CL path), ILGPU
+      (C#-authored kernels, CUDA/OpenCL); decision doc in `dotnet/docs/gpu.md`
+- [ ] GPU `TensorBuffer` types + host↔device copies
+- [ ] Graph partitioning (delegate model: supported-node subsets → GPU, rest CPU)
+- [ ] Ops: elementwise, FC/BatchMatMul, Conv2D/DWConv, pooling, softmax,
+      reshape/transpose/concat, then the transformer set
+- [ ] Golden validation against CPU path (float tolerances) and upstream GPU where available
+- [ ] Performance pass
+
+## Phase 6 — Beyond the core
+
+- [ ] NPU / vendor dispatch API (likely out of scope; evaluate)
+- [ ] Tensor API (`tensor/`) graph-building port (optional)
+- [ ] Model metadata / signature tooling
+
+---
+
+## Validation status
+
+Golden suite: `dotnet/tests/golden` — see `tools/golden/make_golden.py` for
+the list of cases. Run `dotnet test` to verify.
+
+## Known deviations from upstream
+
+(record every intentional deviation here)
+
+- Optimized kernels are written against .NET SIMD rather than ported from
+  ruy/Eigen/XNNPACK; results equal reference within tolerance (float) and
+  bit-exact (integer).
+- XNNPACK delegate is not ported; the port's built-in optimized kernels play
+  its role.

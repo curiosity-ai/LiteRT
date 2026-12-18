@@ -1,0 +1,572 @@
+// Port of tflite/core/subgraph.{h,cc} (CPU path; delegates are not yet ported).
+using LiteRT.Runtime.Memory;
+using LiteRT.Schema.Tflite;
+
+namespace LiteRT.Runtime;
+
+public sealed unsafe class Subgraph : IGraphInfo, IDisposable
+{
+    private enum State { Uninvokable, Invokable, InvokableAndImmutable }
+
+    private readonly List<TfLiteTensor> _tensors = [];
+    private readonly List<(TfLiteNode node, TfLiteRegistration reg)> _nodes = [];
+    private List<int> _executionPlan = [];
+    private List<int> _inputs = [];
+    private List<int> _outputs = [];
+    private List<int> _variables = [];
+    private readonly TfLiteContext _context;
+    private IMemoryPlanner? _memoryPlanner;
+    private State _state = State.Uninvokable;
+    private bool _consistent = true;
+    private bool _hasDynamicTensors;
+    private bool _tensorResizedSinceOpInvoke;
+    private int _nextExecutionPlanIndexToPrepare;
+    private int _nextExecutionPlanIndexToPlanAllocation;
+    private readonly IErrorReporter _errorReporter;
+    private readonly List<Subgraph> _subgraphs;
+    private volatile bool _cancelled;
+    private bool _disposed;
+
+    internal Subgraph(IErrorReporter errorReporter, List<Subgraph> subgraphs, CpuBackendContext cpuBackendContext, int subgraphIndex)
+    {
+        _errorReporter = errorReporter;
+        _subgraphs = subgraphs;
+        CpuBackendContext = cpuBackendContext;
+        SubgraphIndex = subgraphIndex;
+        _context = new TfLiteContext(this);
+    }
+
+    public int SubgraphIndex { get; }
+    public string Name { get; set; } = "";
+    public TfLiteContext Context => _context;
+    public CpuBackendContext CpuBackendContext { get; }
+    public int RecommendedNumThreads => CpuBackendContext.MaxNumThreads;
+    internal IReadOnlyList<Subgraph> Subgraphs => _subgraphs;
+    internal List<TfLiteTensor> TensorsInternal => _tensors;
+    public bool PreserveAllTensors { get; set; }
+
+    public IReadOnlyList<TfLiteTensor> Tensors => _tensors;
+    public TfLiteTensor Tensor(int index) => _tensors[index];
+    public IReadOnlyList<int> Inputs => _inputs;
+    public IReadOnlyList<int> Outputs => _outputs;
+    public IReadOnlyList<int> Variables => _variables;
+    public IReadOnlyList<int> ExecutionPlan => _executionPlan;
+    public int NodeCount => _nodes.Count;
+    public (TfLiteNode node, TfLiteRegistration registration) NodeAndRegistration(int nodeIndex) => _nodes[nodeIndex];
+    public bool HasDynamicTensors => _hasDynamicTensors;
+
+    // ---- IGraphInfo ----
+    int IGraphInfo.NumTensors => _tensors.Count;
+    TfLiteTensor IGraphInfo.Tensor(int index) => _tensors[index];
+    int IGraphInfo.NumExecutionNodes => _executionPlan.Count;
+    TfLiteNode IGraphInfo.Node(int i) => _nodes[_executionPlan[i]].node;
+    TfLiteRegistration IGraphInfo.Registration(int i) => _nodes[_executionPlan[i]].reg;
+
+    public void SetInputs(IEnumerable<int> inputs) { _inputs = CheckTensorIndices("inputs", inputs); }
+    public void SetOutputs(IEnumerable<int> outputs) { _outputs = CheckTensorIndices("outputs", outputs); }
+    public void SetVariables(IEnumerable<int> variables) { _variables = CheckTensorIndices("variables", variables); }
+
+    private List<int> CheckTensorIndices(string label, IEnumerable<int> indices)
+    {
+        var list = indices.ToList();
+        foreach (int i in list)
+        {
+            if (i == TfLiteConstants.OptionalTensor) continue;
+            if (i < 0 || i >= _tensors.Count)
+                throw new TfLiteException($"Invalid tensor index {i} in {label}. The subgraph has {_tensors.Count} tensors");
+        }
+        return list;
+    }
+
+    internal void ReportError(string message) => _errorReporter.Report(message);
+
+    public TfLiteStatus AddTensors(int tensorsToAdd, out int firstNewTensorIndex)
+    {
+        firstNewTensorIndex = _tensors.Count;
+        for (int i = 0; i < tensorsToAdd; i++) _tensors.Add(new TfLiteTensor());
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Port of <c>BytesRequired</c> (util.cc).</summary>
+    public static long BytesRequired(TfLiteType type, ReadOnlySpan<int> dims)
+    {
+        long count = 1;
+        foreach (int d in dims)
+        {
+            if (d < 0) throw new TfLiteException("BytesRequired: negative dimension.");
+            count = checked(count * d);
+        }
+        return type switch
+        {
+            TfLiteType.Int4 or TfLiteType.UInt4 => count / 2 + count % 2,
+            TfLiteType.Int2 => count / 4 + (count % 4 != 0 ? 1 : 0),
+            TfLiteType.String or TfLiteType.Resource or TfLiteType.Variant => 0,
+            _ => type.SizeOf() == 0
+                ? throw new TfLiteException($"Type {type.GetName()} is unsupported")
+                : checked(count * type.SizeOf()),
+        };
+    }
+
+    private static TfLiteQuantizationParams GetLegacyQuantization(in TfLiteQuantization q)
+    {
+        if (q.Type != TfLiteQuantizationType.AffineQuantization || q.Affine is not { } a || a.Scale.Length != 1)
+            return default;
+        return new TfLiteQuantizationParams { Scale = a.Scale[0], ZeroPoint = a.ZeroPoint.Length > 0 ? a.ZeroPoint[0] : 0 };
+    }
+
+    /// <summary>Port of <c>SetTensorParametersReadOnly</c>.</summary>
+    public void SetTensorParametersReadOnly(int tensorIndex, TfLiteType type, string? name, int[] dims,
+        TfLiteQuantization quantization, byte* buffer, long bytes, object? allocation, TfLiteSparsity? sparsity = null)
+    {
+        if (_state == State.InvokableAndImmutable)
+            throw new TfLiteException("SetTensorParametersReadOnly is disallowed when graph is immutable.");
+        if (type != TfLiteType.String && type != TfLiteType.Resource && type != TfLiteType.Variant && sparsity == null)
+        {
+            long required = BytesRequired(type, dims);
+            if (required > bytes) throw new TfLiteException($"Tensor {tensorIndex} buffer too small ({bytes} < {required}).");
+        }
+        // Port note: upstream copies unaligned read-only buffers to aligned heap memory; the port
+        // always loads model bytes 64-byte aligned and the converter aligns buffers to 16 bytes,
+        // so unaligned buffers are tolerated (all kernels use unaligned-safe loads).
+        var t = _tensors[tensorIndex];
+        if (!(type == t.Type && t.Dims.AsSpan().SequenceEqual(dims))) _state = State.Uninvokable;
+        t.FreeData();
+        t.Type = type;
+        t.Name = name;
+        t.Dims = dims;
+        t.Params = GetLegacyQuantization(quantization);
+        t.Quantization = quantization;
+        t.Sparsity = sparsity;
+        t.Data = buffer;
+        t.Bytes = bytes;
+        t.AllocationType = TfLiteAllocationType.MmapRo;
+        t.AllocationOwner = allocation;
+        t.IsVariable = false;
+    }
+
+    /// <summary>Port of <c>SetTensorParametersReadWrite</c>.</summary>
+    public void SetTensorParametersReadWrite(int tensorIndex, TfLiteType type, string? name, int[] dims,
+        TfLiteQuantization quantization, bool isVariable = false, int[]? dimsSignature = null)
+    {
+        if (_state == State.InvokableAndImmutable)
+            throw new TfLiteException("SetTensorParametersReadWrite is disallowed when graph is immutable.");
+        long required = 0;
+        bool varLen = type is TfLiteType.String or TfLiteType.Resource or TfLiteType.Variant;
+        if (!varLen) required = BytesRequired(type, dims);
+        var alloc = TfLiteAllocationType.ArenaRw;
+        if (varLen)
+        {
+            if (isVariable) throw new TfLiteException("String variable tensor isn't supported.");
+            alloc = TfLiteAllocationType.Dynamic;
+        }
+        else if (isVariable)
+        {
+            alloc = TfLiteAllocationType.ArenaRwPersistent;
+        }
+        var t = _tensors[tensorIndex];
+        t.FreeData();
+        t.Type = type;
+        t.Name = name;
+        t.Dims = dims;
+        t.Params = GetLegacyQuantization(quantization);
+        t.Quantization = quantization;
+        t.Data = null;
+        t.Bytes = required;
+        t.AllocationType = alloc;
+        t.AllocationOwner = null;
+        t.IsVariable = isVariable;
+        t.DimsSignature = dimsSignature ?? (int[])dims.Clone();
+    }
+
+    /// <summary>Port of <c>AddNodeWithParameters</c>.</summary>
+    public int AddNodeWithParameters(int[] inputs, int[] outputs, int[] intermediates,
+        ReadOnlyMemory<byte> initData, bool hasInitData, object? builtinData, TfLiteRegistration registration)
+    {
+        if (_state == State.InvokableAndImmutable)
+            throw new TfLiteException("AddNodeWithParameters is disallowed when graph is immutable.");
+        _state = State.Uninvokable;
+        CheckTensorIndices("node inputs", inputs);
+        CheckTensorIndices("node outputs", outputs);
+        if (builtinData != null)
+        {
+            foreach (int i in inputs)
+                if (i != TfLiteConstants.OptionalTensor && Array.IndexOf(outputs, i) >= 0)
+                    throw new TfLiteException($"Tensor {i} is both input and output.");
+        }
+        var node = new TfLiteNode
+        {
+            Inputs = inputs,
+            Outputs = outputs,
+            Intermediates = intermediates,
+            Temporaries = [],
+            BuiltinData = builtinData,
+        };
+        if (registration.BuiltinCode == BuiltinOperator.Custom) node.CustomInitialData = initData;
+        if (registration.Init != null)
+        {
+            try
+            {
+                node.UserData = registration.Init(_context, node, hasInitData ? initData.Span : default);
+            }
+            catch (TfLiteException e)
+            {
+                ReportError(e.Message);
+                throw new TfLiteException("Failed to initialize kernel.");
+            }
+        }
+        node.MightHaveSideEffect = OpMightHaveSideEffect(node, registration);
+        int index = _nodes.Count;
+        _nodes.Add((node, registration));
+        _executionPlan.Add(index);
+        return index;
+    }
+
+    private bool OpMightHaveSideEffect(TfLiteNode node, TfLiteRegistration reg)
+    {
+        bool AnyResource(int[] idx)
+        {
+            foreach (int i in idx)
+                if (i >= 0 && i < _tensors.Count && _tensors[i].Type == TfLiteType.Resource) return true;
+            return false;
+        }
+        return AnyResource(node.Inputs) || AnyResource(node.Outputs) ||
+               reg.BuiltinCode is BuiltinOperator.If or BuiltinOperator.While or BuiltinOperator.CallOnce;
+    }
+
+    private static bool HasDynamicTensorImpl(List<TfLiteTensor> tensors, IEnumerable<int> indices)
+    {
+        foreach (int i in indices)
+            if (i != TfLiteConstants.OptionalTensor && tensors[i].AllocationType == TfLiteAllocationType.Dynamic)
+                return true;
+        return false;
+    }
+
+    /// <summary>Port of <c>Subgraph::AllocateTensors</c>.</summary>
+    public TfLiteStatus AllocateTensors()
+    {
+        if (!_consistent)
+        {
+            ReportError("AllocateTensors() called on inconsistent model.");
+            return TfLiteStatus.Error;
+        }
+        bool noReallocations = _state != State.Uninvokable && !HasDynamicTensorImpl(_tensors, _inputs);
+        if (noReallocations)
+        {
+            if (_memoryPlanner != null && !_memoryPlanner.HasNonPersistentMemory)
+                _memoryPlanner.AcquireNonPersistentMemory();
+            return TfLiteStatus.Ok;
+        }
+        _nextExecutionPlanIndexToPrepare = 0;
+        _nextExecutionPlanIndexToPlanAllocation = 0;
+        try
+        {
+            _memoryPlanner?.ResetAllocations();
+            var status = PrepareOpsAndTensors();
+            if (status != TfLiteStatus.Ok) return status;
+        }
+        catch (TfLiteException e)
+        {
+            ReportError(e.Message);
+            return e.Status;
+        }
+        _state = State.Invokable;
+        ResetVariableTensors();
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Port of <c>ResetVariableTensors</c>: zero (or zero-point) fill variable tensors.</summary>
+    public TfLiteStatus ResetVariableTensors()
+    {
+        foreach (var t in _tensors)
+        {
+            if (!t.IsVariable) continue;
+            if (t.AllocationType == TfLiteAllocationType.ArenaRwPersistent)
+            {
+                if (t.Data == null) return TfLiteStatus.Error;
+                byte fill = (t.Type == TfLiteType.Int8 || t.Type == TfLiteType.UInt8) ? (byte)t.Params.ZeroPoint : (byte)0;
+                new Span<byte>(t.Data, checked((int)t.Bytes)).Fill(fill);
+            }
+        }
+        return TfLiteStatus.Ok;
+    }
+
+    private TfLiteStatus OpPrepare(TfLiteRegistration reg, TfLiteNode node)
+    {
+        if (reg.Prepare == null)
+        {
+            if (reg.BuiltinCode == BuiltinOperator.Custom && reg.Invoke == null)
+            {
+                ReportError($"Encountered unresolved custom op: {reg.CustomName ?? "UnknownOp"}.");
+                return TfLiteStatus.UnresolvedOps;
+            }
+            return TfLiteStatus.Ok;
+        }
+        return reg.Prepare(_context, node);
+    }
+
+    private TfLiteStatus OpInvoke(TfLiteRegistration reg, TfLiteNode node)
+    {
+        if (reg.Invoke == null) return TfLiteStatus.Error;
+        return reg.Invoke(_context, node);
+    }
+
+    private void ReportOpError(TfLiteNode node, TfLiteRegistration reg, int nodeIndex, string message) =>
+        ReportError($"Node number {nodeIndex} ({reg.OpName}) {message}.");
+
+    private TfLiteStatus PrepareOpsStartingAt(int first, List<int> plan, out int lastPrepared)
+    {
+        lastPrepared = first - 1;
+        if (first == 0) _hasDynamicTensors = HasDynamicTensorImpl(_tensors, _outputs);
+        for (int idx = first; idx < plan.Count; idx++)
+        {
+            int nodeIndex = plan[idx];
+            var (node, reg) = _nodes[nodeIndex];
+            TfLiteStatus s;
+            try
+            {
+                s = OpPrepare(reg, node);
+            }
+            catch (TfLiteException e)
+            {
+                ReportError(e.Message);
+                s = e.Status == TfLiteStatus.Ok ? TfLiteStatus.Error : e.Status;
+            }
+            if (s != TfLiteStatus.Ok && s != TfLiteStatus.OutputShapeNotKnown)
+            {
+                ReportOpError(node, reg, nodeIndex, "failed to prepare");
+                return s;
+            }
+            lastPrepared = idx;
+            if (HasDynamicTensorImpl(_tensors, node.Outputs) || s == TfLiteStatus.OutputShapeNotKnown)
+            {
+                _hasDynamicTensors = true;
+                return TfLiteStatus.Ok;
+            }
+        }
+        return TfLiteStatus.Ok;
+    }
+
+    private TfLiteStatus PrepareOpsAndTensors()
+    {
+        var s = PrepareOpsStartingAt(_nextExecutionPlanIndexToPrepare, _executionPlan, out int lastPrepared);
+        if (s != TfLiteStatus.Ok) return s;
+        _nextExecutionPlanIndexToPrepare = lastPrepared + 1;
+        if (_memoryPlanner == null)
+        {
+            _memoryPlanner = new ArenaPlanner(this, PreserveAllTensors, TfLiteConstants.DefaultTensorAlignment);
+            _memoryPlanner.PlanAllocations();
+        }
+        _memoryPlanner.ExecuteAllocations(_nextExecutionPlanIndexToPlanAllocation, lastPrepared);
+        _nextExecutionPlanIndexToPlanAllocation = lastPrepared + 1;
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Port of <c>Subgraph::Invoke</c>.</summary>
+    public TfLiteStatus Invoke()
+    {
+        if (!_consistent)
+        {
+            ReportError("Invoke called on model that is not consistent.");
+            return TfLiteStatus.Error;
+        }
+        if (_state == State.Uninvokable)
+        {
+            ReportError("Invoke called on model that is not ready.");
+            return TfLiteStatus.Error;
+        }
+        if (_memoryPlanner != null && !_memoryPlanner.HasNonPersistentMemory)
+        {
+            ReportError("Non-persistent memory is not available.");
+            return TfLiteStatus.Error;
+        }
+        _cancelled = false;
+        try
+        {
+            for (int planIndex = 0; planIndex < _executionPlan.Count; planIndex++)
+            {
+                if (planIndex == _nextExecutionPlanIndexToPrepare)
+                {
+                    var ps = PrepareOpsAndTensors();
+                    if (ps != TfLiteStatus.Ok) return ps;
+                    if (_nextExecutionPlanIndexToPrepare < planIndex) throw new TfLiteException("Prepare went backwards.");
+                }
+                int nodeIndex = _executionPlan[planIndex];
+                var (node, reg) = _nodes[nodeIndex];
+                for (int i = 0; i < node.Inputs.Length; ++i)
+                {
+                    int ti = node.Inputs[i];
+                    if (ti == TfLiteConstants.OptionalTensor) continue;
+                    var t = _tensors[ti];
+                    if (t.Data == null && t.Bytes > 0 && t.AllocationType != TfLiteAllocationType.NonCpu)
+                    {
+                        if (reg.BuiltinCode == BuiltinOperator.Reshape && i == 1 && t.Dims.Length != 1) continue;
+                        ReportError($"Input tensor {ti} lacks data");
+                        return TfLiteStatus.Error;
+                    }
+                }
+                if (_cancelled)
+                {
+                    ReportError("Client requested cancel during Invoke()");
+                    return TfLiteStatus.Cancelled;
+                }
+                _tensorResizedSinceOpInvoke = false;
+                TfLiteStatus s;
+                try
+                {
+                    s = OpInvoke(reg, node);
+                }
+                catch (TfLiteException e)
+                {
+                    ReportError(e.Message);
+                    s = e.Status == TfLiteStatus.Ok ? TfLiteStatus.Error : e.Status;
+                }
+                if (s != TfLiteStatus.Ok)
+                {
+                    ReportOpError(node, reg, nodeIndex, "failed to invoke");
+                    return s == TfLiteStatus.Cancelled ? s : TfLiteStatus.Error;
+                }
+                if (_tensorResizedSinceOpInvoke && HasDynamicTensorImpl(_tensors, node.Outputs))
+                {
+                    _nextExecutionPlanIndexToPrepare = planIndex + 1;
+                    if (_nextExecutionPlanIndexToPlanAllocation > _nextExecutionPlanIndexToPrepare)
+                    {
+                        _nextExecutionPlanIndexToPlanAllocation = _nextExecutionPlanIndexToPrepare;
+                        _memoryPlanner?.ResetAllocationsAfter(_nextExecutionPlanIndexToPlanAllocation - 1);
+                    }
+                }
+            }
+        }
+        catch (TfLiteException e)
+        {
+            ReportError(e.Message);
+            return TfLiteStatus.Error;
+        }
+        return TfLiteStatus.Ok;
+    }
+
+    public void Cancel() => _cancelled = true;
+
+    /// <summary>Port of <c>Subgraph::ResizeTensor</c> (the context callback).</summary>
+    public TfLiteStatus ResizeTensor(TfLiteTensor tensor, int[] newSize)
+    {
+        bool canReuse = false;
+        if (tensor.Data != null && tensor.Dims.AsSpan().SequenceEqual(newSize))
+        {
+            canReuse = tensor.Type is TfLiteType.String or TfLiteType.Resource or TfLiteType.Variant ||
+                       BytesRequired(tensor.Type, tensor.Dims) == tensor.Bytes;
+        }
+        if (canReuse)
+        {
+            tensor.Dims = newSize;
+            return TfLiteStatus.Ok;
+        }
+        return ResizeTensorImpl(tensor, newSize);
+    }
+
+    /// <summary>Port of <c>ResizeTensorImpl</c>.</summary>
+    internal TfLiteStatus ResizeTensorImpl(TfLiteTensor tensor, int[] newSize)
+    {
+        switch (tensor.AllocationType)
+        {
+            case TfLiteAllocationType.ArenaRw:
+            case TfLiteAllocationType.Dynamic:
+            case TfLiteAllocationType.ArenaRwPersistent:
+            case TfLiteAllocationType.PersistentRo:
+            case TfLiteAllocationType.Custom:
+            case TfLiteAllocationType.NonCpu:
+                _tensorResizedSinceOpInvoke |= !tensor.Dims.AsSpan().SequenceEqual(newSize);
+                if (tensor.Type is not (TfLiteType.String or TfLiteType.Resource or TfLiteType.Variant))
+                {
+                    long bytes = BytesRequired(tensor.Type, newSize);
+                    // TfLiteTensorResizeMaybeCopy: only dynamic / persistent-ro memory is reallocated here.
+                    if (tensor.AllocationType is TfLiteAllocationType.Dynamic or TfLiteAllocationType.PersistentRo)
+                        tensor.Realloc(bytes);
+                    tensor.Bytes = bytes;
+                }
+                tensor.Dims = newSize;
+                if (tensor.AllocationType is TfLiteAllocationType.ArenaRw or TfLiteAllocationType.ArenaRwPersistent)
+                    tensor.Data = null;
+                return TfLiteStatus.Ok;
+            default:
+                ReportError("Attempting to resize a fixed-size tensor.");
+                return TfLiteStatus.Error;
+        }
+    }
+
+    /// <summary>Port of <c>ResizeInputTensor</c>.</summary>
+    public TfLiteStatus ResizeInputTensor(int tensorIndex, ReadOnlySpan<int> dims)
+    {
+        if (_state == State.InvokableAndImmutable)
+        {
+            ReportError("ResizeInputTensor is disallowed when graph is immutable.");
+            return TfLiteStatus.Error;
+        }
+        if (tensorIndex < 0 || tensorIndex >= _tensors.Count) return TfLiteStatus.Error;
+        var t = _tensors[tensorIndex];
+        if (t.Data != null && t.Dims.AsSpan().SequenceEqual(dims)) return TfLiteStatus.Ok;
+        _state = State.Uninvokable;
+        return ResizeTensorImpl(t, dims.ToArray());
+    }
+
+    /// <summary>Port of <c>ResizeInputTensorStrict</c>.</summary>
+    public TfLiteStatus ResizeInputTensorStrict(int tensorIndex, ReadOnlySpan<int> dims)
+    {
+        var t = _tensors[tensorIndex];
+        if (t.Dims.Length != dims.Length) return TfLiteStatus.Error;
+        var sig = t.DimsSignature ?? t.Dims;
+        for (int i = 0; i < dims.Length; i++)
+        {
+            if (sig[i] != -1 && sig[i] != dims[i])
+            {
+                ReportError($"Attempting to resize dimension {i} of tensor {tensorIndex} with value {sig[i]} to {dims[i]}. " +
+                            "ResizeInputTensorStrict only allows mutating unknown dimensions identified by -1.");
+                return TfLiteStatus.Error;
+            }
+        }
+        return ResizeInputTensor(tensorIndex, dims);
+    }
+
+    public TfLiteStatus ReleaseNonPersistentMemory()
+    {
+        _memoryPlanner?.ReleaseNonPersistentMemory();
+        return TfLiteStatus.Ok;
+    }
+
+    public (long arena, long persistentArena) GetMemoryAllocInfo() => _memoryPlanner?.GetAllocInfo() ?? (0, 0);
+
+    /// <summary>Marks a fully-built subgraph as inconsistent (e.g. builder error).</summary>
+    internal void MarkInconsistent() => _consistent = false;
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (var (node, reg) in _nodes)
+            reg.Free?.Invoke(_context, node.UserData);
+        foreach (var t in _tensors) t.FreeData();
+        _memoryPlanner?.Dispose();
+    }
+}
+
+/// <summary>Port of <c>ErrorReporter</c>.</summary>
+public interface IErrorReporter
+{
+    void Report(string message);
+}
+
+/// <summary>Collects errors and forwards them to stderr (port of <c>StderrReporter</c>).</summary>
+public sealed class DefaultErrorReporter : IErrorReporter
+{
+    private readonly List<string> _messages = [];
+    public bool WriteToStderr { get; set; }
+    public IReadOnlyList<string> Messages => _messages;
+    public string? LastMessage => _messages.Count > 0 ? _messages[^1] : null;
+
+    public void Report(string message)
+    {
+        lock (_messages) _messages.Add(message);
+        if (WriteToStderr) Console.Error.WriteLine(message);
+    }
+
+    public void Clear() { lock (_messages) _messages.Clear(); }
+}

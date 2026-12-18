@@ -1,0 +1,161 @@
+// Port of TfLiteTensor and related structs from tflite/core/c/common.h / common.cc.
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+namespace LiteRT.Runtime;
+
+/// <summary>Port of <c>TfLiteQuantizationParams</c> (legacy per-tensor params).</summary>
+public struct TfLiteQuantizationParams
+{
+    public float Scale;
+    public int ZeroPoint;
+}
+
+/// <summary>Port of <c>TfLiteAffineQuantization</c>.</summary>
+public sealed class TfLiteAffineQuantization
+{
+    public float[] Scale = [];
+    public int[] ZeroPoint = [];
+    public int QuantizedDimension;
+}
+
+/// <summary>Port of <c>TfLiteBlockwiseQuantization</c>.</summary>
+public sealed class TfLiteBlockwiseQuantization
+{
+    public int Scale;
+    public int ZeroPoint = -1;
+    public int BlockSize;
+}
+
+/// <summary>Port of <c>TfLiteQuantization</c>.</summary>
+public struct TfLiteQuantization
+{
+    public TfLiteQuantizationType Type;
+    /// <summary><see cref="TfLiteAffineQuantization"/> or <see cref="TfLiteBlockwiseQuantization"/>.</summary>
+    public object? Params;
+    public readonly TfLiteAffineQuantization? Affine => Params as TfLiteAffineQuantization;
+}
+
+/// <summary>Port of <c>TfLiteDimensionMetadata</c>.</summary>
+public sealed class TfLiteDimensionMetadata
+{
+    public bool Sparse; // kTfLiteDimSparseCSR when true, kTfLiteDimDense otherwise
+    public int DenseSize;
+    public int[] ArraySegments = [];
+    public int[] ArrayIndices = [];
+}
+
+/// <summary>Port of <c>TfLiteSparsity</c>.</summary>
+public sealed class TfLiteSparsity
+{
+    public int[] TraversalOrder = [];
+    public int[] BlockMap = [];
+    public TfLiteDimensionMetadata[] DimMetadata = [];
+}
+
+/// <summary>
+/// Port of <c>TfLiteTensor</c>. Data lives in unmanaged memory (arena, model mapping, or
+/// a dynamic allocation owned by the tensor) and is exposed as spans.
+/// </summary>
+public sealed unsafe class TfLiteTensor
+{
+    public TfLiteType Type;
+    /// <summary><c>data.raw</c>. May be null before allocation.</summary>
+    public byte* Data;
+    public int[] Dims = [];
+    public int[]? DimsSignature;
+    public long Bytes;
+    public TfLiteQuantizationParams Params;
+    public TfLiteQuantization Quantization;
+    public TfLiteAllocationType AllocationType;
+    public string? Name;
+    public bool IsVariable;
+    public TfLiteSparsity? Sparsity;
+    /// <summary>Keeps the owner of MmapRo / custom memory alive.</summary>
+    public object? AllocationOwner;
+    /// <summary>For resource/variant tensors (port of <c>data.data</c> holding an object).</summary>
+    public object? ObjectData;
+
+    private long _dynamicCapacity;
+
+    public int NumDims => Dims.Length;
+
+    /// <summary>Total number of elements (<c>NumElements</c> in kernel_util.h).</summary>
+    public long NumElements
+    {
+        get
+        {
+            long n = 1;
+            foreach (int d in Dims) n *= d;
+            return n;
+        }
+    }
+
+    public int Dim(int i) => Dims[i];
+
+    public bool IsConstant => AllocationType == TfLiteAllocationType.MmapRo;
+    public bool IsDynamic => AllocationType == TfLiteAllocationType.Dynamic;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Span<T> AsSpan<T>() where T : unmanaged
+    {
+        if (Data == null) return default;
+        return new Span<T>(Data, checked((int)(Bytes / sizeof(T))));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ReadOnlySpan<T> AsReadOnlySpan<T>() where T : unmanaged => AsSpan<T>();
+
+    public Span<byte> AsBytes() => AsSpan<byte>();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public T* DataAs<T>() where T : unmanaged => (T*)Data;
+
+    /// <summary>Port of <c>TfLiteTensorRealloc</c>: (re)allocates dynamic memory preserving contents.</summary>
+    internal void Realloc(long numBytes)
+    {
+        if (AllocationType != TfLiteAllocationType.Dynamic &&
+            AllocationType != TfLiteAllocationType.PersistentRo &&
+            AllocationType != TfLiteAllocationType.VariantObject)
+            return;
+        if (numBytes <= _dynamicCapacity && Data != null) return;
+        void* p = NativeMemory.AlignedAlloc((nuint)Math.Max(numBytes, 1), TfLiteConstants.DefaultTensorAlignment);
+        if (Data != null)
+        {
+            Buffer.MemoryCopy(Data, p, numBytes, Math.Min(numBytes, _dynamicCapacity));
+            NativeMemory.AlignedFree(Data);
+        }
+        Data = (byte*)p;
+        _dynamicCapacity = numBytes;
+    }
+
+    /// <summary>Port of <c>TfLiteTensorDataFree</c>.</summary>
+    internal void FreeData()
+    {
+        if (_dynamicCapacity > 0 && Data != null)
+            NativeMemory.AlignedFree(Data);
+        _dynamicCapacity = 0;
+        Data = null;
+    }
+
+    internal bool OwnsData => _dynamicCapacity > 0;
+
+    public override string ToString() =>
+        $"{Name ?? "<unnamed>"}: {Type.GetName()}[{string.Join(",", Dims)}] {AllocationType}";
+}
+
+/// <summary>Port of <c>TfLiteNode</c>.</summary>
+public sealed class TfLiteNode
+{
+    public int[] Inputs = [];
+    public int[] Outputs = [];
+    public int[] Intermediates = [];
+    public int[] Temporaries = [];
+    /// <summary>Opaque per-node state returned by <see cref="TfLiteRegistration.Init"/>.</summary>
+    public object? UserData;
+    /// <summary>Parsed builtin options (e.g. <c>TfLiteConvParams</c>).</summary>
+    public object? BuiltinData;
+    /// <summary>Custom op initial data (custom_options).</summary>
+    public ReadOnlyMemory<byte> CustomInitialData;
+    public bool MightHaveSideEffect;
+}

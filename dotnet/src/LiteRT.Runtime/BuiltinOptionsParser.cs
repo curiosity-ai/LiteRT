@@ -1,0 +1,414 @@
+// Port of tflite/core/api/flatbuffer_conversions.cc (ParseOpData and helpers).
+// Port note: upstream zero-initialises params when the options table is absent; the port
+// mirrors that by constructing params with C# default field values (all zero/false).
+using LiteRT.Schema.Tflite;
+using S = LiteRT.Schema.Tflite;
+
+namespace LiteRT.Runtime;
+
+public static class BuiltinOptionsParser
+{
+    public static TfLiteFusedActivation ConvertActivation(ActivationFunctionType a) => a switch
+    {
+        ActivationFunctionType.None => TfLiteFusedActivation.None,
+        ActivationFunctionType.Relu => TfLiteFusedActivation.Relu,
+        ActivationFunctionType.ReluN1To1 => TfLiteFusedActivation.ReluN1To1,
+        ActivationFunctionType.Relu6 => TfLiteFusedActivation.Relu6,
+        ActivationFunctionType.Tanh => TfLiteFusedActivation.Tanh,
+        ActivationFunctionType.SignBit => TfLiteFusedActivation.SignBit,
+        _ => TfLiteFusedActivation.None,
+    };
+
+    public static TfLitePadding ConvertPadding(S.Padding p) => p switch
+    {
+        S.Padding.Same => TfLitePadding.Same,
+        S.Padding.Valid => TfLitePadding.Valid,
+        _ => TfLitePadding.Unknown,
+    };
+
+    private static TfLiteType OptionalType(TensorType t) => t == 0 ? TfLiteType.NoType : TfLiteTypeExtensions.FromSchema(t);
+
+    /// <summary>Port of <c>ParseOpData</c>: returns the builtin params object for <paramref name="code"/>, or null.</summary>
+    public static object? Parse(BuiltinOperator code, Operator op)
+    {
+        switch (code)
+        {
+            case BuiltinOperator.Conv2D:
+            {
+                var p = new TfLiteConvParams();
+                var o = op.BuiltinOptionsAsConv2DOptions;
+                if (!o.IsNull)
+                {
+                    p.Padding = ConvertPadding(o.Padding);
+                    p.StrideWidth = o.StrideW;
+                    p.StrideHeight = o.StrideH;
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.DilationWidthFactor = o.DilationWFactor;
+                    p.DilationHeightFactor = o.DilationHFactor;
+                    p.QuantizedBiasType = OptionalType(o.QuantizedBiasType);
+                }
+                return p;
+            }
+            case BuiltinOperator.DepthwiseConv2D:
+            {
+                var p = new TfLiteDepthwiseConvParams();
+                var o = op.BuiltinOptionsAsDepthwiseConv2DOptions;
+                if (!o.IsNull)
+                {
+                    p.Padding = ConvertPadding(o.Padding);
+                    p.StrideWidth = o.StrideW;
+                    p.StrideHeight = o.StrideH;
+                    p.DepthMultiplier = o.DepthMultiplier;
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.DilationWidthFactor = o.DilationWFactor;
+                    p.DilationHeightFactor = o.DilationHFactor;
+                }
+                return p;
+            }
+            case BuiltinOperator.TransposeConv:
+            {
+                var p = new TfLiteTransposeConvParams();
+                var o = op.BuiltinOptionsAsTransposeConvOptions;
+                if (!o.IsNull)
+                {
+                    p.Padding = ConvertPadding(o.Padding);
+                    p.StrideWidth = o.StrideW;
+                    p.StrideHeight = o.StrideH;
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.QuantizedBiasType = OptionalType(o.QuantizedBiasType);
+                }
+                return p;
+            }
+            case BuiltinOperator.AveragePool2D:
+            case BuiltinOperator.MaxPool2D:
+            case BuiltinOperator.L2Pool2D:
+            {
+                var p = new TfLitePoolParams();
+                var o = op.BuiltinOptionsAsPool2DOptions;
+                if (!o.IsNull)
+                {
+                    p.Padding = ConvertPadding(o.Padding);
+                    p.StrideWidth = o.StrideW;
+                    p.StrideHeight = o.StrideH;
+                    p.FilterWidth = o.FilterWidth;
+                    p.FilterHeight = o.FilterHeight;
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                }
+                return p;
+            }
+            case BuiltinOperator.Add:
+            {
+                var p = new TfLiteAddParams();
+                var o = op.BuiltinOptionsAsAddOptions;
+                if (!o.IsNull)
+                {
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.PotScaleInt16 = o.PotScaleInt16;
+                }
+                return p;
+            }
+            case BuiltinOperator.Sub:
+            {
+                var p = new TfLiteSubParams();
+                var o = op.BuiltinOptionsAsSubOptions;
+                if (!o.IsNull)
+                {
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.PotScaleInt16 = o.PotScaleInt16;
+                }
+                return p;
+            }
+            case BuiltinOperator.Mul:
+            {
+                var p = new TfLiteMulParams();
+                var o = op.BuiltinOptionsAsMulOptions;
+                if (!o.IsNull) p.Activation = ConvertActivation(o.FusedActivationFunction);
+                return p;
+            }
+            case BuiltinOperator.Div:
+            {
+                var p = new TfLiteDivParams();
+                var o = op.BuiltinOptionsAsDivOptions;
+                if (!o.IsNull) p.Activation = ConvertActivation(o.FusedActivationFunction);
+                return p;
+            }
+            case BuiltinOperator.FullyConnected:
+            {
+                var p = new TfLiteFullyConnectedParams();
+                var o = op.BuiltinOptionsAsFullyConnectedOptions;
+                if (!o.IsNull)
+                {
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.KeepNumDims = o.KeepNumDims;
+                    p.AsymmetricQuantizeInputs = o.AsymmetricQuantizeInputs;
+                    p.QuantizedBiasType = OptionalType(o.QuantizedBiasType);
+                    p.WeightsFormat = o.WeightsFormat switch
+                    {
+                        FullyConnectedOptionsWeightsFormat.Default => TfLiteFullyConnectedWeightsFormat.Default,
+                        FullyConnectedOptionsWeightsFormat.Shuffled4X16Int8 => TfLiteFullyConnectedWeightsFormat.Shuffled4x16Int8,
+                        _ => throw new TfLiteException("Unhandled fully-connected weights format."),
+                    };
+                }
+                return p;
+            }
+            case BuiltinOperator.Softmax:
+            {
+                var p = new TfLiteSoftmaxParams();
+                var o = op.BuiltinOptionsAsSoftmaxOptions;
+                if (!o.IsNull) p.Beta = o.Beta;
+                return p;
+            }
+            case BuiltinOperator.Concatenation:
+            {
+                var p = new TfLiteConcatenationParams();
+                var o = op.BuiltinOptionsAsConcatenationOptions;
+                if (!o.IsNull)
+                {
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.Axis = o.Axis;
+                }
+                return p;
+            }
+            case BuiltinOperator.Reshape:
+            {
+                var p = new TfLiteReshapeParams();
+                var o = op.BuiltinOptionsAsReshapeOptions;
+                if (!o.IsNull && o.HasNewShape)
+                {
+                    var ns = o.NewShape;
+                    if (ns.Length > 8) throw new TfLiteException("Found too many dimensions in the input array of operation 'reshape'.");
+                    p.Shape = ns.ToArray();
+                    p.NumDimensions = ns.Length;
+                }
+                return p;
+            }
+            case BuiltinOperator.Mean:
+            case BuiltinOperator.Sum:
+            case BuiltinOperator.ReduceMax:
+            case BuiltinOperator.ReduceMin:
+            case BuiltinOperator.ReduceProd:
+            case BuiltinOperator.ReduceAny:
+            case BuiltinOperator.ReduceAll:
+            {
+                var p = new TfLiteReducerParams();
+                var o = op.BuiltinOptionsAsReducerOptions;
+                if (!o.IsNull) p.KeepDims = o.KeepDims;
+                return p;
+            }
+            case BuiltinOperator.Squeeze:
+            {
+                var p = new TfLiteSqueezeParams();
+                var o = op.BuiltinOptionsAsSqueezeOptions;
+                if (!o.IsNull && o.HasSqueezeDims)
+                {
+                    if (o.SqueezeDims.Length > 8) throw new TfLiteException("Too many squeeze dims.");
+                    p.SqueezeDims = o.SqueezeDims.ToArray();
+                }
+                return p;
+            }
+            case BuiltinOperator.StridedSlice:
+            {
+                var p = new TfLiteStridedSliceParams();
+                var o = op.BuiltinOptionsAsStridedSliceOptions;
+                if (!o.IsNull)
+                {
+                    p.BeginMask = o.BeginMask;
+                    p.EndMask = o.EndMask;
+                    p.EllipsisMask = o.EllipsisMask;
+                    p.NewAxisMask = o.NewAxisMask;
+                    p.ShrinkAxisMask = o.ShrinkAxisMask;
+                    p.Offset = o.Offset;
+                }
+                return p;
+            }
+            case BuiltinOperator.Gather:
+            {
+                var p = new TfLiteGatherParams();
+                var o = op.BuiltinOptionsAsGatherOptions;
+                if (!o.IsNull)
+                {
+                    p.Axis = o.Axis;
+                    p.BatchDims = o.BatchDims;
+                }
+                return p;
+            }
+            case BuiltinOperator.Split:
+            {
+                var p = new TfLiteSplitParams();
+                var o = op.BuiltinOptionsAsSplitOptions;
+                if (!o.IsNull) p.NumSplits = o.NumSplits;
+                return p;
+            }
+            case BuiltinOperator.SplitV:
+            {
+                var p = new TfLiteSplitVParams();
+                var o = op.BuiltinOptionsAsSplitVOptions;
+                if (!o.IsNull) p.NumSplits = o.NumSplits;
+                return p;
+            }
+            case BuiltinOperator.Pack:
+            {
+                var p = new TfLitePackParams();
+                var o = op.BuiltinOptionsAsPackOptions;
+                if (!o.IsNull)
+                {
+                    p.ValuesCount = o.ValuesCount;
+                    p.Axis = o.Axis;
+                }
+                return p;
+            }
+            case BuiltinOperator.Unpack:
+            {
+                var p = new TfLiteUnpackParams();
+                var o = op.BuiltinOptionsAsUnpackOptions;
+                if (!o.IsNull)
+                {
+                    p.Num = o.Num;
+                    p.Axis = o.Axis;
+                }
+                return p;
+            }
+            case BuiltinOperator.ResizeBilinear:
+            {
+                var p = new TfLiteResizeBilinearParams();
+                var o = op.BuiltinOptionsAsResizeBilinearOptions;
+                if (!o.IsNull)
+                {
+                    p.AlignCorners = o.AlignCorners;
+                    p.HalfPixelCenters = o.HalfPixelCenters;
+                }
+                return p;
+            }
+            case BuiltinOperator.ResizeNearestNeighbor:
+            {
+                var p = new TfLiteResizeNearestNeighborParams();
+                var o = op.BuiltinOptionsAsResizeNearestNeighborOptions;
+                if (!o.IsNull)
+                {
+                    p.AlignCorners = o.AlignCorners;
+                    p.HalfPixelCenters = o.HalfPixelCenters;
+                }
+                return p;
+            }
+            case BuiltinOperator.ArgMax:
+            {
+                var p = new TfLiteArgMaxParams();
+                var o = op.BuiltinOptionsAsArgMaxOptions;
+                if (!o.IsNull) p.OutputType = TfLiteTypeExtensions.FromSchema(o.OutputType);
+                return p;
+            }
+            case BuiltinOperator.ArgMin:
+            {
+                var p = new TfLiteArgMinParams();
+                var o = op.BuiltinOptionsAsArgMinOptions;
+                if (!o.IsNull) p.OutputType = TfLiteTypeExtensions.FromSchema(o.OutputType);
+                return p;
+            }
+            case BuiltinOperator.L2Normalization:
+            {
+                var p = new TfLiteL2NormParams();
+                var o = op.BuiltinOptionsAsL2NormOptions;
+                if (!o.IsNull) p.Activation = ConvertActivation(o.FusedActivationFunction);
+                return p;
+            }
+            case BuiltinOperator.LeakyRelu:
+            {
+                var p = new TfLiteLeakyReluParams();
+                var o = op.BuiltinOptionsAsLeakyReluOptions;
+                if (!o.IsNull) p.Alpha = o.Alpha;
+                return p;
+            }
+            case BuiltinOperator.Gelu:
+            {
+                var p = new TfLiteGeluParams();
+                var o = op.BuiltinOptionsAsGeluOptions;
+                if (!o.IsNull) p.Approximate = o.Approximate;
+                return p;
+            }
+            case BuiltinOperator.BatchMatmul:
+            {
+                var p = new TfLiteBatchMatMulParams();
+                var o = op.BuiltinOptionsAsBatchMatMulOptions;
+                if (!o.IsNull)
+                {
+                    p.AdjX = o.AdjX;
+                    p.AdjY = o.AdjY;
+                    p.AsymmetricQuantizeInputs = o.AsymmetricQuantizeInputs;
+                }
+                return p;
+            }
+            case BuiltinOperator.Shape:
+            {
+                var p = new TfLiteShapeParams();
+                var o = op.BuiltinOptionsAsShapeOptions;
+                if (!o.IsNull) p.OutType = TfLiteTypeExtensions.FromSchema(o.OutType);
+                return p;
+            }
+            case BuiltinOperator.Cast:
+            {
+                var p = new TfLiteCastParams();
+                var o = op.BuiltinOptionsAsCastOptions;
+                if (!o.IsNull)
+                {
+                    p.InDataType = TfLiteTypeExtensions.FromSchema(o.InDataType);
+                    p.OutDataType = TfLiteTypeExtensions.FromSchema(o.OutDataType);
+                }
+                return p;
+            }
+            case BuiltinOperator.LocalResponseNormalization:
+            {
+                var p = new TfLiteLocalResponseNormParams();
+                var o = op.BuiltinOptionsAsLocalResponseNormalizationOptions;
+                if (!o.IsNull)
+                {
+                    p.Radius = o.Radius;
+                    p.Bias = o.Bias;
+                    p.Alpha = o.Alpha;
+                    p.Beta = o.Beta;
+                }
+                return p;
+            }
+            case BuiltinOperator.SpaceToDepth:
+            {
+                var p = new TfLiteSpaceToDepthParams();
+                var o = op.BuiltinOptionsAsSpaceToDepthOptions;
+                if (!o.IsNull) p.BlockSize = o.BlockSize;
+                return p;
+            }
+            case BuiltinOperator.DepthToSpace:
+            {
+                var p = new TfLiteDepthToSpaceParams();
+                var o = op.BuiltinOptionsAsDepthToSpaceOptions;
+                if (!o.IsNull) p.BlockSize = o.BlockSize;
+                return p;
+            }
+            case BuiltinOperator.MirrorPad:
+            {
+                var p = new TfLiteMirrorPaddingParams();
+                var o = op.BuiltinOptionsAsMirrorPadOptions;
+                if (!o.IsNull) p.Symmetric = o.Mode == MirrorPadMode.Symmetric;
+                return p;
+            }
+            case BuiltinOperator.OneHot:
+            {
+                var p = new TfLiteOneHotParams();
+                var o = op.BuiltinOptionsAsOneHotOptions;
+                if (!o.IsNull) p.Axis = o.Axis;
+                return p;
+            }
+            case BuiltinOperator.Cumsum:
+            {
+                var p = new TfLiteCumsumParams();
+                var o = op.BuiltinOptionsAsCumsumOptions;
+                if (!o.IsNull)
+                {
+                    p.Exclusive = o.Exclusive;
+                    p.Reverse = o.Reverse;
+                }
+                return p;
+            }
+            default:
+                return null;
+        }
+    }
+}

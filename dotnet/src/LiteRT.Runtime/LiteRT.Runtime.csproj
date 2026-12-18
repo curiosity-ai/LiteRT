@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>LiteRT.Runtime</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../LiteRT.Schema/LiteRT.Schema.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LiteRT" />
+    <InternalsVisibleTo Include="LiteRT.Tests" />
+    <InternalsVisibleTo Include="LiteRT.Benchmarks" />
+  </ItemGroup>
+</Project>

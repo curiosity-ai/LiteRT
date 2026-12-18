@@ -1,0 +1,308 @@
+// Port of tflite/core/interpreter_builder.{h,cc}.
+using LiteRT.Schema.Tflite;
+
+namespace LiteRT.Runtime;
+
+public sealed unsafe class InterpreterBuilder
+{
+    private const int SupportedSchemaVersion = 3;
+    private readonly FlatBufferModel _model;
+    private readonly IOpResolver _resolver;
+    private readonly IErrorReporter _errorReporter;
+    private readonly List<TfLiteRegistration?> _opIndexToRegistration = [];
+    private int _numThreads = -1;
+
+    public InterpreterBuilder(FlatBufferModel model, IOpResolver resolver, IErrorReporter? errorReporter = null)
+    {
+        _model = model;
+        _resolver = resolver;
+        _errorReporter = errorReporter ?? new DefaultErrorReporter { WriteToStderr = true };
+    }
+
+    public InterpreterBuilder SetNumThreads(int numThreads)
+    {
+        if (numThreads < -1) throw new ArgumentOutOfRangeException(nameof(numThreads), "num_threads should be >= 0 or just -1 to let TFLite runtime set the value.");
+        _numThreads = numThreads;
+        return this;
+    }
+
+    public static BuiltinOperator GetBuiltinCode(OperatorCode code) =>
+        (BuiltinOperator)Math.Max((int)code.BuiltinCode, (int)code.DeprecatedBuiltinCode);
+
+    private void BuildLocalIndexToRegistrationMapping()
+    {
+        _opIndexToRegistration.Clear();
+        var codes = _model.Model.OperatorCodes;
+        for (int i = 0; i < codes.Length; i++)
+        {
+            var opcode = codes[i];
+            var builtin = GetBuiltinCode(opcode);
+            int version = opcode.Version;
+            TfLiteRegistration? reg;
+            if (builtin == BuiltinOperator.Custom)
+            {
+                string name = opcode.CustomCode ?? "";
+                reg = _resolver.FindOp(name, version);
+                if (reg == null)
+                {
+                    // Upstream creates an "unresolved custom op" placeholder; Prepare fails later.
+                    reg = new TfLiteRegistration { BuiltinCode = BuiltinOperator.Custom, CustomName = name, Version = version };
+                }
+            }
+            else
+            {
+                reg = _resolver.FindOp(builtin, version);
+                if (reg == null)
+                {
+                    _errorReporter.Report($"Didn't find op for builtin opcode '{builtin}' version '{version}'. " +
+                                          "An older version of this builtin might be supported.");
+                    throw new TfLiteException($"Unsupported builtin op {builtin} (version {version}).", TfLiteStatus.UnresolvedOps);
+                }
+            }
+            _opIndexToRegistration.Add(reg);
+        }
+    }
+
+    private TfLiteQuantization ParseQuantization(QuantizationParameters q, int[] dims)
+    {
+        var result = new TfLiteQuantization { Type = TfLiteQuantizationType.NoQuantization };
+        if (q.IsNull) return result;
+        if (q.DetailsType == QuantizationDetailsType.BlockwiseQuantization)
+        {
+            var b = q.DetailsAsBlockwiseQuantization;
+            result.Type = TfLiteQuantizationType.BlockwiseQuantization;
+            result.Params = new TfLiteBlockwiseQuantization { Scale = b.Scales, ZeroPoint = b.ZeroPoints, BlockSize = b.BlockSize };
+            return result;
+        }
+        if (q.DetailsType == QuantizationDetailsType.MultiAxisQuantization)
+            throw new TfLiteException("MultiAxisQuantization is not supported yet by the C# port.");
+        var scale = q.Scale;
+        if (scale.Length == 0) return result;
+        if (!q.HasZeroPoint) throw new TfLiteException("Quantization parameters has non-null scale but null zero_point.");
+        var zp = q.ZeroPoint;
+        if (scale.Length != zp.Length)
+            throw new TfLiteException($"QuantizationParam has {zp.Length} zero_point values and {scale.Length} scale values. Must have same number.");
+        int qd = q.QuantizedDimension;
+        if (qd < 0 || (dims.Length > 0 && qd >= dims.Length))
+            throw new TfLiteException($"quantized_dimension must be in range [0, {dims.Length}). Was {qd}.");
+        if (scale.Length != 1 && dims.Length > 0 && scale.Length != dims[qd])
+            throw new TfLiteException($"num_scales must be 1 for per-layer quantization, or {dims[qd]} for per-axis quantization, but got {scale.Length}.");
+        var affine = new TfLiteAffineQuantization
+        {
+            Scale = scale.ToArray(),
+            ZeroPoint = new int[zp.Length],
+            QuantizedDimension = qd,
+        };
+        for (int i = 0; i < zp.Length; i++) affine.ZeroPoint[i] = (int)zp[i];
+        result.Type = TfLiteQuantizationType.AffineQuantization;
+        result.Params = affine;
+        return result;
+    }
+
+    private static TfLiteSparsity? ParseSparsity(SparsityParameters sp)
+    {
+        if (sp.IsNull) return null;
+        var s = new TfLiteSparsity
+        {
+            TraversalOrder = sp.TraversalOrder.ToArray(),
+            BlockMap = sp.BlockMap.ToArray(),
+        };
+        var dm = sp.DimMetadata;
+        s.DimMetadata = new TfLiteDimensionMetadata[dm.Length];
+        for (int i = 0; i < dm.Length; i++)
+        {
+            var d = dm[i];
+            var md = new TfLiteDimensionMetadata { Sparse = d.Format == DimensionType.SparseCsr, DenseSize = d.DenseSize };
+            if (md.Sparse)
+            {
+                md.ArraySegments = ReadSparseIndexVector(d.ArraySegmentsType, d);
+                md.ArrayIndices = ReadSparseIndexVector(d.ArrayIndicesType, d, indices: true);
+            }
+            s.DimMetadata[i] = md;
+        }
+        return s;
+    }
+
+    private static int[] ReadSparseIndexVector(SparseIndexVectorType type, DimensionMetadata d, bool indices = false)
+    {
+        int[] Conv<T>(ReadOnlySpan<T> v) where T : unmanaged, IConvertible
+        {
+            var r = new int[v.Length];
+            for (int i = 0; i < v.Length; i++) r[i] = Convert.ToInt32(v[i]);
+            return r;
+        }
+        return type switch
+        {
+            SparseIndexVectorType.Int32Vector => (indices ? d.ArrayIndicesAsInt32Vector : d.ArraySegmentsAsInt32Vector).Values.ToArray(),
+            SparseIndexVectorType.Uint16Vector => Conv((indices ? d.ArrayIndicesAsUint16Vector : d.ArraySegmentsAsUint16Vector).Values),
+            SparseIndexVectorType.Uint8Vector => Conv((indices ? d.ArrayIndicesAsUint8Vector : d.ArraySegmentsAsUint8Vector).Values),
+            _ => [],
+        };
+    }
+
+    private void ParseTensors(Schema.Tflite.SubGraph sg, Subgraph subgraph)
+    {
+        var buffers = _model.Model.Buffers;
+        var tensors = sg.Tensors;
+        for (int i = 0; i < tensors.Length; i++)
+        {
+            var t = tensors[i];
+            int[] dims = t.Shape.ToArray();
+            var type = TfLiteTypeExtensions.FromSchema(t.Type);
+            var quant = ParseQuantization(t.Quantization, dims);
+            string? name = t.Name;
+
+            byte* bufferPtr = null;
+            long bufferSize = 0;
+            bool hasRo = false;
+            if (t.Buffer != 0)
+            {
+                if (t.Buffer >= buffers.Length)
+                    throw new TfLiteException($"Tensor {i} specifies out of range buffer {t.Buffer} (only {buffers.Length} buffers).");
+                var b = buffers[(int)t.Buffer];
+                if (!b.IsNull)
+                {
+                    if (b.HasData)
+                    {
+                        var data = b.Data;
+                        fixed (byte* p = data) bufferPtr = p; // model memory is unmanaged; pointer stays valid
+                        bufferSize = data.Length;
+                        hasRo = true;
+                    }
+                    else if (b.Offset > 1)
+                    {
+                        var data = _model.GetBufferData(b);
+                        fixed (byte* p = data) bufferPtr = p;
+                        bufferSize = data.Length;
+                        hasRo = true;
+                    }
+                }
+            }
+            int[]? dimsSignature = t.HasShapeSignature ? t.ShapeSignature.ToArray() : null;
+            if (hasRo)
+            {
+                if (t.IsVariable || t.ExternalBuffer != 0)
+                    throw new TfLiteException($"Tensor {i} is a variable tensor with buffer or external buffer. It's not supported now.");
+                subgraph.SetTensorParametersReadOnly(i, type, name, dims, quant, bufferPtr, bufferSize, _model, ParseSparsity(t.Sparsity));
+            }
+            else
+            {
+                subgraph.SetTensorParametersReadWrite(i, type, name, dims, quant, t.IsVariable, dimsSignature);
+            }
+        }
+    }
+
+    private void ParseNodes(Schema.Tflite.SubGraph sg, Subgraph subgraph)
+    {
+        var ops = sg.Operators;
+        for (int i = 0; i < ops.Length; i++)
+        {
+            var op = ops[i];
+            int index = (int)op.OpcodeIndex;
+            if (index < 0 || index >= _opIndexToRegistration.Count)
+                throw new TfLiteException($"Missing registration for opcode_index {index}");
+            var reg = _opIndexToRegistration[index] ?? throw new TfLiteException($"Skipping op for opcode_index {index}");
+            object? builtinData = null;
+            ReadOnlyMemory<byte> initData = default;
+            bool hasInit = false;
+            if (reg.BuiltinCode == BuiltinOperator.Custom)
+            {
+                if (op.HasCustomOptions)
+                {
+                    initData = op.CustomOptions.ToArray();
+                    hasInit = true;
+                }
+                else if (op.LargeCustomOptionsOffset > 1)
+                {
+                    ulong off = op.LargeCustomOptionsOffset, size = op.LargeCustomOptionsSize;
+                    if (off > (ulong)_model.Length || size > (ulong)_model.Length - off)
+                        throw new TfLiteException($"Custom Option Offset for opcode_index {index} is out of bound");
+                    initData = new ReadOnlySpan<byte>(_model.BasePointer + off, checked((int)size)).ToArray();
+                    hasInit = true;
+                }
+            }
+            else
+            {
+                if (op.HasCustomOptions)
+                    _errorReporter.Report($"Found builtin operator {reg.BuiltinCode} with custom options.");
+                builtinData = BuiltinOptionsParser.Parse(reg.BuiltinCode, op);
+            }
+            subgraph.AddNodeWithParameters(op.Inputs.ToArray(), op.Outputs.ToArray(), op.Intermediates.ToArray(),
+                initData, hasInit, builtinData, reg);
+        }
+    }
+
+    /// <summary>Port of <c>InterpreterBuilder::operator()</c>.</summary>
+    public Interpreter Build()
+    {
+        var model = _model.Model;
+        if (model.IsNull) throw new TfLiteException("Null pointer passed in as model.");
+        if (model.Version != SupportedSchemaVersion)
+            throw new TfLiteException($"Model provided has model identifier '{model.Version}', should be '{SupportedSchemaVersion}'");
+        BuildLocalIndexToRegistrationMapping();
+
+        var subgraphs = model.Subgraphs;
+        if (subgraphs.Length == 0) throw new TfLiteException("No subgraph in the model.");
+
+        var interpreter = new Interpreter(_errorReporter);
+        try
+        {
+            interpreter.SetNumThreads(_numThreads);
+            interpreter.AddSubgraphs(subgraphs.Length);
+            for (int si = 0; si < subgraphs.Length; si++)
+            {
+                var sg = subgraphs[si];
+                var modified = interpreter.Subgraph(si);
+                modified.Name = sg.Name ?? "";
+                modified.AddTensors(sg.Tensors.Length, out _);
+                ParseTensors(sg, modified);
+                modified.SetInputs(sg.Inputs.ToArray());
+                modified.SetOutputs(sg.Outputs.ToArray());
+                ParseNodes(sg, modified);
+                var variables = new List<int>();
+                for (int ti = 0; ti < modified.Tensors.Count; ti++)
+                    if (modified.Tensor(ti).IsVariable) variables.Add(ti);
+                modified.SetVariables(variables);
+            }
+            interpreter.SetSignatureDefs(ParseSignatureDefs(model));
+            interpreter.Model = _model;
+        }
+        catch
+        {
+            interpreter.Dispose();
+            throw;
+        }
+        return interpreter;
+    }
+
+    private static List<SignatureDef> ParseSignatureDefs(Model model)
+    {
+        var result = new List<SignatureDef>();
+        var defs = model.SignatureDefs;
+        for (int i = 0; i < defs.Length; i++)
+        {
+            var d = defs[i];
+            var sd = new SignatureDef
+            {
+                SignatureKey = d.SignatureKey ?? "",
+                SubgraphIndex = (int)d.SubgraphIndex,
+            };
+            var ins = d.Inputs;
+            for (int k = 0; k < ins.Length; k++) sd.Inputs.Add((ins[k].Name ?? "", (int)ins[k].TensorIndex));
+            var outs = d.Outputs;
+            for (int k = 0; k < outs.Length; k++) sd.Outputs.Add((outs[k].Name ?? "", (int)outs[k].TensorIndex));
+            result.Add(sd);
+        }
+        return result;
+    }
+}
+
+/// <summary>Port of <c>Interpreter::SignatureDef</c>.</summary>
+public sealed class SignatureDef
+{
+    public string SignatureKey = "";
+    public int SubgraphIndex;
+    /// <summary>Ordered (name, tensor index) pairs as declared in the model.</summary>
+    public List<(string Name, int TensorIndex)> Inputs = [];
+    public List<(string Name, int TensorIndex)> Outputs = [];
+}

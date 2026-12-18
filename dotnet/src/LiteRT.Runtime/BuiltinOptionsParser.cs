@@ -407,6 +407,24 @@ public static class BuiltinOptionsParser
                 }
                 return p;
             }
+            case BuiltinOperator.ReverseSequence:
+            {
+                var p = new TfLiteReverseSequenceParams();
+                var o = op.BuiltinOptionsAsReverseSequenceOptions;
+                if (!o.IsNull)
+                {
+                    p.SeqDim = o.SeqDim;
+                    p.BatchDim = o.BatchDim;
+                }
+                return p;
+            }
+            case BuiltinOperator.Bucketize:
+            {
+                var p = new TfLiteBucketizeParams();
+                var o = op.BuiltinOptionsAsBucketizeOptions;
+                if (!o.IsNull && o.HasBoundaries) p.Boundaries = o.Boundaries.ToArray();
+                return p;
+            }
             default:
                 return null;
         }

@@ -57,6 +57,33 @@ public sealed partial class BuiltinOpResolver
         add(BuiltinOperator.ResizeNearestNeighbor, ResizeKernel.Register(false));
         add(BuiltinOperator.L2Normalization, L2NormKernel.Register());
         add(BuiltinOperator.Quantize, QuantizeKernel.Register());
+        add(BuiltinOperator.TransposeConv, TransposeConvKernel.Register());
+        add(BuiltinOperator.SpaceToDepth, SpaceDepthKernels.RegisterSpaceToDepth());
+        add(BuiltinOperator.DepthToSpace, SpaceDepthKernels.RegisterDepthToSpace());
+        add(BuiltinOperator.SpaceToBatchNd, SpaceBatchKernels.RegisterSpaceToBatch());
+        add(BuiltinOperator.BatchToSpaceNd, SpaceBatchKernels.RegisterBatchToSpace());
+        add(BuiltinOperator.GatherNd, GatherScatterNdKernels.RegisterGatherNd());
+        add(BuiltinOperator.ScatterNd, GatherScatterNdKernels.RegisterScatterNd());
+        add(BuiltinOperator.OneHot, OneHotKernel.Register());
+        add(BuiltinOperator.Cumsum, CumsumKernel.Register());
+        add(BuiltinOperator.TopkV2, TopKKernel.Register());
+        add(BuiltinOperator.Where, WhereKernel.Register());
+        add(BuiltinOperator.ReverseV2, ReverseKernels.RegisterReverseV2());
+        add(BuiltinOperator.ReverseSequence, ReverseKernels.RegisterReverseSequence());
+        add(BuiltinOperator.DynamicUpdateSlice, UpdateLookupKernels.RegisterDynamicUpdateSlice());
+        add(BuiltinOperator.EmbeddingLookup, UpdateLookupKernels.RegisterEmbeddingLookup());
+        add(BuiltinOperator.AddN, UpdateLookupKernels.RegisterAddN());
+        add(BuiltinOperator.BroadcastArgs, UpdateLookupKernels.RegisterBroadcastArgs());
+        add(BuiltinOperator.LocalResponseNormalization, LrnAtan2Kernels.RegisterLrn());
+        add(BuiltinOperator.Atan2, LrnAtan2Kernels.RegisterAtan2());
+        add(BuiltinOperator.MatrixDiag, MatrixDiagKernels.RegisterMatrixDiag());
+        add(BuiltinOperator.MatrixSetDiag, MatrixDiagKernels.RegisterMatrixSetDiag());
+        add(BuiltinOperator.SegmentSum, SegmentKernels.RegisterSegmentSum());
+        add(BuiltinOperator.UnsortedSegmentSum, SegmentKernels.RegisterUnsorted(SegmentKernels.Kind.Sum));
+        add(BuiltinOperator.UnsortedSegmentProd, SegmentKernels.RegisterUnsorted(SegmentKernels.Kind.Prod));
+        add(BuiltinOperator.UnsortedSegmentMax, SegmentKernels.RegisterUnsorted(SegmentKernels.Kind.Max));
+        add(BuiltinOperator.UnsortedSegmentMin, SegmentKernels.RegisterUnsorted(SegmentKernels.Kind.Min));
+        add(BuiltinOperator.Bucketize, SegmentKernels.RegisterBucketize());
         add(BuiltinOperator.Dequantize, DequantizeKernel.Register());
     }
 }

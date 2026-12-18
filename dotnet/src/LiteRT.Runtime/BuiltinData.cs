@@ -110,3 +110,5 @@ public sealed class TfLiteOneHotParams { public int Axis; }
 public sealed class TfLiteCumsumParams { public bool Exclusive, Reverse; }
 public sealed class TfLiteRankParams { }
 public sealed class TfLiteTopKV2Params { }
+public sealed class TfLiteReverseSequenceParams { public int SeqDim, BatchDim; }
+public sealed class TfLiteBucketizeParams { public float[] Boundaries = []; }

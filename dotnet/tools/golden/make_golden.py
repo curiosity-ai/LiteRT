@@ -479,6 +479,152 @@ def _():
     return conv.convert(), [randn(1, 32, 32, 3)]
 
 
+# ---------------------------------------------------------------- misc ops (batch 2)
+@case("transpose_conv")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((5, 6, 3), batch_size=1),
+                             tf.keras.layers.Conv2DTranspose(4, 3, strides=2, padding="same", activation="relu")])
+    return convert_keras(m), [randn(1, 5, 6, 3)]
+
+
+@case("transpose_conv_valid")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((4, 4, 2), batch_size=2),
+                             tf.keras.layers.Conv2DTranspose(3, (2, 3), strides=(1, 2), padding="valid")])
+    return convert_keras(m), [randn(2, 4, 4, 2)]
+
+
+@case("space_depth")
+def _():
+    f = lambda x: tf.nn.depth_to_space(tf.nn.space_to_depth(x, 2) * 2.0, 2) + tf.nn.space_to_depth(x, 2)[:, :1, :1, :1]
+    return convert(f, [spec(1, 4, 6, 3)]), [randn(1, 4, 6, 3)]
+
+
+@case("space_batch_nd")
+def _():
+    def f(x):
+        y = tf.space_to_batch_nd(x, [2, 2], [[1, 1], [0, 2]])
+        return tf.batch_to_space(y * 3.0, [2, 2], [[1, 1], [0, 2]]), y
+    return convert(f, [spec(2, 4, 6, 3)]), [randn(2, 4, 6, 3)]
+
+
+@case("gather_nd")
+def _():
+    f = lambda x, i: tf.gather_nd(x, i)
+    return (convert(f, [spec(3, 4, 5), spec(2, 2, dtype=tf.int32)]),
+            [randn(3, 4, 5), np.array([[2, 1], [0, 3]], np.int32)])
+
+
+@case("scatter_nd")
+def _():
+    f = lambda i, u: tf.scatter_nd(i, u, [5, 3])
+    return (convert(f, [spec(4, 1, dtype=tf.int32), spec(4, 3)]),
+            [np.array([[4], [0], [4], [2]], np.int32), randn(4, 3)])
+
+
+@case("one_hot")
+def _():
+    f = lambda i: tf.one_hot(i, 5, on_value=2.0, off_value=-1.0, axis=0)
+    return convert(f, [spec(2, 3, dtype=tf.int32)]), [np.array([[0, 4, 7], [-1, 2, 2]], np.int32)]
+
+
+@case("cumsum")
+def _():
+    f = lambda x: (tf.math.cumsum(x, axis=1), tf.math.cumsum(x, axis=0, exclusive=True, reverse=True))
+    return convert(f, [spec(3, 5)]), [randn(3, 5)]
+
+
+@case("topk")
+def _():
+    def f(x):
+        v, i = tf.math.top_k(x, 3)
+        return v, i
+    x = randn(4, 7)
+    x[1, 2] = x[1, 5]
+    return convert(f, [spec(4, 7)]), [x]
+
+
+@case("where_indices")
+def _():
+    f = lambda x: tf.where(x > 0.0)
+    return convert(f, [spec(3, 4)]), [randn(3, 4)]
+
+
+@case("reverse")
+def _():
+    f = lambda x: tf.reverse(x, [1, 2])
+    return convert(f, [spec(2, 3, 4)]), [randn(2, 3, 4)]
+
+
+@case("reverse_sequence")
+def _():
+    f = lambda x, l: tf.reverse_sequence(x, l, seq_axis=1, batch_axis=0)
+    return (convert(f, [spec(3, 5, 2), spec(3, dtype=tf.int32)]),
+            [randn(3, 5, 2), np.array([5, 0, 3], np.int32)])
+
+
+@case("dynamic_update_slice")
+def _():
+    from tensorflow.compiler.tf2xla.python import xla
+    f = lambda x, u, s: xla.dynamic_update_slice(x, u, s)
+    return (convert(f, [spec(4, 5), spec(2, 3), spec(2, dtype=tf.int32)]),
+            [randn(4, 5), randn(2, 3), np.array([1, 4], np.int32)])
+
+
+@case("add_n")
+def _():
+    f = lambda a, b, c: tf.math.add_n([a, b, c])
+    return convert(f, [spec(3, 4), spec(3, 4), spec(3, 4)]), [randn(3, 4), randn(3, 4), randn(3, 4)]
+
+
+@case("broadcast_args")
+def _():
+    f = lambda a, b: tf.raw_ops.BroadcastArgs(s0=a, s1=b)
+    return (convert(f, [spec(3, dtype=tf.int32), spec(2, dtype=tf.int32)]),
+            [np.array([4, 1, 3], np.int32), np.array([5, 1], np.int32)])
+
+
+@case("lrn")
+def _():
+    f = lambda x: (tf.nn.local_response_normalization(x, depth_radius=2, bias=1.0, alpha=0.3, beta=0.75),
+                   tf.nn.local_response_normalization(x, depth_radius=1, bias=2.0, alpha=0.5, beta=0.5))
+    return convert(f, [spec(1, 3, 3, 7)]), [randn(1, 3, 3, 7)]
+
+
+@case("atan2")
+def _():
+    f = lambda y, x: tf.math.atan2(y, x)
+    return convert(f, [spec(3, 6), spec(3, 6)]), [randn(3, 6), randn(3, 6)]
+
+
+@case("matrix_diag")
+def _():
+    f = lambda x, d: (tf.linalg.diag(d), tf.linalg.set_diag(x, d[:, :3]))
+    return convert(f, [spec(2, 3, 4), spec(2, 4)]), [randn(2, 3, 4), randn(2, 4)]
+
+
+@case("segment_sum")
+def _():
+    f = lambda x, s: tf.math.segment_sum(x, s)
+    return (convert(f, [spec(5, 3), spec(5, dtype=tf.int32)]),
+            [randn(5, 3), np.array([0, 0, 1, 2, 2], np.int32)])
+
+
+@case("unsorted_segment")
+def _():
+    f = lambda x, s: (tf.math.unsorted_segment_sum(x, s, 4), tf.math.unsorted_segment_max(x, s, 4),
+                      tf.math.unsorted_segment_min(x, s, 4), tf.math.unsorted_segment_prod(x, s, 4))
+    return (convert(f, [spec(6, 2), spec(6, dtype=tf.int32)]),
+            [randn(6, 2), np.array([3, 0, 3, 1, 0, 3], np.int32)])
+
+
+@case("bucketize")
+def _():
+    f = lambda x: tf.raw_ops.Bucketize(input=x, boundaries=[-1.0, 0.0, 0.5, 2.0])
+    return convert(f, [spec(4, 5)]), [randn(4, 5, scale=1.5)]
+
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None

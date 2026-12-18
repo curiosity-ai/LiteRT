@@ -18,7 +18,7 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] Golden-data pipeline: `tools/golden/make_golden.py` builds models with TF,
       runs them through upstream LiteRT, writes `.tflite` + `.npz`
 - [x] `.npz`/`.npy` reader in tests; golden test runner (xUnit theory over cases)
-- [ ] CI-style script `dotnet/build.sh` (install SDK if missing, build, test)
+- [x] CI-style script `dotnet/build.sh` (install SDK if missing, build, test)
 - [x] `tools/LiteRT.BenchmarkModel`: port of `benchmark_model` (latency, arena size,
       managed allocations per invoke, per-op-type profile)
 - [ ] BenchmarkDotNet micro-benchmarks per kernel
@@ -101,14 +101,16 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] ARG_MAX, ARG_MIN
 - [x] L2_NORMALIZATION
 - [x] BROADCAST_TO
-- [ ] TRANSPOSE_CONV
-- [ ] SPACE_TO_DEPTH, DEPTH_TO_SPACE, SPACE_TO_BATCH_ND, BATCH_TO_SPACE_ND
-- [ ] GATHER_ND, SCATTER_ND, ONE_HOT, CUMSUM, TOPK_V2, WHERE, REVERSE_V2
-- [ ] DYNAMIC_UPDATE_SLICE, EMBEDDING_LOOKUP, ADD_N, BROADCAST_ARGS
+- [x] TRANSPOSE_CONV (float; int8/int16 to do)
+- [x] SPACE_TO_DEPTH, DEPTH_TO_SPACE, SPACE_TO_BATCH_ND, BATCH_TO_SPACE_ND
+- [x] GATHER_ND, SCATTER_ND, ONE_HOT, CUMSUM, TOPK_V2, WHERE, REVERSE_V2
+- [x] DYNAMIC_UPDATE_SLICE, EMBEDDING_LOOKUP (no golden: the converter emits GATHER; hybrid to do), ADD_N, BROADCAST_ARGS
 - [x] L2_POOL_2D, LOG, RANK, MIRROR_PAD, REDUCE_ANY/ALL
-- [ ] LOCAL_RESPONSE_NORMALIZATION, ATAN2
-- [ ] CONV_3D, CONV_3D_TRANSPOSE, MATRIX_DIAG, MATRIX_SET_DIAG, REVERSE_SEQUENCE
-- [ ] SEGMENT_SUM, UNSORTED_SEGMENT_*, UNIQUE, BUCKETIZE, SPARSE_TO_DENSE
+- [x] LOCAL_RESPONSE_NORMALIZATION, ATAN2
+- [x] MATRIX_DIAG, MATRIX_SET_DIAG, REVERSE_SEQUENCE
+- [ ] CONV_3D, CONV_3D_TRANSPOSE
+- [x] SEGMENT_SUM, UNSORTED_SEGMENT_*, BUCKETIZE
+- [ ] UNIQUE, SPARSE_TO_DENSE
 - [ ] NON_MAX_SUPPRESSION_V4/V5, DETECTION_POSTPROCESS (custom)
 - [ ] RANDOM_UNIFORM, RANDOM_STANDARD_NORMAL, MULTINOMIAL (Philox — match upstream)
 - [ ] RFFT2D, COMPLEX_ABS, REAL, IMAG

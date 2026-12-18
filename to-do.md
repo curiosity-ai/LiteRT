@@ -139,7 +139,9 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       ELU and GELU (int8 LUTs); goldens for all but ELU (the converter keeps ELU in float)
 - [x] CONCATENATION (equal params, as upstream int8), RESHAPE/TRANSPOSE/PAD (type-agnostic), MEAN int8/uint8/int16
 - [ ] quantized SUM / REDUCE_PROD, uint8 concat with rescaling
-- [ ] BATCH_MATMUL int8/int16
+- [x] BATCH_MATMUL int8/int16 (reference loops), SQUARED_DIFFERENCE int8, RSQRT int8
+      (GetInvSqrtQuantizedMultiplierExp); int8 attention block golden (LayerNorm + MHA + GELU MLP) is bit-exact
+- [ ] Vectorize int8 BATCH_MATMUL (VNNI GEMM); int16 RSQRT / LOG LUTs, int8 LOG / SQRT / ABS
 - [x] Hybrid FULLY_CONNECTED (EvalHybridDense, sym/asym inputs, per-channel), CONV_2D (EvalHybrid +
       EvalHybridPerChannel) and DEPTHWISE_CONV_2D (EvalHybridPerChannel) on the VNNI int8 GEMM; fp16 weights golden
 - [ ] Hybrid BATCH_MATMUL, LSTM, SVDF, EMBEDDING_LOOKUP; int4 / sparse hybrid weights

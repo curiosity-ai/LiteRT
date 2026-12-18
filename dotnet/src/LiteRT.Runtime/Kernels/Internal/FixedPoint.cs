@@ -175,4 +175,48 @@ public static class FixedPoint
         double m = Math.Min(beta * inputScale * (1L << (31 - inputIntegerBits)), maxRealMultiplier);
         QuantizeMultiplierGreaterThanOne(m, out quantizedMultiplier, out leftShift);
     }
+
+    /// <summary>
+    /// Port of <c>GetInvSqrtQuantizedMultiplierExp</c> (internal/common.h): 1/sqrt(input) as a
+    /// quantized multiplier via the gemmlowp fixed-point Newton–Raphson iteration.
+    /// </summary>
+    public static void GetInvSqrtQuantizedMultiplierExp(int input, int reverseShift, out int outputInvSqrt, out int outputShift)
+    {
+        if (input <= 1)
+        {
+            outputInvSqrt = int.MaxValue;
+            outputShift = 0;
+            return;
+        }
+        outputShift = 11;
+        while (input >= (1 << 29))
+        {
+            input /= 4;
+            ++outputShift;
+        }
+        uint maxLeftShiftBits = (uint)System.Numerics.BitOperations.LeadingZeroCount((uint)input) - 1;
+        uint maxLeftShiftBitPairs = maxLeftShiftBits / 2;
+        uint leftShiftBitPairs = maxLeftShiftBitPairs - 1;
+        outputShift -= (int)leftShiftBitPairs;
+        input <<= (int)(2 * leftShiftBitPairs);
+        // F3 = FixedPoint<int32, 3>, F0 = FixedPoint<int32, 0>; a*b of F_m and F_n is F_(m+n) with raw SRDHM.
+        int fixedpointInput = input >> 1;                                  // F3
+        int fixedpointHalfInput = SaturatingRoundingMultiplyByPOT(fixedpointInput, -1); // F3
+        int fixedpointHalfThree = (1 << 28) + (1 << 27);                  // F3, 1.5
+        int x = 1 << 28;                                                   // F3::One()
+        for (int i = 0; i < 5; i++)
+        {
+            int x3 = Rescale(Mul(Mul(x, x), x), 9, 3);
+            x = Rescale(unchecked(Mul(fixedpointHalfThree, x) - Mul(fixedpointHalfInput, x3)), 6, 3);
+        }
+        const int fixedpointHalfSqrt2 = 1518500250;                        // F0, sqrt(2)/2
+        x = Mul(x, fixedpointHalfSqrt2);                                   // F3
+        outputInvSqrt = x;
+        if (outputShift < 0)
+        {
+            outputInvSqrt <<= -outputShift;
+            outputShift = 0;
+        }
+        outputShift *= reverseShift;
+    }
 }

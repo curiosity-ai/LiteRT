@@ -233,7 +233,17 @@ internal static unsafe class QuantArith
         for (; i < n; i++)
         {
             int x = a[i], y = b[i], raw;
-            if (op == Op.Mul)
+            if (op == Op.SquaredDiff)
+            {
+                // squared_difference.cc SquaredDifference(int8_t, int8_t, ArithmeticParams)
+                int s1 = (p.Input1Offset + x) * (1 << p.LeftShift);
+                int s2 = (p.Input2Offset + y) * (1 << p.LeftShift);
+                int sc1 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s1, p.Input1Multiplier, p.Input1Shift);
+                int sc2 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s2, p.Input2Multiplier, p.Input2Shift);
+                int diff = sc1 - sc2;
+                raw = MultiplyByQuantizedMultiplierSmallerThanOneExp(diff * diff, p.OutputMultiplier, p.OutputShift) + p.OutputOffset;
+            }
+            else if (op == Op.Mul)
             {
                 raw = p.OutputOffset + MultiplyByQuantizedMultiplier((p.Input1Offset + x) * (p.Input2Offset + y), p.OutputMultiplier, p.OutputShift);
             }
@@ -248,6 +258,25 @@ internal static unsafe class QuantArith
     }
 
     /// <summary>Port of the 8-bit "general quantized path" of add.cc / sub.cc Prepare.</summary>
+    /// <summary>squared_difference.cc Prepare (int8).</summary>
+    public static QuantArithParams PrepareSquaredDifference(TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
+    {
+        foreach (var t in new[] { in1, in2, output })
+            Ensure(t.Params.ZeroPoint >= sbyte.MinValue && t.Params.ZeroPoint <= sbyte.MaxValue);
+        var p = new QuantArithParams
+        {
+            Input1Offset = -in1.Params.ZeroPoint, Input2Offset = -in2.Params.ZeroPoint, OutputOffset = output.Params.ZeroPoint,
+            LeftShift = 7, ActMin = sbyte.MinValue, ActMax = sbyte.MaxValue,
+        };
+        double twiceMax = 2 * (double)Math.Max(in1.Params.Scale, in2.Params.Scale);
+        double r1 = in1.Params.Scale / twiceMax, r2 = in2.Params.Scale / twiceMax;
+        double ro = twiceMax * twiceMax / ((1 << p.LeftShift * 2) * (double)output.Params.Scale);
+        QuantizeMultiplierSmallerThanOneExp(r1, out p.Input1Multiplier, out p.Input1Shift);
+        QuantizeMultiplierSmallerThanOneExp(r2, out p.Input2Multiplier, out p.Input2Shift);
+        QuantizeMultiplierSmallerThanOneExp(ro, out p.OutputMultiplier, out p.OutputShift);
+        return p;
+    }
+
     public static QuantArithParams PrepareAddSub(TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output, TfLiteFusedActivation act)
     {
         var p = new QuantArithParams
@@ -283,11 +312,11 @@ internal static unsafe class QuantArith
         return p;
     }
 
-    public enum Op { Add, Sub, Mul }
+    public enum Op { Add, Sub, Mul, SquaredDiff }
 
     public static void Eval(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
     {
-        if (output.Type == TfLiteType.Int8 && Requantize.IsSupported && in1.NumElements == output.NumElements &&
+        if (op != Op.SquaredDiff && output.Type == TfLiteType.Int8 && Requantize.IsSupported && in1.NumElements == output.NumElements &&
             in2.NumElements == output.NumElements)
         {
             EvalInt8Flat(op, p, (sbyte*)in1.Data, (sbyte*)in2.Data, (sbyte*)output.Data, output.NumElements);
@@ -300,7 +329,17 @@ internal static unsafe class QuantArith
         {
             int x = Get(in1, i1), y = Get(in2, i2);
             int raw;
-            if (op == Op.Mul)
+            if (op == Op.SquaredDiff)
+            {
+                // squared_difference.cc SquaredDifference(int8_t, int8_t, ArithmeticParams)
+                int s1 = (p.Input1Offset + x) * (1 << p.LeftShift);
+                int s2 = (p.Input2Offset + y) * (1 << p.LeftShift);
+                int sc1 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s1, p.Input1Multiplier, p.Input1Shift);
+                int sc2 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s2, p.Input2Multiplier, p.Input2Shift);
+                int diff = sc1 - sc2;
+                raw = MultiplyByQuantizedMultiplierSmallerThanOneExp(diff * diff, p.OutputMultiplier, p.OutputShift) + p.OutputOffset;
+            }
+            else if (op == Op.Mul)
             {
                 // reference_integer_ops::MulElementwise
                 int v1 = p.Input1Offset + x, v2 = p.Input2Offset + y;

@@ -338,10 +338,16 @@ public static class MaximumMinimumKernel
     }
 }
 
-/// <summary>Port of tflite/kernels/squared_difference.cc (float32/int32).</summary>
+/// <summary>Port of tflite/kernels/squared_difference.cc (float32 / int32 / int8).</summary>
 public static class SquaredDifferenceKernel
 {
-    public static TfLiteRegistration Register() => BinaryKernel.Make((c, n) => BinaryKernel.PrepareBroadcast(c, n), Eval);
+    public static TfLiteRegistration Register() => BinaryKernel.Make((c, n) =>
+    {
+        var s = BinaryKernel.PrepareBroadcast(c, n);
+        var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
+        ((BinaryOpData)n.UserData!).Quant = a.Type == TfLiteType.Int8 ? QuantArith.PrepareSquaredDifference(a, b, o) : null;
+        return s;
+    }, Eval);
 
     private static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n)
     {
@@ -350,6 +356,7 @@ public static class SquaredDifferenceKernel
         {
             case TfLiteType.Float32: BinaryKernel.Run<float, SquaredDifferenceOp<float>>(c, a, b, o, default); break;
             case TfLiteType.Int32: BinaryKernel.Run<int, SquaredDifferenceOp<int>>(c, a, b, o, default); break;
+            case TfLiteType.Int8: QuantArith.Eval(QuantArith.Op.SquaredDiff, ((BinaryOpData)n.UserData!).Quant!, a, b, o); break;
             default: return UnsupportedType(o.Type, "SQUARED_DIFFERENCE");
         }
         return TfLiteStatus.Ok;

@@ -453,6 +453,18 @@ qkeras("q_prelu", seq((2, 5, 5, 6), L.PReLU(shared_axes=[1, 2])), (2, 5, 5, 6), 
 qkeras("q_elu", seq((3, 40), L.ELU()), (3, 40))
 qkeras("q_gelu", seq((3, 40), L.Activation("gelu")), (3, 40))
 qkeras("q_gelu_approx", seq((3, 40), L.Activation(lambda x: tf.nn.gelu(x, approximate=True))), (3, 40))
+def _attention_block():
+    inp = tf.keras.Input((8, 32), batch_size=1)
+    x = L.LayerNormalization()(inp)
+    x = L.MultiHeadAttention(num_heads=4, key_dim=8)(x, x)
+    x = L.Add()([inp, x])
+    y = L.LayerNormalization()(x)
+    y = L.Dense(64, activation="gelu")(y)
+    y = L.Dense(32)(y)
+    return tf.keras.Model(inp, L.Add()([x, y]))
+
+
+qkeras("q_e2e_attention", _attention_block, (1, 8, 32), float_io=True, random_weights=True)
 # 16x8 quantization (int16 activations, int8 weights); float I/O through QUANTIZE / DEQUANTIZE int16.
 qkeras("q_i16_conv", seq((1, 9, 9, 3), L.Conv2D(8, 3, padding="same", activation="relu"), L.Conv2D(6, 3, strides=2)),
        (1, 9, 9, 3), float_io=True, a16=True)

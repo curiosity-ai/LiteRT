@@ -6,11 +6,12 @@ using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
 
-public static unsafe class BatchMatMulKernel
+public static unsafe partial class BatchMatMulKernel
 {
     private sealed class OpData : IDisposable
     {
         public readonly PackedMatrix Packed = new();
+        public int OutputMultiplier, OutputShift, ActMin, ActMax;
         public float* LhsScratch;
         public long LhsScratchSize;
         public void EnsureLhs(long n)
@@ -64,9 +65,24 @@ public static unsafe class BatchMatMulKernel
         var lhs = GetInput(c, n, 0);
         var rhs = GetInput(c, n, 1);
         var output = GetOutput(c, n, 0);
-        if (lhs.Type != TfLiteType.Float32 || rhs.Type != TfLiteType.Float32)
-            Fail($"BATCH_MATMUL: types {lhs.Type.GetName()}x{rhs.Type.GetName()} are not supported yet by the C# port.");
-        output.Type = TfLiteType.Float32;
+        bool quant = (lhs.Type == TfLiteType.Int8 && rhs.Type == TfLiteType.Int8 && output.Type == TfLiteType.Int8) ||
+                     (lhs.Type == TfLiteType.Int16 && rhs.Type == TfLiteType.Int16 && output.Type == TfLiteType.Int16);
+        if (!quant && (lhs.Type != TfLiteType.Float32 || rhs.Type != TfLiteType.Float32))
+            Fail($"BATCH_MATMUL: types {lhs.Type.GetName()}x{rhs.Type.GetName()} -> {output.Type.GetName()} are not supported yet by the C# port.");
+        if (quant)
+        {
+            if (lhs.Type == TfLiteType.Int16)
+            {
+                EnsureEq(lhs.Params.ZeroPoint, 0);
+                EnsureEq(rhs.Params.ZeroPoint, 0);
+                EnsureEq(output.Params.ZeroPoint, 0);
+            }
+            var d = (OpData)n.UserData!;
+            double real = GetQuantizedConvolutionMultiplier(lhs, rhs, null, output);
+            Internal.QuantizationUtil.QuantizeMultiplier(real, out d.OutputMultiplier, out d.OutputShift);
+            (d.ActMin, d.ActMax) = output.Type == TfLiteType.Int8 ? (sbyte.MinValue, sbyte.MaxValue) : (short.MinValue, short.MaxValue);
+        }
+        else output.Type = TfLiteType.Float32;
         Ensure(lhs.Dims.Length >= 2 && lhs.Dims.Length <= 5);
         Ensure(rhs.Dims.Length >= 2 && rhs.Dims.Length <= 5);
         int accumLhs = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
@@ -82,6 +98,11 @@ public static unsafe class BatchMatMulKernel
         var lhs = GetInput(c, n, 0);
         var rhs = GetInput(c, n, 1);
         var output = GetOutput(c, n, 0);
+        if (lhs.Type != TfLiteType.Float32)
+        {
+            EvalQuantized(p, data, lhs, rhs, output);
+            return TfLiteStatus.Ok;
+        }
         int outRank = output.Dims.Length;
         int m = output.Dims[^2], nn = output.Dims[^1];
         int k = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
@@ -129,6 +150,72 @@ public static unsafe class BatchMatMulKernel
             }
         }
         return TfLiteStatus.Ok;
+    }
+}
+
+public static unsafe partial class BatchMatMulKernel
+{
+    /// <summary>
+    /// reference_ops::BatchMatMul&lt;int8_t, int32_t&gt; / &lt;int16_t, int64_t&gt; (EvalInt8Int8 / EvalInt16):
+    /// out = clamp(MBQM(Σ_k (L[i,k] − zp_l)(R[k,j] − zp_r)) + zp_out). Adjoint flags handled by indexing.
+    /// </summary>
+    private static void EvalQuantized(TfLiteBatchMatMulParams p, OpData d, TfLiteTensor lhs, TfLiteTensor rhs, TfLiteTensor output)
+    {
+        bool i16 = lhs.Type == TfLiteType.Int16;
+        int outRank = output.Dims.Length;
+        int m = output.Dims[^2], nn = output.Dims[^1];
+        int k = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
+        long batches = output.NumElements / Math.Max(1L, (long)m * nn);
+        int nb = outRank - 2;
+        Span<long> ls = stackalloc long[Math.Max(nb, 1)];
+        Span<long> rs = stackalloc long[Math.Max(nb, 1)];
+        var outBatch = output.Dims.AsSpan(0, nb);
+        Elementwise.BroadcastStrides(lhs.Dims.AsSpan(0, lhs.Dims.Length - 2), outBatch, ls[..nb]);
+        Elementwise.BroadcastStrides(rhs.Dims.AsSpan(0, rhs.Dims.Length - 2), outBatch, rs[..nb]);
+        long lhsMat = (long)lhs.Dims[^1] * lhs.Dims[^2];
+        long rhsMat = (long)rhs.Dims[^1] * rhs.Dims[^2];
+        // Element strides of L[i, kk] and R[kk, j].
+        long lI = p.AdjX ? 1 : k, lK = p.AdjX ? m : 1;
+        long rK = p.AdjY ? 1 : nn, rJ = p.AdjY ? k : 1;
+        int lOff = -lhs.Params.ZeroPoint, rOff = -rhs.Params.ZeroPoint, oOff = output.Params.ZeroPoint;
+        Span<int> idx = stackalloc int[Math.Max(nb, 1)];
+        long lb = 0, rb = 0;
+        for (long b = 0; b < batches; b++)
+        {
+            for (int i = 0; i < m; i++)
+                for (int j = 0; j < nn; j++)
+                {
+                    int v;
+                    if (i16)
+                    {
+                        short* l = (short*)lhs.Data + lb * lhsMat + i * lI;
+                        short* r = (short*)rhs.Data + rb * rhsMat + j * rJ;
+                        long acc = 0;
+                        for (int kk = 0; kk < k; kk++) acc += (long)(l[kk * lK] + lOff) * (r[kk * rK] + rOff);
+                        v = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.OutputMultiplier, d.OutputShift);
+                    }
+                    else
+                    {
+                        sbyte* l = (sbyte*)lhs.Data + lb * lhsMat + i * lI;
+                        sbyte* r = (sbyte*)rhs.Data + rb * rhsMat + j * rJ;
+                        int acc = 0;
+                        for (int kk = 0; kk < k; kk++) acc += (l[kk * lK] + lOff) * (r[kk * rK] + rOff);
+                        v = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.OutputMultiplier, d.OutputShift);
+                    }
+                    v += oOff;
+                    v = Math.Max(v, d.ActMin);
+                    v = Math.Min(v, d.ActMax);
+                    long oi = b * m * nn + (long)i * nn + j;
+                    if (i16) ((short*)output.Data)[oi] = (short)v; else ((sbyte*)output.Data)[oi] = (sbyte)v;
+                }
+            for (int dd = nb - 1; dd >= 0; dd--)
+            {
+                lb += ls[dd]; rb += rs[dd];
+                if (++idx[dd] < outBatch[dd]) break;
+                lb -= ls[dd] * idx[dd]; rb -= rs[dd] * idx[dd];
+                idx[dd] = 0;
+            }
+        }
     }
 }
 

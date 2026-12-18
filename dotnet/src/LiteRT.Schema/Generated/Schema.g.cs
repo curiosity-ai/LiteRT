@@ -538,6 +538,13 @@ public readonly unsafe struct CustomQuantization : IFlatTable<CustomQuantization
     public int Position => _t.Position;
     public bool HasCustom => _t.HasField(4);
     public ReadOnlySpan<byte> Custom => _t.GetScalarVector<byte>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct BlockwiseQuantization : IFlatTable<BlockwiseQuantization>
@@ -555,6 +562,16 @@ public readonly unsafe struct BlockwiseQuantization : IFlatTable<BlockwiseQuanti
     public bool HasBlockSize => _t.HasField(8);
     public bool HasBlockShape => _t.HasField(10);
     public ReadOnlySpan<int> BlockShape => _t.GetScalarVector<int>(10);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 10, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct MultiAxisQuantization : IFlatTable<MultiAxisQuantization>
@@ -572,6 +589,16 @@ public readonly unsafe struct MultiAxisQuantization : IFlatTable<MultiAxisQuanti
     public bool HasBlockSize => _t.HasField(8);
     public bool HasQuantizedDimensions => _t.HasField(10);
     public ReadOnlySpan<int> QuantizedDimensions => _t.GetScalarVector<int>(10);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 10, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct QuantizationParameters : IFlatTable<QuantizationParameters>
@@ -596,6 +623,24 @@ public readonly unsafe struct QuantizationParameters : IFlatTable<QuantizationPa
     public MultiAxisQuantization DetailsAsMultiAxisQuantization => DetailsType == QuantizationDetailsType.MultiAxisQuantization ? _t.GetTable<MultiAxisQuantization>(14) : default;
     public int QuantizedDimension => _t.GetInt32(16, 0);
     public bool HasQuantizedDimension => _t.HasField(16);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 10, 8)) return false;
+        if (!v.VerifyField(pos, 12, 1)) return false;
+        switch (v.UnionType(pos, 12))
+        {
+            case 1: if (!v.VerifyTable(pos, 14, global::LiteRT.Schema.Tflite.CustomQuantization.Verify)) return false; break;
+            case 2: if (!v.VerifyTable(pos, 14, global::LiteRT.Schema.Tflite.BlockwiseQuantization.Verify)) return false; break;
+            case 3: if (!v.VerifyTable(pos, 14, global::LiteRT.Schema.Tflite.MultiAxisQuantization.Verify)) return false; break;
+        }
+        if (!v.VerifyField(pos, 16, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Int32Vector : IFlatTable<Int32Vector>
@@ -607,6 +652,13 @@ public readonly unsafe struct Int32Vector : IFlatTable<Int32Vector>
     public int Position => _t.Position;
     public bool HasValues => _t.HasField(4);
     public ReadOnlySpan<int> Values => _t.GetScalarVector<int>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Uint16Vector : IFlatTable<Uint16Vector>
@@ -618,6 +670,13 @@ public readonly unsafe struct Uint16Vector : IFlatTable<Uint16Vector>
     public int Position => _t.Position;
     public bool HasValues => _t.HasField(4);
     public ReadOnlySpan<ushort> Values => _t.GetScalarVector<ushort>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 2)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Uint8Vector : IFlatTable<Uint8Vector>
@@ -629,6 +688,13 @@ public readonly unsafe struct Uint8Vector : IFlatTable<Uint8Vector>
     public int Position => _t.Position;
     public bool HasValues => _t.HasField(4);
     public ReadOnlySpan<byte> Values => _t.GetScalarVector<byte>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct DimensionMetadata : IFlatTable<DimensionMetadata>
@@ -651,6 +717,28 @@ public readonly unsafe struct DimensionMetadata : IFlatTable<DimensionMetadata>
     public Int32Vector ArrayIndicesAsInt32Vector => ArrayIndicesType == SparseIndexVectorType.Int32Vector ? _t.GetTable<Int32Vector>(14) : default;
     public Uint16Vector ArrayIndicesAsUint16Vector => ArrayIndicesType == SparseIndexVectorType.Uint16Vector ? _t.GetTable<Uint16Vector>(14) : default;
     public Uint8Vector ArrayIndicesAsUint8Vector => ArrayIndicesType == SparseIndexVectorType.Uint8Vector ? _t.GetTable<Uint8Vector>(14) : default;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        switch (v.UnionType(pos, 8))
+        {
+            case 1: if (!v.VerifyTable(pos, 10, global::LiteRT.Schema.Tflite.Int32Vector.Verify)) return false; break;
+            case 2: if (!v.VerifyTable(pos, 10, global::LiteRT.Schema.Tflite.Uint16Vector.Verify)) return false; break;
+            case 3: if (!v.VerifyTable(pos, 10, global::LiteRT.Schema.Tflite.Uint8Vector.Verify)) return false; break;
+        }
+        if (!v.VerifyField(pos, 12, 1)) return false;
+        switch (v.UnionType(pos, 12))
+        {
+            case 1: if (!v.VerifyTable(pos, 14, global::LiteRT.Schema.Tflite.Int32Vector.Verify)) return false; break;
+            case 2: if (!v.VerifyTable(pos, 14, global::LiteRT.Schema.Tflite.Uint16Vector.Verify)) return false; break;
+            case 3: if (!v.VerifyTable(pos, 14, global::LiteRT.Schema.Tflite.Uint8Vector.Verify)) return false; break;
+        }
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SparsityParameters : IFlatTable<SparsityParameters>
@@ -666,6 +754,15 @@ public readonly unsafe struct SparsityParameters : IFlatTable<SparsityParameters
     public ReadOnlySpan<int> BlockMap => _t.GetScalarVector<int>(6);
     public bool HasDimMetadata => _t.HasField(8);
     public TableVector<DimensionMetadata> DimMetadata => _t.GetTableVector<DimensionMetadata>(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 4)) return false;
+        if (!v.VerifyTableVector(pos, 8, global::LiteRT.Schema.Tflite.DimensionMetadata.Verify)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct VariantSubType : IFlatTable<VariantSubType>
@@ -680,6 +777,15 @@ public readonly unsafe struct VariantSubType : IFlatTable<VariantSubType>
     public TensorType Type => (TensorType)_t.GetSByte(6, (sbyte)(TensorType)0);
     public bool HasRank => _t.GetBool(8, false);
     public bool HasHasRank => _t.HasField(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Tensor : IFlatTable<Tensor>
@@ -708,6 +814,23 @@ public readonly unsafe struct Tensor : IFlatTable<Tensor>
     public TableVector<VariantSubType> VariantTensors => _t.GetTableVector<VariantSubType>(22);
     public uint ExternalBuffer => _t.GetUInt32(24, 0);
     public bool HasExternalBuffer => _t.HasField(24);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyString(pos, 10)) return false;
+        if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.QuantizationParameters.Verify)) return false;
+        if (!v.VerifyField(pos, 14, 1)) return false;
+        if (!v.VerifyTable(pos, 16, global::LiteRT.Schema.Tflite.SparsityParameters.Verify)) return false;
+        if (!v.VerifyScalarVector(pos, 18, 4)) return false;
+        if (!v.VerifyField(pos, 20, 1)) return false;
+        if (!v.VerifyTableVector(pos, 22, global::LiteRT.Schema.Tflite.VariantSubType.Verify)) return false;
+        if (!v.VerifyField(pos, 24, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloGatherOptions : IFlatTable<StablehloGatherOptions>
@@ -729,6 +852,18 @@ public readonly unsafe struct StablehloGatherOptions : IFlatTable<StablehloGathe
     public ReadOnlySpan<long> SliceSizes => _t.GetScalarVector<long>(12);
     public bool IndicesAreSorted => _t.GetBool(14, false);
     public bool HasIndicesAreSorted => _t.HasField(14);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 8)) return false;
+        if (!v.VerifyField(pos, 10, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 12, 8)) return false;
+        if (!v.VerifyField(pos, 14, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloTransposeOptions : IFlatTable<StablehloTransposeOptions>
@@ -740,6 +875,13 @@ public readonly unsafe struct StablehloTransposeOptions : IFlatTable<StablehloTr
     public int Position => _t.Position;
     public bool HasPermutation => _t.HasField(4);
     public ReadOnlySpan<long> Permutation => _t.GetScalarVector<long>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloDotGeneralOptions : IFlatTable<StablehloDotGeneralOptions>
@@ -759,6 +901,17 @@ public readonly unsafe struct StablehloDotGeneralOptions : IFlatTable<StablehloD
     public ReadOnlySpan<long> RhsContractingDimensions => _t.GetScalarVector<long>(10);
     public bool HasPrecisionConfig => _t.HasField(12);
     public ReadOnlySpan<StablehloPrecisionConfig> PrecisionConfig => _t.GetScalarVector<StablehloPrecisionConfig>(12);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 10, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 12, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloReduceWindowOptions : IFlatTable<StablehloReduceWindowOptions>
@@ -780,6 +933,18 @@ public readonly unsafe struct StablehloReduceWindowOptions : IFlatTable<Stablehl
     public ReadOnlySpan<long> Padding => _t.GetScalarVector<long>(12);
     public int BodySubgraphIndex => _t.GetInt32(14, 0);
     public bool HasBodySubgraphIndex => _t.HasField(14);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 10, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 12, 8)) return false;
+        if (!v.VerifyField(pos, 14, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloWhileOptions : IFlatTable<StablehloWhileOptions>
@@ -793,6 +958,14 @@ public readonly unsafe struct StablehloWhileOptions : IFlatTable<StablehloWhileO
     public bool HasCondSubgraphIndex => _t.HasField(4);
     public int BodySubgraphIndex => _t.GetInt32(6, 0);
     public bool HasBodySubgraphIndex => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloSortOptions : IFlatTable<StablehloSortOptions>
@@ -808,6 +981,15 @@ public readonly unsafe struct StablehloSortOptions : IFlatTable<StablehloSortOpt
     public bool HasIsStable => _t.HasField(6);
     public int ComparatorSubgraphIndex => _t.GetInt32(8, 0);
     public bool HasComparatorSubgraphIndex => _t.HasField(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 8)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloConcatenateOptions : IFlatTable<StablehloConcatenateOptions>
@@ -819,6 +1001,13 @@ public readonly unsafe struct StablehloConcatenateOptions : IFlatTable<Stablehlo
     public int Position => _t.Position;
     public long Dimension => _t.GetInt64(4, 0);
     public bool HasDimension => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 8)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloBroadcastInDimOptions : IFlatTable<StablehloBroadcastInDimOptions>
@@ -830,6 +1019,13 @@ public readonly unsafe struct StablehloBroadcastInDimOptions : IFlatTable<Stable
     public int Position => _t.Position;
     public bool HasBroadcastDimensions => _t.HasField(4);
     public ReadOnlySpan<long> BroadcastDimensions => _t.GetScalarVector<long>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloCompareOptions : IFlatTable<StablehloCompareOptions>
@@ -841,6 +1037,14 @@ public readonly unsafe struct StablehloCompareOptions : IFlatTable<StablehloComp
     public int Position => _t.Position;
     public StablehloComparisonDirection ComparisonDirection => (StablehloComparisonDirection)_t.GetUInt32(4, (uint)(StablehloComparisonDirection)0);
     public StablehloComparisonType CompareType => (StablehloComparisonType)_t.GetUInt32(6, (uint)(StablehloComparisonType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloDynamicSliceOptions : IFlatTable<StablehloDynamicSliceOptions>
@@ -852,6 +1056,13 @@ public readonly unsafe struct StablehloDynamicSliceOptions : IFlatTable<Stablehl
     public int Position => _t.Position;
     public bool HasSliceSizes => _t.HasField(4);
     public ReadOnlySpan<long> SliceSizes => _t.GetScalarVector<long>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloPadOptions : IFlatTable<StablehloPadOptions>
@@ -867,6 +1078,15 @@ public readonly unsafe struct StablehloPadOptions : IFlatTable<StablehloPadOptio
     public ReadOnlySpan<long> EdgePaddingHigh => _t.GetScalarVector<long>(6);
     public bool HasInteriorPadding => _t.HasField(8);
     public ReadOnlySpan<long> InteriorPadding => _t.GetScalarVector<long>(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 8)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloIotaOptions : IFlatTable<StablehloIotaOptions>
@@ -878,6 +1098,13 @@ public readonly unsafe struct StablehloIotaOptions : IFlatTable<StablehloIotaOpt
     public int Position => _t.Position;
     public long IotaDimension => _t.GetInt64(4, 0);
     public bool HasIotaDimension => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 8)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloCustomCallOptions : IFlatTable<StablehloCustomCallOptions>
@@ -899,6 +1126,18 @@ public readonly unsafe struct StablehloCustomCallOptions : IFlatTable<StablehloC
     public ReadOnlySpan<int> CalledComputations => _t.GetScalarVector<int>(12);
     public bool HasCustomAttributes => _t.HasField(14);
     public ReadOnlySpan<byte> CustomAttributes => _t.GetScalarVector<byte>(14);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyString(pos, 4)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyString(pos, 8)) return false;
+        if (!v.VerifyField(pos, 10, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 12, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 14, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloReduceOptions : IFlatTable<StablehloReduceOptions>
@@ -912,6 +1151,14 @@ public readonly unsafe struct StablehloReduceOptions : IFlatTable<StablehloReduc
     public ReadOnlySpan<long> Dimensions => _t.GetScalarVector<long>(4);
     public int BodySubgraphIndex => _t.GetInt32(6, 0);
     public bool HasBodySubgraphIndex => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloSliceOptions : IFlatTable<StablehloSliceOptions>
@@ -927,6 +1174,15 @@ public readonly unsafe struct StablehloSliceOptions : IFlatTable<StablehloSliceO
     public ReadOnlySpan<long> LimitIndices => _t.GetScalarVector<long>(6);
     public bool HasStrides => _t.HasField(8);
     public ReadOnlySpan<long> Strides => _t.GetScalarVector<long>(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 8)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloConvolutionOptions : IFlatTable<StablehloConvolutionOptions>
@@ -970,6 +1226,29 @@ public readonly unsafe struct StablehloConvolutionOptions : IFlatTable<Stablehlo
     public bool HasBatchGroupCount => _t.HasField(34);
     public bool HasPrecisionConfig => _t.HasField(36);
     public ReadOnlySpan<StablehloPrecisionConfig> PrecisionConfig => _t.GetScalarVector<StablehloPrecisionConfig>(36);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 10, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 12, 1)) return false;
+        if (!v.VerifyField(pos, 14, 8)) return false;
+        if (!v.VerifyField(pos, 16, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 18, 8)) return false;
+        if (!v.VerifyField(pos, 20, 8)) return false;
+        if (!v.VerifyField(pos, 22, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 24, 8)) return false;
+        if (!v.VerifyField(pos, 26, 8)) return false;
+        if (!v.VerifyField(pos, 28, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 30, 8)) return false;
+        if (!v.VerifyField(pos, 32, 8)) return false;
+        if (!v.VerifyField(pos, 34, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 36, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloScatterOptions : IFlatTable<StablehloScatterOptions>
@@ -993,6 +1272,19 @@ public readonly unsafe struct StablehloScatterOptions : IFlatTable<StablehloScat
     public bool HasUniqueIndices => _t.HasField(14);
     public int UpdateComputationSubgraphIndex => _t.GetInt32(16, 0);
     public bool HasUpdateComputationSubgraphIndex => _t.HasField(16);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 8)) return false;
+        if (!v.VerifyScalarVector(pos, 10, 8)) return false;
+        if (!v.VerifyField(pos, 12, 8)) return false;
+        if (!v.VerifyField(pos, 14, 1)) return false;
+        if (!v.VerifyField(pos, 16, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloCaseOptions : IFlatTable<StablehloCaseOptions>
@@ -1004,6 +1296,13 @@ public readonly unsafe struct StablehloCaseOptions : IFlatTable<StablehloCaseOpt
     public int Position => _t.Position;
     public bool HasBranchSubgraphIndices => _t.HasField(4);
     public ReadOnlySpan<int> BranchSubgraphIndices => _t.GetScalarVector<int>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloRngBitGeneratorOptions : IFlatTable<StablehloRngBitGeneratorOptions>
@@ -1014,6 +1313,13 @@ public readonly unsafe struct StablehloRngBitGeneratorOptions : IFlatTable<Stabl
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public RngAlgorithm Algorithm => (RngAlgorithm)_t.GetSByte(4, (sbyte)(RngAlgorithm)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Conv2DOptions : IFlatTable<Conv2DOptions>
@@ -1034,6 +1340,19 @@ public readonly unsafe struct Conv2DOptions : IFlatTable<Conv2DOptions>
     public int DilationHFactor => _t.GetInt32(14, 1);
     public bool HasDilationHFactor => _t.HasField(14);
     public TensorType QuantizedBiasType => (TensorType)_t.GetSByte(16, (sbyte)(TensorType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        if (!v.VerifyField(pos, 12, 4)) return false;
+        if (!v.VerifyField(pos, 14, 4)) return false;
+        if (!v.VerifyField(pos, 16, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Conv3DOptions : IFlatTable<Conv3DOptions>
@@ -1057,6 +1376,20 @@ public readonly unsafe struct Conv3DOptions : IFlatTable<Conv3DOptions>
     public bool HasDilationWFactor => _t.HasField(16);
     public int DilationHFactor => _t.GetInt32(18, 1);
     public bool HasDilationHFactor => _t.HasField(18);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 4)) return false;
+        if (!v.VerifyField(pos, 12, 1)) return false;
+        if (!v.VerifyField(pos, 14, 4)) return false;
+        if (!v.VerifyField(pos, 16, 4)) return false;
+        if (!v.VerifyField(pos, 18, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Pool2DOptions : IFlatTable<Pool2DOptions>
@@ -1076,6 +1409,18 @@ public readonly unsafe struct Pool2DOptions : IFlatTable<Pool2DOptions>
     public int FilterHeight => _t.GetInt32(12, 0);
     public bool HasFilterHeight => _t.HasField(12);
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(14, (sbyte)(ActivationFunctionType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 4)) return false;
+        if (!v.VerifyField(pos, 12, 4)) return false;
+        if (!v.VerifyField(pos, 14, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct DepthwiseConv2DOptions : IFlatTable<DepthwiseConv2DOptions>
@@ -1097,6 +1442,19 @@ public readonly unsafe struct DepthwiseConv2DOptions : IFlatTable<DepthwiseConv2
     public bool HasDilationWFactor => _t.HasField(14);
     public int DilationHFactor => _t.GetInt32(16, 1);
     public bool HasDilationHFactor => _t.HasField(16);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 4)) return false;
+        if (!v.VerifyField(pos, 12, 1)) return false;
+        if (!v.VerifyField(pos, 14, 4)) return false;
+        if (!v.VerifyField(pos, 16, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ConcatEmbeddingsOptions : IFlatTable<ConcatEmbeddingsOptions>
@@ -1112,6 +1470,15 @@ public readonly unsafe struct ConcatEmbeddingsOptions : IFlatTable<ConcatEmbeddi
     public ReadOnlySpan<int> NumColumnsPerChannel => _t.GetScalarVector<int>(6);
     public bool HasEmbeddingDimPerChannel => _t.HasField(8);
     public ReadOnlySpan<int> EmbeddingDimPerChannel => _t.GetScalarVector<int>(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LSHProjectionOptions : IFlatTable<LSHProjectionOptions>
@@ -1122,6 +1489,13 @@ public readonly unsafe struct LSHProjectionOptions : IFlatTable<LSHProjectionOpt
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public LSHProjectionType Type => (LSHProjectionType)_t.GetSByte(4, (sbyte)(LSHProjectionType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SVDFOptions : IFlatTable<SVDFOptions>
@@ -1136,6 +1510,15 @@ public readonly unsafe struct SVDFOptions : IFlatTable<SVDFOptions>
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(6, (sbyte)(ActivationFunctionType)0);
     public bool AsymmetricQuantizeInputs => _t.GetBool(8, false);
     public bool HasAsymmetricQuantizeInputs => _t.HasField(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct RNNOptions : IFlatTable<RNNOptions>
@@ -1148,6 +1531,14 @@ public readonly unsafe struct RNNOptions : IFlatTable<RNNOptions>
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(4, (sbyte)(ActivationFunctionType)0);
     public bool AsymmetricQuantizeInputs => _t.GetBool(6, false);
     public bool HasAsymmetricQuantizeInputs => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SequenceRNNOptions : IFlatTable<SequenceRNNOptions>
@@ -1162,6 +1553,15 @@ public readonly unsafe struct SequenceRNNOptions : IFlatTable<SequenceRNNOptions
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(6, (sbyte)(ActivationFunctionType)0);
     public bool AsymmetricQuantizeInputs => _t.GetBool(8, false);
     public bool HasAsymmetricQuantizeInputs => _t.HasField(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct BidirectionalSequenceRNNOptions : IFlatTable<BidirectionalSequenceRNNOptions>
@@ -1178,6 +1578,16 @@ public readonly unsafe struct BidirectionalSequenceRNNOptions : IFlatTable<Bidir
     public bool HasMergeOutputs => _t.HasField(8);
     public bool AsymmetricQuantizeInputs => _t.GetBool(10, false);
     public bool HasAsymmetricQuantizeInputs => _t.HasField(10);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct FullyConnectedOptions : IFlatTable<FullyConnectedOptions>
@@ -1196,6 +1606,18 @@ public readonly unsafe struct FullyConnectedOptions : IFlatTable<FullyConnectedO
     public TensorType QuantizedBiasType => (TensorType)_t.GetSByte(12, (sbyte)(TensorType)0);
     public bool HasQuantSpec => _t.HasField(14);
     public ReadOnlySpan<byte> QuantSpec => _t.GetScalarVector<byte>(14);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        if (!v.VerifyField(pos, 12, 1)) return false;
+        if (!v.VerifyScalarVector(pos, 14, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SoftmaxOptions : IFlatTable<SoftmaxOptions>
@@ -1207,6 +1629,13 @@ public readonly unsafe struct SoftmaxOptions : IFlatTable<SoftmaxOptions>
     public int Position => _t.Position;
     public float Beta => _t.GetSingle(4, 0);
     public bool HasBeta => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ConcatenationOptions : IFlatTable<ConcatenationOptions>
@@ -1219,6 +1648,14 @@ public readonly unsafe struct ConcatenationOptions : IFlatTable<ConcatenationOpt
     public int Axis => _t.GetInt32(4, 0);
     public bool HasAxis => _t.HasField(4);
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(6, (sbyte)(ActivationFunctionType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct AddOptions : IFlatTable<AddOptions>
@@ -1231,6 +1668,14 @@ public readonly unsafe struct AddOptions : IFlatTable<AddOptions>
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(4, (sbyte)(ActivationFunctionType)0);
     public bool PotScaleInt16 => _t.GetBool(6, true);
     public bool HasPotScaleInt16 => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct MulOptions : IFlatTable<MulOptions>
@@ -1241,6 +1686,13 @@ public readonly unsafe struct MulOptions : IFlatTable<MulOptions>
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(4, (sbyte)(ActivationFunctionType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct L2NormOptions : IFlatTable<L2NormOptions>
@@ -1251,6 +1703,13 @@ public readonly unsafe struct L2NormOptions : IFlatTable<L2NormOptions>
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(4, (sbyte)(ActivationFunctionType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LocalResponseNormalizationOptions : IFlatTable<LocalResponseNormalizationOptions>
@@ -1268,6 +1727,16 @@ public readonly unsafe struct LocalResponseNormalizationOptions : IFlatTable<Loc
     public bool HasAlpha => _t.HasField(8);
     public float Beta => _t.GetSingle(10, 0);
     public bool HasBeta => _t.HasField(10);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LSTMOptions : IFlatTable<LSTMOptions>
@@ -1285,6 +1754,17 @@ public readonly unsafe struct LSTMOptions : IFlatTable<LSTMOptions>
     public LSTMKernelType KernelType => (LSTMKernelType)_t.GetSByte(10, (sbyte)LSTMKernelType.Full);
     public bool AsymmetricQuantizeInputs => _t.GetBool(12, false);
     public bool HasAsymmetricQuantizeInputs => _t.HasField(12);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        if (!v.VerifyField(pos, 12, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct UnidirectionalSequenceLSTMOptions : IFlatTable<UnidirectionalSequenceLSTMOptions>
@@ -1305,6 +1785,18 @@ public readonly unsafe struct UnidirectionalSequenceLSTMOptions : IFlatTable<Uni
     public bool HasAsymmetricQuantizeInputs => _t.HasField(12);
     public bool DiagonalRecurrentTensors => _t.GetBool(14, false);
     public bool HasDiagonalRecurrentTensors => _t.HasField(14);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        if (!v.VerifyField(pos, 12, 1)) return false;
+        if (!v.VerifyField(pos, 14, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct BidirectionalSequenceLSTMOptions : IFlatTable<BidirectionalSequenceLSTMOptions>
@@ -1325,6 +1817,18 @@ public readonly unsafe struct BidirectionalSequenceLSTMOptions : IFlatTable<Bidi
     public bool HasTimeMajor => _t.HasField(12);
     public bool AsymmetricQuantizeInputs => _t.GetBool(14, false);
     public bool HasAsymmetricQuantizeInputs => _t.HasField(14);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        if (!v.VerifyField(pos, 12, 1)) return false;
+        if (!v.VerifyField(pos, 14, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ResizeBilinearOptions : IFlatTable<ResizeBilinearOptions>
@@ -1338,6 +1842,14 @@ public readonly unsafe struct ResizeBilinearOptions : IFlatTable<ResizeBilinearO
     public bool HasAlignCorners => _t.HasField(8);
     public bool HalfPixelCenters => _t.GetBool(10, false);
     public bool HasHalfPixelCenters => _t.HasField(10);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ResizeNearestNeighborOptions : IFlatTable<ResizeNearestNeighborOptions>
@@ -1351,6 +1863,14 @@ public readonly unsafe struct ResizeNearestNeighborOptions : IFlatTable<ResizeNe
     public bool HasAlignCorners => _t.HasField(4);
     public bool HalfPixelCenters => _t.GetBool(6, false);
     public bool HasHalfPixelCenters => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct CallOptions : IFlatTable<CallOptions>
@@ -1362,6 +1882,13 @@ public readonly unsafe struct CallOptions : IFlatTable<CallOptions>
     public int Position => _t.Position;
     public uint Subgraph => _t.GetUInt32(4, 0);
     public bool HasSubgraph => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct PadOptions : IFlatTable<PadOptions>
@@ -1371,6 +1898,12 @@ public readonly unsafe struct PadOptions : IFlatTable<PadOptions>
     public static PadOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct PadV2Options : IFlatTable<PadV2Options>
@@ -1380,6 +1913,12 @@ public readonly unsafe struct PadV2Options : IFlatTable<PadV2Options>
     public static PadV2Options Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ReshapeOptions : IFlatTable<ReshapeOptions>
@@ -1391,6 +1930,13 @@ public readonly unsafe struct ReshapeOptions : IFlatTable<ReshapeOptions>
     public int Position => _t.Position;
     public bool HasNewShape => _t.HasField(4);
     public ReadOnlySpan<int> NewShape => _t.GetScalarVector<int>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SpaceToBatchNDOptions : IFlatTable<SpaceToBatchNDOptions>
@@ -1400,6 +1946,12 @@ public readonly unsafe struct SpaceToBatchNDOptions : IFlatTable<SpaceToBatchNDO
     public static SpaceToBatchNDOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct BatchToSpaceNDOptions : IFlatTable<BatchToSpaceNDOptions>
@@ -1409,6 +1961,12 @@ public readonly unsafe struct BatchToSpaceNDOptions : IFlatTable<BatchToSpaceNDO
     public static BatchToSpaceNDOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SkipGramOptions : IFlatTable<SkipGramOptions>
@@ -1424,6 +1982,15 @@ public readonly unsafe struct SkipGramOptions : IFlatTable<SkipGramOptions>
     public bool HasMaxSkipSize => _t.HasField(6);
     public bool IncludeAllNgrams => _t.GetBool(8, false);
     public bool HasIncludeAllNgrams => _t.HasField(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SpaceToDepthOptions : IFlatTable<SpaceToDepthOptions>
@@ -1435,6 +2002,13 @@ public readonly unsafe struct SpaceToDepthOptions : IFlatTable<SpaceToDepthOptio
     public int Position => _t.Position;
     public int BlockSize => _t.GetInt32(4, 0);
     public bool HasBlockSize => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct DepthToSpaceOptions : IFlatTable<DepthToSpaceOptions>
@@ -1446,6 +2020,13 @@ public readonly unsafe struct DepthToSpaceOptions : IFlatTable<DepthToSpaceOptio
     public int Position => _t.Position;
     public int BlockSize => _t.GetInt32(4, 0);
     public bool HasBlockSize => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SubOptions : IFlatTable<SubOptions>
@@ -1458,6 +2039,14 @@ public readonly unsafe struct SubOptions : IFlatTable<SubOptions>
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(4, (sbyte)(ActivationFunctionType)0);
     public bool PotScaleInt16 => _t.GetBool(6, true);
     public bool HasPotScaleInt16 => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct DivOptions : IFlatTable<DivOptions>
@@ -1468,6 +2057,13 @@ public readonly unsafe struct DivOptions : IFlatTable<DivOptions>
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(4, (sbyte)(ActivationFunctionType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct TopKV2Options : IFlatTable<TopKV2Options>
@@ -1477,6 +2073,12 @@ public readonly unsafe struct TopKV2Options : IFlatTable<TopKV2Options>
     public static TopKV2Options Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct EmbeddingLookupSparseOptions : IFlatTable<EmbeddingLookupSparseOptions>
@@ -1487,6 +2089,13 @@ public readonly unsafe struct EmbeddingLookupSparseOptions : IFlatTable<Embeddin
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public CombinerType Combiner => (CombinerType)_t.GetSByte(4, (sbyte)(CombinerType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct GatherOptions : IFlatTable<GatherOptions>
@@ -1500,6 +2109,14 @@ public readonly unsafe struct GatherOptions : IFlatTable<GatherOptions>
     public bool HasAxis => _t.HasField(4);
     public int BatchDims => _t.GetInt32(6, 0);
     public bool HasBatchDims => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct TransposeOptions : IFlatTable<TransposeOptions>
@@ -1509,6 +2126,12 @@ public readonly unsafe struct TransposeOptions : IFlatTable<TransposeOptions>
     public static TransposeOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ExpOptions : IFlatTable<ExpOptions>
@@ -1518,6 +2141,12 @@ public readonly unsafe struct ExpOptions : IFlatTable<ExpOptions>
     public static ExpOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct CosOptions : IFlatTable<CosOptions>
@@ -1527,6 +2156,12 @@ public readonly unsafe struct CosOptions : IFlatTable<CosOptions>
     public static CosOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ReducerOptions : IFlatTable<ReducerOptions>
@@ -1538,6 +2173,13 @@ public readonly unsafe struct ReducerOptions : IFlatTable<ReducerOptions>
     public int Position => _t.Position;
     public bool KeepDims => _t.GetBool(4, false);
     public bool HasKeepDims => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SqueezeOptions : IFlatTable<SqueezeOptions>
@@ -1549,6 +2191,13 @@ public readonly unsafe struct SqueezeOptions : IFlatTable<SqueezeOptions>
     public int Position => _t.Position;
     public bool HasSqueezeDims => _t.HasField(4);
     public ReadOnlySpan<int> SqueezeDims => _t.GetScalarVector<int>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SplitOptions : IFlatTable<SplitOptions>
@@ -1560,6 +2209,13 @@ public readonly unsafe struct SplitOptions : IFlatTable<SplitOptions>
     public int Position => _t.Position;
     public int NumSplits => _t.GetInt32(4, 0);
     public bool HasNumSplits => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SplitVOptions : IFlatTable<SplitVOptions>
@@ -1571,6 +2227,13 @@ public readonly unsafe struct SplitVOptions : IFlatTable<SplitVOptions>
     public int Position => _t.Position;
     public int NumSplits => _t.GetInt32(4, 0);
     public bool HasNumSplits => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StridedSliceOptions : IFlatTable<StridedSliceOptions>
@@ -1592,6 +2255,18 @@ public readonly unsafe struct StridedSliceOptions : IFlatTable<StridedSliceOptio
     public bool HasShrinkAxisMask => _t.HasField(12);
     public bool Offset => _t.GetBool(14, false);
     public bool HasOffset => _t.HasField(14);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 4)) return false;
+        if (!v.VerifyField(pos, 12, 4)) return false;
+        if (!v.VerifyField(pos, 14, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LogSoftmaxOptions : IFlatTable<LogSoftmaxOptions>
@@ -1601,6 +2276,12 @@ public readonly unsafe struct LogSoftmaxOptions : IFlatTable<LogSoftmaxOptions>
     public static LogSoftmaxOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct CastOptions : IFlatTable<CastOptions>
@@ -1612,6 +2293,14 @@ public readonly unsafe struct CastOptions : IFlatTable<CastOptions>
     public int Position => _t.Position;
     public TensorType InDataType => (TensorType)_t.GetSByte(4, (sbyte)(TensorType)0);
     public TensorType OutDataType => (TensorType)_t.GetSByte(6, (sbyte)(TensorType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct DequantizeOptions : IFlatTable<DequantizeOptions>
@@ -1621,6 +2310,12 @@ public readonly unsafe struct DequantizeOptions : IFlatTable<DequantizeOptions>
     public static DequantizeOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct MaximumMinimumOptions : IFlatTable<MaximumMinimumOptions>
@@ -1630,6 +2325,12 @@ public readonly unsafe struct MaximumMinimumOptions : IFlatTable<MaximumMinimumO
     public static MaximumMinimumOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct TileOptions : IFlatTable<TileOptions>
@@ -1639,6 +2340,12 @@ public readonly unsafe struct TileOptions : IFlatTable<TileOptions>
     public static TileOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ArgMaxOptions : IFlatTable<ArgMaxOptions>
@@ -1649,6 +2356,13 @@ public readonly unsafe struct ArgMaxOptions : IFlatTable<ArgMaxOptions>
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public TensorType OutputType => (TensorType)_t.GetSByte(4, (sbyte)(TensorType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ArgMinOptions : IFlatTable<ArgMinOptions>
@@ -1659,6 +2373,13 @@ public readonly unsafe struct ArgMinOptions : IFlatTable<ArgMinOptions>
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public TensorType OutputType => (TensorType)_t.GetSByte(4, (sbyte)(TensorType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct GreaterOptions : IFlatTable<GreaterOptions>
@@ -1668,6 +2389,12 @@ public readonly unsafe struct GreaterOptions : IFlatTable<GreaterOptions>
     public static GreaterOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct GreaterEqualOptions : IFlatTable<GreaterEqualOptions>
@@ -1677,6 +2404,12 @@ public readonly unsafe struct GreaterEqualOptions : IFlatTable<GreaterEqualOptio
     public static GreaterEqualOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LessOptions : IFlatTable<LessOptions>
@@ -1686,6 +2419,12 @@ public readonly unsafe struct LessOptions : IFlatTable<LessOptions>
     public static LessOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LessEqualOptions : IFlatTable<LessEqualOptions>
@@ -1695,6 +2434,12 @@ public readonly unsafe struct LessEqualOptions : IFlatTable<LessEqualOptions>
     public static LessEqualOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct NegOptions : IFlatTable<NegOptions>
@@ -1704,6 +2449,12 @@ public readonly unsafe struct NegOptions : IFlatTable<NegOptions>
     public static NegOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SelectOptions : IFlatTable<SelectOptions>
@@ -1713,6 +2464,12 @@ public readonly unsafe struct SelectOptions : IFlatTable<SelectOptions>
     public static SelectOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SliceOptions : IFlatTable<SliceOptions>
@@ -1722,6 +2479,12 @@ public readonly unsafe struct SliceOptions : IFlatTable<SliceOptions>
     public static SliceOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct TransposeConvOptions : IFlatTable<TransposeConvOptions>
@@ -1738,6 +2501,17 @@ public readonly unsafe struct TransposeConvOptions : IFlatTable<TransposeConvOpt
     public bool HasStrideH => _t.HasField(8);
     public ActivationFunctionType FusedActivationFunction => (ActivationFunctionType)_t.GetSByte(10, (sbyte)ActivationFunctionType.None);
     public TensorType QuantizedBiasType => (TensorType)_t.GetSByte(12, (sbyte)(TensorType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        if (!v.VerifyField(pos, 12, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ExpandDimsOptions : IFlatTable<ExpandDimsOptions>
@@ -1747,6 +2521,12 @@ public readonly unsafe struct ExpandDimsOptions : IFlatTable<ExpandDimsOptions>
     public static ExpandDimsOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SparseToDenseOptions : IFlatTable<SparseToDenseOptions>
@@ -1758,6 +2538,13 @@ public readonly unsafe struct SparseToDenseOptions : IFlatTable<SparseToDenseOpt
     public int Position => _t.Position;
     public bool ValidateIndices => _t.GetBool(4, false);
     public bool HasValidateIndices => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct EqualOptions : IFlatTable<EqualOptions>
@@ -1767,6 +2554,12 @@ public readonly unsafe struct EqualOptions : IFlatTable<EqualOptions>
     public static EqualOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct NotEqualOptions : IFlatTable<NotEqualOptions>
@@ -1776,6 +2569,12 @@ public readonly unsafe struct NotEqualOptions : IFlatTable<NotEqualOptions>
     public static NotEqualOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ShapeOptions : IFlatTable<ShapeOptions>
@@ -1786,6 +2585,13 @@ public readonly unsafe struct ShapeOptions : IFlatTable<ShapeOptions>
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public TensorType OutType => (TensorType)_t.GetSByte(4, (sbyte)(TensorType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct RankOptions : IFlatTable<RankOptions>
@@ -1795,6 +2601,12 @@ public readonly unsafe struct RankOptions : IFlatTable<RankOptions>
     public static RankOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct PowOptions : IFlatTable<PowOptions>
@@ -1804,6 +2616,12 @@ public readonly unsafe struct PowOptions : IFlatTable<PowOptions>
     public static PowOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct FakeQuantOptions : IFlatTable<FakeQuantOptions>
@@ -1821,6 +2639,16 @@ public readonly unsafe struct FakeQuantOptions : IFlatTable<FakeQuantOptions>
     public bool HasNumBits => _t.HasField(8);
     public bool NarrowRange => _t.GetBool(10, false);
     public bool HasNarrowRange => _t.HasField(10);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct PackOptions : IFlatTable<PackOptions>
@@ -1834,6 +2662,14 @@ public readonly unsafe struct PackOptions : IFlatTable<PackOptions>
     public bool HasValuesCount => _t.HasField(4);
     public int Axis => _t.GetInt32(6, 0);
     public bool HasAxis => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LogicalOrOptions : IFlatTable<LogicalOrOptions>
@@ -1843,6 +2679,12 @@ public readonly unsafe struct LogicalOrOptions : IFlatTable<LogicalOrOptions>
     public static LogicalOrOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct OneHotOptions : IFlatTable<OneHotOptions>
@@ -1854,6 +2696,13 @@ public readonly unsafe struct OneHotOptions : IFlatTable<OneHotOptions>
     public int Position => _t.Position;
     public int Axis => _t.GetInt32(4, 0);
     public bool HasAxis => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct AbsOptions : IFlatTable<AbsOptions>
@@ -1863,6 +2712,12 @@ public readonly unsafe struct AbsOptions : IFlatTable<AbsOptions>
     public static AbsOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct HardSwishOptions : IFlatTable<HardSwishOptions>
@@ -1872,6 +2727,12 @@ public readonly unsafe struct HardSwishOptions : IFlatTable<HardSwishOptions>
     public static HardSwishOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LogicalAndOptions : IFlatTable<LogicalAndOptions>
@@ -1881,6 +2742,12 @@ public readonly unsafe struct LogicalAndOptions : IFlatTable<LogicalAndOptions>
     public static LogicalAndOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LogicalNotOptions : IFlatTable<LogicalNotOptions>
@@ -1890,6 +2757,12 @@ public readonly unsafe struct LogicalNotOptions : IFlatTable<LogicalNotOptions>
     public static LogicalNotOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct UnpackOptions : IFlatTable<UnpackOptions>
@@ -1903,6 +2776,14 @@ public readonly unsafe struct UnpackOptions : IFlatTable<UnpackOptions>
     public bool HasNum => _t.HasField(4);
     public int Axis => _t.GetInt32(6, 0);
     public bool HasAxis => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct FloorDivOptions : IFlatTable<FloorDivOptions>
@@ -1912,6 +2793,12 @@ public readonly unsafe struct FloorDivOptions : IFlatTable<FloorDivOptions>
     public static FloorDivOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SquareOptions : IFlatTable<SquareOptions>
@@ -1921,6 +2808,12 @@ public readonly unsafe struct SquareOptions : IFlatTable<SquareOptions>
     public static SquareOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ZerosLikeOptions : IFlatTable<ZerosLikeOptions>
@@ -1930,6 +2823,12 @@ public readonly unsafe struct ZerosLikeOptions : IFlatTable<ZerosLikeOptions>
     public static ZerosLikeOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct FillOptions : IFlatTable<FillOptions>
@@ -1939,6 +2838,12 @@ public readonly unsafe struct FillOptions : IFlatTable<FillOptions>
     public static FillOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct FloorModOptions : IFlatTable<FloorModOptions>
@@ -1948,6 +2853,12 @@ public readonly unsafe struct FloorModOptions : IFlatTable<FloorModOptions>
     public static FloorModOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct RangeOptions : IFlatTable<RangeOptions>
@@ -1957,6 +2868,12 @@ public readonly unsafe struct RangeOptions : IFlatTable<RangeOptions>
     public static RangeOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct LeakyReluOptions : IFlatTable<LeakyReluOptions>
@@ -1968,6 +2885,13 @@ public readonly unsafe struct LeakyReluOptions : IFlatTable<LeakyReluOptions>
     public int Position => _t.Position;
     public float Alpha => _t.GetSingle(4, 0);
     public bool HasAlpha => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SquaredDifferenceOptions : IFlatTable<SquaredDifferenceOptions>
@@ -1977,6 +2901,12 @@ public readonly unsafe struct SquaredDifferenceOptions : IFlatTable<SquaredDiffe
     public static SquaredDifferenceOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct MirrorPadOptions : IFlatTable<MirrorPadOptions>
@@ -1987,6 +2917,13 @@ public readonly unsafe struct MirrorPadOptions : IFlatTable<MirrorPadOptions>
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public MirrorPadMode Mode => (MirrorPadMode)_t.GetSByte(4, (sbyte)(MirrorPadMode)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct UniqueOptions : IFlatTable<UniqueOptions>
@@ -1997,6 +2934,13 @@ public readonly unsafe struct UniqueOptions : IFlatTable<UniqueOptions>
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public TensorType IdxOutType => (TensorType)_t.GetSByte(4, (sbyte)TensorType.Int32);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ReverseV2Options : IFlatTable<ReverseV2Options>
@@ -2006,6 +2950,12 @@ public readonly unsafe struct ReverseV2Options : IFlatTable<ReverseV2Options>
     public static ReverseV2Options Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct AddNOptions : IFlatTable<AddNOptions>
@@ -2015,6 +2965,12 @@ public readonly unsafe struct AddNOptions : IFlatTable<AddNOptions>
     public static AddNOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct GatherNdOptions : IFlatTable<GatherNdOptions>
@@ -2024,6 +2980,12 @@ public readonly unsafe struct GatherNdOptions : IFlatTable<GatherNdOptions>
     public static GatherNdOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct WhereOptions : IFlatTable<WhereOptions>
@@ -2033,6 +2995,12 @@ public readonly unsafe struct WhereOptions : IFlatTable<WhereOptions>
     public static WhereOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ReverseSequenceOptions : IFlatTable<ReverseSequenceOptions>
@@ -2046,6 +3014,14 @@ public readonly unsafe struct ReverseSequenceOptions : IFlatTable<ReverseSequenc
     public bool HasSeqDim => _t.HasField(4);
     public int BatchDim => _t.GetInt32(6, 0);
     public bool HasBatchDim => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct MatrixDiagOptions : IFlatTable<MatrixDiagOptions>
@@ -2055,6 +3031,12 @@ public readonly unsafe struct MatrixDiagOptions : IFlatTable<MatrixDiagOptions>
     public static MatrixDiagOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct QuantizeOptions : IFlatTable<QuantizeOptions>
@@ -2064,6 +3046,12 @@ public readonly unsafe struct QuantizeOptions : IFlatTable<QuantizeOptions>
     public static QuantizeOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct MatrixSetDiagOptions : IFlatTable<MatrixSetDiagOptions>
@@ -2073,6 +3061,12 @@ public readonly unsafe struct MatrixSetDiagOptions : IFlatTable<MatrixSetDiagOpt
     public static MatrixSetDiagOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct IfOptions : IFlatTable<IfOptions>
@@ -2086,6 +3080,14 @@ public readonly unsafe struct IfOptions : IFlatTable<IfOptions>
     public bool HasThenSubgraphIndex => _t.HasField(4);
     public int ElseSubgraphIndex => _t.GetInt32(6, 0);
     public bool HasElseSubgraphIndex => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct CallOnceOptions : IFlatTable<CallOnceOptions>
@@ -2097,6 +3099,13 @@ public readonly unsafe struct CallOnceOptions : IFlatTable<CallOnceOptions>
     public int Position => _t.Position;
     public int InitSubgraphIndex => _t.GetInt32(4, 0);
     public bool HasInitSubgraphIndex => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct WhileOptions : IFlatTable<WhileOptions>
@@ -2110,6 +3119,14 @@ public readonly unsafe struct WhileOptions : IFlatTable<WhileOptions>
     public bool HasCondSubgraphIndex => _t.HasField(4);
     public int BodySubgraphIndex => _t.GetInt32(6, 0);
     public bool HasBodySubgraphIndex => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct NonMaxSuppressionV4Options : IFlatTable<NonMaxSuppressionV4Options>
@@ -2119,6 +3136,12 @@ public readonly unsafe struct NonMaxSuppressionV4Options : IFlatTable<NonMaxSupp
     public static NonMaxSuppressionV4Options Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct NonMaxSuppressionV5Options : IFlatTable<NonMaxSuppressionV5Options>
@@ -2128,6 +3151,12 @@ public readonly unsafe struct NonMaxSuppressionV5Options : IFlatTable<NonMaxSupp
     public static NonMaxSuppressionV5Options Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ScatterNdOptions : IFlatTable<ScatterNdOptions>
@@ -2137,6 +3166,12 @@ public readonly unsafe struct ScatterNdOptions : IFlatTable<ScatterNdOptions>
     public static ScatterNdOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SelectV2Options : IFlatTable<SelectV2Options>
@@ -2146,6 +3181,12 @@ public readonly unsafe struct SelectV2Options : IFlatTable<SelectV2Options>
     public static SelectV2Options Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct DensifyOptions : IFlatTable<DensifyOptions>
@@ -2155,6 +3196,12 @@ public readonly unsafe struct DensifyOptions : IFlatTable<DensifyOptions>
     public static DensifyOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SegmentSumOptions : IFlatTable<SegmentSumOptions>
@@ -2164,6 +3211,12 @@ public readonly unsafe struct SegmentSumOptions : IFlatTable<SegmentSumOptions>
     public static SegmentSumOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct BatchMatMulOptions : IFlatTable<BatchMatMulOptions>
@@ -2179,6 +3232,15 @@ public readonly unsafe struct BatchMatMulOptions : IFlatTable<BatchMatMulOptions
     public bool HasAdjY => _t.HasField(6);
     public bool AsymmetricQuantizeInputs => _t.GetBool(8, false);
     public bool HasAsymmetricQuantizeInputs => _t.HasField(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct CumsumOptions : IFlatTable<CumsumOptions>
@@ -2192,6 +3254,14 @@ public readonly unsafe struct CumsumOptions : IFlatTable<CumsumOptions>
     public bool HasExclusive => _t.HasField(4);
     public bool Reverse => _t.GetBool(6, false);
     public bool HasReverse => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct BroadcastToOptions : IFlatTable<BroadcastToOptions>
@@ -2201,6 +3271,12 @@ public readonly unsafe struct BroadcastToOptions : IFlatTable<BroadcastToOptions
     public static BroadcastToOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Rfft2dOptions : IFlatTable<Rfft2dOptions>
@@ -2210,6 +3286,12 @@ public readonly unsafe struct Rfft2dOptions : IFlatTable<Rfft2dOptions>
     public static Rfft2dOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct HashtableOptions : IFlatTable<HashtableOptions>
@@ -2223,6 +3305,15 @@ public readonly unsafe struct HashtableOptions : IFlatTable<HashtableOptions>
     public bool HasTableId => _t.HasField(4);
     public TensorType KeyDtype => (TensorType)_t.GetSByte(6, (sbyte)(TensorType)0);
     public TensorType ValueDtype => (TensorType)_t.GetSByte(8, (sbyte)(TensorType)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 1)) return false;
+        if (!v.VerifyField(pos, 8, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct HashtableFindOptions : IFlatTable<HashtableFindOptions>
@@ -2232,6 +3323,12 @@ public readonly unsafe struct HashtableFindOptions : IFlatTable<HashtableFindOpt
     public static HashtableFindOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct HashtableImportOptions : IFlatTable<HashtableImportOptions>
@@ -2241,6 +3338,12 @@ public readonly unsafe struct HashtableImportOptions : IFlatTable<HashtableImpor
     public static HashtableImportOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct HashtableSizeOptions : IFlatTable<HashtableSizeOptions>
@@ -2250,6 +3353,12 @@ public readonly unsafe struct HashtableSizeOptions : IFlatTable<HashtableSizeOpt
     public static HashtableSizeOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct VarHandleOptions : IFlatTable<VarHandleOptions>
@@ -2263,6 +3372,14 @@ public readonly unsafe struct VarHandleOptions : IFlatTable<VarHandleOptions>
     public ReadOnlySpan<byte> ContainerUtf8 => _t.GetStringUtf8(4);
     public string? SharedName => _t.GetString(6);
     public ReadOnlySpan<byte> SharedNameUtf8 => _t.GetStringUtf8(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyString(pos, 4)) return false;
+        if (!v.VerifyString(pos, 6)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ReadVariableOptions : IFlatTable<ReadVariableOptions>
@@ -2272,6 +3389,12 @@ public readonly unsafe struct ReadVariableOptions : IFlatTable<ReadVariableOptio
     public static ReadVariableOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct AssignVariableOptions : IFlatTable<AssignVariableOptions>
@@ -2281,6 +3404,12 @@ public readonly unsafe struct AssignVariableOptions : IFlatTable<AssignVariableO
     public static AssignVariableOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct RandomOptions : IFlatTable<RandomOptions>
@@ -2294,6 +3423,14 @@ public readonly unsafe struct RandomOptions : IFlatTable<RandomOptions>
     public bool HasSeed => _t.HasField(4);
     public long Seed2 => _t.GetInt64(6, 0);
     public bool HasSeed2 => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 8)) return false;
+        if (!v.VerifyField(pos, 6, 8)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct BucketizeOptions : IFlatTable<BucketizeOptions>
@@ -2305,6 +3442,13 @@ public readonly unsafe struct BucketizeOptions : IFlatTable<BucketizeOptions>
     public int Position => _t.Position;
     public bool HasBoundaries => _t.HasField(4);
     public ReadOnlySpan<float> Boundaries => _t.GetScalarVector<float>(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct GeluOptions : IFlatTable<GeluOptions>
@@ -2316,6 +3460,13 @@ public readonly unsafe struct GeluOptions : IFlatTable<GeluOptions>
     public int Position => _t.Position;
     public bool Approximate => _t.GetBool(4, false);
     public bool HasApproximate => _t.HasField(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct DynamicUpdateSliceOptions : IFlatTable<DynamicUpdateSliceOptions>
@@ -2325,6 +3476,12 @@ public readonly unsafe struct DynamicUpdateSliceOptions : IFlatTable<DynamicUpda
     public static DynamicUpdateSliceOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct UnsortedSegmentProdOptions : IFlatTable<UnsortedSegmentProdOptions>
@@ -2334,6 +3491,12 @@ public readonly unsafe struct UnsortedSegmentProdOptions : IFlatTable<UnsortedSe
     public static UnsortedSegmentProdOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct UnsortedSegmentMaxOptions : IFlatTable<UnsortedSegmentMaxOptions>
@@ -2343,6 +3506,12 @@ public readonly unsafe struct UnsortedSegmentMaxOptions : IFlatTable<UnsortedSeg
     public static UnsortedSegmentMaxOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct UnsortedSegmentSumOptions : IFlatTable<UnsortedSegmentSumOptions>
@@ -2352,6 +3521,12 @@ public readonly unsafe struct UnsortedSegmentSumOptions : IFlatTable<UnsortedSeg
     public static UnsortedSegmentSumOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ATan2Options : IFlatTable<ATan2Options>
@@ -2361,6 +3536,12 @@ public readonly unsafe struct ATan2Options : IFlatTable<ATan2Options>
     public static ATan2Options Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct UnsortedSegmentMinOptions : IFlatTable<UnsortedSegmentMinOptions>
@@ -2370,6 +3551,12 @@ public readonly unsafe struct UnsortedSegmentMinOptions : IFlatTable<UnsortedSeg
     public static UnsortedSegmentMinOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SignOptions : IFlatTable<SignOptions>
@@ -2379,6 +3566,12 @@ public readonly unsafe struct SignOptions : IFlatTable<SignOptions>
     public static SignOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct BitcastOptions : IFlatTable<BitcastOptions>
@@ -2388,6 +3581,12 @@ public readonly unsafe struct BitcastOptions : IFlatTable<BitcastOptions>
     public static BitcastOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct BitwiseXorOptions : IFlatTable<BitwiseXorOptions>
@@ -2397,6 +3596,12 @@ public readonly unsafe struct BitwiseXorOptions : IFlatTable<BitwiseXorOptions>
     public static BitwiseXorOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct RightShiftOptions : IFlatTable<RightShiftOptions>
@@ -2406,6 +3611,12 @@ public readonly unsafe struct RightShiftOptions : IFlatTable<RightShiftOptions>
     public static RightShiftOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct DilateOptions : IFlatTable<DilateOptions>
@@ -2415,6 +3626,12 @@ public readonly unsafe struct DilateOptions : IFlatTable<DilateOptions>
     public static DilateOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ReduceWindowOptions : IFlatTable<ReduceWindowOptions>
@@ -2425,6 +3642,13 @@ public readonly unsafe struct ReduceWindowOptions : IFlatTable<ReduceWindowOptio
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
     public ReduceWindowFunction ReduceFunction => (ReduceWindowFunction)_t.GetInt32(4, (int)(ReduceWindowFunction)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct OperatorCode : IFlatTable<OperatorCode>
@@ -2441,6 +3665,16 @@ public readonly unsafe struct OperatorCode : IFlatTable<OperatorCode>
     public int Version => _t.GetInt32(8, 1);
     public bool HasVersion => _t.HasField(8);
     public BuiltinOperator BuiltinCode => (BuiltinOperator)_t.GetInt32(10, (int)(BuiltinOperator)0);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 1)) return false;
+        if (!v.VerifyString(pos, 6)) return false;
+        if (!v.VerifyField(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StableHLOCompositeOptions : IFlatTable<StableHLOCompositeOptions>
@@ -2459,6 +3693,17 @@ public readonly unsafe struct StableHLOCompositeOptions : IFlatTable<StableHLOCo
     public CustomOptionsFormat CompositeAttributesFormat => (CustomOptionsFormat)_t.GetSByte(10, (sbyte)(CustomOptionsFormat)0);
     public int Version => _t.GetInt32(12, 0);
     public bool HasVersion => _t.HasField(12);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyString(pos, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 1)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        if (!v.VerifyField(pos, 12, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct StablehloShiftLeftOptions : IFlatTable<StablehloShiftLeftOptions>
@@ -2468,6 +3713,12 @@ public readonly unsafe struct StablehloShiftLeftOptions : IFlatTable<StablehloSh
     public static StablehloShiftLeftOptions Create(byte* bb, int pos) => new(new Table(bb, pos));
     public bool IsNull => _t.IsNull;
     public int Position => _t.Position;
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Operator : IFlatTable<Operator>
@@ -2649,6 +3900,179 @@ public readonly unsafe struct Operator : IFlatTable<Operator>
     public StablehloCaseOptions BuiltinOptions2AsStablehloCaseOptions => BuiltinOptions2Type == BuiltinOptions2Type.StablehloCaseOptions ? _t.GetTable<StablehloCaseOptions>(28) : default;
     public int DebugMetadataIndex => _t.GetInt32(30, -1);
     public bool HasDebugMetadataIndex => _t.HasField(30);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 4)) return false;
+        if (!v.VerifyField(pos, 10, 1)) return false;
+        switch (v.UnionType(pos, 10))
+        {
+            case 1: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.Conv2DOptions.Verify)) return false; break;
+            case 2: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.DepthwiseConv2DOptions.Verify)) return false; break;
+            case 3: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ConcatEmbeddingsOptions.Verify)) return false; break;
+            case 4: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LSHProjectionOptions.Verify)) return false; break;
+            case 5: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.Pool2DOptions.Verify)) return false; break;
+            case 6: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SVDFOptions.Verify)) return false; break;
+            case 7: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.RNNOptions.Verify)) return false; break;
+            case 8: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.FullyConnectedOptions.Verify)) return false; break;
+            case 9: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SoftmaxOptions.Verify)) return false; break;
+            case 10: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ConcatenationOptions.Verify)) return false; break;
+            case 11: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.AddOptions.Verify)) return false; break;
+            case 12: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.L2NormOptions.Verify)) return false; break;
+            case 13: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LocalResponseNormalizationOptions.Verify)) return false; break;
+            case 14: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LSTMOptions.Verify)) return false; break;
+            case 15: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ResizeBilinearOptions.Verify)) return false; break;
+            case 16: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.CallOptions.Verify)) return false; break;
+            case 17: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ReshapeOptions.Verify)) return false; break;
+            case 18: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SkipGramOptions.Verify)) return false; break;
+            case 19: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SpaceToDepthOptions.Verify)) return false; break;
+            case 20: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.EmbeddingLookupSparseOptions.Verify)) return false; break;
+            case 21: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.MulOptions.Verify)) return false; break;
+            case 22: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.PadOptions.Verify)) return false; break;
+            case 23: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.GatherOptions.Verify)) return false; break;
+            case 24: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.BatchToSpaceNDOptions.Verify)) return false; break;
+            case 25: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SpaceToBatchNDOptions.Verify)) return false; break;
+            case 26: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.TransposeOptions.Verify)) return false; break;
+            case 27: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ReducerOptions.Verify)) return false; break;
+            case 28: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SubOptions.Verify)) return false; break;
+            case 29: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.DivOptions.Verify)) return false; break;
+            case 30: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SqueezeOptions.Verify)) return false; break;
+            case 31: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SequenceRNNOptions.Verify)) return false; break;
+            case 32: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.StridedSliceOptions.Verify)) return false; break;
+            case 33: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ExpOptions.Verify)) return false; break;
+            case 34: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.TopKV2Options.Verify)) return false; break;
+            case 35: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SplitOptions.Verify)) return false; break;
+            case 36: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LogSoftmaxOptions.Verify)) return false; break;
+            case 37: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.CastOptions.Verify)) return false; break;
+            case 38: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.DequantizeOptions.Verify)) return false; break;
+            case 39: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.MaximumMinimumOptions.Verify)) return false; break;
+            case 40: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ArgMaxOptions.Verify)) return false; break;
+            case 41: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LessOptions.Verify)) return false; break;
+            case 42: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.NegOptions.Verify)) return false; break;
+            case 43: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.PadV2Options.Verify)) return false; break;
+            case 44: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.GreaterOptions.Verify)) return false; break;
+            case 45: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.GreaterEqualOptions.Verify)) return false; break;
+            case 46: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LessEqualOptions.Verify)) return false; break;
+            case 47: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SelectOptions.Verify)) return false; break;
+            case 48: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SliceOptions.Verify)) return false; break;
+            case 49: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.TransposeConvOptions.Verify)) return false; break;
+            case 50: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SparseToDenseOptions.Verify)) return false; break;
+            case 51: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.TileOptions.Verify)) return false; break;
+            case 52: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ExpandDimsOptions.Verify)) return false; break;
+            case 53: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.EqualOptions.Verify)) return false; break;
+            case 54: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.NotEqualOptions.Verify)) return false; break;
+            case 55: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ShapeOptions.Verify)) return false; break;
+            case 56: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.PowOptions.Verify)) return false; break;
+            case 57: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ArgMinOptions.Verify)) return false; break;
+            case 58: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.FakeQuantOptions.Verify)) return false; break;
+            case 59: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.PackOptions.Verify)) return false; break;
+            case 60: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LogicalOrOptions.Verify)) return false; break;
+            case 61: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.OneHotOptions.Verify)) return false; break;
+            case 62: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LogicalAndOptions.Verify)) return false; break;
+            case 63: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LogicalNotOptions.Verify)) return false; break;
+            case 64: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.UnpackOptions.Verify)) return false; break;
+            case 65: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.FloorDivOptions.Verify)) return false; break;
+            case 66: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SquareOptions.Verify)) return false; break;
+            case 67: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ZerosLikeOptions.Verify)) return false; break;
+            case 68: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.FillOptions.Verify)) return false; break;
+            case 69: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.BidirectionalSequenceLSTMOptions.Verify)) return false; break;
+            case 70: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.BidirectionalSequenceRNNOptions.Verify)) return false; break;
+            case 71: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.UnidirectionalSequenceLSTMOptions.Verify)) return false; break;
+            case 72: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.FloorModOptions.Verify)) return false; break;
+            case 73: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.RangeOptions.Verify)) return false; break;
+            case 74: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ResizeNearestNeighborOptions.Verify)) return false; break;
+            case 75: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.LeakyReluOptions.Verify)) return false; break;
+            case 76: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SquaredDifferenceOptions.Verify)) return false; break;
+            case 77: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.MirrorPadOptions.Verify)) return false; break;
+            case 78: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.AbsOptions.Verify)) return false; break;
+            case 79: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SplitVOptions.Verify)) return false; break;
+            case 80: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.UniqueOptions.Verify)) return false; break;
+            case 81: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ReverseV2Options.Verify)) return false; break;
+            case 82: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.AddNOptions.Verify)) return false; break;
+            case 83: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.GatherNdOptions.Verify)) return false; break;
+            case 84: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.CosOptions.Verify)) return false; break;
+            case 85: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.WhereOptions.Verify)) return false; break;
+            case 86: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.RankOptions.Verify)) return false; break;
+            case 87: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ReverseSequenceOptions.Verify)) return false; break;
+            case 88: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.MatrixDiagOptions.Verify)) return false; break;
+            case 89: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.QuantizeOptions.Verify)) return false; break;
+            case 90: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.MatrixSetDiagOptions.Verify)) return false; break;
+            case 91: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.HardSwishOptions.Verify)) return false; break;
+            case 92: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.IfOptions.Verify)) return false; break;
+            case 93: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.WhileOptions.Verify)) return false; break;
+            case 94: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.DepthToSpaceOptions.Verify)) return false; break;
+            case 95: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.NonMaxSuppressionV4Options.Verify)) return false; break;
+            case 96: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.NonMaxSuppressionV5Options.Verify)) return false; break;
+            case 97: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ScatterNdOptions.Verify)) return false; break;
+            case 98: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SelectV2Options.Verify)) return false; break;
+            case 99: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.DensifyOptions.Verify)) return false; break;
+            case 100: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SegmentSumOptions.Verify)) return false; break;
+            case 101: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.BatchMatMulOptions.Verify)) return false; break;
+            case 102: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.CumsumOptions.Verify)) return false; break;
+            case 103: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.CallOnceOptions.Verify)) return false; break;
+            case 104: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.BroadcastToOptions.Verify)) return false; break;
+            case 105: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.Rfft2dOptions.Verify)) return false; break;
+            case 106: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.Conv3DOptions.Verify)) return false; break;
+            case 107: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.HashtableOptions.Verify)) return false; break;
+            case 108: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.HashtableFindOptions.Verify)) return false; break;
+            case 109: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.HashtableImportOptions.Verify)) return false; break;
+            case 110: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.HashtableSizeOptions.Verify)) return false; break;
+            case 111: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.VarHandleOptions.Verify)) return false; break;
+            case 112: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ReadVariableOptions.Verify)) return false; break;
+            case 113: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.AssignVariableOptions.Verify)) return false; break;
+            case 114: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.RandomOptions.Verify)) return false; break;
+            case 115: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.BucketizeOptions.Verify)) return false; break;
+            case 116: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.GeluOptions.Verify)) return false; break;
+            case 117: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.DynamicUpdateSliceOptions.Verify)) return false; break;
+            case 118: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.UnsortedSegmentProdOptions.Verify)) return false; break;
+            case 119: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.UnsortedSegmentMaxOptions.Verify)) return false; break;
+            case 120: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.UnsortedSegmentMinOptions.Verify)) return false; break;
+            case 121: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.UnsortedSegmentSumOptions.Verify)) return false; break;
+            case 122: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.ATan2Options.Verify)) return false; break;
+            case 123: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.SignOptions.Verify)) return false; break;
+            case 124: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.BitcastOptions.Verify)) return false; break;
+            case 125: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.BitwiseXorOptions.Verify)) return false; break;
+            case 126: if (!v.VerifyTable(pos, 12, global::LiteRT.Schema.Tflite.RightShiftOptions.Verify)) return false; break;
+        }
+        if (!v.VerifyScalarVector(pos, 14, 1)) return false;
+        if (!v.VerifyField(pos, 16, 1)) return false;
+        if (!v.VerifyScalarVector(pos, 18, 1)) return false;
+        if (!v.VerifyScalarVector(pos, 20, 4)) return false;
+        if (!v.VerifyField(pos, 22, 8)) return false;
+        if (!v.VerifyField(pos, 24, 8)) return false;
+        if (!v.VerifyField(pos, 26, 1)) return false;
+        switch (v.UnionType(pos, 26))
+        {
+            case 1: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloConcatenateOptions.Verify)) return false; break;
+            case 2: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloBroadcastInDimOptions.Verify)) return false; break;
+            case 3: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloSliceOptions.Verify)) return false; break;
+            case 4: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloConvolutionOptions.Verify)) return false; break;
+            case 5: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloCustomCallOptions.Verify)) return false; break;
+            case 6: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloReduceOptions.Verify)) return false; break;
+            case 7: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloScatterOptions.Verify)) return false; break;
+            case 8: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloCompareOptions.Verify)) return false; break;
+            case 9: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloDynamicSliceOptions.Verify)) return false; break;
+            case 10: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloPadOptions.Verify)) return false; break;
+            case 11: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloIotaOptions.Verify)) return false; break;
+            case 12: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloDotGeneralOptions.Verify)) return false; break;
+            case 13: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloReduceWindowOptions.Verify)) return false; break;
+            case 14: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloSortOptions.Verify)) return false; break;
+            case 15: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloWhileOptions.Verify)) return false; break;
+            case 16: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloGatherOptions.Verify)) return false; break;
+            case 17: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloTransposeOptions.Verify)) return false; break;
+            case 18: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.DilateOptions.Verify)) return false; break;
+            case 19: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloRngBitGeneratorOptions.Verify)) return false; break;
+            case 20: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.ReduceWindowOptions.Verify)) return false; break;
+            case 21: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StableHLOCompositeOptions.Verify)) return false; break;
+            case 22: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloShiftLeftOptions.Verify)) return false; break;
+            case 23: if (!v.VerifyTable(pos, 28, global::LiteRT.Schema.Tflite.StablehloCaseOptions.Verify)) return false; break;
+        }
+        if (!v.VerifyField(pos, 30, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SubGraph : IFlatTable<SubGraph>
@@ -2670,6 +4094,18 @@ public readonly unsafe struct SubGraph : IFlatTable<SubGraph>
     public ReadOnlySpan<byte> NameUtf8 => _t.GetStringUtf8(12);
     public int DebugMetadataIndex => _t.GetInt32(14, -1);
     public bool HasDebugMetadataIndex => _t.HasField(14);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyTableVector(pos, 4, global::LiteRT.Schema.Tflite.Tensor.Verify)) return false;
+        if (!v.VerifyScalarVector(pos, 6, 4)) return false;
+        if (!v.VerifyScalarVector(pos, 8, 4)) return false;
+        if (!v.VerifyTableVector(pos, 10, global::LiteRT.Schema.Tflite.Operator.Verify)) return false;
+        if (!v.VerifyString(pos, 12)) return false;
+        if (!v.VerifyField(pos, 14, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Buffer : IFlatTable<Buffer>
@@ -2685,6 +4121,15 @@ public readonly unsafe struct Buffer : IFlatTable<Buffer>
     public bool HasOffset => _t.HasField(6);
     public ulong Size => _t.GetUInt64(8, 0);
     public bool HasSize => _t.HasField(8);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyScalarVector(pos, 4, 1)) return false;
+        if (!v.VerifyField(pos, 6, 8)) return false;
+        if (!v.VerifyField(pos, 8, 8)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ExternalBufferGroup : IFlatTable<ExternalBufferGroup>
@@ -2696,6 +4141,13 @@ public readonly unsafe struct ExternalBufferGroup : IFlatTable<ExternalBufferGro
     public int Position => _t.Position;
     public string? Name => _t.GetString(4);
     public ReadOnlySpan<byte> NameUtf8 => _t.GetStringUtf8(4);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyString(pos, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct ExternalBuffer : IFlatTable<ExternalBuffer>
@@ -2715,6 +4167,17 @@ public readonly unsafe struct ExternalBuffer : IFlatTable<ExternalBuffer>
     public bool HasLength => _t.HasField(10);
     public string? Packing => _t.GetString(12);
     public ReadOnlySpan<byte> PackingUtf8 => _t.GetStringUtf8(12);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        if (!v.VerifyField(pos, 8, 8)) return false;
+        if (!v.VerifyField(pos, 10, 8)) return false;
+        if (!v.VerifyString(pos, 12)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Metadata : IFlatTable<Metadata>
@@ -2728,6 +4191,14 @@ public readonly unsafe struct Metadata : IFlatTable<Metadata>
     public ReadOnlySpan<byte> NameUtf8 => _t.GetStringUtf8(4);
     public uint Buffer => _t.GetUInt32(6, 0);
     public bool HasBuffer => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyString(pos, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct TensorMap : IFlatTable<TensorMap>
@@ -2741,6 +4212,14 @@ public readonly unsafe struct TensorMap : IFlatTable<TensorMap>
     public ReadOnlySpan<byte> NameUtf8 => _t.GetStringUtf8(4);
     public uint TensorIndex => _t.GetUInt32(6, 0);
     public bool HasTensorIndex => _t.HasField(6);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyString(pos, 4)) return false;
+        if (!v.VerifyField(pos, 6, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct SignatureDef : IFlatTable<SignatureDef>
@@ -2758,6 +4237,16 @@ public readonly unsafe struct SignatureDef : IFlatTable<SignatureDef>
     public ReadOnlySpan<byte> SignatureKeyUtf8 => _t.GetStringUtf8(8);
     public uint SubgraphIndex => _t.GetUInt32(12, 0);
     public bool HasSubgraphIndex => _t.HasField(12);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyTableVector(pos, 4, global::LiteRT.Schema.Tflite.TensorMap.Verify)) return false;
+        if (!v.VerifyTableVector(pos, 6, global::LiteRT.Schema.Tflite.TensorMap.Verify)) return false;
+        if (!v.VerifyString(pos, 8)) return false;
+        if (!v.VerifyField(pos, 12, 4)) return false;
+        return v.EndTable();
+    }
 }
 
 public readonly unsafe struct Model : IFlatTable<Model>
@@ -2787,5 +4276,21 @@ public readonly unsafe struct Model : IFlatTable<Model>
     public TableVector<ExternalBufferGroup> ExternalBufferGroups => _t.GetTableVector<ExternalBufferGroup>(20);
     public bool HasExternalBuffers => _t.HasField(22);
     public TableVector<ExternalBuffer> ExternalBuffers => _t.GetTableVector<ExternalBuffer>(22);
+
+    public static bool Verify(Verifier v, long pos)
+    {
+        if (!v.VerifyTableStart(pos)) return false;
+        if (!v.VerifyField(pos, 4, 4)) return false;
+        if (!v.VerifyTableVector(pos, 6, global::LiteRT.Schema.Tflite.OperatorCode.Verify)) return false;
+        if (!v.VerifyTableVector(pos, 8, global::LiteRT.Schema.Tflite.SubGraph.Verify)) return false;
+        if (!v.VerifyString(pos, 10)) return false;
+        if (!v.VerifyTableVector(pos, 12, global::LiteRT.Schema.Tflite.Buffer.Verify)) return false;
+        if (!v.VerifyScalarVector(pos, 14, 4)) return false;
+        if (!v.VerifyTableVector(pos, 16, global::LiteRT.Schema.Tflite.Metadata.Verify)) return false;
+        if (!v.VerifyTableVector(pos, 18, global::LiteRT.Schema.Tflite.SignatureDef.Verify)) return false;
+        if (!v.VerifyTableVector(pos, 20, global::LiteRT.Schema.Tflite.ExternalBufferGroup.Verify)) return false;
+        if (!v.VerifyTableVector(pos, 22, global::LiteRT.Schema.Tflite.ExternalBuffer.Verify)) return false;
+        return v.EndTable();
+    }
 }
 

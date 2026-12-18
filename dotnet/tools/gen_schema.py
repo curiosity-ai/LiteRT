@@ -214,9 +214,57 @@ def gen(enums, unions, tables, order):
                 w(f'    public {ftype} {fname} => _t.GetTable<{ftype}>({off});')
             else:
                 raise ValueError(f'unsupported field type {ftype} in {name}')
+        gen_verify(w, name, fields, enums, unions, tables)
         w('}')
         w('')
     return '\n'.join(out) + '\n'
+
+
+def gen_verify(w, name, fields, enums, unions, tables):
+    """Emits `Verify(Verifier, pos)`, mirroring flatc's generated Verify() (deprecated fields skipped)."""
+    w('')
+    w('    public static bool Verify(Verifier v, long pos)')
+    w('    {')
+    w('        if (!v.VerifyTableStart(pos)) return false;')
+    slot = 0
+    for f in fields:
+        ftype = f['type']
+        if ftype in unions:
+            toff, voff = 4 + 2 * slot, 4 + 2 * (slot + 1)
+            slot += 2
+            if f['deprecated']:
+                continue
+            w(f'        if (!v.VerifyField(pos, {toff}, 1)) return false;')
+            w(f'        switch (v.UnionType(pos, {toff}))')
+            w('        {')
+            for i, mbr in enumerate(unions[ftype][1:], start=1):
+                w(f'            case {i}: if (!v.VerifyTable(pos, {voff}, global::LiteRT.Schema.Tflite.{mbr}.Verify)) return false; break;')
+            w('        }')
+            continue
+        off = 4 + 2 * slot
+        slot += 1
+        if f['deprecated']:
+            continue
+        if ftype.startswith('['):
+            et = ftype[1:-1]
+            if et == 'string':
+                w(f'        if (!v.VerifyStringVector(pos, {off})) return false;')
+            elif et in SCALARS:
+                w(f'        if (!v.VerifyScalarVector(pos, {off}, {SCALARS[et][1]})) return false;')
+            elif et in enums:
+                w(f'        if (!v.VerifyScalarVector(pos, {off}, {SCALARS[enums[et][0]][1]})) return false;')
+            elif et in tables:
+                w(f'        if (!v.VerifyTableVector(pos, {off}, global::LiteRT.Schema.Tflite.{et}.Verify)) return false;')
+        elif ftype == 'string':
+            w(f'        if (!v.VerifyString(pos, {off})) return false;')
+        elif ftype in SCALARS:
+            w(f'        if (!v.VerifyField(pos, {off}, {SCALARS[ftype][1]})) return false;')
+        elif ftype in enums:
+            w(f'        if (!v.VerifyField(pos, {off}, {SCALARS[enums[ftype][0]][1]})) return false;')
+        elif ftype in tables:
+            w(f'        if (!v.VerifyTable(pos, {off}, global::LiteRT.Schema.Tflite.{ftype}.Verify)) return false;')
+    w('        return v.EndTable();')
+    w('    }')
 
 
 def main():

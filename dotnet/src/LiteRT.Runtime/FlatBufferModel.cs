@@ -52,6 +52,54 @@ public sealed unsafe class FlatBufferModel : IDisposable
         return new FlatBufferModel(p, buffer.Length, null, null, true);
     }
 
+    /// <summary>Port of <c>FlatBufferModel::VerifyAndBuildFromFile</c>: rejects malformed files.</summary>
+    public static FlatBufferModel VerifyAndBuildFromFile(string path)
+    {
+        var m = BuildFromFile(path);
+        return VerifyOrDispose(m);
+    }
+
+    /// <summary>Port of <c>FlatBufferModel::VerifyAndBuildFromBuffer</c>.</summary>
+    public static FlatBufferModel VerifyAndBuildFromBuffer(ReadOnlySpan<byte> buffer)
+    {
+        if (buffer.Length < 8) throw new InvalidDataException("The model is not a valid Flatbuffer buffer (too small).");
+        return VerifyOrDispose(BuildFromBuffer(buffer));
+    }
+
+    private static FlatBufferModel VerifyOrDispose(FlatBufferModel m)
+    {
+        if (m.Verify(out var error)) return m;
+        m.Dispose();
+        throw new InvalidDataException($"The model is not a valid Flatbuffer buffer: {error}");
+    }
+
+    /// <summary>
+    /// Port of <c>VerifyModel</c> (model_builder.cc): the generated FlatBuffers verifier for the
+    /// TFL3 root, plus the offset/size checks for buffers stored outside the flatbuffer.
+    /// </summary>
+    public bool Verify(out string? error)
+    {
+        var v = new Verifier(_data, _length);
+        long root = v.VerifyRoot("TFL3"u8);
+        if (root < 0 || !Model.Verify(v, root))
+        {
+            error = v.Error ?? "verification failed";
+            return false;
+        }
+        var buffers = Model.Buffers;
+        for (int i = 0; i < buffers.Length; i++)
+        {
+            var b = buffers[i];
+            if (b.Offset > 1 && (b.Offset > (ulong)_length || b.Size > (ulong)_length - b.Offset))
+            {
+                error = $"buffer {i} offset/size out of range";
+                return false;
+            }
+        }
+        error = null;
+        return true;
+    }
+
     public Model Model { get; }
     public byte* BasePointer => _data;
     public long Length => _length;

@@ -60,8 +60,8 @@ public sealed class Model : IDisposable
     /// <summary>Upstream <c>kDefaultSignatureKey</c>.</summary>
     public const string DefaultSignatureKey = "<placeholder signature>";
 
-    public static Model CreateFromFile(string path) => new(FlatBufferModel.BuildFromFile(path));
-    public static Model CreateFromBuffer(ReadOnlySpan<byte> buffer) => new(FlatBufferModel.BuildFromBuffer(buffer));
+    public static Model CreateFromFile(string path) => new(FlatBufferModel.VerifyAndBuildFromFile(path));
+    public static Model CreateFromBuffer(ReadOnlySpan<byte> buffer) => new(FlatBufferModel.VerifyAndBuildFromBuffer(buffer));
 
     public IReadOnlyList<Signature> Signatures => _signatures;
     public int NumSignatures => _signatures.Count;

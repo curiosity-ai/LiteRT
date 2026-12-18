@@ -47,7 +47,8 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [~] External buffers / buffers beyond 2 GB (`Buffer.offset/size` handled; `external_buffer` not)
 - [ ] Profiler hooks (`tflite/profiling`) → `IProfiler` + EventSource
 - [x] Cancellation (`Interpreter.Cancel`)
-- [ ] FlatBuffer verifier (bounds-check untrusted models before use)
+- [x] FlatBuffer verifier (generated `Verify` per table + `Verifier` port; `VerifyAndBuildFrom*`; the public
+      `LiteRT.Model` API always verifies; fuzz test with corrupted models)
 - [ ] Zero-copy tensor binding (`kTfLiteCustom` allocations) for CompiledModel buffers
 
 ## Phase 2 — Kernel infrastructure (port of `tflite/kernels/internal`)

@@ -323,6 +323,14 @@ internal sealed class BatchedMatMulOperationParser : IOperationParser
         if (node.Inputs.Length != 2) throw new GpuDelegateException("BatchMatMul expects two inputs.");
         var a = context.GetTensor(node.Inputs[0]);
         var b = context.GetTensor(node.Inputs[1]);
+        if (a.AllocationType == TfLiteAllocationType.MmapRo) throw new GpuDelegateException("Not supported batched mat mul case");
+        if (b.AllocationType == TfLiteAllocationType.MmapRo)
+        {
+            // Runtime x constant 2-D matrix: a 1x1 CONVOLUTION_2D over the last dimension (Parse).
+            if (b.Dims.Length != 2 || ((TfLiteBatchMatMulParams)node.BuiltinData!).AdjX || a.Dims.Length < 2)
+                throw new GpuDelegateException("Not supported batched mat mul case");
+            return;
+        }
         int r = a.Dims.Length;
         if (r < 3 || b.Dims.Length != r) throw new GpuDelegateException("BatchMatMul operands must both have rank 3 or 4.");
         for (int d = 0; d < r - 2; d++)
@@ -332,6 +340,21 @@ internal sealed class BatchedMatMulOperationParser : IOperationParser
     public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader)
     {
         var p = (TfLiteBatchMatMulParams)tfNode.BuiltinData!;
+        if (reader.IsConstant(1))
+        {
+            // BatchedMatMulOperationParser with one runtime input: the constant [K, N] (or [N, K] with adj_y) becomes
+            // the weights of a 1x1 convolution, O = N, I = K. Port note: upstream ignores adj_y here; the port honours it.
+            var bt = reader.GetInputTensor(1);
+            var src = reader.ConstantFloats(1);
+            int k = p.AdjY ? bt.Dims[1] : bt.Dims[0], n = p.AdjY ? bt.Dims[0] : bt.Dims[1];
+            var w = new float[n * k];
+            for (int o = 0; o < n; o++)
+                for (int i = 0; i < k; i++) w[o * k + i] = p.AdjY ? src[o * k + i] : src[i * n + o];
+            var conv = graph.NewNode(OperationType.Convolution2D, new Convolution2DAttributes { Weights = w, O = n, KH = 1, KW = 1, I = k });
+            reader.AddInput(conv, 0);
+            reader.AddOutputs(conv);
+            return;
+        }
         var node = graph.NewNode(OperationType.BatchedMatMul, new MatMulAttributes { AdjX = p.AdjX, AdjY = p.AdjY });
         reader.AddInput(node, 0);
         reader.AddInput(node, 1);

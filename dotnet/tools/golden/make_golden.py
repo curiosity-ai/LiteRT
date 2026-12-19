@@ -337,6 +337,25 @@ def _():
     return convert(f, [spec(2, 3, 7, 5), spec(2, 3, 7, 6)]), [randn(2, 3, 7, 5), randn(2, 3, 7, 6)]
 
 
+@case("batch_matmul_const_rhs")
+def _():
+    # BATCH_MATMUL of a runtime [2, 6, 8] tensor and constant 2-D matrices ([8, 5], and [5, 8] with adj_y): the GPU
+    # delegate turns these into 1x1 convolutions. Built by hand (the converter lowers them to FULLY_CONNECTED).
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [2, 6, 8], np.float32)
+    w0 = m.const("w0", RNG.standard_normal((8, 5)).astype(np.float32))
+    w1 = m.const("w1", RNG.standard_normal((5, 8)).astype(np.float32))
+    o0 = m.tensor("o0", [2, 6, 5], np.float32)
+    o1 = m.tensor("o1", [2, 6, 5], np.float32)
+    m.op("BATCH_MATMUL", [x, w0], [o0], "BatchMatMulOptions", fb.BatchMatMulOptionsT())
+    opt = fb.BatchMatMulOptionsT()
+    opt.adjY = True
+    m.op("BATCH_MATMUL", [x, w1], [o1], "BatchMatMulOptions", opt)
+    m.output(o0, o1)
+    return m.build(), [randn(2, 6, 8)]
+
+
 @case("gather")
 def _():
     f = lambda x, i: tf.gather(x, i, axis=1)

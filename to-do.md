@@ -486,8 +486,13 @@ Correctness work that can be validated here (pocl):
       `conv2d_valid_stride2_c6to5`, `depthwise_conv2d_stride2_same_odd`, `depthwise_conv2d_mult2_c8`
 - [ ] Upstream's custom GPU ops (model_builder.cc custom parsers, e.g. Convolution2DTransposeBias,
       MaxPoolingWithArgmax2D, MaxUnpooling2D, Resampler, landmarks ops)
-- [ ] Remaining parser gaps vs upstream: STRIDED_SLICE with ellipsis / new-axis masks stays on the CPU (as upstream);
-      GATHER with batch_dims; SELECT (v1) with a rank-1 condition; BATCH_MATMUL of rank-2 operands
+- [x] BATCH_MATMUL of a runtime tensor and a constant 2-D matrix becomes a 1x1 CONVOLUTION_2D (upstream's
+      BatchedMatMulOperationParser; the port also honours adj_y, which upstream ignores there). Golden
+      `batch_matmul_const_rhs` (hand-built: the converter lowers this to FULLY_CONNECTED)
+- [x] Parser gaps checked against upstream: STRIDED_SLICE with ellipsis / new-axis masks, GATHER with batch_dims or
+      non-1-D indices and SELECT (v1) with a lower-rank condition are not delegated by upstream either
+      (gpu_compatibility.cc), so they stay on the CPU in the port too
+- [ ] BATCH_MATMUL of two rank-2 runtime operands (upstream emits BATCHED_MATMUL; the port's task needs rank 3 / 4)
 - [ ] Graph transformations of upstream's model_transformer (fusing elementwise ops into their producer, merging
       padding into convolution, removing no-op reshapes): numerically neutral, mostly a performance item
 - [ ] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc). Today the host
@@ -530,7 +535,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1815 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1820 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

@@ -47,7 +47,7 @@ public static unsafe class SparseKernels
     };
 
     /// <summary>Port of <c>sparsity::FormatConverter</c> (sparse → dense direction).</summary>
-    private sealed class FormatConverter
+    internal sealed class FormatConverter
     {
         private readonly int[] _denseShape, _traversalOrder, _blockMap, _blockSize = [];
         private readonly bool[] _sparse;

@@ -309,23 +309,36 @@ a real GPU and is out of reach in this container.
       `ClBuffer`, `ClProgram` (build log in errors), `ClKernel` (indexed / auto argument binding), `GpuEnvironment`.
       Tests `GpuClTests` (pocl)
 - [~] GPU graph (`LiteRT.Gpu/Common`): BHWC + ExtractTensorShape, GraphFloat32 / Value / Node, ObjectReader (constants
-      read as float from f32 / f16 / int8 / uint8), model builder with upstream's parsers for the elementwise set
+      read as float from f32 / f16 / int8 / uint8, sparse constants densified with sparsity::FormatConverter;
+      blockwise / int4 / int2 constants rejected), model builder with upstream's parsers for the elementwise set
       (ABS ... TANH, ADD / SUB / MUL / DIV / MAXIMUM / MINIMUM / POW / SQUARED_DIFFERENCE incl. broadcast, scalar and
       per-channel constants, MUL(A, A) -> SQUARE, ADD(A, A) -> MUL 2, fused activations as following nodes), RELU /
-      RELU6 / RELU_N1_TO_1 / RELU_0_TO_1 / LEAKY_RELU, HARD_SWISH, GELU; IsNodeSupported (float32 runtime tensors).
-      To do: CONV_2D, DEPTHWISE_CONV_2D, FULLY_CONNECTED, pooling, SOFTMAX, CONCATENATION, RESHAPE, MEAN, PAD,
-      RESIZE_*, TRANSPOSE, BATCH_MATMUL, ...
+      RELU6 / RELU_N1_TO_1 / RELU_0_TO_1 / LEAKY_RELU, HARD_SWISH, GELU, and the core ops (`CoreParsers.cs`):
+      CONV_2D, DEPTHWISE_CONV_2D (any multiplier), FULLY_CONNECTED (constant weights), AVERAGE / MAX_POOL_2D,
+      SOFTMAX, CONCATENATION (any axis), RESHAPE, TRANSPOSE, PAD / PADV2, MEAN / SUM / REDUCE_PROD / MAX / MIN,
+      RESIZE_BILINEAR / NEAREST_NEIGHBOR (align_corners, half_pixel_centers), BATCH_MATMUL (rank 3 / 4);
+      IsNodeSupported (float32 runtime tensors, rank <= 4).
+      To do (rest of upstream's parser list): broadcast of lower-rank operands (e2e_attention), DEQUANTIZE of fp16
+      constants (GetOpsToReplace's quant_conversion_map), PRELU, SLICE / STRIDED_SLICE, SPLIT / SPLIT_V, PACK /
+      UNPACK, TILE, MIRROR_PAD, ADD_N, CEIL, FLOOR_DIV / FLOOR_MOD, DEPTH_TO_SPACE / SPACE_TO_DEPTH,
+      TRANSPOSE_CONV, grouped CONV_2D, CUMSUM, GATHER, ONE_HOT, comparisons / SELECT (bool tensors), CAST,
+      QUANTIZE, LSTM
 - [x] Tensor layout: BUFFER storage of FLT4 channel slices, index ((s*H + y)*W + x)*B + b (upstream's BUFFER order);
-      host-side BHWC <-> slice conversion (`InferenceContext.ToDevice` / `FromDevice`)
+      host-side BHWC <-> slice conversion (`InferenceContext.ToDevice` / `FromDevice`). Port note: kernels store
+      zero in the padding lanes of the last slice, so reductions over slices stay exact
 - [~] Tasks (`LiteRT.Gpu/Tasks`): `GpuOperation` (complete OpenCL C program + ordered kernel arguments + grid),
       elementwise (upstream's GetOneInputCode / GetTwoInputCode / relu.cc expressions, broadcast of either operand),
-      operation selector. Others: see the graph item
+      `CoreOps.cs` (one direct kernel per core op: conv / depthwise / FC with weights packed in upstream's 4x4
+      slice groups, pooling, softmax, channel-remapping concat / reshape / transpose / pad, reduce, resize,
+      matmul), operation selector. Upstream's alternative generators (ConvBuffer1x1, Winograd, ConcatZ, ...) and
+      tuning come with the performance pass
 - [~] `InferenceContext` (one device buffer per value, constants uploaded once, programs cached by source, arguments
       bound at build time, host conversion of partition inputs / outputs; no memory sharing yet) and `GpuDelegate`
       (GetOpsToReplace: supported nodes -> PreviewDelegatePartitioning -> largest MaxDelegatedPartitions partitions;
       a delegate kernel per partition). To do: `CompiledModel` GPU accelerator, OpenCL `TensorBuffer` type, fp16
 - [~] Golden validation on pocl: `GpuDelegateTests` (delegate_chain fully delegated; every float golden model with
-      delegated nodes matches upstream's outputs within 2e-4 relative: 49 of 188 so far)
+      delegated nodes matches upstream's outputs within 2e-4 relative: 88 of 186 have nodes on the GPU, 72 fully,
+      e2e_cnn and e2e_mlp included; hybrid models are excluded, the GPU runs their weights dequantized)
 - [ ] Performance pass (needs a GPU)
 
 ## Phase 6 — Beyond the core

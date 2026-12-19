@@ -32,8 +32,9 @@ public enum OperationType
 {
     Unknown = 0,
     Abs, Add, BatchedMatMul, Concat, Convolution2D, Copy, Cos, DepthwiseConvolution, Div, Elu, Exp, Floor, FullyConnected,
-    Gelu, HardSwish, Log, Maximum, Mean, Minimum, Mul, Neg, Pad, Pooling2D, Pow, Prelu, Relu, Reshape, Resize, Rsqrt,
-    Sigmoid, Sign, Sin, Softmax, Sqrt, Square, SquaredDiff, Sub, Tanh, Transpose,
+    Gelu, HardSwish, Log, Maximum, Mean, Minimum, Mul, Neg, Pad, Pooling2D, Pow, Prelu, ReduceMaximum, ReduceMinimum,
+    ReduceProduct, ReduceSum, Relu, Reshape, Resize, Rsqrt, Sigmoid, Sign, Sin, Softmax, Sqrt, Square, SquaredDiff, Sub,
+    Tanh, Transpose,
 }
 
 /// <summary>Port of <c>Value</c>: a tensor of the graph (runtime or constant).</summary>
@@ -117,4 +118,82 @@ public sealed class ReLUAttributes
     public float Clip;
     /// <summary>Lower bound (upstream <c>activation_min</c>; −1 for RELU_N1_TO_1).</summary>
     public float ActivationMin;
+}
+
+/// <summary>Port of <c>Convolution2DAttributes</c>: weights OHWI, padding = top / left (the bottom / right is implied).</summary>
+public sealed class Convolution2DAttributes
+{
+    public required float[] Weights;
+    public int O, KH, KW, I;
+    public float[]? Bias;
+    public int StrideH = 1, StrideW = 1, DilationH = 1, DilationW = 1, PadTop, PadLeft;
+}
+
+/// <summary>Port of <c>DepthwiseConvolution2DAttributes</c>: weights [KH][KW][C·M] as TfLite stores them.</summary>
+public sealed class DepthwiseConvolution2DAttributes
+{
+    public required float[] Weights;
+    public int KH, KW, Channels, DepthMultiplier = 1;
+    public float[]? Bias;
+    public int StrideH = 1, StrideW = 1, DilationH = 1, DilationW = 1, PadTop, PadLeft;
+}
+
+/// <summary>Port of <c>FullyConnectedAttributes</c>: weights [N][K].</summary>
+public sealed class FullyConnectedAttributes
+{
+    public required float[] Weights;
+    public int N, K;
+    public float[]? Bias;
+}
+
+/// <summary>Port of <c>Pooling2DAttributes</c>.</summary>
+public sealed class Pooling2DAttributes
+{
+    public bool Max;
+    public int KH, KW, StrideH, StrideW, PadTop, PadLeft;
+}
+
+public sealed class SoftmaxAttributes { public float Beta = 1; }
+
+/// <summary>Port of <c>ConcatAttributes</c>; the axis is a BHWC position (0 = B, 1 = H, 2 = W, 3 = C).</summary>
+public sealed class ConcatAttributes { public int Axis; }
+
+/// <summary>Port of <c>TransposeAttributes</c>: output BHWC position k reads input position Perm[k].</summary>
+public sealed class TransposeAttributes { public int[] Perm = [0, 1, 2, 3]; }
+
+/// <summary>Port of <c>PadAttributes</c> (constant mode): elements added before each BHWC axis.</summary>
+public sealed class PadAttributes
+{
+    public int[] Before = new int[4];
+    public float Value;
+}
+
+/// <summary>Port of <c>MeanAttributes</c> / <c>ReduceAttributes</c>: reduced BHWC positions.</summary>
+public sealed class ReduceAttributes { public bool[] Axes = new bool[4]; }
+
+/// <summary>Port of <c>Resize2DAttributes</c>.</summary>
+public sealed class Resize2DAttributes
+{
+    public bool Bilinear;
+    public bool AlignCorners;
+    public bool HalfPixelCenters;
+}
+
+/// <summary>BATCH_MATMUL options (adjoint flags).</summary>
+public sealed class MatMulAttributes { public bool AdjX, AdjY; }
+
+/// <summary>Port helpers: TfLite dimension d of a rank-r tensor lives at BHWC position Positions(r)[d].</summary>
+public static class Bhwc
+{
+    public static int[] Positions(int rank) => rank switch
+    {
+        0 => [],
+        1 => [0],
+        2 => [0, 3],
+        3 => [0, 2, 3],
+        4 => [0, 1, 2, 3],
+        _ => throw new GpuDelegateException($"Rank {rank} is not supported."),
+    };
+
+    public static int Dim(BHWC s, int pos) => pos switch { 0 => s.B, 1 => s.H, 2 => s.W, _ => s.C };
 }

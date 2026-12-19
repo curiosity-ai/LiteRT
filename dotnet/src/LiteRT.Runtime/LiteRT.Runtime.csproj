@@ -9,6 +9,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="LiteRT" />
+    <InternalsVisibleTo Include="LiteRT.Gpu" />
     <InternalsVisibleTo Include="LiteRT.Tests" />
     <InternalsVisibleTo Include="LiteRT.Benchmarks" />
   </ItemGroup>

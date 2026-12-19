@@ -64,11 +64,42 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
     {
         long n = t.NumElements;
         var r = new float[n];
+        byte* data = t.Data;
+        byte[]? dense = null;
+        if (t.Sparsity != null)
+        {
+            // model_builder_helper.cc: sparse constants are densified with sparsity::FormatConverter.
+            int es = t.Type switch
+            {
+                TfLiteType.Float32 => 4,
+                TfLiteType.Float16 => 2,
+                TfLiteType.Int8 => 1,
+                _ => throw new GpuDelegateException($"Unsupported sparse constant type {t.Type}."),
+            };
+            dense = new byte[n * es];
+            fixed (byte* d = dense)
+                new LiteRT.Runtime.Kernels.Ops.SparseKernels.FormatConverter(t.Dims, t.Sparsity).SparseToDense(t.Data, n, d, es);
+        }
+        fixed (byte* densePtr = dense)
+        {
+            if (dense != null) data = densePtr;
+            Convert(t, data, n, r);
+        }
+        return r;
+    }
+
+    /// <summary>Constant types <see cref="ReadFloats"/> converts.</summary>
+    public static bool IsReadableConstant(TfLiteTensor t) =>
+        t.Type is TfLiteType.Float32 or TfLiteType.Float16 or TfLiteType.Int32 or TfLiteType.Int8 or TfLiteType.UInt8
+        && t.Quantization.Params is null or TfLiteAffineQuantization;
+
+    private static void Convert(TfLiteTensor t, byte* data, long n, float[] r)
+    {
         switch (t.Type)
         {
-            case TfLiteType.Float32: new ReadOnlySpan<float>(t.Data, (int)n).CopyTo(r); break;
-            case TfLiteType.Float16: for (long i = 0; i < n; i++) r[i] = (float)((Half*)t.Data)[i]; break;
-            case TfLiteType.Int32: for (long i = 0; i < n; i++) r[i] = ((int*)t.Data)[i]; break;
+            case TfLiteType.Float32: new ReadOnlySpan<float>(data, (int)n).CopyTo(r); break;
+            case TfLiteType.Float16: for (long i = 0; i < n; i++) r[i] = (float)((Half*)data)[i]; break;
+            case TfLiteType.Int32: for (long i = 0; i < n; i++) r[i] = ((int*)data)[i]; break;
             case TfLiteType.Int8:
             case TfLiteType.UInt8:
             {
@@ -78,7 +109,7 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
                 if (ch >= 0) for (int d = ch + 1; d < t.Dims.Length; d++) inner *= t.Dims[d];
                 for (long i = 0; i < n; i++)
                 {
-                    int q = t.Type == TfLiteType.Int8 ? ((sbyte*)t.Data)[i] : t.Data[i];
+                    int q = t.Type == TfLiteType.Int8 ? ((sbyte*)data)[i] : data[i];
                     int c = ch >= 0 ? (int)(i / inner % a!.Scale.Length) : 0;
                     float scale = ch >= 0 ? a!.Scale[c] : t.Params.Scale;
                     int zp = ch >= 0 ? (a!.ZeroPoint.Length > c ? a.ZeroPoint[c] : 0) : t.Params.ZeroPoint;
@@ -88,7 +119,6 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
             }
             default: throw new GpuDelegateException($"Unsupported constant tensor type {t.Type}.");
         }
-        return r;
     }
 }
 
@@ -165,6 +195,25 @@ public static class ModelBuilder
         [BuiltinOperator.Relu6] = () => new ReLUOperationParser(0, 6),
         [BuiltinOperator.Relu0To1] = () => new ReLUOperationParser(0, 1),
         [BuiltinOperator.LeakyRelu] = () => new ReLUOperationParser(0, 0),
+        [BuiltinOperator.Conv2D] = () => new Conv2DOperationParser(),
+        [BuiltinOperator.DepthwiseConv2D] = () => new DepthwiseConvolutionOperationParser(),
+        [BuiltinOperator.FullyConnected] = () => new FullyConnectedOperationParser(),
+        [BuiltinOperator.AveragePool2D] = () => new Pooling2DOperationParser(false),
+        [BuiltinOperator.MaxPool2D] = () => new Pooling2DOperationParser(true),
+        [BuiltinOperator.Softmax] = () => new SoftmaxOperationParser(),
+        [BuiltinOperator.Concatenation] = () => new ConcatenationOperationParser(),
+        [BuiltinOperator.Reshape] = () => new ReshapeOperationParser(),
+        [BuiltinOperator.Transpose] = () => new TransposeOperationParser(),
+        [BuiltinOperator.Pad] = () => new PadOperationParser(),
+        [BuiltinOperator.Padv2] = () => new PadOperationParser(),
+        [BuiltinOperator.Mean] = () => new ReduceOperationParser(OperationType.Mean),
+        [BuiltinOperator.Sum] = () => new ReduceOperationParser(OperationType.ReduceSum),
+        [BuiltinOperator.ReduceProd] = () => new ReduceOperationParser(OperationType.ReduceProduct),
+        [BuiltinOperator.ReduceMax] = () => new ReduceOperationParser(OperationType.ReduceMaximum),
+        [BuiltinOperator.ReduceMin] = () => new ReduceOperationParser(OperationType.ReduceMinimum),
+        [BuiltinOperator.ResizeBilinear] = () => new Resize2DOperationParser(true),
+        [BuiltinOperator.ResizeNearestNeighbor] = () => new Resize2DOperationParser(false),
+        [BuiltinOperator.BatchMatmul] = () => new BatchedMatMulOperationParser(),
     };
 
     /// <summary>Registers an additional parser (the port's tasks for further ops plug in here).</summary>
@@ -189,6 +238,16 @@ public static class ModelBuilder
         {
             if (i < 0) continue;
             var t = context.GetTensor(i);
+            if (t.AllocationType == TfLiteAllocationType.MmapRo && !ObjectReader.IsReadableConstant(t) && t.Type != TfLiteType.Int64)
+            {
+                reason = $"Unsupported constant tensor type {t.Type}.";
+                return false;
+            }
+            if (t.AllocationType != TfLiteAllocationType.MmapRo && t.Dims.Length > 4)
+            {
+                reason = "Tensors of rank > 4 are not supported.";
+                return false;
+            }
             if (t.AllocationType != TfLiteAllocationType.MmapRo && t.Type != TfLiteType.Float32)
             {
                 reason = $"OP is supported, but tensor type isn't matched: {t.Type}";
@@ -197,6 +256,11 @@ public static class ModelBuilder
         }
         foreach (int o in node.Outputs)
         {
+            if (context.GetTensor(o).Dims.Length > 4)
+            {
+                reason = "Tensors of rank > 4 are not supported.";
+                return false;
+            }
             if (context.GetTensor(o).Type != TfLiteType.Float32)
             {
                 reason = "Output tensor is not float32.";

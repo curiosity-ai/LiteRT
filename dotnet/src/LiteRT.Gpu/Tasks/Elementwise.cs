@@ -50,7 +50,7 @@ public sealed class ElementwiseOperation : GpuOperation
               return c == 1 ? (FLT4)(v.x) : v;
             }
             __kernel void main_function(__global FLT4* src0, int4 s0shape, int s0chan, {{param}}
-                                        __global FLT4* dst, int4 dshape) {
+                                        __global FLT4* dst, int4 dshape, int dchan) {
               int X = get_global_id(0), Y = get_global_id(1), S = get_global_id(2);
               if (X >= dshape.x * dshape.w || Y >= dshape.y || S >= dshape.z) return;
               int x = X / dshape.w, b = X % dshape.w;
@@ -58,7 +58,7 @@ public sealed class ElementwiseOperation : GpuOperation
               {{(second.Length > 0 ? $"FLT4 in1 = {second};" : "")}}
               FLT4 r;
               {{body}}
-              dst[TIDX(x, Y, S, b, dshape.x, dshape.y, dshape.w)] = r;
+              dst[TIDX(x, Y, S, b, dshape.x, dshape.y, dshape.w)] = mask_lanes(r, S, dchan);
             }
             """;
         var s0 = node.Inputs[0].Shape;
@@ -76,6 +76,7 @@ public sealed class ElementwiseOperation : GpuOperation
         else if (attr?.Scalar != null) _args.Add(new FloatArg(attr.Scalar.Value));
         _args.Add(new TensorArg(node.Outputs[0]));
         _args.Add(ShapeArg(_dst));
+        _args.Add(new IntArg(_dst.C));
     }
 
     public override string Code => _code;

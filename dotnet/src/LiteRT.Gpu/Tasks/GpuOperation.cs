@@ -3,6 +3,8 @@
 // resolved per storage type, and links elementwise ops into their producers. The port emits complete OpenCL C
 // programs per operation for the BUFFER storage type upstream uses by default on OpenCL: a tensor is an array of
 // FLT4 channel slices indexed ((slice * H + y) * W + x) * B + b. Grids follow upstream: x = W * B, y = H, z = S.
+// Port note: kernels zero the padding lanes of the last slice on store (mask_lanes); upstream leaves them
+// undefined and masks where it reduces. Zero lanes keep log/rsqrt/div of padding from poisoning later reductions.
 using LiteRT.Gpu.Common;
 
 namespace LiteRT.Gpu.Tasks;
@@ -40,6 +42,16 @@ public abstract class GpuOperation
         #define INIT_FLT(x) (float)(x)
         #define INIT_FLT4(x) (float4)(x)
         #define TIDX(x, y, s, b, W, H, B) ((((s) * (H) + (y)) * (W) + (x)) * (B) + (b))
+        // Shapes are int4 (W, H, S, B). One channel of a slice tensor.
+        FLT read_scalar(__global FLT4* p, int4 sh, int b, int y, int x, int c) {
+          return ((__global FLT*)p)[TIDX(x, y, c >> 2, b, sh.x, sh.y, sh.w) * 4 + (c & 3)];
+        }
+        // Lanes past the channel count are stored as zero, so reductions over slices stay exact.
+        FLT4 mask_lanes(FLT4 r, int s, int c) {
+          int rem = c - s * 4;
+          if (rem < 4) { r.w = INIT_FLT(0.0f); if (rem < 3) r.z = INIT_FLT(0.0f); if (rem < 2) r.y = INIT_FLT(0.0f); }
+          return r;
+        }
 
         """;
 

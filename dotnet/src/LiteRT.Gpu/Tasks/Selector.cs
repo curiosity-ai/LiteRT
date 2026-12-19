@@ -22,6 +22,19 @@ public static class OperationSelector
                 or OperationType.Sigmoid or OperationType.Sign or OperationType.Sin or OperationType.Sqrt
                 or OperationType.Square or OperationType.SquaredDiff or OperationType.Sub or OperationType.Tanh
                 => new ElementwiseOperation(node),
+            OperationType.Convolution2D => new Convolution2DOperation(node),
+            OperationType.DepthwiseConvolution => new DepthwiseConvolutionOperation(node),
+            OperationType.FullyConnected => new FullyConnectedOperation(node),
+            OperationType.Pooling2D => new Pooling2DOperation(node),
+            OperationType.Softmax => new SoftmaxOperation(node),
+            OperationType.Concat => new ConcatOperation(node),
+            OperationType.Reshape => new ReshapeOperation(node),
+            OperationType.Transpose => new TransposeOperation(node),
+            OperationType.Pad => new PadOperation(node),
+            OperationType.Mean or OperationType.ReduceSum or OperationType.ReduceProduct or OperationType.ReduceMaximum
+                or OperationType.ReduceMinimum => new ReduceOperation(node),
+            OperationType.Resize => new ResizeOperation(node),
+            OperationType.BatchedMatMul => new MatMulOperation(node),
             _ => throw new GpuDelegateException($"No GPU task for {node.Type}."),
         };
     }

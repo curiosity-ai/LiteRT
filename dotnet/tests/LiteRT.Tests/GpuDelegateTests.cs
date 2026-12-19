@@ -15,12 +15,15 @@ public class GpuDelegateTests(ITestOutputHelper output)
     private static bool Dispose(IDisposable d) { d.Dispose(); return true; }
 
     /// <summary>Runs a golden model with the GPU delegate; returns the number of delegated nodes (0 = nothing delegated).</summary>
-    private static int RunGolden(string name, out string details)
+    private static int RunGolden(string name, out string details) => RunGolden(name, out details, out _);
+
+    private static int RunGolden(string name, out string details, out int totalNodes)
     {
         using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, name + ".tflite"));
         using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
         using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).Build();
         // Graphs with dynamic tensors reject a static-shape delegate (ApplicationError) and stay on the CPU.
+        totalNodes = it.PrimarySubgraph.ExecutionPlan.Count;
         var status = it.ModifyGraphWithDelegate(gpu);
         details = string.Join("; ", gpu.RejectedNodes.Values.Distinct().Take(3));
         if (status != TfLiteStatus.Ok || gpu.DelegatedNodes.Count == 0) return 0;
@@ -57,10 +60,13 @@ public class GpuDelegateTests(ITestOutputHelper output)
     }
 
     public static IEnumerable<object[]> FloatGoldens() =>
-        GoldenTests.Cases().Select(c => (string)c[0]).Where(n => !n.Contains('/') && !n.StartsWith("q_") && !n.StartsWith("hybrid"))
+        GoldenTests.Cases().Select(c => (string)c[0]).Where(n => !n.Contains('/') && !n.StartsWith("q_") && !n.Contains("hybrid"))
             .Select(n => new object[] { n });
 
-    /// <summary>Every float golden model: the nodes the GPU delegate accepts must give upstream's outputs.</summary>
+    /// <summary>
+    /// Every float golden model: the nodes the GPU delegate accepts must give upstream's outputs. Hybrid models are
+    /// left out: the GPU runs their int8 weights dequantized in float, the CPU quantizes the activations.
+    /// </summary>
     [Fact]
     public void FloatGoldenModelsMatchUpstreamWhereDelegated()
     {
@@ -73,7 +79,9 @@ public class GpuDelegateTests(ITestOutputHelper output)
             total++;
             try
             {
-                if (RunGolden(name, out _) > 0) delegatedModels++;
+                int n = RunGolden(name, out string why, out int nodes);
+                if (n > 0) delegatedModels++;
+                output.WriteLine($"{name}: {n}/{nodes} nodes on the GPU{(why.Length > 0 ? "; rejected: " + why : "")}");
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {

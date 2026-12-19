@@ -345,10 +345,27 @@ public static unsafe class WhileKernel
             var p = (TfLiteWhileParams)n.BuiltinData!;
             return new OpData { Cond = p.CondSubgraphIndex, Body = p.BodySubgraphIndex };
         },
-        // Port note: ShouldOptimizeMemoryForLargeTensors (lazy WHILE preparation) is not ported.
-        Prepare = PrepareImpl,
+        Prepare = Prepare,
         Invoke = Eval,
     };
+
+    /// <summary>while.cc Prepare: with OptimizeMemoryForLargeTensors the subgraphs are prepared lazily in Eval and
+    /// the outputs become dynamic.</summary>
+    private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n)
+    {
+        if (c.Subgraph.ShouldOptimizeMemoryForLargeTensors)
+        {
+            var d = (OpData)n.UserData!;
+            d.SubgraphsPrepared = false;
+            for (int i = 0; i < n.Outputs.Length; i++)
+            {
+                if (n.Outputs[i] == TfLiteConstants.OptionalTensor) continue;
+                SetTensorToDynamic(GetOutput(c, n, i));
+            }
+            return TfLiteStatus.Ok;
+        }
+        return PrepareImpl(c, n);
+    }
 
     private static void CheckCondOutput(TfLiteTensor t)
     {

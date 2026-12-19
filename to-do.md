@@ -42,7 +42,9 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] Resource variables (VAR_HANDLE, READ/ASSIGN_VARIABLE; shared per-interpreter `InterpreterResources`)
 - [x] Control flow subgraphs (WHILE static/dynamic incl. read-only-input elision, IF static/dynamic, CALL_ONCE)
 - [x] STABLEHLO_COMPOSITE (via the generalized IF kernel)
-- [ ] WHILE lazy preparation (`ShouldOptimizeMemoryForLargeTensors`)
+- [x] `InterpreterOptions` (`Interpreter.ApplyOptions`): PreserveAllTensors, EnsureDynamicTensorsAreReleased,
+      OptimizeMemoryForLargeTensors (large intermediates dynamic: MayAllocateOpOutput / InitializeTensorReleaseMap /
+      MaybeReleaseDynamicTensors), WHILE lazy preparation; results bit-identical to the arena path
 - [x] DENSIFY (FormatConverter sparse→dense: CSR / dense levels, block maps; float / fp16 / int8)
 - [x] Sparse FULLY_CONNECTED kernels (float random / 1x4, int8 1x16; `FullyConnectedSparse.cs`, bit-exact scalar order)
 - [x] String tensors (`string_util`): `StringUtil` / `DynamicBuffer`; string paths of RESHAPE, SQUEEZE, GATHER,
@@ -277,7 +279,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1293 passing.
+- `dotnet test` → 1301 passing.
 
 ## Performance status (CPU)
 

@@ -63,7 +63,92 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     public int RecommendedNumThreads => CpuBackendContext.MaxNumThreads;
     internal IReadOnlyList<Subgraph> Subgraphs => _subgraphs;
     internal List<TfLiteTensor> TensorsInternal => _tensors;
-    public bool PreserveAllTensors { get; set; }
+    /// <summary>ShouldPreserveAllTensors (also settable directly, as before InterpreterOptions existed).</summary>
+    public bool PreserveAllTensors
+    {
+        get => _preserveAllTensors || (_options?.PreserveAllTensors ?? false);
+        set => _preserveAllTensors = value;
+    }
+    private bool _preserveAllTensors;
+    private InterpreterOptions? _options;
+    private int[]? _tensorToLastOpIndex;
+
+    /// <summary>Port of <c>Subgraph::SetOptions</c>.</summary>
+    public void SetOptions(InterpreterOptions? options)
+    {
+        _options = options;
+        if (options is { DynamicAllocationForLargeTensors: > 0 })
+            OptimizeMemoryForLargeTensors(options.DynamicAllocationForLargeTensors); // cannot be reversed
+    }
+
+    public InterpreterOptions? Options => _options;
+    public bool ShouldReleaseDynamicTensors => _options?.EnsureDynamicTensorsAreReleased ?? false;
+    public bool ShouldOptimizeMemoryForLargeTensors => (_options?.DynamicAllocationForLargeTensors ?? 0) > 0;
+
+    /// <summary>
+    /// Port of <c>Subgraph::OptimizeMemoryForLargeTensors</c>: large arena tensors (except graph inputs) become
+    /// dynamic. Must run before AllocateTensors.
+    /// </summary>
+    public void OptimizeMemoryForLargeTensors(int largeTensorsThresholdInBytes)
+    {
+        for (int i = 0; i < _tensors.Count; i++)
+        {
+            var t = _tensors[i];
+            if (t.Bytes >= largeTensorsThresholdInBytes && t.AllocationType == TfLiteAllocationType.ArenaRw && !_inputs.Contains(i))
+            {
+                t.AllocationType = TfLiteAllocationType.Dynamic;
+                t.Data = null;
+            }
+        }
+    }
+
+    /// <summary>Port of <c>MayAllocateOpOutput</c>: allocates the node's unallocated dynamic outputs.</summary>
+    private void MayAllocateOpOutput(TfLiteNode node)
+    {
+        if (!ShouldOptimizeMemoryForLargeTensors) return;
+        foreach (int ti in node.Outputs)
+        {
+            if (ti == TfLiteConstants.OptionalTensor) continue;
+            var t = _tensors[ti];
+            if (t.Data == null && t.AllocationType == TfLiteAllocationType.Dynamic) t.Realloc(t.Bytes);
+        }
+    }
+
+    /// <summary>Port of <c>InitializeTensorReleaseMap</c>: the last execution-plan node that reads or writes each tensor.</summary>
+    private void InitializeTensorReleaseMap()
+    {
+        if (!ShouldReleaseDynamicTensors) { _tensorToLastOpIndex = null; return; }
+        var map = new int[_tensors.Count];
+        Array.Fill(map, -1);
+        foreach (int nodeIndex in _executionPlan)
+        {
+            var node = _nodes[nodeIndex].node;
+            foreach (int ti in node.Inputs) if (ti >= 0 && ti < map.Length) map[ti] = nodeIndex;
+            foreach (int ti in node.Outputs) if (ti >= 0 && ti < map.Length) map[ti] = nodeIndex;
+        }
+        _tensorToLastOpIndex = map;
+    }
+
+    /// <summary>Port of <c>MaybeReleaseDynamicTensors</c>.</summary>
+    private void MaybeReleaseDynamicTensors(TfLiteNode node, int nodeIndex)
+    {
+        if (!ShouldReleaseDynamicTensors || _tensorToLastOpIndex is not { } map) return;
+        ReleaseIfLast(node.Inputs, nodeIndex, map);
+        ReleaseIfLast(node.Outputs, nodeIndex, map);
+    }
+
+    private void ReleaseIfLast(int[] tensors, int nodeIndex, int[] map)
+    {
+        foreach (int ti in tensors)
+        {
+            if (ti < 0 || ti >= _tensors.Count) continue;
+            var t = _tensors[ti];
+            if (t.AllocationType != TfLiteAllocationType.Dynamic || t.Type is TfLiteType.String or TfLiteType.Resource ||
+                _inputs.Contains(ti) || _outputs.Contains(ti))
+                continue;
+            if (ti < map.Length && map[ti] == nodeIndex && t.Data != null) t.FreeData();
+        }
+    }
 
     public IReadOnlyList<TfLiteTensor> Tensors => _tensors;
     public TfLiteTensor Tensor(int index) => _tensors[index];
@@ -313,6 +398,7 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         }
         _state = State.Invokable;
         ResetVariableTensors();
+        InitializeTensorReleaseMap();
         return TfLiteStatus.Ok;
     }
 
@@ -464,6 +550,7 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                         return TfLiteStatus.Error;
                     }
                 }
+                MayAllocateOpOutput(node);
                 if (_cancelled)
                 {
                     ReportError("Client requested cancel during Invoke()");
@@ -502,6 +589,8 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                         _memoryPlanner?.ResetAllocationsAfter(_nextExecutionPlanIndexToPlanAllocation - 1);
                     }
                 }
+                // Release dynamic tensor memory if configured by the user.
+                MaybeReleaseDynamicTensors(node, nodeIndex);
             }
         }
         catch (TfLiteException e)

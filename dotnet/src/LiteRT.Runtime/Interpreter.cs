@@ -27,6 +27,20 @@ public sealed class Interpreter : IDisposable
 
     public int SubgraphsSize => _subgraphs.Count;
 
+    private InterpreterOptions? _options;
+
+    /// <summary>Port of <c>Interpreter::ApplyOptions</c>: a copy of <paramref name="options"/> applies to every subgraph.
+    /// Call before AllocateTensors.</summary>
+    public TfLiteStatus ApplyOptions(InterpreterOptions? options)
+    {
+        if (options == null) return TfLiteStatus.Ok;
+        _options = options.Clone();
+        foreach (var s in _subgraphs) s.SetOptions(_options);
+        return TfLiteStatus.Ok;
+    }
+
+    public InterpreterOptions? Options => _options;
+
     /// <summary>Port of <c>Interpreter::SetProfiler</c>: every subgraph reports to <paramref name="profiler"/>
     /// (null disables profiling).</summary>
     public void SetProfiler(Profiling.Profiler? profiler)

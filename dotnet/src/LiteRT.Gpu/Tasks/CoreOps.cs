@@ -262,6 +262,26 @@ public abstract class ChannelMapOperation : SimpleOperation
             """;
     }
 
+    /// <summary>Row-major (host order) index of output element o, which equals its index in any reshape of the output.</summary>
+    protected const string LinearIndex = "int L = ((o[0] * dshape.y + o[1]) * dshape.x + o[2]) * dchan + o[3];";
+
+    /// <summary>Code decomposing <c>L</c> into TfLite-order coordinates <c>{name}0 .. {name}{r-1}</c> of <paramref name="dims"/>.</summary>
+    protected static string Decompose(int[] dims, string name)
+    {
+        var sb = new StringBuilder($"int {name}[{Math.Max(dims.Length, 1)}]; {{ int R = L;");
+        for (int d = dims.Length - 1; d >= 0; d--) sb.Append(d == 0 ? $" {name}[0] = R;" : $" {name}[{d}] = R % {dims[d]}; R /= {dims[d]};");
+        return sb.Append(" }").ToString();
+    }
+
+    /// <summary>read_scalar of a rank-r tensor from TfLite-order coordinate expressions.</summary>
+    protected static string ReadTfl(string src, string shape, IReadOnlyList<string> coords)
+    {
+        var pos = Bhwc.Positions(coords.Count);
+        var bhwc = new[] { "0", "0", "0", "0" };
+        for (int d = 0; d < coords.Count; d++) bhwc[pos[d]] = coords[d];
+        return $"read_scalar({src}, {shape}, {bhwc[0]}, {bhwc[1]}, {bhwc[2]}, {bhwc[3]})";
+    }
+
     protected void AddOutput()
     {
         ArgList.Add(new TensorArg(Node.Outputs[0]));

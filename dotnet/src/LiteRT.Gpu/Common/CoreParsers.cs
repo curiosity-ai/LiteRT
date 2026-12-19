@@ -13,7 +13,7 @@ internal static class ParserUtil
 {
     public static void RequireConstant(TfLiteContext c, TfLiteNode n, int i, string what)
     {
-        if (i >= n.Inputs.Length || n.Inputs[i] < 0 || c.GetTensor(n.Inputs[i]).AllocationType != TfLiteAllocationType.MmapRo)
+        if (i >= n.Inputs.Length || ModelBuilder.ConstantSource(c, n.Inputs[i]) == null)
             throw new GpuDelegateException($"{what} must be a constant tensor.");
     }
 
@@ -52,7 +52,8 @@ internal sealed class Conv2DOperationParser : IOperationParser
         var w = context.GetTensor(node.Inputs[1]);
         var input = context.GetTensor(node.Inputs[0]);
         if (w.Dims.Length != 4 || input.Dims.Length != 4) throw new GpuDelegateException("Convolution expects 4-D input and weights.");
-        if (input.Dims[3] != w.Dims[3]) throw new GpuDelegateException("Grouped convolution is not supported.");
+        if (input.Dims[3] % w.Dims[3] != 0 || w.Dims[0] % (input.Dims[3] / w.Dims[3]) != 0)
+            throw new GpuDelegateException("Input channels must be a multiple of the weights' input channels, the output channels of the groups.");
         var p = (TfLiteConvParams)node.BuiltinData!;
         if (p.Activation == TfLiteFusedActivation.SignBit) throw new GpuDelegateException("Unsupported fused activation.");
     }
@@ -66,8 +67,8 @@ internal sealed class Conv2DOperationParser : IOperationParser
         var (top, left) = ParserUtil.SamePadding(p.Padding, p.StrideHeight, p.StrideWidth, p.DilationHeightFactor, p.DilationWidthFactor, input, kh, kw);
         var node = graph.NewNode(OperationType.Convolution2D, new Convolution2DAttributes
         {
-            Weights = ObjectReader.ReadFloats(wt), O = wt.Dims[0], KH = kh, KW = kw, I = wt.Dims[3],
-            Bias = ParserUtil.HasInput(tfNode, 2) ? ObjectReader.ReadFloats(reader.GetInputTensor(2)) : null,
+            Weights = reader.ConstantFloats(1), O = wt.Dims[0], KH = kh, KW = kw, I = wt.Dims[3], Groups = input.C / wt.Dims[3],
+            Bias = ParserUtil.HasInput(tfNode, 2) ? reader.ConstantFloats(2) : null,
             StrideH = p.StrideHeight, StrideW = p.StrideWidth, DilationH = p.DilationHeightFactor, DilationW = p.DilationWidthFactor,
             PadTop = top, PadLeft = left,
         });
@@ -102,8 +103,8 @@ internal sealed class DepthwiseConvolutionOperationParser : IOperationParser
         var (top, left) = ParserUtil.SamePadding(p.Padding, p.StrideHeight, p.StrideWidth, p.DilationHeightFactor, p.DilationWidthFactor, input, kh, kw);
         var node = graph.NewNode(OperationType.DepthwiseConvolution, new DepthwiseConvolution2DAttributes
         {
-            Weights = ObjectReader.ReadFloats(wt), KH = kh, KW = kw, Channels = input.C, DepthMultiplier = wt.Dims[3] / input.C,
-            Bias = ParserUtil.HasInput(tfNode, 2) ? ObjectReader.ReadFloats(reader.GetInputTensor(2)) : null,
+            Weights = reader.ConstantFloats(1), KH = kh, KW = kw, Channels = input.C, DepthMultiplier = wt.Dims[3] / input.C,
+            Bias = ParserUtil.HasInput(tfNode, 2) ? reader.ConstantFloats(2) : null,
             StrideH = p.StrideHeight, StrideW = p.StrideWidth, DilationH = p.DilationHeightFactor, DilationW = p.DilationWidthFactor,
             PadTop = top, PadLeft = left,
         });
@@ -139,8 +140,8 @@ internal sealed class FullyConnectedOperationParser : IOperationParser
         var wt = reader.GetInputTensor(1);
         var node = graph.NewNode(OperationType.FullyConnected, new FullyConnectedAttributes
         {
-            Weights = ObjectReader.ReadFloats(wt), N = wt.Dims[0], K = wt.Dims[1],
-            Bias = ParserUtil.HasInput(tfNode, 2) ? ObjectReader.ReadFloats(reader.GetInputTensor(2)) : null,
+            Weights = reader.ConstantFloats(1), N = wt.Dims[0], K = wt.Dims[1],
+            Bias = ParserUtil.HasInput(tfNode, 2) ? reader.ConstantFloats(2) : null,
         });
         reader.AddInput(node, 0);
         reader.AddOutputs(node);
@@ -245,7 +246,7 @@ internal sealed class TransposeOperationParser : IOperationParser
     }
 }
 
-/// <summary>PadOperationParser (PAD / PADV2, constant mode).</summary>
+/// <summary>PadOperationParser (PAD / PADV2, constant mode; MIRROR_PAD has its own parser).</summary>
 internal sealed class PadOperationParser : IOperationParser
 {
     public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg)

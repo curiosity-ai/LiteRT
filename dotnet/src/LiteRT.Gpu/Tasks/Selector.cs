@@ -15,14 +15,25 @@ public static class OperationSelector
         if (Extra.TryGetValue(node.Type, out var f)) return f(node);
         return node.Type switch
         {
-            OperationType.Abs or OperationType.Add or OperationType.Copy or OperationType.Cos or OperationType.Div
-                or OperationType.Elu or OperationType.Exp or OperationType.Floor or OperationType.Gelu
+            OperationType.Abs or OperationType.Add or OperationType.Ceil or OperationType.Copy or OperationType.Cos or OperationType.Div
+                or OperationType.Elu or OperationType.Exp or OperationType.Floor or OperationType.FloorDiv
+                or OperationType.FloorMod or OperationType.Gelu or OperationType.Prelu
                 or OperationType.HardSwish or OperationType.Log or OperationType.Maximum or OperationType.Minimum
                 or OperationType.Mul or OperationType.Neg or OperationType.Pow or OperationType.Relu or OperationType.Rsqrt
                 or OperationType.Sigmoid or OperationType.Sign or OperationType.Sin or OperationType.Sqrt
                 or OperationType.Square or OperationType.SquaredDiff or OperationType.Sub or OperationType.Tanh
                 => new ElementwiseOperation(node),
+            OperationType.Convolution2D when ((Convolution2DAttributes)node.Attributes!).Groups > 1 => new GroupedConvolutionOperation(node),
             OperationType.Convolution2D => new Convolution2DOperation(node),
+            OperationType.Slice => new SliceOperation(node),
+            OperationType.Pack => new PackOperation(node),
+            OperationType.Tile => new TileOperation(node),
+            OperationType.MirrorPad => new MirrorPadOperation(node),
+            OperationType.SpaceToDepth or OperationType.DepthToSpace => new SpaceDepthOperation(node),
+            OperationType.Cumsum => new CumsumOperation(node),
+            OperationType.Gather => new GatherOperation(node),
+            OperationType.AddN => new AddNOperation(node),
+            OperationType.ConvolutionTransposed => new ConvolutionTransposedOperation(node),
             OperationType.DepthwiseConvolution => new DepthwiseConvolutionOperation(node),
             OperationType.FullyConnected => new FullyConnectedOperation(node),
             OperationType.Pooling2D => new Pooling2DOperation(node),

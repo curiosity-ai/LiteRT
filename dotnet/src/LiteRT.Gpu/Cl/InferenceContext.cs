@@ -25,9 +25,10 @@ public sealed unsafe class InferenceContext : IDisposable
         _graph = graph;
         try
         {
+            var outputSet = new HashSet<int>(outputTensors);
             foreach (var v in graph.Values)
             {
-                if (v.Consumers.Count == 0 && v.Producer == null) continue;
+                if (v.Consumers.Count == 0 && v.Producer == null && !outputSet.Contains(v.TensorIndex)) continue;
                 var s = v.Shape;
                 long floats = (long)s.Slices * s.H * s.W * s.B * 4;
                 if (v.ConstData != null)

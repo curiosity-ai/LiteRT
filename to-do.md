@@ -318,11 +318,14 @@ a real GPU and is out of reach in this container.
       SOFTMAX, CONCATENATION (any axis), RESHAPE, TRANSPOSE, PAD / PADV2, MEAN / SUM / REDUCE_PROD / MAX / MIN,
       RESIZE_BILINEAR / NEAREST_NEIGHBOR (align_corners, half_pixel_centers), BATCH_MATMUL (rank 3 / 4);
       IsNodeSupported (float32 runtime tensors, rank <= 4).
-      To do (rest of upstream's parser list): broadcast of lower-rank operands (e2e_attention), DEQUANTIZE of fp16
-      constants (GetOpsToReplace's quant_conversion_map), PRELU, SLICE / STRIDED_SLICE, SPLIT / SPLIT_V, PACK /
-      UNPACK, TILE, MIRROR_PAD, ADD_N, CEIL, FLOOR_DIV / FLOOR_MOD, DEPTH_TO_SPACE / SPACE_TO_DEPTH,
-      TRANSPOSE_CONV, grouped CONV_2D, CUMSUM, GATHER, ONE_HOT, comparisons / SELECT (bool tensors), CAST,
-      QUANTIZE, LSTM
+      Also (`MoreParsers.cs`): SLICE, STRIDED_SLICE (no ellipsis / new-axis masks, like upstream; geometry from
+      the CPU kernel), SPLIT / SPLIT_V / UNPACK (port note: one SLICE node per output), PACK, TILE, MIRROR_PAD,
+      SPACE_TO_DEPTH / DEPTH_TO_SPACE, CUMSUM, GATHER (constant indices), ADD_N, PRELU, TRANSPOSE_CONV, grouped
+      CONV_2D, CEIL / FLOOR_DIV / FLOOR_MOD, DEQUANTIZE of constants (outputs become constant values so fp16 /
+      int8 weights feed conv / FC directly: GetOpsToReplace's quant_conversion_map), lower-rank broadcast
+      operands (RESHAPE inserted before the node).
+      To do: comparisons / SELECT / LOGICAL_AND / CAST / ONE_HOT (bool and int32 tensors on the device),
+      QUANTIZE (fake quant), LSTM
 - [x] Tensor layout: BUFFER storage of FLT4 channel slices, index ((s*H + y)*W + x)*B + b (upstream's BUFFER order);
       host-side BHWC <-> slice conversion (`InferenceContext.ToDevice` / `FromDevice`). Port note: kernels store
       zero in the padding lanes of the last slice, so reductions over slices stay exact
@@ -337,8 +340,12 @@ a real GPU and is out of reach in this container.
       (GetOpsToReplace: supported nodes -> PreviewDelegatePartitioning -> largest MaxDelegatedPartitions partitions;
       a delegate kernel per partition). To do: `CompiledModel` GPU accelerator, OpenCL `TensorBuffer` type, fp16
 - [~] Golden validation on pocl: `GpuDelegateTests` (delegate_chain fully delegated; every float golden model with
-      delegated nodes matches upstream's outputs within 2e-4 relative: 88 of 186 have nodes on the GPU, 72 fully,
-      e2e_cnn and e2e_mlp included; hybrid models are excluded, the GPU runs their weights dequantized)
+      delegated nodes matches upstream's outputs within 2e-4 relative: 109 of 186 have nodes on the GPU, 97 fully,
+      e2e_cnn / e2e_mlp / e2e_attention / fp16_weights_cnn included; hybrid models are excluded, the GPU runs their
+      weights dequantized). Real networks (`ExtraFloatModelsMatchUpstreamWhereDelegated`, LITERT_EXTRA_GOLDEN_DIR):
+      float ResNet50, DenseNet121, NASNet-Mobile and MobileNetV3-Small run fully on the GPU and match. ConvNeXt-Tiny
+      and EfficientNet-B0 are refused like upstream: their SHAPE -> STRIDED_SLICE -> PACK -> RESHAPE chains leave a
+      dynamic tensor (pack.cc does not constant-fold), and the delegate only supports static shapes
 - [ ] Performance pass (needs a GPU)
 
 ## Phase 6 — Beyond the core
@@ -369,7 +376,7 @@ a real GPU and is out of reach in this container.
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1456 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1457 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

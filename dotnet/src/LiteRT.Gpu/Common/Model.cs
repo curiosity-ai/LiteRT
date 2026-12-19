@@ -13,15 +13,27 @@ public readonly record struct BHWC(int B, int H, int W, int C)
     public override string ToString() => $"{B}x{H}x{W}x{C}";
 
     /// <summary>Port of <c>ExtractTensorShape</c>: 1-D = B, 2-D = BC, 3-D = BWC, 4-D = BHWC.</summary>
-    public static BHWC FromTensor(TfLiteTensor t) => t.Dims.Length switch
+    public static BHWC FromTensor(TfLiteTensor t) => FromDims(t.Dims, t.Name);
+
+    public static BHWC FromDims(ReadOnlySpan<int> d, string? name = null) => d.Length switch
     {
         0 => new BHWC(1, 1, 1, 1),
-        1 => new BHWC(t.Dims[0], 1, 1, 1),
-        2 => new BHWC(t.Dims[0], 1, 1, t.Dims[1]),
-        3 => new BHWC(t.Dims[0], 1, t.Dims[1], t.Dims[2]),
-        4 => new BHWC(t.Dims[0], t.Dims[1], t.Dims[2], t.Dims[3]),
-        _ => throw new GpuDelegateException($"Tensor \"{t.Name}\" has bad input dims size: {t.Dims.Length}."),
+        1 => new BHWC(d[0], 1, 1, 1),
+        2 => new BHWC(d[0], 1, 1, d[1]),
+        3 => new BHWC(d[0], 1, d[1], d[2]),
+        4 => new BHWC(d[0], d[1], d[2], d[3]),
+        _ => throw new GpuDelegateException($"Tensor \"{name}\" has bad input dims size: {d.Length}."),
     };
+
+    /// <summary>The shape of a tensor broadcast against a rank-<paramref name="rank"/> tensor (leading 1s added).</summary>
+    public static BHWC Aligned(ReadOnlySpan<int> d, int rank)
+    {
+        if (d.Length >= rank) return FromDims(d);
+        var a = new int[rank];
+        a.AsSpan().Fill(1);
+        d.CopyTo(a.AsSpan(rank - d.Length));
+        return FromDims(a);
+    }
 }
 
 /// <summary>Unsupported model / node for the GPU delegate (upstream returns absl::UnimplementedError etc.).</summary>
@@ -31,7 +43,8 @@ public sealed class GpuDelegateException(string message) : Exception(message);
 public enum OperationType
 {
     Unknown = 0,
-    Abs, Add, BatchedMatMul, Concat, Convolution2D, Copy, Cos, DepthwiseConvolution, Div, Elu, Exp, Floor, FullyConnected,
+    Abs, Add, AddN, BatchedMatMul, Ceil, Concat, ConvolutionTransposed, Cumsum, DepthToSpace, FloorDiv, FloorMod, Gather,
+    MirrorPad, Pack, Slice, SpaceToDepth, Tile, Convolution2D, Copy, Cos, DepthwiseConvolution, Div, Elu, Exp, Floor, FullyConnected,
     Gelu, HardSwish, Log, Maximum, Mean, Minimum, Mul, Neg, Pad, Pooling2D, Pow, Prelu, ReduceMaximum, ReduceMinimum,
     ReduceProduct, ReduceSum, Relu, Reshape, Resize, Rsqrt, Sigmoid, Sign, Sin, Softmax, Sqrt, Square, SquaredDiff, Sub,
     Tanh, Transpose,
@@ -73,6 +86,14 @@ public sealed class GraphFloat32
     {
         var n = new Node { Id = _nodes.Count, Type = type, Attributes = attributes };
         _nodes.Add(n);
+        return n;
+    }
+
+    /// <summary>A node placed before <paramref name="before"/> in execution order (for inputs a parser adapts).</summary>
+    public Node NewNodeBefore(Node before, OperationType type, object? attributes = null)
+    {
+        var n = new Node { Id = _nodes.Count, Type = type, Attributes = attributes };
+        _nodes.Insert(_nodes.IndexOf(before), n);
         return n;
     }
 
@@ -125,6 +146,8 @@ public sealed class Convolution2DAttributes
 {
     public required float[] Weights;
     public int O, KH, KW, I;
+    /// <summary>Input channels / I (grouped convolution when > 1).</summary>
+    public int Groups = 1;
     public float[]? Bias;
     public int StrideH = 1, StrideW = 1, DilationH = 1, DilationW = 1, PadTop, PadLeft;
 }
@@ -161,12 +184,16 @@ public sealed class ConcatAttributes { public int Axis; }
 /// <summary>Port of <c>TransposeAttributes</c>: output BHWC position k reads input position Perm[k].</summary>
 public sealed class TransposeAttributes { public int[] Perm = [0, 1, 2, 3]; }
 
-/// <summary>Port of <c>PadAttributes</c> (constant mode): elements added before each BHWC axis.</summary>
+/// <summary>Port of <c>PadAttributes</c>: elements added before each BHWC axis.</summary>
 public sealed class PadAttributes
 {
     public int[] Before = new int[4];
     public float Value;
+    public PadMode Mode;
 }
+
+/// <summary>Port of <c>PaddingContentType</c>.</summary>
+public enum PadMode { Zeros, Reflect, Symmetric }
 
 /// <summary>Port of <c>MeanAttributes</c> / <c>ReduceAttributes</c>: reduced BHWC positions.</summary>
 public sealed class ReduceAttributes { public bool[] Axes = new bool[4]; }

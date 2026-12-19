@@ -87,6 +87,7 @@ public sealed class ElementwiseOperation : GpuOperation
     private static string OneInputCode(Node node) => node.Type switch
     {
         OperationType.Abs => "$0 = fabs($1);",
+        OperationType.Ceil => "$0 = ceil($1);",
         OperationType.Copy => "$0 = $1;",
         OperationType.Cos => "$0 = cos($1);",
         OperationType.Elu => """
@@ -136,10 +137,13 @@ public sealed class ElementwiseOperation : GpuOperation
     {
         OperationType.Add => "$0 = $1 + $2;",
         OperationType.Div => "$0 = $1 / $2;",
+        OperationType.FloorDiv => "$0 = floor($1 / $2);",
+        OperationType.FloorMod => "$0 = $1 - floor($1 / $2) * $2;",
         OperationType.Maximum => "$0 = max($1, $2);",
         OperationType.Minimum => "$0 = min($1, $2);",
         OperationType.Mul => "$0 = $1 * $2;",
         OperationType.Pow => "$0 = pow($1, $2);",
+        OperationType.Prelu => "$0 = max($1, INIT_FLT4(0.0f)) + $2 * min($1, INIT_FLT4(0.0f));",
         OperationType.SquaredDiff => "$0 = ($1 - $2) * ($1 - $2);",
         OperationType.Sub => "$0 = $1 - $2;",
         _ => throw new GpuDelegateException($"No two-input code for {t}."),

@@ -1534,6 +1534,29 @@ public static unsafe class StridedSliceKernel
         return end;
     }
 
+    /// <summary>
+    /// Slice geometry of a STRIDED_SLICE with constant begin / end / strides over the effective input shape
+    /// (EvalImpl's start / count computation; used by the GPU delegate's parser).
+    /// </summary>
+    internal static void Geometry(TfLiteStridedSliceParams p, TfLiteTensor input, TfLiteTensor beginT, TfLiteTensor endT,
+        TfLiteTensor stridesT, out int[] starts, out int[] counts, out int[] strides, out int[] effectiveShape)
+    {
+        var op = Build(p, input, beginT, endT, stridesT, true);
+        var eff = op.EffectiveInputShape;
+        starts = new int[eff.Length];
+        counts = new int[eff.Length];
+        for (int axis = 0; axis < eff.Length; axis++)
+        {
+            starts[axis] = StartForAxis(op, eff, axis);
+            int stop = EndForAxis(op, eff, axis, starts[axis]);
+            int stride = op.Strides[axis];
+            long cnt = stride > 0 ? ((long)stop - starts[axis] + stride - 1) / stride : ((long)starts[axis] - stop + (-stride) - 1) / -stride;
+            counts[axis] = (int)Math.Max(0, cnt);
+        }
+        strides = op.Strides;
+        effectiveShape = eff;
+    }
+
     private static TfLiteStatus ResizeOutputTensor(TfLiteContext c, TfLiteNode n)
     {
         var p = (TfLiteStridedSliceParams)n.BuiltinData!;

@@ -17,9 +17,10 @@ public class GpuDelegateTests(ITestOutputHelper output)
     /// <summary>Runs a golden model with the GPU delegate; returns the number of delegated nodes (0 = nothing delegated).</summary>
     private static int RunGolden(string name, out string details) => RunGolden(name, out details, out _);
 
-    private static int RunGolden(string name, out string details, out int totalNodes)
+    private static int RunGolden(string name, out string details, out int totalNodes, string? dir = null)
     {
-        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, name + ".tflite"));
+        dir ??= GoldenTests.GoldenDir;
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(dir, name + ".tflite"));
         using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
         using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).Build();
         // Graphs with dynamic tensors reject a static-shape delegate (ApplicationError) and stay on the CPU.
@@ -28,7 +29,7 @@ public class GpuDelegateTests(ITestOutputHelper output)
         details = string.Join("; ", gpu.RejectedNodes.Values.Distinct().Take(3));
         if (status != TfLiteStatus.Ok || gpu.DelegatedNodes.Count == 0) return 0;
         Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
-        var io = Npz.Load(Path.Combine(GoldenTests.GoldenDir, name + ".npz"));
+        var io = Npz.Load(Path.Combine(dir, name + ".npz"));
         for (int i = 0; i < it.Inputs.Count; i++)
             if (io.TryGetValue($"input_{i}", out var arr) && it.InputTensor(i).Bytes == arr.Data.LongLength)
                 arr.Data.CopyTo(it.InputTensor(i).AsBytes());
@@ -91,5 +92,18 @@ public class GpuDelegateTests(ITestOutputHelper output)
         output.WriteLine($"{delegatedModels} of {total} float golden models had nodes delegated to the GPU.");
         Assert.True(failures.Count == 0, string.Join("\n", failures));
         Assert.True(delegatedModels > 0);
+    }
+
+    /// <summary>Float real networks of LITERT_EXTRA_GOLDEN_DIR (f_*: e.g. Keras applications), when set.</summary>
+    [Fact]
+    public void ExtraFloatModelsMatchUpstreamWhereDelegated()
+    {
+        if (GoldenTests.ExtraDir is not { } dir || !HaveOpenCL()) return;
+        foreach (var f in Directory.GetFiles(dir, "f_*.tflite").Order())
+        {
+            string name = Path.GetFileNameWithoutExtension(f);
+            int n = RunGolden(name, out string why, out int nodes, dir);
+            output.WriteLine($"{name}: {n}/{nodes} nodes on the GPU{(why.Length > 0 ? "; rejected: " + why : "")}");
+        }
     }
 }

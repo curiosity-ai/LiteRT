@@ -349,13 +349,19 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                reg.BuiltinCode is BuiltinOperator.If or BuiltinOperator.While or BuiltinOperator.CallOnce;
     }
 
-    private static bool HasDynamicTensorImpl(List<TfLiteTensor> tensors, IEnumerable<int> indices)
+    private bool HasDynamicTensorImpl(List<TfLiteTensor> tensors, IEnumerable<int> indices)
     {
         foreach (int i in indices)
             if (i != TfLiteConstants.OptionalTensor && tensors[i].AllocationType == TfLiteAllocationType.Dynamic)
+            {
+                _dynamicTensorIndex = i;
                 return true;
+            }
         return false;
     }
+
+    /// <summary>Upstream <c>dynamic_tensor_index_</c>: the last dynamic tensor found (for diagnostics).</summary>
+    private int _dynamicTensorIndex = -1;
 
     /// <summary>Port of <c>Subgraph::AllocateTensors</c>.</summary>
     public TfLiteStatus AllocateTensors()
@@ -1010,7 +1016,8 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
             {
                 st = EnsureMemoryAllocations();
                 if (st != TfLiteStatus.Ok) return st;
-                ReportError("Attempting to use a delegate that only supports static-sized tensors with a graph that has dynamic-sized tensors.");
+                ReportError("Attempting to use a delegate that only supports static-sized tensors with a graph that has dynamic-sized " +
+                            $"tensors (tensor#{_dynamicTensorIndex} is a dynamic-sized tensor).");
                 return TfLiteStatus.ApplicationError;
             }
         }

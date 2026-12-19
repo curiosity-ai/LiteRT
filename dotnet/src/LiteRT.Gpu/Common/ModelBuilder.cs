@@ -28,6 +28,54 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
 
     public void AddInput(Node n, int inputIndex) => GraphFloat32.AddConsumer(n, ValueFor(node.Inputs[inputIndex]));
 
+    /// <summary>
+    /// Adds input <paramref name="inputIndex"/> broadcast to rank <paramref name="rank"/>: a lower-rank tensor gets
+    /// leading 1-dimensions (a reshaped constant, or a RESHAPE node before <paramref name="n"/> for runtime tensors).
+    /// Port note: upstream's parsers reshape lower-rank operands the same way (via ExtractTensorShape of the
+    /// broadcast shape); the explicit RESHAPE keeps the port's single shape per value.
+    /// </summary>
+    public void AddInputAligned(Node n, int inputIndex, int rank)
+    {
+        var t = GetInputTensor(inputIndex);
+        if (t.Dims.Length >= rank || t.NumElements == 1)
+        {
+            AddInput(n, inputIndex);
+            return;
+        }
+        var shape = BHWC.Aligned(t.Dims, rank);
+        var src = ValueFor(node.Inputs[inputIndex]);
+        if (src.ConstData != null)
+        {
+            var c = graph.NewValue(shape);
+            c.ConstData = src.ConstData;
+            GraphFloat32.AddConsumer(n, c);
+            return;
+        }
+        var reshape = graph.NewNodeBefore(n, OperationType.Reshape);
+        GraphFloat32.AddConsumer(reshape, src);
+        var v = graph.NewValue(shape);
+        GraphFloat32.SetProducer(reshape, v);
+        GraphFloat32.AddConsumer(n, v);
+    }
+
+    /// <summary>Data of constant input <paramref name="inputIndex"/> (also one produced by a delegated DEQUANTIZE of a constant).</summary>
+    public float[] ConstantFloats(int inputIndex)
+    {
+        if (tensorToValue.TryGetValue(node.Inputs[inputIndex], out var v) && v.ConstData != null) return v.ConstData;
+        var src = ModelBuilder.ConstantSource(context, node.Inputs[inputIndex])
+                  ?? throw new GpuDelegateException($"Input {inputIndex} is not constant.");
+        return ReadFloats(context.GetTensor(src));
+    }
+
+    /// <summary>Maps an output tensor to a constant value (DEQUANTIZE of a constant: GetOpsToReplace's quant_conversion_map).</summary>
+    public void SetConstantOutput(int outputIndex, float[] data)
+    {
+        int ti = node.Outputs[outputIndex];
+        var v = graph.NewValue(BHWC.FromTensor(context.GetTensor(ti)), ti);
+        v.ConstData = data;
+        tensorToValue[ti] = v;
+    }
+
     public void AddOutputs(Node n)
     {
         foreach (int o in node.Outputs) AddOutput(n, o);
@@ -136,6 +184,28 @@ public static class ModelBuilder
         if (r.Version > max) throw new GpuDelegateException($"Max version supported: {max}. Requested version {r.Version}.");
     }
 
+    /// <summary>
+    /// The constant tensor behind <paramref name="tensorIndex"/>: itself when read-only, the input of the DEQUANTIZE
+    /// producing it when that input is a readable constant (fp16 / int8 weights), else null.
+    /// </summary>
+    internal static int? ConstantSource(TfLiteContext c, int tensorIndex)
+    {
+        if (tensorIndex < 0) return null;
+        var t = c.GetTensor(tensorIndex);
+        if (t.AllocationType == TfLiteAllocationType.MmapRo) return tensorIndex;
+        foreach (int n in c.GetExecutionPlan())
+        {
+            var (node, reg) = c.GetNodeAndRegistration(n);
+            if (node.Outputs.Length == 1 && node.Outputs[0] == tensorIndex)
+            {
+                if (reg.BuiltinCode != BuiltinOperator.Dequantize || node.Inputs.Length != 1) return null;
+                var src = c.GetTensor(node.Inputs[0]);
+                return src.AllocationType == TfLiteAllocationType.MmapRo && ObjectReader.IsReadableConstant(src) ? node.Inputs[0] : null;
+            }
+        }
+        return null;
+    }
+
     internal static void CheckTensorIsAvailable(TfLiteContext c, TfLiteNode n, int idx)
     {
         if (idx >= n.Inputs.Length || n.Inputs[idx] < 0) throw new GpuDelegateException($"Requested index goes beyond array size: {idx}.");
@@ -168,7 +238,10 @@ public static class ModelBuilder
     {
         [BuiltinOperator.Abs] = () => new ElementwiseOperationParser(OperationType.Abs),
         [BuiltinOperator.Add] = () => new ElementwiseOperationParser(OperationType.Add),
+        [BuiltinOperator.Ceil] = () => new ElementwiseOperationParser(OperationType.Ceil),
         [BuiltinOperator.Cos] = () => new ElementwiseOperationParser(OperationType.Cos),
+        [BuiltinOperator.FloorDiv] = () => new ElementwiseOperationParser(OperationType.FloorDiv),
+        [BuiltinOperator.FloorMod] = () => new ElementwiseOperationParser(OperationType.FloorMod),
         [BuiltinOperator.Div] = () => new ElementwiseOperationParser(OperationType.Div),
         [BuiltinOperator.Elu] = () => new ElementwiseOperationParser(OperationType.Elu),
         [BuiltinOperator.Exp] = () => new ElementwiseOperationParser(OperationType.Exp),
@@ -214,6 +287,22 @@ public static class ModelBuilder
         [BuiltinOperator.ResizeBilinear] = () => new Resize2DOperationParser(true),
         [BuiltinOperator.ResizeNearestNeighbor] = () => new Resize2DOperationParser(false),
         [BuiltinOperator.BatchMatmul] = () => new BatchedMatMulOperationParser(),
+        [BuiltinOperator.Slice] = () => new SliceOperationParser(),
+        [BuiltinOperator.StridedSlice] = () => new StridedSliceOperationParser(),
+        [BuiltinOperator.Split] = () => new SplitOperationParser(),
+        [BuiltinOperator.SplitV] = () => new SplitVOperationParser(),
+        [BuiltinOperator.Unpack] = () => new UnpackOperationParser(),
+        [BuiltinOperator.Pack] = () => new PackOperationParser(),
+        [BuiltinOperator.Tile] = () => new TileOperationParser(),
+        [BuiltinOperator.MirrorPad] = () => new MirrorPadOperationParser(),
+        [BuiltinOperator.SpaceToDepth] = () => new SpaceDepthOperationParser(OperationType.SpaceToDepth),
+        [BuiltinOperator.DepthToSpace] = () => new SpaceDepthOperationParser(OperationType.DepthToSpace),
+        [BuiltinOperator.Cumsum] = () => new CumsumOperationParser(),
+        [BuiltinOperator.Gather] = () => new GatherOperationParser(),
+        [BuiltinOperator.AddN] = () => new AddNOperationParser(),
+        [BuiltinOperator.Prelu] = () => new PReLUOperationParser(),
+        [BuiltinOperator.TransposeConv] = () => new TransposeConvOperationParser(),
+        [BuiltinOperator.Dequantize] = () => new DequantizeOperationParser(),
     };
 
     /// <summary>Registers an additional parser (the port's tasks for further ops plug in here).</summary>
@@ -299,7 +388,7 @@ public static class ModelBuilder
 /// <summary>Port of <c>ElementwiseOperationParser</c>.</summary>
 internal sealed class ElementwiseOperationParser(OperationType type) : IOperationParser
 {
-    private bool IsOneArgument => type is OperationType.Abs or OperationType.Copy or OperationType.Cos or OperationType.Elu
+    private bool IsOneArgument => type is OperationType.Abs or OperationType.Ceil or OperationType.Copy or OperationType.Cos or OperationType.Elu
         or OperationType.Exp or OperationType.Floor or OperationType.Gelu or OperationType.Log or OperationType.Neg
         or OperationType.Rsqrt or OperationType.Sigmoid or OperationType.Sign or OperationType.Sin or OperationType.Sqrt
         or OperationType.Square or OperationType.Tanh;
@@ -314,11 +403,12 @@ internal sealed class ElementwiseOperationParser(OperationType type) : IOperatio
             var b = context.GetTensor(node.Inputs[1]);
             if (a.AllocationType == TfLiteAllocationType.MmapRo && b.AllocationType == TfLiteAllocationType.MmapRo)
                 throw new GpuDelegateException("Both inputs are constant.");
-            var oshape = BHWC.FromTensor(context.GetTensor(node.Outputs[0]));
+            var ot = context.GetTensor(node.Outputs[0]);
+            var oshape = BHWC.FromTensor(ot);
             foreach (var t in new[] { a, b })
             {
                 if (t.Dims.Length > 4) throw new GpuDelegateException("Rank > 4 is not supported.");
-                var s = BHWC.FromTensor(t);
+                var s = BHWC.Aligned(t.Dims, ot.Dims.Length);
                 if (t.NumElements == 1) continue;
                 if (!Bcast(s.B, oshape.B) || !Bcast(s.H, oshape.H) || !Bcast(s.W, oshape.W) || !Bcast(s.C, oshape.C))
                     throw new GpuDelegateException($"Unsupported broadcast {s} -> {oshape}.");
@@ -359,8 +449,9 @@ internal sealed class ElementwiseOperationParser(OperationType type) : IOperatio
             }
             else
             {
-                reader.AddInput(node, 0);
-                reader.AddInput(node, 1);
+                int rank = reader.GetOutputTensor(0).Dims.Length;
+                reader.AddInputAligned(node, 0, rank);
+                reader.AddInputAligned(node, 1, rank);
             }
         }
         else
@@ -382,8 +473,9 @@ internal sealed class ElementwiseOperationParser(OperationType type) : IOperatio
             }
             else
             {
-                reader.AddInput(node, 0);
-                reader.AddInput(node, 1);
+                int rank = reader.GetOutputTensor(0).Dims.Length;
+                reader.AddInputAligned(node, 0, rank);
+                reader.AddInputAligned(node, 1, rank);
             }
         }
         reader.AddOutputs(node);

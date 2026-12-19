@@ -183,7 +183,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       golden `hybrid_bidirectional_lstm`
 - [x] Full-integer LSTM 8x8 -> 16 (UNIDIRECTIONAL_SEQUENCE_LSTM and LSTM; layer norm, CIFG, peephole, projection, clips);
       gemmlowp FixedPoint<int16> logistic / tanh port (`FixedPoint16`, exhaustively equal to gemmlowp); golden `q_lstm_int8`
-- [ ] LSTM BASIC kernel; 8x8 -> 8 integer LSTM (LSTM op with 12 intermediates)
+- [x] LSTM BASIC kernel (float LstmCell, uint8 / int16 LstmCell<4>); golden `lstm_basic`
+- [ ] 8x8 -> 8 integer LSTM (LSTM op with 12 intermediates)
 - [x] RNN, UNIDIRECTIONAL/BIDIRECTIONAL_SEQUENCE_RNN (incl. aux / non-stacking modes), SVDF (float); hybrid RNN, sequence RNN and SVDF
 - [x] Hybrid BIDIRECTIONAL_SEQUENCE_RNN (incl. upstream's repeated time-major loop), integer (int8) SVDF (EvalIntegerSVDF);
       goldens `hybrid_bidirectional_rnn`, `q_svdf_int8` (upstream segfaults on time-major symmetric hybrid bidi RNN)
@@ -255,7 +256,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 994 passing.
+- `dotnet test` → 998 passing.
 
 ## Performance status (CPU)
 
@@ -309,6 +310,9 @@ im2col-free 3x3 conv. Benchmarks need warm-up (tiered JIT): the tool runs 100 wa
 
 (record every intentional deviation here)
 
+- Quantized BASIC LstmCell: upstream's GEMM goes through ruy on x86, which requantizes with
+  SaturatingRoundingDoublingHighMul + a round-half-up right shift (gemmlowp / TFLite's RoundingDivideByPOT rounds
+  ties away from zero); the port reproduces ruy's rounding there so outputs match.
 - Hybrid batch-major LSTM with merged outputs: upstream offsets the per-batch states by the output width
   (`output_batch_leading_dim`, 2 · n_output when merged) and so reads / writes past the state tensors (undefined,
   arena-dependent results); the port offsets them by n_output. Goldens avoid that configuration.

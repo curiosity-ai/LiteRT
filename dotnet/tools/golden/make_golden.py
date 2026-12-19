@@ -1294,6 +1294,45 @@ def _():
     return m.build(), [RNG.integers(-128, 128, (2, 3, 6)).astype(np.int8), RNG.integers(-128, 128, (2, 6)).astype(np.int8)]
 
 
+@case("lstm_basic")
+def _():
+    # LSTM with kernel_type BASIC (lstm.cc basic::Eval -> optimized_ops::LstmCell): float and quantized
+    # (uint8 activations, int16 state with 4 integer bits).
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["lstm_basic"] = 3
+    m = hand_model()
+    batch, n_in, depth = 2, 5, 4
+    x = m.input("x", [batch, n_in], np.float32)
+    pa = m.input("pa", [batch, depth], np.float32)
+    ps = m.input("ps", [batch, depth], np.float32)
+    xq = m.input("xq", [batch, n_in], np.uint8, quant=(1.0 / 128, 128))
+    paq = m.input("paq", [batch, depth], np.uint8, quant=(1.0 / 128, 128))
+    psq = m.input("psq", [batch, depth], np.int16, quant=(2.0 ** -11, 0))
+    outs = []
+    for i, (xi, ai, si, q) in enumerate([(x, pa, ps, False), (xq, paq, psq, True)]):
+        if q:
+            w = m.const(f"w{i}", RNG.integers(0, 256, (4 * depth, n_in + depth)).astype(np.uint8), quant=(0.01, 120))
+            b = m.const(f"b{i}", RNG.integers(-2000, 2000, 4 * depth).astype(np.int32), quant=(0.01 / 128, 0))
+            oa = m.tensor(f"oa{i}", [batch, depth], np.uint8, quant=(1.0 / 128, 128))
+            os_ = m.tensor(f"os{i}", [batch, depth], np.int16, quant=(2.0 ** -11, 0))
+            ct = m.tensor(f"ct{i}", [batch, n_in + depth], np.uint8, quant=(1.0 / 128, 128))
+            at = m.tensor(f"at{i}", [batch, 4 * depth], np.int16, quant=(2.0 ** -12, 0))
+        else:
+            w = m.const(f"w{i}", randn(4 * depth, n_in + depth, scale=0.4))
+            b = m.const(f"b{i}", randn(4 * depth, scale=0.2))
+            oa, os_ = m.tensor(f"oa{i}", [batch, depth], np.float32), m.tensor(f"os{i}", [batch, depth], np.float32)
+            ct = m.tensor(f"ct{i}", [batch, n_in + depth], np.float32)
+            at = m.tensor(f"at{i}", [batch, 4 * depth], np.float32)
+        opt = fb.LSTMOptionsT(); opt.kernelType = fb.LSTMKernelType.BASIC
+        opt.fusedActivationFunction = fb.ActivationFunctionType.TANH
+        m.op("LSTM", [xi, ai, w, b, si], [oa, os_, ct, at], "LSTMOptions", opt)
+        outs += [oa, os_]
+    m.output(*outs)
+    return m.build(), [randn(batch, n_in), randn(batch, depth, scale=0.5), randn(batch, depth, scale=0.5),
+                       RNG.integers(0, 256, (batch, n_in)).astype(np.uint8), RNG.integers(0, 256, (batch, depth)).astype(np.uint8),
+                       RNG.integers(-8000, 8000, (batch, depth)).astype(np.int16)]
+
+
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")
 def _():

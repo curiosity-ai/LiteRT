@@ -10,14 +10,14 @@ public static class FixedPoint16
     private static short Sub(short a, short b) => unchecked((short)(a - b));
     private static short Neg(short a) => unchecked((short)-a);
 
-    private static short SaturatingAdd(short a, short b)
+    public static short SaturatingAdd(short a, short b)
     {
         int sum = a + b;
         return (short)Math.Clamp(sum, short.MinValue, short.MaxValue);
     }
 
     /// <summary>SaturatingRoundingDoublingHighMul (int16).</summary>
-    private static short Mul(short a, short b)
+    public static short Mul(short a, short b)
     {
         bool overflow = a == b && a == short.MinValue;
         int ab = a * b;
@@ -43,7 +43,7 @@ public static class FixedPoint16
     }
 
     /// <summary>SaturatingRoundingMultiplyByPOT&lt;exponent&gt; on int16.</summary>
-    private static short MulByPot(short x, int exponent)
+    public static short MulByPot(short x, int exponent)
     {
         if (exponent == 0) return x;
         if (exponent < 0) return RoundingDivideByPot(x, -exponent);

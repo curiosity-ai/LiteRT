@@ -334,7 +334,7 @@ public static unsafe class UnidirectionalSequenceLstmKernel
     {
         var d = (OpData)n.UserData!;
         var p = (TfLiteUnidirectionalSequenceLSTMParams)n.BuiltinData!;
-        EnsureMsg(!p.BasicKernel, "LSTM with kernel_type BASIC is not supported yet by the C# port.");
+        if (p.BasicKernel) return LstmBasic.Prepare(c, n);
         if (n.Inputs.Length == 24) d.UseLayerNorm = GetOptionalInputTensor(c, n, LstmTensors.ForgetLayerNorm) != null;
         else if (n.Inputs.Length == 20) d.UseLayerNorm = false;
         else Fail($"The LSTM Full kernel expects 20 or 24 inputs. Got {n.Inputs.Length} inputs");
@@ -471,6 +471,7 @@ public static unsafe class UnidirectionalSequenceLstmKernel
     {
         var d = (OpData)n.UserData!;
         var p = (TfLiteUnidirectionalSequenceLSTMParams)n.BuiltinData!;
+        if (p.BasicKernel) return LstmBasic.Eval(c, n);
         if (d.Hybrid) return EvalHybrid(c, n, d, p);
         if (d.Integer) return EvalInteger(c, n, d, p);
         var w = d.Cell;

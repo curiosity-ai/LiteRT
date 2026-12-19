@@ -65,6 +65,19 @@ public class GpuDelegateTests(ITestOutputHelper output)
         Assert.Equal(7, RunGolden("delegate_chain", out _));
     }
 
+    /// <summary>Intermediate values with disjoint lifetimes share device buffers (GREEDY_BEST).</summary>
+    [Fact]
+    public void IntermediateBuffersAreShared()
+    {
+        if (!HaveOpenCL()) return;
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "e2e_cnn.tflite"));
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).AddDelegate(gpu).Build();
+        var (shared, unshared) = gpu.IntermediateBytes;
+        Assert.True(shared > 0 && shared < unshared, $"{shared} vs {unshared}");
+        Assert.Equal(9, RunGolden("e2e_cnn", out _));
+    }
+
     public static IEnumerable<object[]> FloatGoldens() =>
         GoldenTests.Cases().Select(c => (string)c[0]).Where(n => !n.Contains('/') && !n.StartsWith("q_") && !n.Contains("hybrid"))
             .Select(n => new object[] { n });

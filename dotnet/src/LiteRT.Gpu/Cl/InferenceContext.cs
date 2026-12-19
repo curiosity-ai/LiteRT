@@ -1,8 +1,8 @@
 // Port of tflite/delegates/gpu/cl/inference_context.{h,cc} (simplified): one device buffer per graph value,
 // programs compiled once per distinct source, arguments bound at build time, host <-> device conversion of the
 // partition's inputs / outputs.
-// Port note: upstream converts layouts on the GPU (converter kernels in cl/api.cc) and shares buffers between
-// values with non-overlapping lifetimes (memory_management); the port converts on the host and does not share yet.
+// Intermediate values share device buffers like upstream (memory_management, GREEDY_BEST).
+// Port note: upstream converts layouts on the GPU (converter kernels in cl/api.cc); the port converts on the host.
 using LiteRT.Gpu.Common;
 using LiteRT.Gpu.Tasks;
 using LiteRT.Runtime;
@@ -28,18 +28,37 @@ public sealed unsafe class InferenceContext : IDisposable
         try
         {
             var outputSet = new HashSet<int>(outputTensors);
+            // Intermediate values share buffers (cl/inference_context.cc AllocateBufferBasedTensors: usage
+            // records from producer to last consumer, GREEDY_BEST); constants and the partition's inputs and
+            // outputs get their own.
+            var taskOf = new Dictionary<Node, int>();
+            for (int i = 0; i < graph.Nodes.Count; i++) taskOf[graph.Nodes[i]] = i;
+            var shared = new List<Value>();
+            var records = new List<TensorUsageRecord>();
             foreach (var v in graph.Values)
             {
                 if (v.Consumers.Count == 0 && v.Producer == null && !outputSet.Contains(v.TensorIndex)) continue;
                 var s = v.Shape;
-                long floats = (long)s.Slices * s.H * s.W * s.B * 4;
+                long bytes = (long)s.Slices * s.H * s.W * s.B * 4 * sizeof(float);
                 if (v.ConstData != null)
                 {
                     var dev = ToDevice(v.ConstData, s);
-                    _buffers[v] = ClBuffer.Create<float>(env.Context, dev, readOnly: true);
+                    _buffers[v] = Own(ClBuffer.Create<float>(env.Context, dev, readOnly: true));
                 }
-                else _buffers[v] = new ClBuffer(env.Context, floats * 4);
+                else if (v.Producer == null || outputSet.Contains(v.TensorIndex)) _buffers[v] = Own(new ClBuffer(env.Context, bytes));
+                else
+                {
+                    int first = taskOf[v.Producer], last = first;
+                    foreach (var c in v.Consumers) last = Math.Max(last, taskOf[c]);
+                    shared.Add(v);
+                    records.Add(new TensorUsageRecord(bytes, first, last));
+                }
             }
+            var assignment = MemoryManagement.AssignObjectsToTensors(records, MemoryStrategy.GreedyBest);
+            var objects = assignment.ObjectSizes.Select(size => Own(new ClBuffer(env.Context, size))).ToList();
+            for (int i = 0; i < shared.Count; i++) _buffers[shared[i]] = objects[assignment.ObjectIds[i]];
+            SharedBytes = assignment.TotalSize;
+            UnsharedBytes = records.Sum(r => r.TensorSize);
             foreach (var v in graph.Inputs)
                 if (v.TensorIndex >= 0 && v.Consumers.Count > 0)
                     _inputs.Add((v, v.TensorIndex, new float[(long)v.Shape.Slices * v.Shape.H * v.Shape.W * v.Shape.B * 4]));
@@ -69,6 +88,18 @@ public sealed unsafe class InferenceContext : IDisposable
     }
 
     public IReadOnlyList<GpuOperation> Operations => _ops.Select(o => o.Op).ToList();
+
+    /// <summary>Device bytes of the shared intermediate buffers, and what one buffer per value would take.</summary>
+    public long SharedBytes { get; }
+    public long UnsharedBytes { get; }
+
+    private readonly List<ClBuffer> _owned = [];
+
+    private ClBuffer Own(ClBuffer b)
+    {
+        _owned.Add(b);
+        return b;
+    }
 
     private void Bind(GpuOperation op, ClKernel kernel)
     {
@@ -208,7 +239,8 @@ public sealed unsafe class InferenceContext : IDisposable
         _ops.Clear();
         foreach (var p in _programs.Values) p.Dispose();
         _programs.Clear();
-        foreach (var b in _buffers.Values) b.Dispose();
+        foreach (var b in _owned) b.Dispose();
+        _owned.Clear();
         _buffers.Clear();
         foreach (var b in _constBuffers) b.Dispose();
         _constBuffers.Clear();

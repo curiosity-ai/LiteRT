@@ -34,6 +34,10 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
     public IReadOnlyList<int> DelegatedNodes { get; private set; } = [];
     public IReadOnlyDictionary<int, string> RejectedNodes { get; private set; } = new Dictionary<int, string>();
 
+    /// <summary>Device bytes of intermediate values across the delegate's partitions: shared, and one buffer each.</summary>
+    public (long Shared, long Unshared) IntermediateBytes =>
+        (_kernels.Sum(k => k.Context.SharedBytes), _kernels.Sum(k => k.Context.UnsharedBytes));
+
     public override TfLiteStatus Prepare(TfLiteContext context)
     {
         // GetOpsToReplace: supported nodes, partitioned, keeping the largest MaxDelegatedPartitions partitions.
@@ -96,6 +100,7 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
     private sealed class DelegateKernel : IDisposable
     {
         private readonly InferenceContext _context;
+        public InferenceContext Context => _context;
 
         public DelegateKernel(GpuDelegate d, TfLiteContext c, TfLiteDelegateParams p)
         {

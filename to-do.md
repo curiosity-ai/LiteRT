@@ -343,8 +343,13 @@ a real GPU and is out of reach in this container.
       bound at build time, host conversion of partition inputs / outputs; no memory sharing yet) and `GpuDelegate`
       (GetOpsToReplace: supported nodes -> PreviewDelegatePartitioning -> largest MaxDelegatedPartitions partitions;
       a delegate kernel per partition). To do: OpenCL `TensorBuffer` type (zero-copy device buffers), fp16
-      storage / arithmetic (`GpuOptions.Precision` is accepted, every setting computes in fp32), memory sharing
-      between values, GPU-side layout conversion
+      storage / arithmetic (`GpuOptions.Precision` is accepted, every setting computes in fp32), GPU-side layout
+      conversion
+- [x] Device memory sharing (`Common/MemoryManagement.cs`, port of `memory_management`: NAIVE, EQUALITY,
+      GREEDY_IN_ORDER, GREEDY_BY_BREADTH, GREEDY_BY_SIZE (objects and aligned offsets), GREEDY_BEST): intermediate
+      values share buffers by usage interval with GREEDY_BEST, as `cl/inference_context.cc` does for buffers;
+      constants and partition inputs / outputs keep their own. Tests: `GpuMemoryManagementTests` (ports of
+      memory_management_test.cc cases, identical assignments), `IntermediateBuffersAreShared`
 - [x] `CompiledModel` GPU accelerator: `HardwareAccelerator.Gpu` applies the GPU delegate (CPU kernels run the rest);
       `Gpu | Cpu` falls back to the CPU without a GPU or when the static-shape delegate refuses the graph, `Gpu`
       alone throws; `Options.Gpu` (port of `GpuOptions`: Precision, BufferStorageType (Texture2D rejected),
@@ -389,7 +394,7 @@ a real GPU and is out of reach in this container.
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1462 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1468 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

@@ -262,6 +262,9 @@ public unsafe class OptimizedVsReferenceTests
     [InlineData(16, 3, 1)]
     [InlineData(33, 5, 17)]
     [InlineData(300, 7, 64)]
+    [InlineData(2304, 16, 27)]
+    [InlineData(45, 12, 33)]
+    [InlineData(17, 9, 5)]
     public void FloatGemmNarrowMatchesWideAndNaive(int m, int n, int k)
     {
         var rng = new Random(m * 31 + n * 7 + k);

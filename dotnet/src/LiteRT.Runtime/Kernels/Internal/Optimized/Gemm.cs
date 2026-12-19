@@ -104,6 +104,11 @@ public static unsafe class Gemm
             RunNarrow(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx);
             return;
         }
+        if (n <= 16 && Use512 && !ForceWide)
+        {
+            RunNarrow16(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx);
+            return;
+        }
         var args = new Args
         {
             M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax,
@@ -240,6 +245,104 @@ public static unsafe class Gemm
                 NarrowStore(c0, bias, lo, hi, g.C + (long)(m0 + r) * g.Ldc, n, tmp);
             }
         }
+    }
+
+    /// <summary>
+    /// 8 &lt; N ≤ 16 with 32-wide panels: the wide 8 x 32 tile would leave half of every FMA unused, so 16 rows
+    /// run against the first 16 lanes of the panel (same per-output FMA order as the wide tile).
+    /// </summary>
+    private static void RunNarrow16(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
+        float* bias, float actMin, float actMax, CpuBackendContext? ctx)
+    {
+        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax };
+        int blocks = (m + 15) / 16;
+        int threads = ctx?.EffectiveNumThreads ?? 1;
+        if (threads <= 1 || 2L * m * n * k < (1 << 17) || blocks == 1)
+        {
+            Narrow16Blocks(in args, 0, blocks);
+            return;
+        }
+        var task = new Narrow16Task { A = args };
+        ctx!.ExecuteRanges((int)Math.Min(blocks, threads * 4L), blocks, ref task);
+    }
+
+    private struct Narrow16Task : IRangeTask
+    {
+        public Args A;
+        public void Run(long start, long end) => Narrow16Blocks(in A, start, end);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Narrow16Blocks(in Args g, long start, long end)
+    {
+        int nr = NR, n = g.N, k = g.K, lda = g.Lda;
+        var mask = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(n)).AsSingle();
+        var bias = g.Bias != null ? Avx512F.MaskLoad(g.Bias, mask, Vector512<float>.Zero) : Vector512<float>.Zero;
+        var lo = Vector512.Create(g.ActMin);
+        var hi = Vector512.Create(g.ActMax);
+        for (long blk = start; blk < end; blk++)
+        {
+            int m0 = (int)blk * 16;
+            int rows = Math.Min(16, g.M - m0);
+            float* a0 = g.A + (long)m0 * lda;
+            float* cr = g.C + (long)m0 * g.Ldc;
+            if (rows == 16)
+            {
+                Vector512<float> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
+                Vector512<float> c8 = default, c9 = default, c10 = default, c11 = default, c12 = default, c13 = default, c14 = default, c15 = default;
+                float* b = g.W;
+                for (int kk = 0; kk < k; kk++, b += nr)
+                {
+                    var w = Vector512.Load(b);
+                    float* ak = a0 + kk;
+                    c0 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[0]), w, c0);
+                    c1 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[lda]), w, c1);
+                    c2 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[2 * lda]), w, c2);
+                    c3 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[3 * lda]), w, c3);
+                    c4 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[4 * lda]), w, c4);
+                    c5 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[5 * lda]), w, c5);
+                    c6 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[6 * lda]), w, c6);
+                    c7 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[7 * lda]), w, c7);
+                    c8 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[8 * lda]), w, c8);
+                    c9 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[9 * lda]), w, c9);
+                    c10 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[10 * lda]), w, c10);
+                    c11 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[11 * lda]), w, c11);
+                    c12 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[12 * lda]), w, c12);
+                    c13 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[13 * lda]), w, c13);
+                    c14 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[14 * lda]), w, c14);
+                    c15 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[15 * lda]), w, c15);
+                }
+                long ld = g.Ldc;
+                Narrow16Store(c0, bias, lo, hi, cr, mask); Narrow16Store(c1, bias, lo, hi, cr + ld, mask);
+                Narrow16Store(c2, bias, lo, hi, cr + 2 * ld, mask); Narrow16Store(c3, bias, lo, hi, cr + 3 * ld, mask);
+                Narrow16Store(c4, bias, lo, hi, cr + 4 * ld, mask); Narrow16Store(c5, bias, lo, hi, cr + 5 * ld, mask);
+                Narrow16Store(c6, bias, lo, hi, cr + 6 * ld, mask); Narrow16Store(c7, bias, lo, hi, cr + 7 * ld, mask);
+                Narrow16Store(c8, bias, lo, hi, cr + 8 * ld, mask); Narrow16Store(c9, bias, lo, hi, cr + 9 * ld, mask);
+                Narrow16Store(c10, bias, lo, hi, cr + 10 * ld, mask); Narrow16Store(c11, bias, lo, hi, cr + 11 * ld, mask);
+                Narrow16Store(c12, bias, lo, hi, cr + 12 * ld, mask); Narrow16Store(c13, bias, lo, hi, cr + 13 * ld, mask);
+                Narrow16Store(c14, bias, lo, hi, cr + 14 * ld, mask); Narrow16Store(c15, bias, lo, hi, cr + 15 * ld, mask);
+                continue;
+            }
+            for (int r = 0; r < rows; r++)
+            {
+                var c0 = Vector512<float>.Zero;
+                float* b = g.W;
+                float* ar = a0 + (long)r * lda;
+                for (int kk = 0; kk < k; kk++, b += nr) c0 = Avx512F.FusedMultiplyAdd(Vector512.Create(ar[kk]), Vector512.Load(b), c0);
+                Narrow16Store(c0, bias, lo, hi, cr + (long)r * g.Ldc, mask);
+            }
+        }
+    }
+
+    /// <summary>acc + bias, clamped like the wide epilogue (bias add, then activation clamp), masked to N columns.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Narrow16Store(Vector512<float> acc, Vector512<float> bias, Vector512<float> lo, Vector512<float> hi, float* dst,
+        Vector512<float> mask)
+    {
+        var v = acc + bias;
+        v = Vector512.ConditionalSelect(Vector512.LessThan(v, lo), lo, v);
+        v = Vector512.ConditionalSelect(Vector512.LessThan(hi, v), hi, v);
+        Avx512F.MaskStore(dst, mask, v);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

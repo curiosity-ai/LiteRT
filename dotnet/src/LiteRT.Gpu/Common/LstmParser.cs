@@ -31,9 +31,23 @@ internal sealed class LstmOperationParser : IOperationParser, IVariableInputPars
     {
         ModelBuilder.CheckMaxSupportedOpVersion(reg, 4);
         var p = (TfLiteUnidirectionalSequenceLSTMParams)node.BuiltinData!;
-        // Port note: the BASIC kernel (CONCAT + FULLY_CONNECTED + upstream's dedicated LSTM task) is not ported; those
-        // nodes stay on the CPU.
-        if (p.BasicKernel) throw new GpuDelegateException("BASIC kernel LSTM is not supported by the port's GPU delegate.");
+        if (p.BasicKernel)
+        {
+            // gpu_compatibility.cc, kTfLiteLSTMBasicKernel: 3 runtime inputs, 2 constants, 4 outputs.
+            if (node.Inputs.Length != 5 || node.Outputs.Length != 4) throw new GpuDelegateException("BasicLSTM expects 5 inputs and 4 outputs.");
+            for (int i = 0; i < 5; i++)
+            {
+                bool constant = context.GetTensor(node.Inputs[i]).AllocationType == TfLiteAllocationType.MmapRo;
+                if (constant != (i is 2 or 3)) throw new GpuDelegateException("BasicLSTM expects constant weights and bias and runtime inputs / states.");
+            }
+            var at = context.GetTensor(node.Outputs[3]);
+            if (at.Dims.Length > 0 && at.Dims[^1] % 4 != 0) throw new GpuDelegateException("BasicLSTM activation depth must be a multiple of 4.");
+            if (p.Activation != TfLiteFusedActivation.Tanh) throw new GpuDelegateException($"Only TANH activation is supported. but node has {p.Activation}");
+            if (p.CellClip != 0) throw new GpuDelegateException("cell_clip is not supported.");
+            if (p.ProjClip != 0) throw new GpuDelegateException("proj_clip is not supported.");
+            if (context.GetTensor(node.Inputs[2]).Type != TfLiteType.Float32) throw new GpuDelegateException("Only float BasicLSTM weights are supported.");
+            return;
+        }
         // gpu_compatibility.cc kTfLiteBuiltinLstm, full kernel.
         if (node.Inputs.Length != 20 && node.Inputs.Length != 24)
             throw new GpuDelegateException($"Expected 20 or 24 input tensors, but node has {node.Inputs.Length} input(s).");
@@ -60,6 +74,11 @@ internal sealed class LstmOperationParser : IOperationParser, IVariableInputPars
     public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader)
     {
         var p = (TfLiteUnidirectionalSequenceLSTMParams)tfNode.BuiltinData!;
+        if (p.BasicKernel)
+        {
+            ParseBasic(tfNode, graph, reader);
+            return;
+        }
         bool cifg = !Has(tfNode, InputToInputW), peephole = Has(tfNode, CellToForgetW);
         bool norm = Has(tfNode, ForgetLayerNorm), projection = Has(tfNode, ProjectionW);
 
@@ -98,6 +117,43 @@ internal sealed class LstmOperationParser : IOperationParser, IVariableInputPars
         _newValues.Clear();
         _newValues[CellState] = newCell;
         _newValues[OutputState] = newOutput;
+    }
+
+    /// <summary>
+    /// ParseBasic: CONCAT(input, prev_activ) -> FULLY_CONNECTED -> LSTM(activ_temp, prev_state) giving new_state and
+    /// activation. Port note: upstream's LSTM task writes both outputs; the port's tasks have one output each, so the
+    /// cell is two operations (LstmCellState, then LstmCellActivation reading the new state).
+    /// </summary>
+    private static void ParseBasic(TfLiteNode tfNode, GraphFloat32 graph, ObjectReader reader)
+    {
+        var concat = graph.NewNode(OperationType.Concat, new ConcatAttributes { Axis = 3 });
+        reader.AddInput(concat, 0);
+        reader.AddInput(concat, 1);
+        reader.AddOutput(concat, tfNode.Outputs[2]);
+        var concatTemp = concat.Outputs[0];
+        var fc = FullyConnected(graph, reader, tfNode, 2, 3);
+        GraphFloat32.AddConsumer(fc, concatTemp);
+        reader.AddOutput(fc, tfNode.Outputs[3]);
+        var activTemp = fc.Outputs[0];
+        var state = graph.NewNode(OperationType.LstmCellState);
+        GraphFloat32.AddConsumer(state, activTemp);
+        reader.AddInput(state, 4);
+        reader.AddOutput(state, tfNode.Outputs[1]);
+        var activation = graph.NewNode(OperationType.LstmCellActivation);
+        GraphFloat32.AddConsumer(activation, activTemp);
+        GraphFloat32.AddConsumer(activation, state.Outputs[0]);
+        reader.AddOutput(activation, tfNode.Outputs[0]);
+        // Port note: the CPU kernel (basic::Eval) copies activation_out / state_out into the prev_activation /
+        // prev_state inputs after every invoke; upstream's GPU delegate does not, so its results differ from the CPU
+        // kernel from the second invoke on. The port writes them back like the CPU kernel (as variable updates).
+        foreach (var (src, input) in new[] { (activation.Outputs[0], 1), (state.Outputs[0], 4) })
+        {
+            var copy = graph.NewNode(OperationType.Copy);
+            GraphFloat32.AddConsumer(copy, src);
+            var update = graph.NewValue(src.Shape, tfNode.Inputs[input]);
+            GraphFloat32.SetProducer(copy, update);
+            graph.VariableUpdates.Add(update);
+        }
     }
 
     private static Value Similar(GraphFloat32 graph, Value v) => graph.NewValue(v.Shape);

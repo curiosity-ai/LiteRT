@@ -123,6 +123,8 @@ public class GpuDelegateTests(ITestOutputHelper output)
         if (!HaveOpenCL()) return;
         Assert.Equal(3, RunGolden("lstm_batch1", out _, out int nodes));
         Assert.Equal(3, nodes);
+        // BASIC kernel: the float LSTM is delegated, the quantized one (int16 state) stays on the CPU.
+        Assert.Equal(1, RunGolden("lstm_basic", out _, out _));
         using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "lstm_variants.tflite"));
         using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
         using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).AddDelegate(gpu).Build();

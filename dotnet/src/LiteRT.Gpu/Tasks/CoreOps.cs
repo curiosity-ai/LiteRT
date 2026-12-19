@@ -426,6 +426,36 @@ public sealed class MeanStddevNormalizationOperation : ChannelMapOperation
     }
 }
 
+/// <summary>
+/// The BASIC-kernel LSTM cell (tasks/lstm.cc). Input 0 is activ_temp [B, 4·C] holding the input gate, new input,
+/// forget gate and output gate pre-activations; LstmCellState computes new_state = sigmoid(r0) · tanh(r1) +
+/// sigmoid(r2) · prev_state from input 1 (prev_state); LstmCellActivation computes sigmoid(r3) · tanh(new_state) from
+/// input 1 (the new state).
+/// </summary>
+public sealed class LstmCellOperation : ChannelMapOperation
+{
+    public LstmCellOperation(Node node) : base(node)
+    {
+        const string Sig = "INIT_FLT(1.0f) / (INIT_FLT(1.0f) + exp(INIT_FLT(-1.0f) * {0}))";
+        string R(int g) => $"read_scalar(act, ashape, o[0], 0, 0, o[3] + {g} * dchan)";
+        string body = node.Type == OperationType.LstmCellState
+            ? $$"""
+                  FLT input_gate = {{string.Format(Sig, R(0))}};
+                  FLT new_input = tanh({{R(1)}});
+                  FLT forget_gate = {{string.Format(Sig, R(2))}};
+                  v = input_gate * new_input + forget_gate * read_scalar(st, sshape, o[0], 0, 0, o[3]);
+            """
+            : $$"""
+                  FLT output_gate = {{string.Format(Sig, R(3))}};
+                  v = output_gate * tanh(read_scalar(st, sshape, o[0], 0, 0, o[3]));
+            """;
+        Build("__global FLT4* act, int4 ashape, int achan, __global FLT4* st, int4 sshape, int schan,", body);
+        AddTensor(node.Inputs[0]);
+        AddTensor(node.Inputs[1]);
+        AddOutput();
+    }
+}
+
 /// <summary>RESIZE_BILINEAR / RESIZE_NEAREST_NEIGHBOR (reference/resize_bilinear.h, resize_nearest_neighbor.h).</summary>
 public sealed class ResizeOperation : SimpleOperation
 {

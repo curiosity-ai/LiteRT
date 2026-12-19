@@ -52,6 +52,7 @@ public static class OperationSelector
             OperationType.Resize => new ResizeOperation(node),
             OperationType.BatchedMatMul => new MatMulOperation(node),
             OperationType.MeanStddevNormalization => new MeanStddevNormalizationOperation(node),
+            OperationType.LstmCellState or OperationType.LstmCellActivation => new LstmCellOperation(node),
             _ => throw new GpuDelegateException($"No GPU task for {node.Type}."),
         };
     }

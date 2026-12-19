@@ -48,7 +48,7 @@ public enum OperationType
     MirrorPad, Pack, Slice, SpaceToDepth, Tile, Convolution2D, Copy, Cos, DepthwiseConvolution, Div, Elu, Exp, Floor, FullyConnected,
     Gelu, HardSwish, Log, Maximum, Mean, Minimum, Mul, Neg, Pad, Pooling2D, Pow, Prelu, ReduceMaximum, ReduceMinimum,
     ReduceProduct, ReduceSum, Relu, Reshape, Resize, Rsqrt, Sigmoid, Sign, Sin, Softmax, Sqrt, Square, SquaredDiff, Sub,
-    Tanh, Transpose, QuantizeAndDequantize, MeanStddevNormalization,
+    Tanh, Transpose, QuantizeAndDequantize, MeanStddevNormalization, LstmCellState, LstmCellActivation,
 }
 
 /// <summary>Port of <c>Value</c>: a tensor of the graph (runtime or constant).</summary>

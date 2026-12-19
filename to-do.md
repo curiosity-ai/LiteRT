@@ -483,8 +483,11 @@ Correctness work that can be validated here (pocl):
       variable state written back after every run (`IVariableInputParser` = GetNewValueIdsForVariableInputNodes,
       `CopyVariableTensorOutputs` / AddUpdate -> `GraphFloat32.VariableUpdates`). Batch 1 only, like upstream. Golden
       `lstm_batch1` (3 stateful invokes) + `LstmRunsOnTheGpuWithState`; GPU golden runs now honour `invokes`
-- [ ] LSTM leftovers: the BASIC kernel (upstream's dedicated LSTM task) and int8 weights (FULLY_CONNECTED_INT8) stay
-      on the CPU
+- [x] BASIC-kernel LSTM (ParseBasic: CONCAT + FULLY_CONNECTED + the tasks/lstm.cc cell, split into
+      `LstmCellState` / `LstmCellActivation`). Port note: like the CPU kernel, the port writes activation / state back
+      into the prev_activation / prev_state inputs after each run (upstream's GPU delegate does not, and so diverges
+      from the CPU kernel from the second invoke); `lstm_basic` (3 invokes) matches upstream
+- [ ] LSTM with int8 weights (upstream FULLY_CONNECTED_INT8) stays on the CPU
 - [x] Quantized-model mode (upstream `allow_quant_ops`, on by default as TFLITE_GPU_EXPERIMENTAL_FLAGS_ENABLE_QUANT):
       `GpuDelegateOptions.EnableQuantizedInference`. int8 / uint8 runtime tensors become float values with
       `PopulateQuantParams` ranges; QUANTIZE and runtime DEQUANTIZE parse to QUANTIZE_AND_DEQUANTIZE (elementwise

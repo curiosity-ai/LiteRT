@@ -59,8 +59,8 @@ public sealed partial class BuiltinOpResolver : MutableOpResolver
         Add(BuiltinOperator.LogicalNot, UnaryKernels.RegisterLogicalNot());
 
         Add(BuiltinOperator.FullyConnected, FullyConnectedKernel.Register());
-        Add(BuiltinOperator.Conv2D, ConvKernel.Register());
-        Add(BuiltinOperator.DepthwiseConv2D, DepthwiseConvKernel.Register());
+        Add(BuiltinOperator.Conv2D, PackedDispatch.WrapPackedFilter(ConvKernel.Register(), 1));
+        Add(BuiltinOperator.DepthwiseConv2D, PackedDispatch.WrapPackedFilter(DepthwiseConvKernel.Register(), 1));
         Add(BuiltinOperator.AveragePool2D, PoolingKernel.RegisterAverage());
         Add(BuiltinOperator.MaxPool2D, PoolingKernel.RegisterMax());
         Add(BuiltinOperator.L2Pool2D, PoolingKernel.RegisterL2());

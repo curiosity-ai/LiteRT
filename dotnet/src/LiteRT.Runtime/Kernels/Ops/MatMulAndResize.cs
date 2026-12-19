@@ -2,6 +2,7 @@
 // (float paths).
 using System.Runtime.InteropServices;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
+using LiteRT.Runtime.Kernels.Internal;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
@@ -14,6 +15,9 @@ public static unsafe partial class BatchMatMulKernel
         public int OutputMultiplier, OutputShift, ActMin, ActMax;
         public float* LhsScratch;
         public long LhsScratchSize;
+        public bool BlockwiseRhs;
+        public ScratchBuffer RhsUnpacked, XRow, BlockSums;
+        public float[] Scales = [], ZeroPoints = [0f];
         public void EnsureLhs(long n)
         {
             if (n <= LhsScratchSize) return;
@@ -26,6 +30,9 @@ public static unsafe partial class BatchMatMulKernel
             Packed.Dispose();
             if (LhsScratch != null) NativeMemory.AlignedFree(LhsScratch);
             LhsScratch = null;
+            RhsUnpacked.Free();
+            XRow.Free();
+            BlockSums.Free();
         }
     }
 
@@ -65,6 +72,28 @@ public static unsafe partial class BatchMatMulKernel
         var lhs = GetInput(c, n, 0);
         var rhs = GetInput(c, n, 1);
         var output = GetOutput(c, n, 0);
+        Ensure(lhs.Dims.Length >= 2 && lhs.Dims.Length <= 5);
+        Ensure(rhs.Dims.Length >= 2 && rhs.Dims.Length <= 5);
+        var od = (OpData)n.UserData!;
+        od.BlockwiseRhs = rhs.Quantization.Type == TfLiteQuantizationType.BlockwiseQuantizationV2;
+        if (od.BlockwiseRhs)
+        {
+            EnsureTypesEq(lhs.Type, TfLiteType.Int8);
+            Ensure(output.Type is TfLiteType.Int8 or TfLiteType.Float32 or TfLiteType.Float16);
+            Ensure(rhs.Type is TfLiteType.Int2 or TfLiteType.Int4 or TfLiteType.UInt4 or TfLiteType.Int8 or TfLiteType.UInt8
+                or TfLiteType.Int16);
+            Ensure(lhs.Params.Scale > 0 && float.IsFinite(lhs.Params.Scale));
+            if (output.Type == TfLiteType.Int8) Ensure(output.Params.Scale > 0 && float.IsFinite(output.Params.Scale));
+            PackedInt.ValidateBlockwiseV2(c, rhs, rhs.Quantization.BlockwiseV2);
+            (od.ActMin, od.ActMax) = (sbyte.MinValue, sbyte.MaxValue);
+            int kb = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
+            EnsureEq(kb, p.AdjY ? rhs.Dims[^1] : rhs.Dims[^2]);
+            // Port note: upstream allocates these per invocation.
+            od.RhsUnpacked.Get<sbyte>(rhs.NumElements);
+            od.XRow.Get<int>(kb);
+            od.BlockSums.Get<long>(kb);
+            return c.ResizeTensor(output, OutputShape(lhs, rhs, p.AdjX, p.AdjY));
+        }
         bool quant = (lhs.Type == TfLiteType.Int8 && rhs.Type == TfLiteType.Int8 && output.Type == TfLiteType.Int8) ||
                      (lhs.Type == TfLiteType.Int16 && rhs.Type == TfLiteType.Int16 && output.Type == TfLiteType.Int16);
         if (!quant && (lhs.Type != TfLiteType.Float32 || rhs.Type != TfLiteType.Float32))
@@ -98,6 +127,11 @@ public static unsafe partial class BatchMatMulKernel
         var lhs = GetInput(c, n, 0);
         var rhs = GetInput(c, n, 1);
         var output = GetOutput(c, n, 0);
+        if (data.BlockwiseRhs)
+        {
+            EvalInt8BlockwiseRhs(c, data, lhs, rhs, p.AdjX, p.AdjY, output);
+            return TfLiteStatus.Ok;
+        }
         if (lhs.Type != TfLiteType.Float32)
         {
             EvalQuantized(p, data, lhs, rhs, output);
@@ -150,6 +184,163 @@ public static unsafe partial class BatchMatMulKernel
             }
         }
         return TfLiteStatus.Ok;
+    }
+}
+
+public static unsafe partial class BatchMatMulKernel
+{
+    /// <summary>Port of batch_matmul.cc EvalInt8BlockwiseRhs (int8 lhs, N-D blockwise quantized rhs).</summary>
+    private static void EvalInt8BlockwiseRhs(TfLiteContext c, OpData d, TfLiteTensor lhs, TfLiteTensor rhs, bool adjX, bool adjY,
+        TfLiteTensor output)
+    {
+        var bq = rhs.Quantization.BlockwiseV2!;
+        PackedInt.ValidateBlockwiseV2(c, rhs, bq);
+        long outSize = output.NumElements;
+        if (outSize == 0) return;
+        Ensure(output.Data != null);
+        int lr = lhs.Dims.Length, rr = rhs.Dims.Length, or = output.Dims.Length;
+        int M = output.Dims[or - 2], N = output.Dims[or - 1];
+        int K = adjX ? lhs.Dims[lr - 2] : lhs.Dims[lr - 1];
+        if (K == 0)
+        {
+            if (output.Type == TfLiteType.Int8)
+                new Span<sbyte>(output.Data, (int)outSize).Fill((sbyte)Math.Clamp(output.Params.ZeroPoint, d.ActMin, d.ActMax));
+            else output.AsBytes().Clear();
+            return;
+        }
+        Ensure(lhs.Data != null);
+        PackedInt.ValidateBlockwiseV2Buffers(c, rhs, bq);
+        var st = c.GetTensor(bq.Scale);
+        var zt = bq.ZeroPoint != TfLiteConstants.OptionalTensor ? c.GetTensor(bq.ZeroPoint) : null;
+        // Port note: the parameters are read once (they must be constant) instead of on every invocation.
+        if (d.Scales.Length != st.NumElements) d.Scales = PackedInt.ReadParamsAsFloat(st);
+        if (zt != null && d.ZeroPoints.Length != zt.NumElements) d.ZeroPoints = PackedInt.ReadParamsAsFloat(zt);
+        sbyte* r8 = (sbyte*)rhs.Data;
+        if (PackedInt.IsPacked(rhs.Type))
+        {
+            r8 = d.RhsUnpacked.Get<sbyte>(rhs.NumElements);
+            PackedInt.Unpack(rhs, r8);
+        }
+        Span<long> lsd = stackalloc long[lr];
+        Span<long> rsd = stackalloc long[rr];
+        Span<long> ss = stackalloc long[rr];
+        Span<long> zs = stackalloc long[rr];
+        lsd[lr - 1] = 1;
+        for (int i = lr - 2; i >= 0; i--) lsd[i] = lsd[i + 1] * lhs.Dims[i + 1];
+        rsd[rr - 1] = 1;
+        for (int i = rr - 2; i >= 0; i--) rsd[i] = rsd[i + 1] * rhs.Dims[i + 1];
+        BlockStrides(st, ss);
+        BlockStrides(zt, zs);
+        long mStrideL = adjX ? lsd[lr - 1] : lsd[lr - 2], kStrideL = adjX ? lsd[lr - 2] : lsd[lr - 1];
+        int kAxis = adjY ? rr - 1 : rr - 2, nAxis = adjY ? rr - 2 : rr - 1;
+        long kStrideR = rsd[kAxis], nStrideR = rsd[nAxis];
+        int kBlock = bq.BlockShape[kAxis], nBlock = bq.BlockShape[nAxis];
+        int numKBlocks = 1 + (K - 1) / kBlock;
+        int batchRank = or - 2, lhsLead = or - lr, rhsLead = or - rr;
+        long numBatches = 1;
+        for (int b = 0; b < batchRank; b++) numBatches *= output.Dims[b];
+        sbyte* lhsData = (sbyte*)lhs.Data;
+        int lhsZp = lhs.Params.ZeroPoint;
+        double lhsScale = lhs.Params.Scale;
+        bool i8 = output.Type == TfLiteType.Int8, f16 = output.Type == TfLiteType.Float16;
+        int outZp = i8 ? output.Params.ZeroPoint : 0;
+        double lhsToOut = i8 ? lhsScale / output.Params.Scale : 0.0;
+        int* xRow = d.XRow.Get<int>(K);
+        long* blockSums = d.BlockSums.Get<long>(numKBlocks);
+        var rtype = rhs.Type;
+        byte* ru8 = rhs.Data;
+        short* r16 = (short*)rhs.Data;
+        fixed (float* scales = d.Scales, zps = d.ZeroPoints)
+        {
+            for (long bi = 0; bi < numBatches; bi++)
+            {
+                long rem = bi, lOff = 0, rOff = 0, sOff = 0, zOff = 0;
+                for (int b = batchRank - 1; b >= 0; b--)
+                {
+                    int outDim = output.Dims[b];
+                    int coord = (int)(rem % outDim);
+                    rem /= outDim;
+                    if (b >= lhsLead)
+                    {
+                        int ax = b - lhsLead;
+                        lOff += (lhs.Dims[ax] == 1 ? 0 : coord) * lsd[ax];
+                    }
+                    if (b >= rhsLead)
+                    {
+                        int ax = b - rhsLead;
+                        int rc = rhs.Dims[ax] == 1 ? 0 : coord;
+                        rOff += rc * rsd[ax];
+                        int bc = rc / bq.BlockShape[ax];
+                        sOff += bc * ss[ax];
+                        zOff += bc * zs[ax];
+                    }
+                }
+                sbyte* lb = lhsData + lOff;
+                long outBatch = bi * ((long)M * N);
+                for (int m = 0; m < M; m++)
+                {
+                    sbyte* lrow = lb + m * mStrideL;
+                    for (int kb = 0; kb < numKBlocks; kb++)
+                    {
+                        int ks = kb * kBlock, ke = ks + Math.Min(kBlock, K - ks);
+                        long sum = 0;
+                        for (int k = ks; k < ke; k++)
+                        {
+                            int xc = lrow[k * kStrideL] - lhsZp;
+                            xRow[k] = xc;
+                            sum += xc;
+                        }
+                        blockSums[kb] = sum;
+                    }
+                    long outRow = outBatch + (long)m * N;
+                    for (int nn = 0; nn < N; nn++)
+                    {
+                        long col = rOff + nn * nStrideR;
+                        int nb = nn / nBlock;
+                        long sBase = sOff + nb * ss[nAxis], zBase = zOff + nb * zs[nAxis];
+                        double acc = 0.0;
+                        for (int kb = 0; kb < numKBlocks; kb++)
+                        {
+                            int ks = kb * kBlock, ke = ks + Math.Min(kBlock, K - ks);
+                            long dot = 0;
+                            if (rtype == TfLiteType.UInt8)
+                                for (int k = ks; k < ke; k++) dot += (long)xRow[k] * ru8[col + k * kStrideR];
+                            else if (rtype == TfLiteType.Int16)
+                                for (int k = ks; k < ke; k++) dot += (long)xRow[k] * r16[col + k * kStrideR];
+                            else
+                                for (int k = ks; k < ke; k++) dot += (long)xRow[k] * r8[col + k * kStrideR];
+                            float sw = scales[sBase + kb * ss[kAxis]];
+                            float zw = zt != null ? zps[zBase + kb * zs[kAxis]] : 0f;
+                            acc += (double)sw * ((double)dot - (double)zw * (double)blockSums[kb]);
+                        }
+                        long oi = outRow + nn;
+                        if (i8)
+                        {
+                            double rounded = Math.Round(acc * lhsToOut, MidpointRounding.AwayFromZero) + outZp;
+                            ((sbyte*)output.Data)[oi] = double.IsNaN(rounded) ? (sbyte)0 : (sbyte)(int)Math.Clamp(rounded, d.ActMin, d.ActMax);
+                        }
+                        else
+                        {
+                            float v = (float)(acc * lhsScale);
+                            if (f16) ((Half*)output.Data)[oi] = (Half)v;
+                            else ((float*)output.Data)[oi] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void BlockStrides(TfLiteTensor? t, Span<long> s)
+    {
+        s.Clear();
+        if (t == null) return;
+        long stride = 1;
+        for (int d = s.Length - 1; d >= 0; d--)
+        {
+            s[d] = t.Dims[d] == 1 ? 0 : stride;
+            stride *= t.Dims[d];
+        }
     }
 }
 

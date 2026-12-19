@@ -942,37 +942,236 @@ public static unsafe class UpdateLookupKernels
         InplaceOperator = TfLiteInPlaceOp.Input0Shared,
     };
 
+    // EMBEDDING_LOOKUP: port of tflite/kernels/embedding_lookup.cc (EvalSimple, EvalHybrid, EvalBlockwise,
+    // EvalBlockwiseV2).
     public static TfLiteRegistration RegisterEmbeddingLookup() => new()
     {
         Prepare = (c, n) =>
         {
             EnsureEq(NumInputs(n), 2);
+            EnsureEq(NumOutputs(n), 1);
             var lookup = GetInput(c, n, 0); var value = GetInput(c, n, 1); var output = GetOutput(c, n, 0);
             EnsureEq(NumDimensions(lookup), 1);
             EnsureTypesEq(lookup.Type, TfLiteType.Int32);
             Ensure(NumDimensions(value) >= 2);
-            EnsureMsg(value.Type == TfLiteType.Float32 || value.Type == output.Type,
-                "Hybrid EMBEDDING_LOOKUP is not supported yet by the C# port.");
+            if (value.Quantization.Type == TfLiteQuantizationType.BlockwiseQuantizationV2)
+            {
+                PackedInt.ValidateBlockwiseV2(c, value, value.Quantization.BlockwiseV2);
+                Ensure(value.Type is TfLiteType.Int2 or TfLiteType.Int4 or TfLiteType.UInt4 or TfLiteType.Int8
+                    or TfLiteType.UInt8 or TfLiteType.Int16);
+                Ensure(output.Type is TfLiteType.Float32 or TfLiteType.Float16);
+            }
+            else if (value.Quantization.Affine is { } q)
+            {
+                if (value.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int4 or TfLiteType.Int2 &&
+                    output.Type == TfLiteType.Float32)
+                    Ensure(q.ZeroPoint.Length > 0 && q.ZeroPoint[0] == 0); // EvalHybrid: symmetric only
+                if (q.Scale.Length > 1)
+                {
+                    Ensure(value.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int4 or TfLiteType.Int2);
+                    Ensure(output.Type is TfLiteType.Float32 or TfLiteType.Float16);
+                    EnsureEq(q.QuantizedDimension, 0);
+                    EnsureEq(q.Scale.Length, value.Dims[0]);
+                    Ensure(q.ZeroPoint.Length == value.Dims[0] || q.ZeroPoint.Length == 1);
+                }
+            }
+            // ResizeLookupOutputTensor; the output type comes from the model.
+            if (output.Type == TfLiteType.NoType) output.Type = value.Type;
             var shape = CopyDims(value);
             shape[0] = lookup.Dims[0];
-            output.Type = value.Type;
             return c.ResizeTensor(output, shape);
         },
         Invoke = (c, n) =>
         {
             var lookup = GetInput(c, n, 0); var value = GetInput(c, n, 1); var output = GetOutput(c, n, 0);
-            int es = ShapeHelpers.ElementSize(value);
-            long row = value.NumElements / value.Dims[0] * es;
-            int rows = value.Dims[0];
-            for (int i = 0; i < lookup.Dims[0]; i++)
-            {
-                int idx = ((int*)lookup.Data)[i];
-                EnsureMsg(idx >= 0 && idx < rows, $"Embedding Lookup: index out of bounds. Got {idx}, and bounds are [0, {rows - 1}]");
-                Buffer.MemoryCopy(value.Data + idx * row, output.Data + i * row, row, row);
-            }
+            if (value.Quantization.Type == TfLiteQuantizationType.BlockwiseQuantizationV2)
+                EmbeddingLookupBlockwiseV2(c, lookup, value, output);
+            else if (value.Quantization.Type == TfLiteQuantizationType.BlockwiseQuantization)
+                EmbeddingLookupBlockwise(c, lookup, value, output);
+            else if (value.Type != output.Type && output.Type is TfLiteType.Float32 or TfLiteType.Float16)
+                EmbeddingLookupHybrid(lookup, value, output);
+            else
+                EmbeddingLookupSimple(lookup, value, output);
             return TfLiteStatus.Ok;
         },
     };
+
+    private static void ValidateLookupIndex(int idx, int rows) =>
+        EnsureMsg(idx >= 0 && idx < rows, $"Embedding Lookup: index out of bounds. Got {idx}, and bounds are [0, {rows - 1}]");
+
+    private static void EmbeddingLookupSimple(TfLiteTensor lookup, TfLiteTensor value, TfLiteTensor output)
+    {
+        int count = lookup.Dims[0];
+        if (count == 0) return;
+        int rows = value.Dims[0];
+        Ensure(rows > 0);
+        long rowBytes = value.Bytes / rows;
+        for (int i = 0; i < count; i++)
+        {
+            int idx = ((int*)lookup.Data)[i];
+            ValidateLookupIndex(idx, rows);
+            if (rowBytes > 0) Buffer.MemoryCopy(value.Data + idx * rowBytes, output.Data + i * rowBytes, rowBytes, rowBytes);
+        }
+    }
+
+    private static void StoreF(TfLiteTensor output, long i, float v)
+    {
+        if (output.Type == TfLiteType.Float16) ((Half*)output.Data)[i] = (Half)v;
+        else ((float*)output.Data)[i] = v;
+    }
+
+    /// <summary>Unpack4Bit / Unpack2Bit: the value is shifted to the top of an int8 and the scale divided by 16 / 64.</summary>
+    private static void UnpackSubByte(TfLiteType type, float scale, long count, long elemOffset, byte* value, TfLiteTensor output, long outOff)
+    {
+        if (type == TfLiteType.Int2)
+        {
+            float s0 = scale / 64;
+            byte* v = value + (elemOffset >> 2);
+            for (long j = 0; j < count; j++)
+            {
+                int b = v[j >> 2];
+                int sh = (int)(j & 3) * 2;
+                StoreF(output, outOff + j, (sbyte)(byte)((b << (6 - sh)) & 0xC0) * s0);
+            }
+        }
+        else
+        {
+            float s0 = scale / 16;
+            byte* v = value + (elemOffset >> 1);
+            for (long j = 0; j < count; j++)
+            {
+                int b = v[j >> 1];
+                StoreF(output, outOff + j, (sbyte)(byte)((j & 1) == 0 ? b << 4 : b & 0xF0) * s0);
+            }
+        }
+    }
+
+    private static void EmbeddingLookupHybrid(TfLiteTensor lookup, TfLiteTensor value, TfLiteTensor output)
+    {
+        int rows = value.Dims[0];
+        long cols = value.NumElements / Math.Max(rows, 1);
+        var q = value.Quantization.Affine;
+        // Port note: upstream reads the table through an int8 pointer for every type (uint8 included).
+        sbyte* v = (sbyte*)value.Data;
+        bool sub = value.Type is TfLiteType.Int4 or TfLiteType.Int2;
+        for (int i = 0; i < lookup.Dims[0]; i++)
+        {
+            int idx = ((int*)lookup.Data)[i];
+            ValidateLookupIndex(idx, rows);
+            long outOff = i * cols;
+            float scale = value.Params.Scale;
+            if (q is { Scale.Length: > 1 }) scale = q.Scale[idx];
+            if (sub) UnpackSubByte(value.Type, scale, cols, idx * cols, value.Data, output, outOff);
+            else
+                for (long j = 0; j < cols; j++) StoreF(output, outOff + j, v[idx * cols + j] * scale);
+        }
+    }
+
+    private static void EmbeddingLookupBlockwise(TfLiteContext c, TfLiteTensor lookup, TfLiteTensor value, TfLiteTensor output)
+    {
+        EnsureMsg(value.Type is TfLiteType.Int4 or TfLiteType.Int2, "Embedding Lookup: Blockwise embedding lookup only supports Int4 and Int2 data");
+        EnsureMsg(output.Type is TfLiteType.Float32 or TfLiteType.Float16,
+            "Embedding Lookup: Blockwise embedding lookup only supports Float32 and Float16 outputs");
+        EnsureMsg(value.Dims.Length == 2, "Embedding Lookup: Blockwise embedding lookup only supports 2D data");
+        int rows = value.Dims[0];
+        long cols = value.Dims[1];
+        var p = value.Quantization.Blockwise!;
+        var scale = c.GetTensor(p.Scale);
+        int bs = p.BlockSize;
+        EnsureMsg(bs > 0 && cols % bs == 0, $"Embedding Lookup: lookup dimension {cols} must be divisible by blocksize {bs}");
+        long blocks = cols / bs;
+        for (int i = 0; i < lookup.Dims[0]; i++)
+        {
+            int idx = ((int*)lookup.Data)[i];
+            ValidateLookupIndex(idx, rows);
+            for (long j = 0; j < blocks; j++)
+            {
+                float sf = (float)((Half*)scale.Data)[idx * blocks + j];
+                UnpackSubByte(value.Type, sf, bs, idx * cols + j * bs, value.Data, output, i * cols + j * bs);
+            }
+        }
+    }
+
+    private static void EmbeddingLookupBlockwiseV2(TfLiteContext c, TfLiteTensor lookup, TfLiteTensor value, TfLiteTensor output)
+    {
+        int lookupSize = lookup.Dims[0];
+        if (lookupSize == 0) return;
+        var p = value.Quantization.BlockwiseV2!;
+        PackedInt.ValidateBlockwiseV2Buffers(c, value, p);
+        Ensure(output.Data != null);
+        int rank = value.Dims.Length;
+        int rows = value.Dims[0];
+        long cols = 1;
+        for (int d = 1; d < rank; d++) cols *= value.Dims[d];
+        var st = c.GetTensor(p.Scale);
+        var zt = p.ZeroPoint != TfLiteConstants.OptionalTensor ? c.GetTensor(p.ZeroPoint) : null;
+        Span<long> ss = stackalloc long[rank];
+        Span<long> zs = stackalloc long[rank];
+        Span<int> lineCoords = stackalloc int[rank];
+        BlockStrides(st, ss);
+        BlockStrides(zt, zs);
+        int last = rank - 1;
+        long lineSize = value.Dims[last];
+        long lineBlock = p.BlockShape[last];
+        long numLines = lineSize == 0 ? 0 : cols / lineSize;
+        for (int i = 0; i < lookupSize; i++)
+        {
+            int idx = ((int*)lookup.Data)[i];
+            ValidateLookupIndex(idx, rows);
+            long valueOffset = idx * cols, outputOffset = i * cols;
+            long rowBlock = idx / p.BlockShape[0];
+            lineCoords.Clear();
+            for (long line = 0; line < numLines; line++)
+            {
+                long si = rowBlock * ss[0], zi = rowBlock * zs[0];
+                for (int d = 1; d < last; d++)
+                {
+                    long bc = lineCoords[d] / p.BlockShape[d];
+                    si += bc * ss[d];
+                    zi += bc * zs[d];
+                }
+                long lineOffset = line * lineSize;
+                // DequantizeBlockwiseLine
+                for (long start = 0; start < lineSize; start += lineBlock)
+                {
+                    float scale = PackedInt.ParamAsFloat(st, si);
+                    float zp = zt == null ? 0f : PackedInt.ParamAsFloat(zt, zi);
+                    long end = Math.Min(lineSize, start + lineBlock);
+                    for (long k = start; k < end; k++)
+                    {
+                        long e = valueOffset + lineOffset + k;
+                        float qv = value.Type switch
+                        {
+                            TfLiteType.Int8 => ((sbyte*)value.Data)[e],
+                            TfLiteType.UInt8 => value.Data[e],
+                            TfLiteType.Int16 => ((short*)value.Data)[e],
+                            _ => PackedInt.Get(value.Data, value.Type, e),
+                        };
+                        StoreF(output, outputOffset + lineOffset + k, scale * (qv - zp));
+                    }
+                    si += ss[last];
+                    zi += zs[last];
+                }
+                for (int d = last - 1; d >= 1; d--)
+                {
+                    if (++lineCoords[d] < value.Dims[d]) break;
+                    lineCoords[d] = 0;
+                }
+            }
+        }
+    }
+
+    private static void BlockStrides(TfLiteTensor? t, Span<long> s)
+    {
+        s.Clear();
+        if (t == null) return;
+        long stride = 1;
+        for (int d = s.Length - 1; d >= 0; d--)
+        {
+            s[d] = t.Dims[d] == 1 ? 0 : stride;
+            stride *= t.Dims[d];
+        }
+    }
 
     public static TfLiteRegistration RegisterAddN() => new()
     {

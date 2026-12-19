@@ -76,7 +76,9 @@ public static unsafe class QuantizeKernel
                 "Per-channel requantization is not supported by QUANTIZE.");
             if (input.Type == TfLiteType.Float32)
             {
-                Ensure(output.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16);
+                Ensure(output.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16 or TfLiteType.Int4 or TfLiteType.UInt4);
+                if (PackedInt.IsPacked(output.Type))
+                    EnsureMsg(output.Quantization.Affine!.Scale.Length == 1, $"Per-channel QUANTIZE to {output.Type.GetName()} is not supported.");
             }
             else
             {
@@ -93,6 +95,23 @@ public static unsafe class QuantizeKernel
             var output = GetOutput(c, n, 0);
             var data = (OpData)n.UserData!;
             long count = input.NumElements;
+            if (input.Type == TfLiteType.Float32 && PackedInt.IsPacked(output.Type))
+            {
+                // AffineQuantizeToInt4 / ToUInt4: round(val / (float)scale) + zp, clamped to [-8, 7] / [0, 15], packed.
+                float scale4 = (float)(double)output.Params.Scale;
+                var (lo, hi) = output.Type == TfLiteType.Int4 ? (-8, 7) : (0, 15);
+                float* src = (float*)input.Data;
+                output.AsBytes().Clear();
+                for (long i = 0; i < count; i++)
+                {
+                    // Port note: static_cast<int32_t> of NaN / out-of-range floats is INT_MIN on x86 (cvttss2si);
+                    // .NET saturates (NaN -> 0), so the x86 result is reproduced explicitly.
+                    float r = TfLiteRound(src[i] / scale4);
+                    int v = unchecked((float.IsNaN(r) || r >= 2147483648f || r < -2147483648f ? int.MinValue : (int)r) + output.Params.ZeroPoint);
+                    PackedInt.OrInto(output.Data, output.Type, i, Math.Min(Math.Max(v, lo), hi));
+                }
+                return TfLiteStatus.Ok;
+            }
             var (min, max) = QuantRange.Of(output.Type);
             int zp = output.Params.ZeroPoint;
             if (input.Type == TfLiteType.Float32 && output.Quantization.Affine is { Scale.Length: > 1 } pc)

@@ -437,6 +437,28 @@ public static unsafe class CastKernel
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
             long count = input.NumElements;
+            EnsureEq(count, output.NumElements);
+            if (PackedInt.IsPacked(output.Type))
+            {
+                // castFloatToInt4 / Int2 / Uint4: clamp to the type's range, truncate, pack.
+                if (input.Type != TfLiteType.Float32) throw new TfLiteException($"Cast: unsupported output type {output.Type.GetName()}");
+                var (lo, hi) = output.Type switch { TfLiteType.Int4 => (-8f, 7f), TfLiteType.Int2 => (-2f, 1f), _ => (0f, 15f) };
+                output.AsBytes().Clear();
+                float* x = (float*)input.Data;
+                for (long i = 0; i < count; i++)
+                {
+                    // std::max(lo, std::min(hi, x)) (a NaN input gives hi).
+                    float m = x[i] < hi ? x[i] : hi;
+                    PackedInt.OrInto(output.Data, output.Type, i, (sbyte)(lo < m ? m : lo));
+                }
+                return TfLiteStatus.Ok;
+            }
+            if (PackedInt.IsPacked(input.Type))
+            {
+                for (long i = 0; i < count; i++)
+                    Write(output, i, new Val(0, PackedInt.Get(input.Data, input.Type, i), 0, 1));
+                return TfLiteStatus.Ok;
+            }
             for (long i = 0; i < count; i++)
                 Write(output, i, Read(input, i));
             return TfLiteStatus.Ok;

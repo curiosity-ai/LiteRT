@@ -1958,6 +1958,187 @@ def _():
     return m.build(), [RNG.integers(-128, 128, (3, 24)).astype(np.int8)]
 
 
+
+@case("q_int4_data_ops")
+def _():
+    # Non-constant int4 / uint4 tensors (QUANTIZE outputs) through the element-moving kernels and CAST.
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [4, 6], np.float32)
+    idx = m.input("idx", [3], np.int32)
+    q4 = m.tensor("q4", [4, 6], np.float32)
+    m.tensors[q4].type = fb.TensorType.INT4
+    qp = fb.QuantizationParametersT(); qp.scale, qp.zeroPoint = [0.25], [1]
+    m.tensors[q4].quantization = qp
+    m.op("QUANTIZE", [x], [q4])
+    qu = m.tensor("qu", [4, 6], np.float32)
+    m.tensors[qu].type = fb.TensorType.UINT4
+    qpu = fb.QuantizationParametersT(); qpu.scale, qpu.zeroPoint = [0.3], [7]
+    m.tensors[qu].quantization = qpu
+    m.op("QUANTIZE", [x], [qu])
+
+    def i4(name, shape, like=q4):
+        t = m.tensor(name, shape, np.float32)
+        m.tensors[t].type = m.tensors[like].type
+        m.tensors[t].quantization = m.tensors[like].quantization
+        return t
+
+    outs = []
+
+    def out8(t, shape):
+        o = m.tensor(f"o{len(outs)}", shape, np.int8)
+        m.op("CAST", [t], [o])
+        outs.append(o)
+
+    out8(q4, [4, 6])
+    out8(qu, [4, 6])
+    # Gather along axis 0 (upstream's int4 gather copies inner_size / 2 bytes, so it needs an even inner size).
+    g = i4("gathered", [3, 6])
+    go = fb.GatherOptionsT(); go.axis = 0
+    m.op("GATHER", [q4, idx], [g], "GatherOptions", go)
+    out8(g, [3, 6])
+    sl = i4("sliced", [2, 3])
+    m.op("SLICE", [q4, m.const("begin", np.array([1, 2], np.int32)), m.const("size", np.array([2, 3], np.int32))], [sl])
+    out8(sl, [2, 3])
+    for like, nm in [(q4, "tr"), (qu, "tru")]:
+        tr = i4(nm, [6, 4], like)
+        m.op("TRANSPOSE", [like, m.const(nm + "_perm", np.array([1, 0], np.int32))], [tr])
+        out8(tr, [6, 4])
+    cc = i4("concat", [7, 6])
+    co = fb.ConcatenationOptionsT(); co.axis = 0
+    m.op("CONCATENATION", [q4, g], [cc], "ConcatenationOptions", co)
+    out8(cc, [7, 6])
+    du = i4("dus", [4, 6])
+    m.op("DYNAMIC_UPDATE_SLICE", [q4, sl, m.const("start", np.array([2, 1], np.int32))], [du])
+    out8(du, [4, 6])
+    # CAST packed -> float / int32 and float -> packed (then back).
+    f = m.tensor("q4f", [4, 6], np.float32)
+    m.op("CAST", [q4], [f])
+    outs.append(f)
+    i32 = m.tensor("qui32", [4, 6], np.int32)
+    m.op("CAST", [qu], [i32])
+    outs.append(i32)
+    for tt in ["INT4", "UINT4", "INT2"]:
+        c4 = m.tensor("c_" + tt, [4, 6], np.float32)
+        m.tensors[c4].type = getattr(fb.TensorType, tt)
+        m.op("CAST", [x], [c4])
+        out8(c4, [4, 6])
+    m.output(*outs)
+    xv = (RNG.standard_normal((4, 6)) * 4).astype(np.float32)
+    xv[0, :3] = [np.nan, 100.0, -100.0]
+    return m.build(), [xv, np.array([3, 0, 2], np.int32)]
+
+
+@case("embedding_lookup_quant")
+def _():
+    # EMBEDDING_LOOKUP on quantized tables: hybrid int8 / uint8 / int4 / int2 (per-tensor and per-row scales,
+    # float32 / float16 outputs), BlockwiseQuantization int4 / int2 (fp16 block scales) and N-D blockwise.
+    m = hand_model()
+    ids = m.input("ids", [4], np.int32)
+    outs = []
+    rows, cols = 6, 10
+    specs = [(np.int8, (-128, 128), (0.02, 0), np.float32), (np.uint8, (0, 256), (0.01, 0), np.float32),
+             ("INT4", (-8, 8), (RNG.random(rows) * 0.1 + 0.01, [0] * rows, 0), np.float32),
+             ("INT2", (-2, 2), (0.3, 0), np.float16),
+             (np.int8, (-128, 128), (RNG.random(rows) * 0.05, [0] * rows, 0), np.float16)]
+    for i, (tt, rng, q, odt) in enumerate(specs):
+        vals = RNG.integers(*rng, (rows, cols))
+        w = m.packed_const(f"t{i}", vals, tt, quant=q) if isinstance(tt, str) else m.const(f"t{i}", vals.astype(tt), quant=q)
+        o = m.tensor(f"o{i}", [4, cols], odt)
+        m.op("EMBEDDING_LOOKUP", [ids, w], [o])
+        outs.append(o)
+    for i, (tt, rng) in enumerate([("INT4", (-8, 8)), ("INT2", (-2, 2))]):
+        bs = 4 if tt == "INT4" else 8
+        sc = m.const(f"bs{i}", (RNG.random((rows, 16 // bs)) * 0.1 + 0.01).astype(np.float16))
+        w = m.packed_const(f"bt{i}", RNG.integers(*rng, (rows, 16)), tt, quant=m.blockwise(sc, block_size=bs))
+        o = m.tensor(f"bo{i}", [4, 16], np.float32 if i == 0 else np.float16)
+        m.op("EMBEDDING_LOOKUP", [ids, w], [o])
+        outs.append(o)
+    # N-D blockwise: [6, 3, 10] table, block_shape [2, 2, 4] with partial blocks, zero points.
+    sc = m.const("v2s", (RNG.random((3, 2, 3)) * 0.1 + 0.01).astype(np.float32))
+    zp = m.const("v2z", RNG.integers(0, 4, (3, 1, 3)).astype(np.int8))
+    w = m.packed_const("v2t", RNG.integers(0, 16, (rows, 3, 10)), "UINT4", quant=m.blockwise(sc, zp, block_shape=[2, 2, 4]))
+    o = m.tensor("v2o", [4, 3, 10], np.float32)
+    m.op("EMBEDDING_LOOKUP", [ids, w], [o])
+    outs.append(o)
+    m.output(*outs)
+    return m.build(), [np.array([5, 0, 2, 5], np.int32)]
+
+
+
+@case("q_conv_int4")
+def _():
+    # CONV_2D / DEPTHWISE_CONV_2D with int4 filters (unpacked to int8): int8 per-channel and hybrid conv.
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [1, 6, 6, 4], np.int8, quant=(0.05, -2))
+    xf = m.input("xf", [1, 6, 6, 4], np.float32)
+    outs = []
+    co = fb.Conv2DOptionsT(); co.padding, co.strideH, co.strideW = fb.Padding.SAME, 1, 1
+    co.fusedActivationFunction = fb.ActivationFunctionType.RELU
+    oc = 5
+    ws = RNG.random(oc) * 0.1 + 0.02
+    w = m.packed_const("w", RNG.integers(-8, 8, (oc, 3, 3, 4)), "INT4", quant=(ws, [0] * oc, 0))
+    b = m.const("b", RNG.integers(-500, 500, oc).astype(np.int32), quant=(0.05 * ws, [0] * oc, 0))
+    o = m.tensor("conv", [1, 6, 6, oc], np.int8, quant=(0.3, -10))
+    m.op("CONV_2D", [x, w, b], [o], "Conv2DOptions", co)
+    outs.append(o)
+    wh = m.packed_const("wh", RNG.integers(-8, 8, (oc, 3, 3, 4)), "INT4", quant=(ws, [0] * oc, 0))
+    bh = m.const("bh", randn(oc))
+    oh = m.tensor("hconv", [1, 6, 6, oc], np.float32)
+    m.op("CONV_2D", [xf, wh, bh], [oh], "Conv2DOptions", co)
+    outs.append(oh)
+    do = fb.DepthwiseConv2DOptionsT(); do.padding, do.strideH, do.strideW, do.depthMultiplier = fb.Padding.VALID, 1, 1, 2
+    dws = RNG.random(8) * 0.1 + 0.02
+    dw = m.packed_const("dw", RNG.integers(-8, 8, (1, 3, 3, 8)), "INT4", quant=(dws, [0] * 8, 3))
+    db = m.const("db", RNG.integers(-500, 500, 8).astype(np.int32), quant=(0.05 * dws, [0] * 8, 0))
+    od = m.tensor("dconv", [1, 4, 4, 8], np.int8, quant=(0.2, 3))
+    m.op("DEPTHWISE_CONV_2D", [x, dw, db], [od], "DepthwiseConv2DOptions", do)
+    outs.append(od)
+    m.output(*outs)
+    return m.build(), [RNG.integers(-128, 128, (1, 6, 6, 4)).astype(np.int8), randn(1, 6, 6, 4)]
+
+
+
+@case("q_batch_matmul_blockwise")
+def _():
+    # BATCH_MATMUL with int8 lhs and an N-D blockwise quantized constant rhs (EvalInt8BlockwiseRhs):
+    # broadcast batches, adj_x / adj_y, int8 / float32 / float16 outputs.
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [2, 3, 40], np.int8, quant=(0.05, 3))
+    xt = m.input("xt", [2, 40, 3], np.int8, quant=(0.04, -1))
+    outs = []
+    for i, (lhs, adj_x, rshape, adj_y, tt, rng, bs, zp, out) in enumerate([
+            (x, False, (40, 6), False, "INT4", (-8, 8), (16, 1), None, "int8"),
+            (x, False, (2, 6, 40), True, "UINT4", (0, 16), (1, 2, 10), "int8", "float32"),
+            (xt, True, (1, 40, 6), False, np.int8, (-127, 128), (1, 40, 3), "float", "float16"),
+            (x, False, (40, 6), False, "INT2", (-2, 2), (8, 6), None, "int8")]):
+        nb = tuple(-(-a // b) for a, b in zip(rshape, bs))
+        sc = m.const(f"s{i}", (RNG.random(nb) * 0.05 + 0.01).astype(np.float32))
+        zpi = -1
+        if zp == "int8":
+            zpi = m.const(f"z{i}", RNG.integers(5, 10, nb).astype(np.int8))
+        elif zp == "float":
+            zpi = m.const(f"z{i}", np.full(nb, 0.5, np.float32))
+        q = m.blockwise(sc, zpi, block_shape=bs)
+        vals = RNG.integers(*rng, rshape)
+        if isinstance(tt, str):
+            w = m.packed_const(f"w{i}", vals, tt, quant=q)
+        else:
+            w = m.const(f"w{i}", vals.astype(tt))
+            m.tensors[w].quantization = q
+        if out == "int8":
+            o = m.tensor(f"o{i}", [2, 3, 6], np.int8, quant=(0.5, -4))
+        else:
+            o = m.tensor(f"o{i}", [2, 3, 6], np.float32 if out == "float32" else np.float16)
+        bo = fb.BatchMatMulOptionsT(); bo.adjX, bo.adjY = adj_x, adj_y
+        m.op("BATCH_MATMUL", [lhs, w], [o], "BatchMatMulOptions", bo)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [RNG.integers(-128, 128, (2, 3, 40)).astype(np.int8), RNG.integers(-128, 128, (2, 40, 3)).astype(np.int8)]
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None

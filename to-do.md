@@ -143,9 +143,13 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] int8 per-tensor FULLY_CONNECTED now rescales in double like FullyConnectedInt8 (kReference); the fixed-point
       multiplier (= upstream optimized kernel) differed on exact ties
 - [ ] FULLY_CONNECTED non-constant int8 weights, shuffled 4x16 weights
-- [ ] int4 / int2 tensors in the other kernels that accept them upstream: CONV_2D / DEPTHWISE_CONV_2D (hybrid and
-      int8 filters), EMBEDDING_LOOKUP, GATHER, SLICE, CAST, CONCATENATION, UNPACK, TRANSPOSE, DYNAMIC_UPDATE_SLICE,
-      BATCH_MATMUL, QUANTIZE
+- [x] int4 / int2 tensors in the other kernels: CONV_2D / DEPTHWISE_CONV_2D (constant int4 filters unpacked, int8 and
+      hybrid), EMBEDDING_LOOKUP (hybrid int8 / uint8 / int4 / int2 tables, per-row scales, f16 output, BlockwiseQuantization
+      and N-D blockwise tables), GATHER / SLICE / TRANSPOSE / CONCATENATION / DYNAMIC_UPDATE_SLICE (`PackedDispatch`:
+      int8 kernel on unpacked values), CAST (int4 / uint4 / int2 <-> other types), QUANTIZE float -> int4 / uint4,
+      BATCH_MATMUL with an N-D blockwise rhs (EvalInt8BlockwiseRhs); goldens `q_int4_data_ops`, `q_conv_int4`,
+      `embedding_lookup_quant`, `q_batch_matmul_blockwise`
+- [ ] BATCH_MATMUL int8 -> float32 / float16 / int32 outputs (EvalInt8Float / EvalInt8Int32), int16 x int8
 - [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
 - [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses paired taps + vpdpwssd
 - [x] CONV_2D / DEPTHWISE_CONV_2D uint8 (VNNI GEMM with row-sum correction; paired depthwise, reference for multiplier > 1)
@@ -244,7 +248,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 957 passing.
+- `dotnet test` → 973 passing.
 
 ## Performance status (CPU)
 
@@ -298,6 +302,11 @@ im2col-free 3x3 conv. Benchmarks need warm-up (tiered JIT): the tool runs 100 wa
 
 (record every intentional deviation here)
 
+- int4 GATHER: upstream copies `inner_size / 2` bytes (DCHECKs an even inner size; an odd one copies nothing);
+  the port moves the unpacked values, which agrees whenever upstream's result is defined.
+- QUANTIZE to int4 / uint4 reproduces x86 `static_cast<int32_t>` of NaN / out-of-range values (INT_MIN).
+- Blockwise FULLY_CONNECTED / BATCH_MATMUL read the (constant) block parameters once and keep scratch in OpData;
+  upstream re-reads and re-allocates them on every invocation.
 - String paths of the element-moving kernels (GATHER, GATHER_ND, TILE, SLICE, STRIDED_SLICE) run the numeric int32
   kernel on an index map and then gather the strings in output order (upstream walks the indices with a
   `DynamicBuffer` per kernel); string EQUAL / NOT_EQUAL intern strings to int32 ids. Same outputs, shared validation.

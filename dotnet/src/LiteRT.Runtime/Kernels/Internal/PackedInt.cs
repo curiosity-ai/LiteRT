@@ -53,6 +53,22 @@ public static unsafe class PackedInt
         else throw new TfLiteException($"Unsupported packed bit width {bitWidth}.");
     }
 
+    /// <summary>Element <paramref name="i"/> of a packed int4 / uint4 / int2 buffer (dequantize.h GetBlockwiseQuantizedValue).</summary>
+    public static int Get(byte* data, TfLiteType type, long i) => type switch
+    {
+        TfLiteType.Int2 => (sbyte)(byte)(data[i >> 2] << (6 - (int)(i & 3) * 2)) >> 6,
+        TfLiteType.Int4 => (sbyte)(byte)(data[i >> 1] << (4 - (int)(i & 1) * 4)) >> 4,
+        TfLiteType.UInt4 => (data[i >> 1] >> ((int)(i & 1) * 4)) & 0x0F,
+        _ => throw new TfLiteException($"{type.GetName()} is not a packed type."),
+    };
+
+    /// <summary>ORs element <paramref name="i"/> into a zero-initialized packed buffer (PackInt8IntoDenseInt).</summary>
+    public static void OrInto(byte* data, TfLiteType type, long i, int v)
+    {
+        if (type == TfLiteType.Int2) data[i >> 2] |= (byte)((v & 3) << ((int)(i & 3) * 2));
+        else data[i >> 1] |= (byte)((v & 0x0F) << ((int)(i & 1) * 4));
+    }
+
     public static bool IsPacked(TfLiteType t) => t is TfLiteType.Int4 or TfLiteType.UInt4 or TfLiteType.Int2;
     public static int BitWidth(TfLiteType t) => t == TfLiteType.Int2 ? 2 : 4;
 

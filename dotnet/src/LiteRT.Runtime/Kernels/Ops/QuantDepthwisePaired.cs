@@ -269,6 +269,49 @@ internal static unsafe partial class QuantDepthwise
                 int* fb = a.Filter + c0;
                 bool partial = blk == blocks - 1 && tail < 16;
                 int ox = 0;
+                // Eight outputs per step: eight independent vpdpwssd chains (four left the multiply loop latency-bound).
+                for (; ox <= outW - 8 && !partial; ox += 8)
+                {
+                    Vector512<int> acc0 = default, acc1 = default, acc2 = default, acc3 = default;
+                    Vector512<int> acc4 = default, acc5 = default, acc6 = default, acc7 = default;
+                    long xo = ox * pxStride + c0;
+                    for (int ky = 0; ky < fh; ky++)
+                    {
+                        int* rp = rows[ky] + xo;
+                        int* fp = fb + (long)ky * pairs * cp;
+                        for (int pi = 0; pi < pairs; pi++)
+                        {
+                            var fv = Vector512.Load(fp);
+                            acc0 = Dot2(acc0, Vector512.Load(rp), fv);
+                            acc1 = Dot2(acc1, Vector512.Load(rp + pxStride), fv);
+                            acc2 = Dot2(acc2, Vector512.Load(rp + 2 * pxStride), fv);
+                            acc3 = Dot2(acc3, Vector512.Load(rp + 3 * pxStride), fv);
+                            acc4 = Dot2(acc4, Vector512.Load(rp + 4 * pxStride), fv);
+                            acc5 = Dot2(acc5, Vector512.Load(rp + 5 * pxStride), fv);
+                            acc6 = Dot2(acc6, Vector512.Load(rp + 6 * pxStride), fv);
+                            acc7 = Dot2(acc7, Vector512.Load(rp + 7 * pxStride), fv);
+                            rp += pairStep;
+                            fp += cp;
+                        }
+                    }
+                    sbyte* o = orow + (long)ox * c + c0;
+                    if (fast && !a.UInt8)
+                    {
+                        Requantize.StoreFp32x4(acc0, acc1, acc2, acc3, bias, sc, fhi, zp16, mnb, o, o + c, o + 2 * c, o + 3 * c);
+                        Requantize.StoreFp32x4(acc4, acc5, acc6, acc7, bias, sc, fhi, zp16, mnb, o + 4 * c, o + 5 * c, o + 6 * c, o + 7 * c);
+                    }
+                    else
+                    {
+                        StoreQ(o, Req(acc0, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + c, Req(acc1, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + 2 * c, Req(acc2, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + 3 * c, Req(acc3, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + 4 * c, Req(acc4, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + 5 * c, Req(acc5, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + 6 * c, Req(acc6, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + 7 * c, Req(acc7, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                    }
+                }
                 for (; ox <= outW - 4; ox += 4)
                 {
                     Vector512<int> acc0 = default, acc1 = default, acc2 = default, acc3 = default;

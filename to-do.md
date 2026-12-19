@@ -355,6 +355,9 @@ CPU: closing the XNNPACK gap (in progress)
       16-column tiles) and the paired int8 depthwise (four outputs). Same integers as the float clamp. q_efficientnet_b0
       convs 317 -> 260 us (48x48 16->96 expand 48 -> 31 us); interleaved q_efficientnet_b0 T=1 1.19x -> 1.14x,
       mobilenet_v2_int8 T=1 0.92x
+- [x] int8 paired depthwise: eight outputs per step (eight vpdpwssd chains; four were latency-bound on 3x3 layers):
+      56x56x144 3x3 274 -> ~193 us, 112x112x32 254 -> ~171-235 us (noisy). Processing channel-block groups outermost (to
+      keep the ring in L1) made no consistent difference and was dropped
 - Investigated, not adopted: splitting threaded GEMMs by weight panels when W > A + C (f_densenet121 T=4 slightly
   worse), pinning workers to CPUs (inconclusive within noise). Measured: at T=4, MobileNetV2's layers cost ~1.9x their
   isolated time in sequence (isolated sum 1.33 ms, in order 2.5 ms) and DenseNet121's convs 2.3x, from activations /

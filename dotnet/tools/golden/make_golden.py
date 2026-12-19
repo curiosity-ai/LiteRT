@@ -2139,6 +2139,43 @@ def _():
     return m.build(), [RNG.integers(-128, 128, (2, 3, 40)).astype(np.int8), RNG.integers(-128, 128, (2, 40, 3)).astype(np.int8)]
 
 
+
+@case("q_batch_matmul_mixed")
+def _():
+    # BATCH_MATMUL: hybrid float x int8 (per-tensor / per-channel, symmetric / asymmetric inputs, adj flags,
+    # broadcast), int8 x int8 -> float32 / float16 / int32, int16 x int8 -> int16.
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    xf = m.input("xf", [2, 3, 12], np.float32)
+    x8 = m.input("x8", [2, 3, 12], np.int8, quant=(0.05, 2))
+    x0 = m.input("x0", [2, 3, 12], np.int8, quant=(0.05, 0))
+    x16 = m.input("x16", [2, 3, 12], np.int16, quant=(0.001, 0))
+    outs = []
+
+    def bmm(lhs, rhs, out, adj_x=False, adj_y=False, asym=False):
+        bo = fb.BatchMatMulOptionsT(); bo.adjX, bo.adjY, bo.asymmetricQuantizeInputs = adj_x, adj_y, asym
+        m.op("BATCH_MATMUL", [lhs, rhs], [out], "BatchMatMulOptions", bo)
+        outs.append(out)
+
+    w = m.const("w", RNG.integers(-127, 128, (12, 5)).astype(np.int8), quant=(0.02, 0))
+    bmm(xf, w, m.tensor("h0", [2, 3, 5], np.float32))
+    wc = m.const("wc", RNG.integers(-127, 128, (2, 12, 5)).astype(np.int8), quant=(RNG.random(5) * 0.03 + 0.01, [0] * 5, 2))
+    bmm(xf, wc, m.tensor("h1", [2, 3, 5], np.float32), asym=True)
+    wt = m.const("wt", RNG.integers(-127, 128, (5, 12)).astype(np.int8), quant=(RNG.random(5) * 0.03 + 0.01, [0] * 5, 0))
+    bmm(xf, wt, m.tensor("h2", [2, 3, 5], np.float32), adj_y=True, asym=True)
+    r8 = m.const("r8", RNG.integers(-128, 128, (12, 4)).astype(np.int8), quant=(0.03, -3))
+    bmm(x8, r8, m.tensor("f32", [2, 3, 4], np.float32))
+    bmm(x8, r8, m.tensor("f16", [2, 3, 4], np.float16))
+    r0 = m.const("r0", RNG.integers(-128, 128, (2, 4, 12)).astype(np.int8), quant=(0.03, 0))
+    bmm(x0, r0, m.tensor("i32", [2, 3, 4], np.int32, quant=(0.0015, 0)), adj_y=True)
+    r16 = m.const("r16", RNG.integers(-127, 128, (12, 4)).astype(np.int8), quant=(0.02, 0))
+    bmm(x16, r16, m.tensor("i16", [2, 3, 4], np.int16, quant=(0.0005, 0)))
+    m.output(*outs)
+    return m.build(), [randn(2, 3, 12), RNG.integers(-128, 128, (2, 3, 12)).astype(np.int8),
+                       RNG.integers(-128, 128, (2, 3, 12)).astype(np.int8),
+                       RNG.integers(-20000, 20000, (2, 3, 12)).astype(np.int16)]
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None

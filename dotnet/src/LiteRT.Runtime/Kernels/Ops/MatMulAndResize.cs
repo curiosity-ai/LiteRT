@@ -15,7 +15,8 @@ public static unsafe partial class BatchMatMulKernel
         public int OutputMultiplier, OutputShift, ActMin, ActMax;
         public float* LhsScratch;
         public long LhsScratchSize;
-        public bool BlockwiseRhs;
+        public bool BlockwiseRhs, Hybrid;
+        public ScratchBuffer HybridQuant, HybridRow, HybridScales, HybridOffsets, HybridRowSums;
         public ScratchBuffer RhsUnpacked, XRow, BlockSums;
         public float[] Scales = [], ZeroPoints = [0f];
         public void EnsureLhs(long n)
@@ -31,6 +32,11 @@ public static unsafe partial class BatchMatMulKernel
             if (LhsScratch != null) NativeMemory.AlignedFree(LhsScratch);
             LhsScratch = null;
             RhsUnpacked.Free();
+            HybridQuant.Free();
+            HybridRow.Free();
+            HybridScales.Free();
+            HybridOffsets.Free();
+            HybridRowSums.Free();
             XRow.Free();
             BlockSums.Free();
         }
@@ -94,24 +100,74 @@ public static unsafe partial class BatchMatMulKernel
             od.BlockSums.Get<long>(kb);
             return c.ResizeTensor(output, OutputShape(lhs, rhs, p.AdjX, p.AdjY));
         }
-        bool quant = (lhs.Type == TfLiteType.Int8 && rhs.Type == TfLiteType.Int8 && output.Type == TfLiteType.Int8) ||
-                     (lhs.Type == TfLiteType.Int16 && rhs.Type == TfLiteType.Int16 && output.Type == TfLiteType.Int16);
-        if (!quant && (lhs.Type != TfLiteType.Float32 || rhs.Type != TfLiteType.Float32))
-            Fail($"BATCH_MATMUL: types {lhs.Type.GetName()}x{rhs.Type.GetName()} -> {output.Type.GetName()} are not supported yet by the C# port.");
-        if (quant)
+        Ensure(lhs.Type is TfLiteType.Float32 or TfLiteType.Int8 or TfLiteType.Int16);
+        Ensure(rhs.Type is TfLiteType.Float32 or TfLiteType.Int8 or TfLiteType.Int16);
+        Ensure((lhs.Type == TfLiteType.Float32 && rhs.Type == TfLiteType.Int8) || lhs.Type == rhs.Type ||
+               (lhs.Type == TfLiteType.Int16 && rhs.Type == TfLiteType.Int8));
+        bool validOut = lhs.Type switch
         {
-            if (lhs.Type == TfLiteType.Int16)
-            {
-                EnsureEq(lhs.Params.ZeroPoint, 0);
-                EnsureEq(rhs.Params.ZeroPoint, 0);
-                EnsureEq(output.Params.ZeroPoint, 0);
-            }
-            var d = (OpData)n.UserData!;
-            double real = GetQuantizedConvolutionMultiplier(lhs, rhs, null, output);
-            Internal.QuantizationUtil.QuantizeMultiplier(real, out d.OutputMultiplier, out d.OutputShift);
-            (d.ActMin, d.ActMax) = output.Type == TfLiteType.Int8 ? (sbyte.MinValue, sbyte.MaxValue) : (short.MinValue, short.MaxValue);
+            TfLiteType.Float32 => output.Type == TfLiteType.Float32,
+            TfLiteType.Int8 => output.Type is TfLiteType.Int8 or TfLiteType.Int32 or TfLiteType.Float32 or TfLiteType.Float16,
+            _ => output.Type == TfLiteType.Int16,
+        };
+        EnsureMsg(validOut, $"BATCH_MATMUL does not support output type {output.Type.GetName()} for input types {lhs.Type.GetName()} and {rhs.Type.GetName()}.");
+        foreach (var t in new[] { lhs, rhs })
+            EnsureMsg(t.Quantization.Type is TfLiteQuantizationType.NoQuantization or TfLiteQuantizationType.AffineQuantization,
+                $"BATCH_MATMUL does not support {t.Quantization.Type} quantization of its inputs.");
+        od.Hybrid = lhs.Type == TfLiteType.Float32 && rhs.Type == TfLiteType.Int8;
+        if (od.Hybrid)
+            EnsureMsg(!HasNonZeroZeroPoint(rhs), "Hybrid BATCH_MATMUL does not support non-zero zero points for its int8 right-hand side.");
+        if (lhs.Type == TfLiteType.Int8 && rhs.Type == TfLiteType.Int8 && output.Type == TfLiteType.Int32)
+            EnsureMsg(!HasNonZeroZeroPoint(lhs) && !HasNonZeroZeroPoint(rhs) && !HasNonZeroZeroPoint(output),
+                "BATCH_MATMUL with int8 inputs and int32 output does not support non-zero zero points.");
+        if (lhs.Type == TfLiteType.Int16)
+        {
+            EnsureEq(lhs.Params.ZeroPoint, 0);
+            EnsureEq(rhs.Params.ZeroPoint, 0);
+            EnsureEq(output.Params.ZeroPoint, 0);
         }
-        else output.Type = TfLiteType.Float32;
+        bool int8ToFloat = lhs.Type == TfLiteType.Int8 && rhs.Type == TfLiteType.Int8 &&
+                           output.Type is TfLiteType.Float32 or TfLiteType.Float16;
+        if (int8ToFloat)
+        {
+            foreach (var t in new[] { lhs, rhs })
+            {
+                Ensure(t.Params.Scale > 0 && float.IsFinite(t.Params.Scale));
+                if (t.Quantization.Affine is { } a)
+                {
+                    EnsureEq(a.Scale.Length, 1);
+                    Ensure(a.ZeroPoint.Length <= 1);
+                }
+            }
+        }
+        else if (lhs.Type is TfLiteType.Int8 or TfLiteType.Int16 && output.Type != TfLiteType.Int32)
+        {
+            double real = GetQuantizedConvolutionMultiplier(lhs, rhs, null, output);
+            Internal.QuantizationUtil.QuantizeMultiplier(real, out od.OutputMultiplier, out od.OutputShift);
+            (od.ActMin, od.ActMax) = output.Type == TfLiteType.Int8 ? (sbyte.MinValue, sbyte.MaxValue) : (short.MinValue, short.MaxValue);
+        }
+        if (od.Hybrid)
+        {
+            // Temporaries of InitializeTemporaries (kept in OpData).
+            int rr = rhs.Dims.Length;
+            var a = rhs.Quantization.Affine;
+            Ensure(a != null);
+            if (a!.Scale.Length > 1)
+            {
+                // The rhs as EvalHybrid sees it (transposed by GetTempRhs unless adj_y) has the channels at rank - 2.
+                int qd = a.QuantizedDimension;
+                int tqd = p.AdjY ? qd : qd == rr - 1 ? rr - 2 : qd == rr - 2 ? rr - 1 : qd;
+                Ensure(tqd == rr - 2);
+                EnsureEq(a.Scale.Length, p.AdjY ? rhs.Dims[rr - 2] : rhs.Dims[rr - 1]);
+            }
+            int kk = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
+            long rows = lhs.NumElements / Math.Max(kk, 1);
+            od.HybridQuant.Get<byte>(Math.Max(lhs.NumElements, 1));
+            od.HybridRow.Get<float>(Math.Max(kk, 1));
+            od.HybridScales.Get<float>(rows);
+            od.HybridOffsets.Get<int>(rows);
+            od.HybridRowSums.Get<int>(rhs.NumElements / Math.Max(kk, 1));
+        }
         Ensure(lhs.Dims.Length >= 2 && lhs.Dims.Length <= 5);
         Ensure(rhs.Dims.Length >= 2 && rhs.Dims.Length <= 5);
         int accumLhs = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
@@ -130,6 +186,11 @@ public static unsafe partial class BatchMatMulKernel
         if (data.BlockwiseRhs)
         {
             EvalInt8BlockwiseRhs(c, data, lhs, rhs, p.AdjX, p.AdjY, output);
+            return TfLiteStatus.Ok;
+        }
+        if (data.Hybrid)
+        {
+            EvalHybrid(p, data, lhs, rhs, output);
             return TfLiteStatus.Ok;
         }
         if (lhs.Type != TfLiteType.Float32)
@@ -346,13 +407,34 @@ public static unsafe partial class BatchMatMulKernel
 
 public static unsafe partial class BatchMatMulKernel
 {
+    private static bool HasNonZeroZeroPoint(TfLiteTensor t)
+    {
+        if (t.Params.ZeroPoint != 0) return true;
+        if (t.Quantization.Affine is { } a)
+            foreach (int z in a.ZeroPoint)
+                if (z != 0) return true;
+        return false;
+    }
+
+    private enum QuantMode { Int8, Int16, Int16Int8, Int8Int32, Int8Float }
+
     /// <summary>
-    /// reference_ops::BatchMatMul&lt;int8_t, int32_t&gt; / &lt;int16_t, int64_t&gt; (EvalInt8Int8 / EvalInt16):
-    /// out = clamp(MBQM(Σ_k (L[i,k] − zp_l)(R[k,j] − zp_r)) + zp_out). Adjoint flags handled by indexing.
+    /// reference_ops::BatchMatMul for the integer cases of batch_matmul.cc:
+    /// EvalInt8Int8 (&lt;int8_t, int32_t&gt;), EvalInt16 (&lt;int16_t, int64_t&gt;), EvalInt16Int8
+    /// (&lt;int8_t, int64_t, int16_t, int16_t&gt;): out = clamp(MBQM(Σ_k (L[i,k] − zp_l)(R[k,j] − zp_r)) + zp_out);
+    /// EvalInt8Int32 (raw sums) and EvalInt8Float (BatchMatMulInt8ToFloat: (float)(Σ · (double)s_l · s_r)).
+    /// Adjoint flags are handled by indexing.
     /// </summary>
     private static void EvalQuantized(TfLiteBatchMatMulParams p, OpData d, TfLiteTensor lhs, TfLiteTensor rhs, TfLiteTensor output)
     {
-        bool i16 = lhs.Type == TfLiteType.Int16;
+        var mode = lhs.Type == TfLiteType.Int16
+            ? (rhs.Type == TfLiteType.Int8 ? QuantMode.Int16Int8 : QuantMode.Int16)
+            : output.Type switch
+            {
+                TfLiteType.Int32 => QuantMode.Int8Int32,
+                TfLiteType.Float32 or TfLiteType.Float16 => QuantMode.Int8Float,
+                _ => QuantMode.Int8,
+            };
         int outRank = output.Dims.Length;
         int m = output.Dims[^2], nn = output.Dims[^1];
         int k = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
@@ -369,41 +451,165 @@ public static unsafe partial class BatchMatMulKernel
         long lI = p.AdjX ? 1 : k, lK = p.AdjX ? m : 1;
         long rK = p.AdjY ? 1 : nn, rJ = p.AdjY ? k : 1;
         int lOff = -lhs.Params.ZeroPoint, rOff = -rhs.Params.ZeroPoint, oOff = output.Params.ZeroPoint;
+        double combined = (double)lhs.Params.Scale * (double)rhs.Params.Scale;
         Span<int> idx = stackalloc int[Math.Max(nb, 1)];
+        idx.Clear();
         long lb = 0, rb = 0;
         for (long b = 0; b < batches; b++)
         {
             for (int i = 0; i < m; i++)
                 for (int j = 0; j < nn; j++)
                 {
+                    long oi = b * m * nn + (long)i * nn + j;
                     int v;
-                    if (i16)
+                    switch (mode)
                     {
-                        short* l = (short*)lhs.Data + lb * lhsMat + i * lI;
-                        short* r = (short*)rhs.Data + rb * rhsMat + j * rJ;
-                        long acc = 0;
-                        for (int kk = 0; kk < k; kk++) acc += (long)(l[kk * lK] + lOff) * (r[kk * rK] + rOff);
-                        v = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.OutputMultiplier, d.OutputShift);
-                    }
-                    else
-                    {
-                        sbyte* l = (sbyte*)lhs.Data + lb * lhsMat + i * lI;
-                        sbyte* r = (sbyte*)rhs.Data + rb * rhsMat + j * rJ;
-                        int acc = 0;
-                        for (int kk = 0; kk < k; kk++) acc += (l[kk * lK] + lOff) * (r[kk * rK] + rOff);
-                        v = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.OutputMultiplier, d.OutputShift);
+                        case QuantMode.Int16:
+                        {
+                            short* l = (short*)lhs.Data + lb * lhsMat + i * lI;
+                            short* r = (short*)rhs.Data + rb * rhsMat + j * rJ;
+                            long acc = 0;
+                            for (int kk = 0; kk < k; kk++) acc += (long)(l[kk * lK] + lOff) * (r[kk * rK] + rOff);
+                            v = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.OutputMultiplier, d.OutputShift);
+                            break;
+                        }
+                        case QuantMode.Int16Int8:
+                        {
+                            short* l = (short*)lhs.Data + lb * lhsMat + i * lI;
+                            sbyte* r = (sbyte*)rhs.Data + rb * rhsMat + j * rJ;
+                            long acc = 0;
+                            for (int kk = 0; kk < k; kk++) acc += (long)(r[kk * rK] + rOff) * (l[kk * lK] + lOff);
+                            v = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.OutputMultiplier, d.OutputShift);
+                            break;
+                        }
+                        case QuantMode.Int8Int32:
+                        {
+                            sbyte* l = (sbyte*)lhs.Data + lb * lhsMat + i * lI;
+                            sbyte* r = (sbyte*)rhs.Data + rb * rhsMat + j * rJ;
+                            int acc = 0;
+                            for (int kk = 0; kk < k; kk++) acc += r[kk * rK] * l[kk * lK];
+                            ((int*)output.Data)[oi] = acc;
+                            continue;
+                        }
+                        case QuantMode.Int8Float:
+                        {
+                            sbyte* l = (sbyte*)lhs.Data + lb * lhsMat + i * lI;
+                            sbyte* r = (sbyte*)rhs.Data + rb * rhsMat + j * rJ;
+                            long acc = 0;
+                            for (int kk = 0; kk < k; kk++) acc += (long)(r[kk * rK] + rOff) * (l[kk * lK] + lOff);
+                            float f = (float)(acc * combined);
+                            if (output.Type == TfLiteType.Float16) ((Half*)output.Data)[oi] = (Half)f;
+                            else ((float*)output.Data)[oi] = f;
+                            continue;
+                        }
+                        default:
+                        {
+                            sbyte* l = (sbyte*)lhs.Data + lb * lhsMat + i * lI;
+                            sbyte* r = (sbyte*)rhs.Data + rb * rhsMat + j * rJ;
+                            int acc = 0;
+                            for (int kk = 0; kk < k; kk++) acc += (l[kk * lK] + lOff) * (r[kk * rK] + rOff);
+                            v = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.OutputMultiplier, d.OutputShift);
+                            break;
+                        }
                     }
                     v += oOff;
                     v = Math.Max(v, d.ActMin);
                     v = Math.Min(v, d.ActMax);
-                    long oi = b * m * nn + (long)i * nn + j;
-                    if (i16) ((short*)output.Data)[oi] = (short)v; else ((sbyte*)output.Data)[oi] = (sbyte)v;
+                    if (mode == QuantMode.Int8) ((sbyte*)output.Data)[oi] = (sbyte)v; else ((short*)output.Data)[oi] = (short)v;
                 }
             for (int dd = nb - 1; dd >= 0; dd--)
             {
                 lb += ls[dd]; rb += rs[dd];
                 if (++idx[dd] < outBatch[dd]) break;
                 lb -= ls[dd] * idx[dd]; rb -= rs[dd] * idx[dd];
+                idx[dd] = 0;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Port of batch_matmul.cc EvalHybrid + reference_ops::BatchMatMul (hybrid): each lhs row is quantized with
+    /// BatchQuantizeFloats; out[m, n] = sf[m] (· filter scale) · (int)(Σ w[n,k]·q[m,k] − row_sum[n] · offset[m]).
+    /// </summary>
+    private static void EvalHybrid(TfLiteBatchMatMulParams p, OpData d, TfLiteTensor lhs, TfLiteTensor rhs, TfLiteTensor output)
+    {
+        int outRank = output.Dims.Length;
+        int m = output.Dims[^2], nn = output.Dims[^1];
+        int k = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
+        long lhsMat = (long)lhs.Dims[^1] * lhs.Dims[^2];
+        long rhsMat = (long)rhs.Dims[^1] * rhs.Dims[^2];
+        long lI = p.AdjX ? 1 : k, lK = p.AdjX ? m : 1;
+        long rK = p.AdjY ? 1 : nn, rJ = p.AdjY ? k : 1;
+        long lhsBatches = lhs.NumElements / Math.Max(1L, lhsMat), rhsBatches = rhs.NumElements / Math.Max(1L, rhsMat);
+        byte* q = d.HybridQuant.As<byte>();
+        float* row = d.HybridRow.As<float>();
+        float* sf = d.HybridScales.As<float>();
+        int* offs = d.HybridOffsets.As<int>();
+        int* rowSums = d.HybridRowSums.As<int>();
+        // BatchQuantizeFloats over every lhs row (rows of k values; adj_x rows are gathered first).
+        float* x = (float*)lhs.Data;
+        for (long lb = 0; lb < lhsBatches; lb++)
+            for (int i = 0; i < m; i++)
+            {
+                long r = lb * m + i;
+                float* src = x + lb * lhsMat + i * lI;
+                if (lK != 1)
+                {
+                    for (int kk = 0; kk < k; kk++) row[kk] = src[kk * lK];
+                    src = row;
+                }
+                HybridUtil.QuantizeRow(src, k, q + r * k, k, p.AsymmetricQuantizeInputs, out sf[r], out offs[r]);
+                if (!p.AsymmetricQuantizeInputs) offs[r] = 0;
+            }
+        var a = rhs.Quantization.Affine!;
+        bool perChannel = a.Scale.Length > 1;
+        if (!perChannel)
+            for (long r = 0; r < lhsBatches * m; r++) sf[r] *= rhs.Params.Scale;
+        // ReductionSumVector over the (transposed) filter rows.
+        sbyte* w = (sbyte*)rhs.Data;
+        for (long rb = 0; rb < rhsBatches; rb++)
+            for (int j = 0; j < nn; j++)
+            {
+                sbyte* wr = w + rb * rhsMat + j * rJ;
+                int sum = 0;
+                for (int kk = 0; kk < k; kk++) sum += wr[kk * rK];
+                rowSums[rb * nn + j] = sum;
+            }
+        int nb = outRank - 2;
+        Span<long> ls = stackalloc long[Math.Max(nb, 1)];
+        Span<long> rs = stackalloc long[Math.Max(nb, 1)];
+        var outBatch = output.Dims.AsSpan(0, nb);
+        Elementwise.BroadcastStrides(lhs.Dims.AsSpan(0, lhs.Dims.Length - 2), outBatch, ls[..nb]);
+        Elementwise.BroadcastStrides(rhs.Dims.AsSpan(0, rhs.Dims.Length - 2), outBatch, rs[..nb]);
+        Span<int> idx = stackalloc int[Math.Max(nb, 1)];
+        idx.Clear();
+        long batches = output.NumElements / Math.Max(1L, (long)m * nn);
+        float* o = (float*)output.Data;
+        long lbi = 0, rbi = 0;
+        for (long b = 0; b < batches; b++)
+        {
+            for (int i = 0; i < m; i++)
+            {
+                long r = lbi * m + i;
+                byte* qr = q + r * k;
+                float scaleM = sf[r];
+                float offset = offs[r];
+                for (int j = 0; j < nn; j++)
+                {
+                    sbyte* wr = w + rbi * rhsMat + j * rJ;
+                    int total = 0;
+                    for (int kk = 0; kk < k; kk++) total += wr[kk * rK] * (qr[kk] - 128);
+                    total = (int)(total - rowSums[rbi * nn + j] * offset);
+                    float scale = scaleM;
+                    if (perChannel) scale *= a.Scale[j];
+                    o[b * m * nn + (long)i * nn + j] = 0f + scale * total;
+                }
+            }
+            for (int dd = nb - 1; dd >= 0; dd--)
+            {
+                lbi += ls[dd]; rbi += rs[dd];
+                if (++idx[dd] < outBatch[dd]) break;
+                lbi -= ls[dd] * idx[dd]; rbi -= rs[dd] * idx[dd];
                 idx[dd] = 0;
             }
         }

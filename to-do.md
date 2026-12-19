@@ -149,7 +149,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       int8 kernel on unpacked values), CAST (int4 / uint4 / int2 <-> other types), QUANTIZE float -> int4 / uint4,
       BATCH_MATMUL with an N-D blockwise rhs (EvalInt8BlockwiseRhs); goldens `q_int4_data_ops`, `q_conv_int4`,
       `embedding_lookup_quant`, `q_batch_matmul_blockwise`
-- [ ] BATCH_MATMUL int8 -> float32 / float16 / int32 outputs (EvalInt8Float / EvalInt8Int32), int16 x int8
+- [x] BATCH_MATMUL int8 -> float32 / float16 / int32 (EvalInt8Float / EvalInt8Int32), int16 x int8, hybrid float x int8
+      (EvalHybrid: per-tensor / per-channel, sym / asym); golden `q_batch_matmul_mixed`
 - [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
 - [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses paired taps + vpdpwssd
 - [x] CONV_2D / DEPTHWISE_CONV_2D uint8 (VNNI GEMM with row-sum correction; paired depthwise, reference for multiplier > 1)
@@ -169,7 +170,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] Hybrid FULLY_CONNECTED (EvalHybridDense, sym/asym inputs, per-channel), CONV_2D (EvalHybrid +
       EvalHybridPerChannel) and DEPTHWISE_CONV_2D (EvalHybridPerChannel) on the VNNI int8 GEMM; fp16 weights golden
 - [x] Grouped hybrid CONV_2D (reference HybridConvPerChannel)
-- [ ] Hybrid BATCH_MATMUL, LSTM, SVDF, EMBEDDING_LOOKUP; int4 / sparse hybrid weights
+- [x] Hybrid BATCH_MATMUL, EMBEDDING_LOOKUP, int4 hybrid weights (FC / CONV_2D)
+- [ ] Sparse hybrid weights
 
 ### 3c. Recurrent & misc
 - [x] UNIDIRECTIONAL_SEQUENCE_LSTM float (port of lstm_eval EvalFloat: CIFG, peephole, layer norm, projection,
@@ -248,7 +250,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 973 passing.
+- `dotnet test` → 977 passing.
 
 ## Performance status (CPU)
 

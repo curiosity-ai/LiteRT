@@ -239,38 +239,41 @@ weights in float (`f_`), dynamic-range (`h_`) and full-int8 (`q_`) form. The mac
 
 | Model | builtin T=1 | XNNPACK T=1 | C# T=1 | builtin T=4 | XNNPACK T=4 | C# T=4 |
 |---|---|---|---|---|---|---|
-| mobilenet_v2 | 23.07 | 5.04 | **5.74** | 20.17 | 2.20 | **3.13** |
-| mobilenet_v2_int8 | 17.49 | 3.71 | **10.00** | 15.93 | 1.34 | **3.92** |
-| transformer | 35.73 | 6.42 | **6.61** | 37.01 | 2.89 | **4.09** |
-| f_convnext_tiny | 43.64 | 25.95 | **16.71** | 44.11 | 6.93 | **4.68** |
-| f_densenet121 | 16.54 | 4.37 | **4.14** | 14.01 | 3.04 | **3.54** |
-| f_efficientnet_b0 | 6.83 | 3.07 | **3.31** | 7.38 | 1.95 | **2.99** |
-| f_mobilenet_v3_small | 0.90 | 0.43 | **0.63** | 1.38 | 0.47 | **0.60** |
-| f_nasnet_mobile | 46.61 | 29.85 | **21.59** | 44.51 | 12.40 | **11.25** |
-| f_resnet50 | 32.24 | 16.20 | **10.50** | 17.71 | 3.13 | **3.81** |
-| h_convnext_tiny | 28.06 | 37.71 | **21.15** | 27.89 | 10.96 | **17.62** |
-| h_densenet121 | 6.50 | 1.57 | **3.37** | 5.30 | 1.95 | **2.97** |
-| h_efficientnet_b0 | 6.19 | 1.97 | **4.59** | 17.45 | 2.02 | **3.72** |
-| h_mobilenet_v3_small | 0.94 | 0.34 | **0.52** | 11.26 | 0.45 | **0.91** |
-| h_nasnet_mobile | 40.42 | 26.06 | **22.44** | 171.88 | 15.62 | **21.61** |
-| h_resnet50 | 12.10 | 2.25 | **4.69** | 5.69 | 1.38 | **2.13** |
-| q_convnext_tiny | 33.40 | 42.89 | **10.54** | 22.14 | 17.23 | **5.09** |
-| q_densenet121 | 6.17 | 1.39 | **2.60** | 5.96 | 1.49 | **2.39** |
-| q_efficientnet_b0 | 9.68 | 1.30 | **5.05** | 13.20 | 1.12 | **2.89** |
-| q_mobilenet_v3_small | 1.61 | 0.93 | **0.79** | 23.61 | 0.86 | **1.14** |
-| q_nasnet_mobile | 46.45 | 71.71 | **33.92** | 252.81 | 37.14 | **21.55** |
-| q_resnet50 | 10.21 | 1.61 | **5.13** | 5.16 | 0.96 | **2.30** |
+| mobilenet_v2 | 22.56 | 5.27 | **5.99** | 16.33 | 2.23 | **2.98** |
+| mobilenet_v2_int8 | 17.27 | 3.70 | **4.49** | 16.09 | 1.35 | **2.03** |
+| transformer | 35.12 | 6.03 | **6.05** | 44.37 | 2.93 | **3.80** |
+| f_convnext_tiny | 42.21 | 25.79 | **15.37** | 45.64 | 7.02 | **4.56** |
+| f_densenet121 | 20.89 | 5.06 | **5.57** | 13.95 | 3.36 | **3.44** |
+| f_efficientnet_b0 | 7.31 | 2.39 | **3.37** | 8.05 | 1.77 | **2.74** |
+| f_mobilenet_v3_small | 1.18 | 0.44 | **0.48** | 1.23 | 0.36 | **0.54** |
+| f_nasnet_mobile | 60.72 | 35.58 | **19.38** | 49.35 | 13.43 | **12.03** |
+| f_resnet50 | 35.59 | 17.72 | **8.89** | 19.64 | 3.54 | **3.59** |
+| h_convnext_tiny | 27.56 | 37.77 | **19.30** | 31.65 | 12.29 | **17.58** |
+| h_densenet121 | 5.62 | 1.54 | **3.03** | 5.62 | 2.23 | **2.30** |
+| h_efficientnet_b0 | 5.04 | 2.64 | **4.68** | 20.99 | 2.11 | **3.19** |
+| h_mobilenet_v3_small | 0.64 | 0.30 | **0.56** | 15.90 | 0.54 | **0.59** |
+| h_nasnet_mobile | 32.75 | 21.33 | **21.42** | 203.92 | 16.25 | **19.04** |
+| h_resnet50 | 9.21 | 2.20 | **2.96** | 4.97 | 1.57 | **2.19** |
+| q_convnext_tiny | 27.35 | 47.59 | **5.16** | 19.69 | 15.47 | **2.67** |
+| q_densenet121 | 6.24 | 1.37 | **1.91** | 4.96 | 1.42 | **1.37** |
+| q_efficientnet_b0 | 7.97 | 1.05 | **1.61** | 11.89 | 1.12 | **1.61** |
+| q_mobilenet_v3_small | 1.53 | 0.79 | **0.46** | 22.73 | 1.40 | **0.47** |
+| q_nasnet_mobile | 46.16 | 75.34 | **11.41** | 156.74 | 39.63 | **8.66** |
+| q_resnet50 | 12.17 | 2.03 | **2.72** | 5.17 | 0.92 | **1.20** |
 
-The port is faster than upstream's builtin kernels on every model at 1 and 4 threads, and faster than XNNPACK on
-float ConvNeXt / DenseNet / NASNet / ResNet50 (T=1), on int8 ConvNeXt / NASNet / MobileNetV3, and on hybrid
-models where XNNPACK falls back. XNNPACK remains ahead on int8/hybrid ResNet, EfficientNet and MobileNetV2.
+The port is faster than upstream's builtin kernels on every model at 1 and 4 threads. Against XNNPACK it is faster
+on float ConvNeXt / NASNet / ResNet50 (T=1), on all int8 ConvNeXt / NASNet / MobileNetV3 / DenseNet (T=4), and on
+hybrid models where XNNPACK falls back; within ~1.2x on MobileNetV2 int8 (T=1), the transformer, float DenseNet /
+MobileNetV3 and ResNet50 (T=4); XNNPACK remains 1.3-1.6x ahead on EfficientNet, int8 ResNet50 and hybrid ResNet /
+DenseNet / EfficientNet. Part of the int8 gap is structural: XNNPACK requantizes in fp32 (not bit-exact with the
+reference kernels), while the port keeps the reference double-rounding fixed-point math (~3x the epilogue ops).
 
-Update (int8 epilogue + paired depthwise, table not yet re-run): mobilenet_v2_int8 is now ~4.6 ms (T=1) /
-~2.4 ms (T=4). Changes: requantization folded into one 64-bit rounding shift (`Requantize.Params`), masked
-partial-panel epilogue, vectorized small-K input flip, contiguous im2col rows, and a paired-tap int8
-depthwise kernel (`QuantDepthwisePaired.cs`, ring of zero-padded int16 rows, vpdpwssd).
+Recent int8 work: requantization folded into one 64-bit rounding shift (`Requantize.Params`), masked partial-panel
+epilogue, 8x32 VNNI tile, A rows (flip / im2col) built inside the GEMM tiles, paired-tap int8 depthwise
+(`QuantDepthwisePaired.cs`), threaded int8 elementwise, PAD row merging, and a worker pool that spins on a 2 ms
+budget (blocking after a few microseconds cost ~50 us per parallel kernel that followed a serial one).
 
-Next perf items: small-K int8 GEMM vs. XNNPACK; multithreaded hybrid depthwise and input
+Next perf items: float EfficientNet (swish / SE blocks); hybrid conv input quantization; multithreaded hybrid depthwise and input
 quantization (hybrid models scale poorly with threads); fused softmax; BatchMatMul without per-batch repacking;
 im2col-free 3x3 conv. Benchmarks need warm-up (tiered JIT): the tool runs 100 warm-up invocations by default.
 

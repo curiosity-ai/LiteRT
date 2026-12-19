@@ -78,7 +78,15 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] Int8 GEMM (int8×int8→int32) with AVX-512 VNNI 8×16 micro-kernel + portable fallback;
       accumulators equal the reference kernel's (bit-exact)
 - [x] AVX-512 `MultiplyByQuantizedMultiplier` (bit-exact with scalar double rounding)
-- [ ] uint8 / int16×int8 GEMM; AVX2-VNNI (256-bit) and AdvSimd dot-product paths
+- [x] AVX2-VNNI (256-bit), AVX2 (vpmaddwd) and 128-bit (SSE2 / AdvSimd pairwise-widening) int8 GEMM tiles;
+      `SimdTierTests` checks every tile against the scalar one. Float SIMD paths use
+      `MultiplyAddEstimate` (no software-emulated FMA on SSE-only CPUs) and Vector256 loops are
+      guarded by `IsHardwareAccelerated` with Vector128 fallbacks. Suite passes on AVX-512, AVX2
+      (`DOTNET_EnableAVX512=0`) and SSE (`DOTNET_EnableAVX2=0`) tiers. 1-thread min latency (ms),
+      AVX-512 / AVX2 / SSE: mobilenet_v2 5.7/14.1/29.2, transformer 8.9/10.5/38.3,
+      efficientnet_b0 3.5/5.9/12.5, mobilenet_v2_int8 4.2/16.8/77.1
+- [ ] uint8 / int16×int8 GEMM; AdvSimd SDOT (`Dp`) int8 tile (needs ARM hardware to validate)
+- [ ] Faster SSE-tier int8 (pmaddubsw-style tile) — SSE tier is a compatibility fallback only
 - [x] Hybrid (float activations × int8 weights) GEMM (`HybridEpilogue` on `GemmInt8`) + quantize helpers
 - [x] Float16 / BFloat16 conversion helpers (`HalfUtil`: RNE float <-> half / bfloat16, Eigen's NaN handling)
 - [x] Int4 / Int2 packing helpers (`PackedInt`)
@@ -233,7 +241,9 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       stack-allocated shape scratch, `EnsureMsg` interpolation handler, `ResizeTensorLike`. Exceptions:
       ops whose output shape depends on values (WHERE, segment ops, …) and control flow, which, like
       upstream, re-plans subgraph memory on every invoke
-- [ ] NuGet packaging, AOT/trimming compatibility (`IsAotCompatible`)
+- [ ] NuGet packaging, AOT/trimming compatibility (`IsAotCompatible`). NativeAOT publish works;
+      publish with `-p:IlcInstructionSet=native` (or an explicit ISA list) — the AOT default is
+      baseline x64, which disables the AVX2/AVX-512 kernels.
 
 ## Phase 5 — GPU (after CPU is complete)
 

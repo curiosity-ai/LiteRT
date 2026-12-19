@@ -18,18 +18,18 @@ public static class VectorMath
         x = Vector.Min(Vector.Max(x, -four), four);
         var z = x * x;
         var p = new Vector<float>(-2.72614225801306e-10f);
-        p = Vector.FusedMultiplyAdd(p, z, new Vector<float>(2.77068142495902e-08f));
-        p = Vector.FusedMultiplyAdd(p, z, new Vector<float>(-2.10102402082508e-06f));
-        p = Vector.FusedMultiplyAdd(p, z, new Vector<float>(-5.69250639462346e-05f));
-        p = Vector.FusedMultiplyAdd(p, z, new Vector<float>(-7.34990630326855e-04f));
-        p = Vector.FusedMultiplyAdd(p, z, new Vector<float>(-2.95459980854025e-03f));
-        p = Vector.FusedMultiplyAdd(p, z, new Vector<float>(-1.60960333262415e-02f));
+        p = Vector.MultiplyAddEstimate(p, z, new Vector<float>(2.77068142495902e-08f));
+        p = Vector.MultiplyAddEstimate(p, z, new Vector<float>(-2.10102402082508e-06f));
+        p = Vector.MultiplyAddEstimate(p, z, new Vector<float>(-5.69250639462346e-05f));
+        p = Vector.MultiplyAddEstimate(p, z, new Vector<float>(-7.34990630326855e-04f));
+        p = Vector.MultiplyAddEstimate(p, z, new Vector<float>(-2.95459980854025e-03f));
+        p = Vector.MultiplyAddEstimate(p, z, new Vector<float>(-1.60960333262415e-02f));
         p *= x;
         var q = new Vector<float>(-1.45660718464996e-05f);
-        q = Vector.FusedMultiplyAdd(q, z, new Vector<float>(-2.13374055278905e-04f));
-        q = Vector.FusedMultiplyAdd(q, z, new Vector<float>(-1.68282697438203e-03f));
-        q = Vector.FusedMultiplyAdd(q, z, new Vector<float>(-7.37332916720468e-03f));
-        q = Vector.FusedMultiplyAdd(q, z, new Vector<float>(-1.42647390514189e-02f));
+        q = Vector.MultiplyAddEstimate(q, z, new Vector<float>(-2.13374055278905e-04f));
+        q = Vector.MultiplyAddEstimate(q, z, new Vector<float>(-1.68282697438203e-03f));
+        q = Vector.MultiplyAddEstimate(q, z, new Vector<float>(-7.37332916720468e-03f));
+        q = Vector.MultiplyAddEstimate(q, z, new Vector<float>(-1.42647390514189e-02f));
         return p / q;
     }
 

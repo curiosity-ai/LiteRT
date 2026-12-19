@@ -59,15 +59,15 @@ public readonly struct LogisticOp : IUnaryOp<float>
         var half = new Vector<float>(0.5f);
         var zeroMask = Vector.LessThan(x0, new Vector<float>(-104f));
         var x = Vector.Min(x0, new Vector<float>(ExpHi)) * half;
-        var m = Vector.Floor(Vector.FusedMultiplyAdd(x, new Vector<float>(1.44269504088896341f), half));
-        var r = Vector.FusedMultiplyAdd(m, new Vector<float>(-0.693359375f), x);
-        r = Vector.FusedMultiplyAdd(m, new Vector<float>(2.12194440e-4f), r);
+        var m = Vector.Floor(Vector.MultiplyAddEstimate(x, new Vector<float>(1.44269504088896341f), half));
+        var r = Vector.MultiplyAddEstimate(m, new Vector<float>(-0.693359375f), x);
+        r = Vector.MultiplyAddEstimate(m, new Vector<float>(2.12194440e-4f), r);
         var r2 = r * r;
-        var pEven = Vector.FusedMultiplyAdd(r2, new Vector<float>(4.1898667812347412109375e-2f), new Vector<float>(0.49999141693115234375f));
-        var pOdd = Vector.FusedMultiplyAdd(r2, new Vector<float>(8.33471305668354034423828125e-3f), new Vector<float>(0.16666877269744873046875f));
+        var pEven = Vector.MultiplyAddEstimate(r2, new Vector<float>(4.1898667812347412109375e-2f), new Vector<float>(0.49999141693115234375f));
+        var pOdd = Vector.MultiplyAddEstimate(r2, new Vector<float>(8.33471305668354034423828125e-3f), new Vector<float>(0.16666877269744873046875f));
         var pLow = r + one;
-        var p = Vector.FusedMultiplyAdd(r, pOdd, pEven);
-        p = Vector.FusedMultiplyAdd(r2, p, pLow);
+        var p = Vector.MultiplyAddEstimate(r, pOdd, pEven);
+        p = Vector.MultiplyAddEstimate(r2, p, pLow);
         // pldexp_fast: p * 2^m with the biased exponent clamped to [0, 255].
         var biased = Vector.Min(Vector.Max(m + new Vector<float>(127f), Vector<float>.Zero), new Vector<float>(255f));
         var e = p * Vector.AsVectorSingle(Vector.ShiftLeft(Vector.ConvertToInt32(biased), 23));

@@ -234,7 +234,7 @@ public static unsafe class DepthwiseConvKernel
                         Avx512F.MaskStore(dst + c, m, acc);
                         c = outC;
                     }
-                    for (; c <= outC - 8; c += 8)
+                    for (; Vector256.IsHardwareAccelerated && c <= outC - 8; c += 8)
                     {
                         var acc = Vector256<float>.Zero;
                         for (int ky = kyStart; ky < kyEnd; ky++)
@@ -242,11 +242,29 @@ public static unsafe class DepthwiseConvKernel
                             float* irow = inB + ((long)(iy0 + dh * ky) * inW) * inC + c;
                             float* frow = fData + (long)ky * fw * outC + c;
                             for (int kx = kxStart; kx < kxEnd; kx++)
-                                acc = Vector256.FusedMultiplyAdd(Vector256.Load(irow + (long)(ix0 + dw * kx) * inC), Vector256.Load(frow + (long)kx * outC), acc);
+                                acc = Vector256.MultiplyAddEstimate(Vector256.Load(irow + (long)(ix0 + dw * kx) * inC), Vector256.Load(frow + (long)kx * outC), acc);
                         }
                         if (bData != null) acc += Vector256.Load(bData + c);
                         acc = Vector256.ConditionalSelect(Vector256.LessThan(acc, lo256), lo256, acc);
                         acc = Vector256.ConditionalSelect(Vector256.LessThan(hi256, acc), hi256, acc);
+                        acc.Store(dst + c);
+                    }
+                    // 128-bit (SSE / AdvSimd) channels.
+                    for (; Vector128.IsHardwareAccelerated && c <= outC - 4; c += 4)
+                    {
+                        var acc = Vector128<float>.Zero;
+                        for (int ky = kyStart; ky < kyEnd; ky++)
+                        {
+                            float* irow = inB + ((long)(iy0 + dh * ky) * inW) * inC + c;
+                            float* frow = fData + (long)ky * fw * outC + c;
+                            for (int kx = kxStart; kx < kxEnd; kx++)
+                                acc = Vector128.MultiplyAddEstimate(Vector128.Load(irow + (long)(ix0 + dw * kx) * inC), Vector128.Load(frow + (long)kx * outC), acc);
+                        }
+                        if (bData != null) acc += Vector128.Load(bData + c);
+                        var lo128 = Vector128.Create(actMin);
+                        var hi128 = Vector128.Create(actMax);
+                        acc = Vector128.ConditionalSelect(Vector128.LessThan(acc, lo128), lo128, acc);
+                        acc = Vector128.ConditionalSelect(Vector128.LessThan(hi128, acc), hi128, acc);
                         acc.Store(dst + c);
                     }
                     for (; c < outC; c++)

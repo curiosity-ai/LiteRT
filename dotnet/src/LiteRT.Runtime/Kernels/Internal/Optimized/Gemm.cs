@@ -295,17 +295,17 @@ public static unsafe class Gemm
             var b1 = Unsafe.ReadUnaligned<Vector<float>>(b + vl);
             b += nr;
             var av = new Vector<float>(a0[kk]);
-            c00 = Vector.FusedMultiplyAdd(av, b0, c00); c01 = Vector.FusedMultiplyAdd(av, b1, c01);
+            c00 = Vector.MultiplyAddEstimate(av, b0, c00); c01 = Vector.MultiplyAddEstimate(av, b1, c01);
             av = new Vector<float>(a1[kk]);
-            c10 = Vector.FusedMultiplyAdd(av, b0, c10); c11 = Vector.FusedMultiplyAdd(av, b1, c11);
+            c10 = Vector.MultiplyAddEstimate(av, b0, c10); c11 = Vector.MultiplyAddEstimate(av, b1, c11);
             av = new Vector<float>(a2[kk]);
-            c20 = Vector.FusedMultiplyAdd(av, b0, c20); c21 = Vector.FusedMultiplyAdd(av, b1, c21);
+            c20 = Vector.MultiplyAddEstimate(av, b0, c20); c21 = Vector.MultiplyAddEstimate(av, b1, c21);
             av = new Vector<float>(a3[kk]);
-            c30 = Vector.FusedMultiplyAdd(av, b0, c30); c31 = Vector.FusedMultiplyAdd(av, b1, c31);
+            c30 = Vector.MultiplyAddEstimate(av, b0, c30); c31 = Vector.MultiplyAddEstimate(av, b1, c31);
             av = new Vector<float>(a4[kk]);
-            c40 = Vector.FusedMultiplyAdd(av, b0, c40); c41 = Vector.FusedMultiplyAdd(av, b1, c41);
+            c40 = Vector.MultiplyAddEstimate(av, b0, c40); c41 = Vector.MultiplyAddEstimate(av, b1, c41);
             av = new Vector<float>(a5[kk]);
-            c50 = Vector.FusedMultiplyAdd(av, b0, c50); c51 = Vector.FusedMultiplyAdd(av, b1, c51);
+            c50 = Vector.MultiplyAddEstimate(av, b0, c50); c51 = Vector.MultiplyAddEstimate(av, b1, c51);
         }
         Vector<float> bias0 = default, bias1 = default;
         if (bias != null)
@@ -361,8 +361,8 @@ public static unsafe class Gemm
                 for (int kk = 0; kk < k; kk++)
                 {
                     var av = new Vector<float>(ar[kk]);
-                    acc0 = Vector.FusedMultiplyAdd(av, Unsafe.ReadUnaligned<Vector<float>>(bb), acc0);
-                    acc1 = Vector.FusedMultiplyAdd(av, Unsafe.ReadUnaligned<Vector<float>>(bb + vl), acc1);
+                    acc0 = Vector.MultiplyAddEstimate(av, Unsafe.ReadUnaligned<Vector<float>>(bb), acc0);
+                    acc1 = Vector.MultiplyAddEstimate(av, Unsafe.ReadUnaligned<Vector<float>>(bb + vl), acc1);
                     bb += nr;
                 }
                 Unsafe.WriteUnaligned(tmp, acc0);

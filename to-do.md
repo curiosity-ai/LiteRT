@@ -131,10 +131,12 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] FULLY_CONNECTED int8 (per-tensor and per-channel)
 - [x] FULLY_CONNECTED int16x8 (reference float-scale rounding, int32/int64 accumulators)
 - [x] int8 *per-channel* FULLY_CONNECTED: reference float-scale requantization (`FloatScaleEpilogue`), golden with biases
-- [ ] FULLY_CONNECTED uint8, int4/int2 weights, non-constant int8 weights
+- [x] FULLY_CONNECTED uint8 (uint8 / int16 output) on the VNNI GEMM (raw uint8 × (w − 128) + row-sum correction)
+- [ ] FULLY_CONNECTED int4/int2 weights, non-constant int8 weights, shuffled 4x16 weights
 - [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
 - [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses paired taps + vpdpwssd
-- [ ] CONV_2D / DEPTHWISE_CONV_2D uint8; vectorized int16x8 conv/FC
+- [x] CONV_2D / DEPTHWISE_CONV_2D uint8 (VNNI GEMM with row-sum correction; paired depthwise, reference for multiplier > 1)
+- [ ] vectorized int16x8 conv/FC
 - [x] AVERAGE/MAX_POOL int8/uint8
 - [x] pooling int16
 - [x] SOFTMAX int8/uint8 (reference gemmlowp path; LUT fallback for tiny scales), LOGISTIC/TANH int8/uint8 (LUT)
@@ -143,7 +145,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       ELU and GELU (int8 LUTs); goldens for all but ELU (the converter keeps ELU in float)
 - [x] CONCATENATION (equal params, as upstream int8), RESHAPE/TRANSPOSE/PAD (type-agnostic), MEAN int8/uint8/int16
 - [x] quantized SUM (int8/uint8/int16) and REDUCE_PROD (int8/int16, per-step rescaling)
-- [ ] uint8 concat with rescaling
+- [x] uint8 concat with rescaling (ConcatenationWithScaling); int8 equal-params and int16 zero-point checks as upstream
 - [x] BATCH_MATMUL int8/int16 (reference loops), SQUARED_DIFFERENCE int8, RSQRT int8
       (GetInvSqrtQuantizedMultiplierExp); int8 attention block golden (LayerNorm + MHA + GELU MLP) is bit-exact
 - [ ] Vectorize int8 BATCH_MATMUL (VNNI GEMM); int16 RSQRT / LOG LUTs, int8 LOG / SQRT / ABS
@@ -229,7 +231,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 890 passing.
+- `dotnet test` → 894 passing.
 
 ## Performance status (CPU)
 

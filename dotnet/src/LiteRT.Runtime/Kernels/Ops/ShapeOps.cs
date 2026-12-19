@@ -670,14 +670,20 @@ public static unsafe class ConcatenationKernel
         var outSize = CopyDims(t0);
         outSize[axis] = sumAxis;
         EnsureTypesEq(output.Type, inputType);
-        if (inputType is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
+        if (inputType == TfLiteType.Int8)
         {
+            // No re-scaling for int8 (upstream restriction); uint8 inputs are rescaled in Eval.
             for (int i = 0; i < numInputs; i++)
             {
                 var t = GetInput(c, n, i);
-                EnsureMsg(t.Params.Scale == output.Params.Scale && t.Params.ZeroPoint == output.Params.ZeroPoint,
-                    "CONCATENATION with requantization is not supported yet by the C# port.");
+                EnsureEq(t.Params.Scale, output.Params.Scale);
+                EnsureEq(t.Params.ZeroPoint, output.Params.ZeroPoint);
             }
+        }
+        if (inputType == TfLiteType.Int16)
+        {
+            for (int i = 0; i < numInputs; i++) EnsureEq(GetInput(c, n, i).Params.ZeroPoint, 0);
+            EnsureEq(output.Params.ZeroPoint, 0);
         }
         var data = (NoopOpData)n.UserData!;
         bool allConst = true;
@@ -706,7 +712,20 @@ public static unsafe class ConcatenationKernel
             {
                 var t = GetInput(c, n, k);
                 long copy = (t.Dims.Length == 0 ? 1 : t.Dims[axis]) * baseInner * es;
-                Buffer.MemoryCopy(t.Data + o * copy, dst, copy, copy);
+                if (output.Type == TfLiteType.UInt8 &&
+                    (t.Params.ZeroPoint != output.Params.ZeroPoint || t.Params.Scale != output.Params.Scale))
+                {
+                    // reference_ops::ConcatenationWithScaling (uint8).
+                    float scale = t.Params.Scale * (1.0f / output.Params.Scale);
+                    float bias = -t.Params.ZeroPoint * scale;
+                    byte* src = t.Data + o * copy;
+                    for (long j = 0; j < copy; j++)
+                    {
+                        int v = (int)QuantizationUtil.TfLiteRound(src[j] * scale + bias) + output.Params.ZeroPoint;
+                        dst[j] = (byte)Math.Max(Math.Min(255, v), 0);
+                    }
+                }
+                else Buffer.MemoryCopy(t.Data + o * copy, dst, copy, copy);
                 dst += copy;
             }
         }

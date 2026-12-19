@@ -1356,6 +1356,63 @@ def _():
     return m.build(), [np.array([4, 0, 2, 1, 1, 3], np.int32), np.abs(randn(6)) + 0.2]
 
 
+def _u8(m, name, shape, scale, zp):
+    return m.const(name, RNG.integers(0, 256, size=shape).astype(np.uint8), quant=(scale, zp))
+
+
+@case("q_uint8_ops")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    sx, zx = 0.05, 120
+    x = m.input("x", [1, 9, 9, 6], np.uint8, quant=(sx, zx))
+
+    def conv(name, inp, s_in, out_c, k, s_w, z_w, s_out, z_out, out_hw, stride=1, padding=fb.Padding.SAME, act=fb.ActivationFunctionType.NONE):
+        in_c = m.tensors[inp].shape[3]
+        w = _u8(m, name + "_w", [out_c, k, k, in_c], s_w, z_w)
+        b = m.const(name + "_b", RNG.integers(-3000, 3000, size=out_c).astype(np.int32), quant=(s_in * s_w, 0))
+        o = m.tensor(name, [1, out_hw, out_hw, out_c], np.uint8, quant=(s_out, z_out))
+        opt = fb.Conv2DOptionsT()
+        opt.padding, opt.strideW, opt.strideH, opt.fusedActivationFunction = padding, stride, stride, act
+        opt.dilationWFactor = opt.dilationHFactor = 1
+        m.op("CONV_2D", [inp, w, b], [o], "Conv2DOptions", opt)
+        return o
+
+    def dw(name, inp, s_in, mult, s_w, z_w, s_out, z_out, out_hw, stride):
+        in_c = m.tensors[inp].shape[3]
+        w = _u8(m, name + "_w", [1, 3, 3, in_c * mult], s_w, z_w)
+        b = m.const(name + "_b", RNG.integers(-2000, 2000, size=in_c * mult).astype(np.int32), quant=(s_in * s_w, 0))
+        o = m.tensor(name, [1, out_hw, out_hw, in_c * mult], np.uint8, quant=(s_out, z_out))
+        opt = fb.DepthwiseConv2DOptionsT()
+        opt.padding, opt.strideW, opt.strideH, opt.depthMultiplier = fb.Padding.SAME, stride, stride, mult
+        opt.dilationWFactor = opt.dilationHFactor = 1
+        m.op("DEPTHWISE_CONV_2D", [inp, w, b], [o], "DepthwiseConv2DOptions", opt)
+        return o
+
+    c1 = conv("c1", x, sx, 8, 3, 0.02, 130, 0.1, 100, 9, act=fb.ActivationFunctionType.RELU6)
+    c2 = conv("c2", c1, 0.1, 16, 1, 0.015, 117, 0.08, 128, 9)
+    c3 = conv("c3", x, sx, 5, 3, 0.03, 90, 0.12, 140, 4, stride=2, padding=fb.Padding.VALID)
+    d1 = dw("d1", c2, 0.08, 1, 0.05, 125, 0.2, 110, 5, 2)
+    d2 = dw("d2", c1, 0.1, 2, 0.04, 140, 0.15, 90, 9, 1)
+    cat = m.tensor("cat", [1, 9, 9, 32], np.uint8, quant=(0.11, 105))
+    copt = fb.ConcatenationOptionsT()
+    copt.axis = 3
+    m.op("CONCATENATION", [c2, d2], [cat], "ConcatenationOptions", copt)
+    flat = m.tensor("flat", [1, 400], np.uint8, quant=(0.2, 110))
+    ropt = fb.ReshapeOptionsT()
+    ropt.newShape = [1, 400]
+    m.op("RESHAPE", [d1, m.const("shape", np.array([1, 400], np.int32))], [flat], "ReshapeOptions", ropt)
+    fw = _u8(m, "fc_w", [10, 400], 0.01, 128)
+    fb_ = m.const("fc_b", RNG.integers(-5000, 5000, size=10).astype(np.int32), quant=(0.2 * 0.01, 0))
+    f8 = m.tensor("f8", [1, 10], np.uint8, quant=(0.3, 125))
+    f16 = m.tensor("f16", [1, 10], np.int16, quant=(0.002, 0))
+    fopt = fb.FullyConnectedOptionsT()
+    m.op("FULLY_CONNECTED", [flat, fw, fb_], [f8], "FullyConnectedOptions", fopt)
+    m.op("FULLY_CONNECTED", [flat, fw, fb_], [f16], "FullyConnectedOptions", fb.FullyConnectedOptionsT())
+    m.output(c1, c3, d1, cat, f8, f16)
+    return m.build(), [RNG.integers(0, 256, size=(1, 9, 9, 6)).astype(np.uint8)]
+
+
 # ---------------------------------------------------------------- recurrent
 @case("while_keras_lstm_seq")
 def _():

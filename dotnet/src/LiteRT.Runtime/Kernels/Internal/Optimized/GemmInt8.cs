@@ -112,9 +112,11 @@ public unsafe struct FlipA : IInt8ASource
 {
     public sbyte* Src;
     public int LdSrc, K, Kp;
+    /// <summary>0x80 for int8 rows (x + 128); 0 copies uint8 rows unchanged.</summary>
+    public byte Xor;
     public readonly byte* Rows(int m0, int rows, byte* scratch)
     {
-        GemmInt8.ToUnsignedPadded(Src + (long)m0 * LdSrc, rows, K, LdSrc, scratch, Kp);
+        GemmInt8.ToUnsignedPadded(Src + (long)m0 * LdSrc, rows, K, LdSrc, scratch, Kp, Xor);
         return scratch;
     }
     public readonly int Lda => Kp;
@@ -123,7 +125,10 @@ public unsafe struct FlipA : IInt8ASource
 /// <summary>Consumes a tile of raw accumulators acc[r*16 + j] = Σ_k (A[m0+r,k]+128)·W[n0+j,k].</summary>
 public unsafe interface IInt8Epilogue
 {
-    void Apply(int rows, int cols, int* acc, int m0, int n0);
+    /// <summary>True if <see cref="Apply"/> needs Σ_k A[m, k] per row (uint8 offset correction).</summary>
+    bool NeedsRowSums { get; }
+    /// <param name="rowSums">Σ_k Â[m0 + r, k] for r &lt; rows when <see cref="NeedsRowSums"/>, else null.</param>
+    void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums);
 }
 
 /// <summary>
@@ -149,8 +154,9 @@ public unsafe struct HybridEpilogue : IInt8Epilogue
     public float* Bias;
     public float ActMin, ActMax;
 
+    public readonly bool NeedsRowSums => false;
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0)
+    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
     {
         if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
         {
@@ -237,7 +243,8 @@ public unsafe struct FloatScaleEpilogue : IInt8Epilogue
     public double* Scale;
     public int OutputOffset, ActMin, ActMax;
 
-    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0)
+    public readonly bool NeedsRowSums => false;
+    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
     {
         for (int r = 0; r < rows; r++)
         {
@@ -253,6 +260,62 @@ public unsafe struct FloatScaleEpilogue : IInt8Epilogue
                 c[j] = (sbyte)v;
             }
         }
+    }
+}
+
+/// <summary>
+/// uint8 GEMM output (reference_ops::Conv / FullyConnected with uint8 operands). The tiles compute
+/// Σ_k x·(w − 128) on raw uint8 x; the exact reference sum Σ_k (x + x_off)(w + w_off) is that plus
+/// (128 + w_off)·Σ_k x (<see cref="RowCoef"/> times the row sum) plus the per-channel constant in
+/// <see cref="Int8OutputStage.EffectiveBias"/> (bias + x_off·Σ_k w + K·x_off·w_off). Integer
+/// arithmetic wraps mod 2^32 like the reference accumulator, so the result is bit-exact.
+/// </summary>
+public unsafe struct UInt8RequantEpilogue : IInt8Epilogue
+{
+    public Int8OutputStage Stage;
+    public int RowCoef;
+    /// <summary>uint8 output, or int16 when <see cref="Int16Output"/> (FULLY_CONNECTED uint8 → int16).</summary>
+    public byte* C;
+    public int Ldc;
+    public bool Int16Output;
+
+    public readonly bool NeedsRowSums => true;
+
+    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
+    {
+        ref readonly var st = ref Stage;
+        if (Requantize.IsSupported && Avx512BW.VL.IsSupported && st.LeftShift != null)
+        {
+            var m32 = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(cols));
+            var bias = Avx512F.MaskLoad(st.EffectiveBias + n0, m32, Vector512<int>.Zero);
+            var q = Requantize.Prepare(Avx512F.MaskLoad(st.Multiplier + n0, m32, Vector512<int>.Zero),
+                Avx512F.MaskLoad(st.LeftShift + n0, m32, Vector512<int>.Zero), Avx512F.MaskLoad(st.RightShift + n0, m32, Vector512<int>.Zero));
+            var off = Vector512.Create(st.OutputOffset);
+            var mn = Vector512.Create(st.ActMin);
+            var mx = Vector512.Create(st.ActMax);
+            for (int r = 0; r < rows; r++)
+            {
+                var a = Vector512.Load(acc + r * 16) + Vector512.Create(RowCoef * rowSums[r]);
+                var v = Requantize.Stage(a, bias, in q, off, mn, mx);
+                if (Int16Output)
+                    Avx512BW.VL.MaskStore((short*)C + (long)(m0 + r) * Ldc + n0, Avx512F.ConvertToVector256Int16(m32),
+                        Avx512F.ConvertToVector256Int16(v));
+                else
+                    Avx512BW.VL.MaskStore(C + (long)(m0 + r) * Ldc + n0, Avx512F.ConvertToVector128Byte(m32),
+                        Avx512F.ConvertToVector128Byte(v));
+            }
+            return;
+        }
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < cols; j++)
+            {
+                int n = n0 + j;
+                int v = unchecked(acc[r * 16 + j] + RowCoef * rowSums[r] + st.EffectiveBias[n]);
+                v = QuantizationUtil.MultiplyByQuantizedMultiplier(v, st.Multiplier[n], st.Shift[n]) + st.OutputOffset;
+                v = Math.Min(Math.Max(v, st.ActMin), st.ActMax);
+                if (Int16Output) ((short*)C)[(long)(m0 + r) * Ldc + n] = (short)v;
+                else C[(long)(m0 + r) * Ldc + n] = (byte)v;
+            }
     }
 }
 
@@ -351,7 +414,8 @@ public static unsafe class GemmInt8
         public Int8OutputStage Stage;
         public sbyte* C;
         public int Ldc;
-        public readonly void Apply(int rows, int cols, int* acc, int m0, int n0) =>
+        public readonly bool NeedsRowSums => false;
+    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums) =>
             OutputStage(rows, cols, acc, n0, in Stage, C + (long)m0 * Ldc + n0, Ldc);
     }
 
@@ -362,6 +426,8 @@ public static unsafe class GemmInt8
         if (start >= end) return;
         int* acc = stackalloc int[2 * MR * PackedInt8Matrix.Panel];
         int* acc2 = acc + MR * PackedInt8Matrix.Panel;
+        int* sums = stackalloc int[MR];
+        int* rs = epi.NeedsRowSums ? sums : null;
         int p = (int)(start % g.Panels), rb = (int)(start / g.Panels);
         byte* scratch = Scratch((long)MR * g.Kp);
         int lda = a.Lda;
@@ -379,20 +445,41 @@ public static unsafe class GemmInt8
             {
                 ap = a.Rows(m0, rows, scratch);
                 curRb = rb;
+                if (epi.NeedsRowSums) RowSums(ap, lda, rows, g.Kp, sums);
             }
             if (UseVnni && rows > 4 && p + 1 < g.Panels && i + 1 < end)
             {
                 // Two panels at once (8 x 32 tile): half the A broadcasts per multiply.
                 TileVnni2(rows, g.Kp, ap, lda, bp, bp + (long)g.Kp * PackedInt8Matrix.Panel, acc, acc2);
-                epi.Apply(rows, cols, acc, m0, n0);
-                epi.Apply(rows, Math.Min(PackedInt8Matrix.Panel, g.N - n0 - PackedInt8Matrix.Panel), acc2, m0, n0 + PackedInt8Matrix.Panel);
+                epi.Apply(rows, cols, acc, m0, n0, rs);
+                epi.Apply(rows, Math.Min(PackedInt8Matrix.Panel, g.N - n0 - PackedInt8Matrix.Panel), acc2, m0, n0 + PackedInt8Matrix.Panel, rs);
                 i++;
                 p++;
                 continue;
             }
             if (UseVnni) TileVnni(rows, g.Kp, ap, lda, bp, acc);
             else TileScalar(rows, g.Kp, ap, lda, bp, acc);
-            epi.Apply(rows, cols, acc, m0, n0);
+            epi.Apply(rows, cols, acc, m0, n0, rs);
+        }
+    }
+
+    /// <summary>Σ_k a[r, k] over the (zero padded) kp bytes of each row (vpsadbw).</summary>
+    private static void RowSums(byte* a, int lda, int rows, int kp, int* sums)
+    {
+        for (int r = 0; r < rows; r++)
+        {
+            byte* row = a + (long)r * lda;
+            int k = 0;
+            long sum = 0;
+            if (Avx512BW.IsSupported)
+            {
+                var acc = Vector512<ulong>.Zero;
+                for (; k <= kp - 64; k += 64)
+                    acc += Avx512BW.SumAbsoluteDifferences(Vector512.Load(row + k), Vector512<byte>.Zero).AsUInt64();
+                sum = (long)Vector512.Sum(acc);
+            }
+            for (; k < kp; k++) sum += row[k];
+            sums[r] = (int)sum;
         }
     }
 
@@ -553,7 +640,11 @@ public static unsafe class GemmInt8
     }
 
     /// <summary>Converts int8 rows to (x + 128) unsigned bytes with zero padding to <paramref name="kp"/>.</summary>
-    public static void ToUnsignedPadded(sbyte* src, int rows, int k, int ldSrc, byte* dst, int kp)
+    public static void ToUnsignedPadded(sbyte* src, int rows, int k, int ldSrc, byte* dst, int kp) =>
+        ToUnsignedPadded(src, rows, k, ldSrc, dst, kp, 0x80);
+
+    /// <summary>Rows XOR <paramref name="xor"/> (0x80: int8 → x + 128), zero padded to <paramref name="kp"/>.</summary>
+    public static void ToUnsignedPadded(sbyte* src, int rows, int k, int ldSrc, byte* dst, int kp, byte xor)
     {
         for (int r = 0; r < rows; r++)
         {
@@ -562,12 +653,12 @@ public static unsafe class GemmInt8
             int i = 0;
             if (Vector512.IsHardwareAccelerated)
             {
-                var bias = Vector512.Create((byte)0x80);
+                var bias = Vector512.Create(xor);
                 for (; i <= k - 64; i += 64) (Vector512.Load((byte*)s + i) ^ bias).Store(d + i);
             }
             if (Avx512BW.VL.IsSupported)
             {
-                var flip = Vector128.Create((byte)0x80);
+                var flip = Vector128.Create(xor);
                 for (; i <= k - 16; i += 16) (Vector128.Load((byte*)s + i) ^ flip).Store(d + i);
                 if (i < kp)
                 {
@@ -581,7 +672,7 @@ public static unsafe class GemmInt8
                     i += n;
                 }
             }
-            for (; i < k; i++) d[i] = (byte)(s[i] + 128);
+            for (; i < k; i++) d[i] = (byte)((byte)s[i] ^ xor);
             for (; i < kp; i++) d[i] = 0;
         }
     }

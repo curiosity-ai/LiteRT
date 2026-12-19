@@ -740,6 +740,18 @@ internal sealed unsafe class QuantGemmData : IDisposable
     public int OutputOffset, ActMin, ActMax;
     /// <summary>Per-channel FC only: s_in·s_w[n]/s_out (reference float-scale requantization).</summary>
     public double[]? FloatScale;
+    /// <summary>uint8 operands: weights packed as w − 128, raw uint8 A rows, row-sum correction.</summary>
+    public bool UInt8;
+    public int RowCoef;
+
+    /// <summary>Packs uint8 weights as (w − 128) int8.</summary>
+    public void PackUInt8(byte* w, int n, int k, int ldw)
+    {
+        var tmp = new sbyte[(long)n * k];
+        for (int r = 0; r < n; r++)
+            for (int i = 0; i < k; i++) tmp[(long)r * k + i] = (sbyte)(w[(long)r * ldw + i] ^ 0x80);
+        fixed (sbyte* t = tmp) Packed.Pack(t, n, k, k);
+    }
     public readonly NativeScratch Scratch = new();
 
     public Int8OutputStage Stage(int* eb, int* m, int* s, int* ls, int* rs) => new()
@@ -766,8 +778,20 @@ internal sealed unsafe class QuantGemmData : IDisposable
         EffectiveBias = new int[n];
         int inputOffset = -input.Params.ZeroPoint;
         int* b = bias != null ? (int*)bias.Data : null;
-        for (int i = 0; i < n; i++)
-            EffectiveBias[i] = unchecked((b != null ? b[i] : 0) + (inputOffset - 128) * Packed.RowSums[i]);
+        if (UInt8)
+        {
+            // Raw uint8 x times packed (w − 128): see UInt8RequantEpilogue for the decomposition.
+            int weightOffset = -filter.Params.ZeroPoint;
+            int k = Packed.K;
+            RowCoef = 128 + weightOffset;
+            for (int i = 0; i < n; i++)
+                EffectiveBias[i] = unchecked((b != null ? b[i] : 0) + inputOffset * (Packed.RowSums[i] + 128 * k) + k * inputOffset * weightOffset);
+        }
+        else
+        {
+            for (int i = 0; i < n; i++)
+                EffectiveBias[i] = unchecked((b != null ? b[i] : 0) + (inputOffset - 128) * Packed.RowSums[i]);
+        }
         OutputOffset = output.Params.ZeroPoint;
     }
 }
@@ -777,8 +801,12 @@ internal static unsafe class QuantFullyConnected
     public static void Prepare(TfLiteContext c, TfLiteNode n, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias,
         TfLiteTensor output, TfLiteFullyConnectedParams p, QuantGemmData data)
     {
-        EnsureMsg(input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8 && output.Type == TfLiteType.Int8,
+        bool u8 = input.Type == TfLiteType.UInt8;
+        EnsureMsg((input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8 && output.Type == TfLiteType.Int8) ||
+                  (u8 && filter.Type == TfLiteType.UInt8 && output.Type is TfLiteType.UInt8 or TfLiteType.Int16),
             $"FULLY_CONNECTED: {input.Type.GetName()} x {filter.Type.GetName()} -> {output.Type.GetName()} is not supported yet by the C# port.");
+        EnsureMsg(p.WeightsFormat == TfLiteFullyConnectedWeightsFormat.Default,
+            "Shuffled FULLY_CONNECTED weights are not supported yet by the C# port.");
         EnsureEq((int)input.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
         EnsureEq((int)filter.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
         if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Int32);
@@ -789,6 +817,7 @@ internal static unsafe class QuantFullyConnected
         var shift = new int[units];
         if (affine.Scale.Length > 1)
         {
+            Ensure(!u8);
             EnsureEq(affine.QuantizedDimension, 0);
             EnsureEq(affine.Scale.Length, units);
             for (int i = 0; i < units; i++)
@@ -806,9 +835,11 @@ internal static unsafe class QuantFullyConnected
             Array.Fill(shift, e);
         }
         CalculateActivationRangeQuantized(p.Activation, output, out data.ActMin, out data.ActMax);
-        if (data.PackedSource != (nint)filter.Data)
+        if (data.PackedSource != (nint)filter.Data || data.UInt8 != u8)
         {
-            data.Packed.Pack((sbyte*)filter.Data, units, filter.Dims[1], filter.Dims[1]);
+            data.UInt8 = u8;
+            if (u8) data.PackUInt8(filter.Data, units, filter.Dims[1], filter.Dims[1]);
+            else data.Packed.Pack((sbyte*)filter.Data, units, filter.Dims[1], filter.Dims[1]);
             data.PackedSource = (nint)filter.Data;
         }
         data.SetupOutputStage(input, filter, bias, output, units, mult, shift);
@@ -819,6 +850,22 @@ internal static unsafe class QuantFullyConnected
         int k = filter.Dims[1], units = filter.Dims[0];
         int batches = (int)(input.NumElements / k);
         int kp = data.Packed.Kp;
+        if (data.UInt8)
+        {
+            // fully_connected.cc EvalQuantized<uint8>: reference_ops::FullyConnected (uint8 or int16 output).
+            fixed (int* eb = data.EffectiveBias) fixed (int* m = data.Multiplier) fixed (int* s = data.Shift)
+            fixed (int* ls = data.LeftShift) fixed (int* rs = data.RightShift)
+            {
+                var src = new FlipA { Src = (sbyte*)input.Data, LdSrc = k, K = k, Kp = kp, Xor = 0 };
+                var epi = new UInt8RequantEpilogue
+                {
+                    Stage = data.Stage(eb, m, s, ls, rs), RowCoef = data.RowCoef, C = output.Data, Ldc = units,
+                    Int16Output = output.Type == TfLiteType.Int16,
+                };
+                GemmInt8.Run(batches, units, in src, data.Packed, in epi, c.CpuBackendContext);
+            }
+            return;
+        }
         byte* a = data.Scratch.Ensure((long)batches * kp);
         GemmInt8.ToUnsignedPadded((sbyte*)input.Data, batches, k, k, a, kp);
         if (data.FloatScale != null)
@@ -853,10 +900,11 @@ internal static unsafe class QuantConv
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
         TfLiteConvParams p, int groups, Data data)
     {
-        EnsureMsg(input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8,
+        bool u8 = input.Type == TfLiteType.UInt8;
+        EnsureMsg((input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8) || (u8 && filter.Type == TfLiteType.UInt8),
             $"CONV_2D: {input.Type.GetName()} x {filter.Type.GetName()} is not supported yet by the C# port.");
-        EnsureMsg(IsConstantTensor(filter), "Non-constant int8 CONV_2D filters are not supported yet by the C# port.");
-        output.Type = TfLiteType.Int8;
+        EnsureMsg(IsConstantTensor(filter), "Non-constant quantized CONV_2D filters are not supported yet by the C# port.");
+        output.Type = input.Type;
         if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Int32);
         int outC = filter.Dims[0];
         var mult = new int[outC];
@@ -874,9 +922,11 @@ internal static unsafe class QuantConv
         {
             var gd = data.Groups[g];
             sbyte* w = (sbyte*)filter.Data + (long)g * cg * kg;
-            if (gd.PackedSource != (nint)w)
+            if (gd.PackedSource != (nint)w || gd.UInt8 != u8)
             {
-                gd.Packed.Pack(w, cg, kg, kg);
+                gd.UInt8 = u8;
+                if (u8) gd.PackUInt8((byte*)w, cg, kg, kg);
+                else gd.Packed.Pack(w, cg, kg, kg);
                 gd.PackedSource = (nint)w;
             }
             var gb = bias != null ? new TfLiteTensor { Type = TfLiteType.Int32, Data = bias.Data + (long)g * cg * 4, Dims = [cg], Bytes = cg * 4 } : null;
@@ -895,7 +945,10 @@ internal static unsafe class QuantConv
         int groups = data.Groups.Length, cg = outC / groups;
         int kg = fh * fw * fc;
         int rows = outH * outW;
-        byte padValue = (byte)(input.Params.ZeroPoint + 128);
+        bool u8 = input.Type == TfLiteType.UInt8;
+        // Padding with the input zero point contributes (zp + input_offset)·w = 0, like the reference skip.
+        byte padValue = u8 ? (byte)input.Params.ZeroPoint : (byte)(input.Params.ZeroPoint + 128);
+        byte xor = u8 ? (byte)0 : (byte)0x80;
         bool pointwise = fh == 1 && fw == 1 && p.StrideHeight == 1 && p.StrideWidth == 1 && groups == 1;
         var ctx = c.CpuBackendContext;
         for (int g = 0; g < groups; g++)
@@ -910,10 +963,12 @@ internal static unsafe class QuantConv
                 fixed (int* ls = gd.LeftShift) fixed (int* rs = gd.RightShift)
                 {
                     var stage = gd.Stage(eb, m, s, ls, rs);
+                    var u8epi = new UInt8RequantEpilogue { Stage = stage, RowCoef = gd.RowCoef, C = (byte*)outB, Ldc = outC };
                     if (pointwise)
                     {
-                        var src = new FlipA { Src = inB, LdSrc = inC, K = inC, Kp = kp };
-                        GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
+                        var src = new FlipA { Src = inB, LdSrc = inC, K = inC, Kp = kp, Xor = xor };
+                        if (u8) GemmInt8.Run(rows, cg, in src, gd.Packed, in u8epi, ctx);
+                        else GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
                     }
                     else
                     {
@@ -921,9 +976,10 @@ internal static unsafe class QuantConv
                         {
                             In = inB, InH = inH, InW = inW, InC = inC, CStart = g * fc, Fc = fc, Fh = fh, Fw = fw,
                             Sh = p.StrideHeight, Sw = p.StrideWidth, Dh = p.DilationHeightFactor, Dw = p.DilationWidthFactor,
-                            PadH = pad.Height, PadW = pad.Width, OutW = outW, Kg = kg, Kp = kp, PadValue = padValue,
+                            PadH = pad.Height, PadW = pad.Width, OutW = outW, Kg = kg, Kp = kp, PadValue = padValue, Xor = xor,
                         };
-                        GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
+                        if (u8) GemmInt8.Run(rows, cg, in src, gd.Packed, in u8epi, ctx);
+                        else GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
                     }
                 }
             }
@@ -940,6 +996,8 @@ internal static unsafe class QuantConv
         public sbyte* In;
         public int InH, InW, InC, CStart, Fc, Fh, Fw, Sh, Sw, Dh, Dw, PadH, PadW, OutW, Kg, Kp;
         public byte PadValue;
+        /// <summary>0x80 for int8 inputs (x + 128); 0 for uint8 inputs, copied unchanged.</summary>
+        public byte Xor;
         public readonly int Lda => Kp;
         public readonly byte* Rows(int m0, int rows, byte* scratch)
         {
@@ -970,7 +1028,7 @@ internal static unsafe class QuantConv
                     int n = fw * fc;
                     byte* s = (byte*)(inB + ((long)iy * inW + ix0) * inC);
                     var m = Vector512.LessThan(ByteIota, Vector512.Create((byte)n));
-                    var v = Avx512BW.MaskLoad(s, m, Vector512<byte>.Zero) ^ Vector512.Create((byte)0x80);
+                    var v = Avx512BW.MaskLoad(s, m, Vector512<byte>.Zero) ^ Vector512.Create(a.Xor);
                     Avx512BW.MaskStore(dst + ky * n, m, v);
                     continue;
                 }
@@ -982,9 +1040,9 @@ internal static unsafe class QuantConv
                     {
                         byte* s = (byte*)(inB + ((long)iy * inW + ix) * inC + a.CStart);
                         int ch = 0;
-                        var flip = Vector128.Create((byte)0x80);
+                        var flip = Vector128.Create(a.Xor);
                         for (; ch <= fc - 16; ch += 16) (Vector128.Load(s + ch) ^ flip).Store(d + ch);
-                        for (; ch < fc; ch++) d[ch] = (byte)(s[ch] ^ 0x80);
+                        for (; ch < fc; ch++) d[ch] = (byte)(s[ch] ^ a.Xor);
                     }
                     else
                     {
@@ -1016,14 +1074,20 @@ internal static unsafe partial class QuantDepthwise
         public int[] MultP = [], LsP = [], RsP = [], BiasP = [];
         /// <summary>Paired-tap kernel state (QuantDepthwisePaired.cs), null when it does not apply.</summary>
         public PairedData? Paired;
+        /// <summary>uint8 operands (per-tensor): filter values enter as w + FilterOffset.</summary>
+        public bool UInt8;
+        public int FilterOffset;
     }
 
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
         TfLiteDepthwiseConvParams p, Data data)
     {
-        EnsureMsg(input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8,
+        bool u8 = input.Type == TfLiteType.UInt8;
+        EnsureMsg((input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8) || (u8 && filter.Type == TfLiteType.UInt8),
             $"DEPTHWISE_CONV_2D: {input.Type.GetName()} x {filter.Type.GetName()} is not supported yet by the C# port.");
-        output.Type = TfLiteType.Int8;
+        output.Type = input.Type;
+        data.UInt8 = u8;
+        data.FilterOffset = u8 ? -filter.Params.ZeroPoint : 0;
         if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Int32);
         int outC = filter.Dims[3];
         data.Multiplier = new int[outC];
@@ -1039,7 +1103,8 @@ internal static unsafe partial class QuantDepthwise
         data.Multiplier.CopyTo(data.MultP, 0); data.LeftShift.CopyTo(data.LsP, 0); data.RightShift.CopyTo(data.RsP, 0);
         if (p.DepthMultiplier <= 1 && input.Dims[3] == outC && PairedSupported && IsConstantTensor(filter)) PreparePaired(filter, data);
         else data.Paired = null;
-        if (IsConstantTensor(filter) && data.FilterSource != (nint)filter.Data)
+        if (u8) data.Filter32 = null; // the int8 RowsVec path does not apply
+        else if (IsConstantTensor(filter) && data.FilterSource != (nint)filter.Data)
         {
             int taps = filter.Dims[1] * filter.Dims[2];
             data.Filter32 = new int[taps * outCp];
@@ -1048,6 +1113,37 @@ internal static unsafe partial class QuantDepthwise
                     data.Filter32[t * outCp + c] = (ushort)(short)((sbyte*)filter.Data)[(long)t * outC + c];
             data.FilterSource = (nint)filter.Data;
         }
+    }
+
+    /// <summary>Port of reference_ops::DepthwiseConv (uint8, per-tensor quantization).</summary>
+    private static void EvalUInt8Reference(byte* inp, byte* flt, int* bs, byte* outp, int batches, int inH, int inW, int inC,
+        int fh, int fw, int outH, int outW, int outC, int dm, TfLiteDepthwiseConvParams p, TfLitePaddingValues pad,
+        int inputOffset, int filterOffset, int outputOffset, Data data)
+    {
+        int mult = data.Multiplier[0], shift = data.Shift[0];
+        for (int b = 0; b < batches; b++)
+            for (int oy = 0; oy < outH; oy++)
+                for (int ox = 0; ox < outW; ox++)
+                    for (int ic = 0; ic < inC; ic++)
+                        for (int m = 0; m < dm; m++)
+                        {
+                            int oc = m + ic * dm;
+                            int ix0 = ox * p.StrideWidth - pad.Width, iy0 = oy * p.StrideHeight - pad.Height;
+                            int acc = 0;
+                            for (int fy = 0; fy < fh; fy++)
+                                for (int fx = 0; fx < fw; fx++)
+                                {
+                                    int ix = ix0 + p.DilationWidthFactor * fx, iy = iy0 + p.DilationHeightFactor * fy;
+                                    if ((uint)ix >= (uint)inW || (uint)iy >= (uint)inH) continue;
+                                    int iv = inp[(((long)b * inH + iy) * inW + ix) * inC + ic];
+                                    int fv = flt[((long)fy * fw + fx) * outC + oc];
+                                    acc += (fv + filterOffset) * (iv + inputOffset);
+                                }
+                            if (bs != null) acc += bs[oc];
+                            acc = MultiplyByQuantizedMultiplier(acc, mult, shift) + outputOffset;
+                            acc = Math.Min(Math.Max(acc, data.ActMin), data.ActMax);
+                            outp[(((long)b * outH + oy) * outW + ox) * outC + oc] = (byte)acc;
+                        }
     }
 
     private struct RowsVecTask : IRangeTask
@@ -1279,6 +1375,12 @@ internal static unsafe partial class QuantDepthwise
 
         if (dm == 1 && EvalPaired(inp, outp, bs, batches, inH, inW, inC, fh, fw, outH, outW, p, pad, inputOffset, outputOffset, data, ctx))
             return;
+        if (data.UInt8)
+        {
+            EvalUInt8Reference((byte*)inp, (byte*)flt, bs, (byte*)outp, batches, inH, inW, inC, fh, fw, outH, outW, outC, dm, p, pad,
+                inputOffset, data.FilterOffset, outputOffset, data);
+            return;
+        }
         if (dm == 1 && Requantize.IsSupported && Avx512BW.IsSupported && data.Filter32 != null)
         {
             Array.Clear(data.BiasP);

@@ -34,6 +34,7 @@ internal static unsafe partial class QuantDepthwise
         /// <summary>Per-task scratch: ring of paired rows (int32 lanes) followed by one int16 staging row.</summary>
         public int[][] Scratch = [];
         public int[][] Tags = [];
+        public bool UInt8;
     }
 
     private static Vector512<short> PairIdx { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(
@@ -44,7 +45,7 @@ internal static unsafe partial class QuantDepthwise
         var pd = data.Paired ??= new PairedData();
         int fh = filter.Dims[1], fw = filter.Dims[2], outC = filter.Dims[3], cp = data.OutCp;
         int pairs = (fw + 1) / 2;
-        if (pd.FilterSource != (nint)filter.Data || pd.Filter.Length != fh * pairs * cp)
+        if (pd.FilterSource != (nint)filter.Data || pd.Filter.Length != fh * pairs * cp || pd.UInt8 != data.UInt8)
         {
             sbyte* f = (sbyte*)filter.Data;
             pd.Filter = new int[fh * pairs * cp];
@@ -52,11 +53,15 @@ internal static unsafe partial class QuantDepthwise
                 for (int pi = 0; pi < pairs; pi++)
                     for (int ch = 0; ch < outC; ch++)
                     {
-                        int f0 = f[((long)y * fw + 2 * pi) * outC + ch];
-                        int f1 = 2 * pi + 1 < fw ? f[((long)y * fw + 2 * pi + 1) * outC + ch] : 0;
+                        // uint8: w + filter_offset (fits int16); int8: w.
+                        int Tap(int kx) => data.UInt8 ? ((byte*)f)[((long)y * fw + kx) * outC + ch] + data.FilterOffset
+                                                      : f[((long)y * fw + kx) * outC + ch];
+                        int f0 = Tap(2 * pi);
+                        int f1 = 2 * pi + 1 < fw ? Tap(2 * pi + 1) : 0;
                         pd.Filter[((long)y * pairs + pi) * cp + ch] = (ushort)(short)f0 | ((ushort)(short)f1 << 16);
                     }
             pd.FilterSource = (nint)filter.Data;
+            pd.UInt8 = data.UInt8;
         }
         int blocks = cp / 16;
         pd.Quant = new Requantize.Params[blocks];
@@ -73,6 +78,7 @@ internal static unsafe partial class QuantDepthwise
         public Requantize.Params* Quant;
         public int InH, InW, C, Cp, Fh, Pairs, OutH, OutW, Sh, Sw, Dh, Dw, PadH, PadW, InputOffset, OutputOffset, ActMin, ActMax;
         public int Ring, PairW, Cs, RowInts, Tasks, TotalRows;
+        public bool UInt8;
     }
 
     private struct PairedTask : IRangeTask
@@ -133,7 +139,7 @@ internal static unsafe partial class QuantDepthwise
                     In = inp, Out = outp, Filter = f, Bias = b, Quant = q, InH = inH, InW = inW, C = c, Cp = cp, Fh = fh, Pairs = pairs,
                     OutH = outH, OutW = outW, Sh = sh, Sw = sw, Dh = dh, Dw = dw, PadH = pad.Height, PadW = pad.Width,
                     InputOffset = inputOffset, OutputOffset = outputOffset, ActMin = data.ActMin, ActMax = data.ActMax,
-                    Ring = ring, PairW = pairW, Cs = cs, RowInts = (int)rowInts, Tasks = tasks, TotalRows = totalRows,
+                    UInt8 = data.UInt8, Ring = ring, PairW = pairW, Cs = cs, RowInts = (int)rowInts, Tasks = tasks, TotalRows = totalRows,
                 },
                 Scratch = pd.Scratch, Tags = pd.Tags,
             };
@@ -168,10 +174,14 @@ internal static unsafe partial class QuantDepthwise
             }
             sbyte* src = row + (long)ix * c;
             int ch = 0;
-            for (; ch <= c - 16; ch += 16) (Avx2.ConvertToVector256Int16(Vector128.Load(src + ch)) + off).Store(s + ch);
+            bool u8 = a.UInt8;
+            for (; ch <= c - 16; ch += 16)
+                ((u8 ? Avx2.ConvertToVector256Int16(Vector128.Load((byte*)src + ch)) : Avx2.ConvertToVector256Int16(Vector128.Load(src + ch))) + off)
+                    .Store(s + ch);
             if (ch < c)
             {
-                var v = Avx2.ConvertToVector256Int16(LoadPartial(src + ch, c - ch)) + off;
+                var raw = LoadPartial(src + ch, c - ch);
+                var v = (u8 ? Avx2.ConvertToVector256Int16(raw.AsByte()) : Avx2.ConvertToVector256Int16(raw)) + off;
                 // Zero the padded channels so they contribute nothing.
                 v &= Vector256.LessThan(Vector256.Create((short)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
                     Vector256.Create((short)(c - ch)));
@@ -263,10 +273,10 @@ internal static unsafe partial class QuantDepthwise
                     sbyte* o = orow + (long)ox * c + c0;
                     if (!partial)
                     {
-                        Requantize.StoreInt8(o, Requantize.Stage(acc0, bias, in q, outOff, mn, mx));
-                        Requantize.StoreInt8(o + c, Requantize.Stage(acc1, bias, in q, outOff, mn, mx));
-                        Requantize.StoreInt8(o + 2 * c, Requantize.Stage(acc2, bias, in q, outOff, mn, mx));
-                        Requantize.StoreInt8(o + 3 * c, Requantize.Stage(acc3, bias, in q, outOff, mn, mx));
+                        StoreQ(o, Requantize.Stage(acc0, bias, in q, outOff, mn, mx));
+                        StoreQ(o + c, Requantize.Stage(acc1, bias, in q, outOff, mn, mx));
+                        StoreQ(o + 2 * c, Requantize.Stage(acc2, bias, in q, outOff, mn, mx));
+                        StoreQ(o + 3 * c, Requantize.Stage(acc3, bias, in q, outOff, mn, mx));
                     }
                     else
                     {
@@ -293,20 +303,24 @@ internal static unsafe partial class QuantDepthwise
                     }
                     sbyte* o = orow + (long)ox * c + c0;
                     var v = Requantize.Stage(acc, bias, in q, outOff, mn, mx);
-                    if (!partial) Requantize.StoreInt8(o, v);
+                    if (!partial) StoreQ(o, v);
                     else StoreMasked(o, v, tailMask);
                 }
             }
         }
     }
 
+    /// <summary>Stores 16 requantized lanes (already clamped to the int8 / uint8 range) as bytes.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreQ(sbyte* p, Vector512<int> v) => Avx512F.ConvertToVector128SByte(v).Store(p);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void StoreMasked(sbyte* p, Vector512<int> v, Vector128<sbyte> mask)
     {
-        if (Avx512BW.VL.IsSupported) Avx512BW.VL.MaskStore(p, mask, Avx512F.ConvertToVector128SByteWithSaturation(v));
+        if (Avx512BW.VL.IsSupported) Avx512BW.VL.MaskStore(p, mask, Avx512F.ConvertToVector128SByte(v));
         else
         {
-            var t = Avx512F.ConvertToVector128SByteWithSaturation(v);
+            var t = Avx512F.ConvertToVector128SByte(v);
             for (int i = 0; i < 16; i++) if (mask.GetElement(i) != 0) p[i] = t.GetElement(i);
         }
     }

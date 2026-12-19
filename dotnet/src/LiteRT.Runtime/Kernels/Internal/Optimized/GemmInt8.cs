@@ -360,7 +360,8 @@ public static unsafe class GemmInt8
         where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
         if (start >= end) return;
-        int* acc = stackalloc int[MR * PackedInt8Matrix.Panel];
+        int* acc = stackalloc int[2 * MR * PackedInt8Matrix.Panel];
+        int* acc2 = acc + MR * PackedInt8Matrix.Panel;
         int p = (int)(start % g.Panels), rb = (int)(start / g.Panels);
         byte* scratch = Scratch((long)MR * g.Kp);
         int lda = a.Lda;
@@ -378,6 +379,16 @@ public static unsafe class GemmInt8
             {
                 ap = a.Rows(m0, rows, scratch);
                 curRb = rb;
+            }
+            if (UseVnni && rows > 4 && p + 1 < g.Panels && i + 1 < end)
+            {
+                // Two panels at once (8 x 32 tile): half the A broadcasts per multiply.
+                TileVnni2(rows, g.Kp, ap, lda, bp, bp + (long)g.Kp * PackedInt8Matrix.Panel, acc, acc2);
+                epi.Apply(rows, cols, acc, m0, n0);
+                epi.Apply(rows, Math.Min(PackedInt8Matrix.Panel, g.N - n0 - PackedInt8Matrix.Panel), acc2, m0, n0 + PackedInt8Matrix.Panel);
+                i++;
+                p++;
+                continue;
             }
             if (UseVnni) TileVnni(rows, g.Kp, ap, lda, bp, acc);
             else TileScalar(rows, g.Kp, ap, lda, bp, acc);
@@ -427,6 +438,45 @@ public static unsafe class GemmInt8
         }
         c0.Store(acc); c1.Store(acc + 16); c2.Store(acc + 32); c3.Store(acc + 48);
         c4.Store(acc + 64); c5.Store(acc + 80); c6.Store(acc + 96); c7.Store(acc + 112);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void TileVnni2(int rows, int kp, byte* a, int lda, sbyte* b0, sbyte* b1, int* acc0, int* acc1)
+    {
+        int kg = kp >> 2;
+        int last = rows - 1;
+        byte* a0 = a, a1 = a + (long)Math.Min(1, last) * lda, a2 = a + (long)Math.Min(2, last) * lda, a3 = a + (long)Math.Min(3, last) * lda;
+        byte* a4 = a + (long)Math.Min(4, last) * lda, a5 = a + (long)Math.Min(5, last) * lda, a6 = a + (long)Math.Min(6, last) * lda, a7 = a + (long)Math.Min(7, last) * lda;
+        Vector512<int> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
+        Vector512<int> d0 = default, d1 = default, d2 = default, d3 = default, d4 = default, d5 = default, d6 = default, d7 = default;
+        for (int q = 0; q < kg; q++)
+        {
+            var bv = Vector512.Load(b0).AsSByte();
+            var bw = Vector512.Load(b1).AsSByte();
+            b0 += 64;
+            b1 += 64;
+            int o = q * 4;
+            var x = Vector512.Create(Unsafe.ReadUnaligned<int>(a0 + o)).AsByte();
+            c0 = AvxVnni.V512.MultiplyWideningAndAdd(c0, x, bv); d0 = AvxVnni.V512.MultiplyWideningAndAdd(d0, x, bw);
+            x = Vector512.Create(Unsafe.ReadUnaligned<int>(a1 + o)).AsByte();
+            c1 = AvxVnni.V512.MultiplyWideningAndAdd(c1, x, bv); d1 = AvxVnni.V512.MultiplyWideningAndAdd(d1, x, bw);
+            x = Vector512.Create(Unsafe.ReadUnaligned<int>(a2 + o)).AsByte();
+            c2 = AvxVnni.V512.MultiplyWideningAndAdd(c2, x, bv); d2 = AvxVnni.V512.MultiplyWideningAndAdd(d2, x, bw);
+            x = Vector512.Create(Unsafe.ReadUnaligned<int>(a3 + o)).AsByte();
+            c3 = AvxVnni.V512.MultiplyWideningAndAdd(c3, x, bv); d3 = AvxVnni.V512.MultiplyWideningAndAdd(d3, x, bw);
+            x = Vector512.Create(Unsafe.ReadUnaligned<int>(a4 + o)).AsByte();
+            c4 = AvxVnni.V512.MultiplyWideningAndAdd(c4, x, bv); d4 = AvxVnni.V512.MultiplyWideningAndAdd(d4, x, bw);
+            x = Vector512.Create(Unsafe.ReadUnaligned<int>(a5 + o)).AsByte();
+            c5 = AvxVnni.V512.MultiplyWideningAndAdd(c5, x, bv); d5 = AvxVnni.V512.MultiplyWideningAndAdd(d5, x, bw);
+            x = Vector512.Create(Unsafe.ReadUnaligned<int>(a6 + o)).AsByte();
+            c6 = AvxVnni.V512.MultiplyWideningAndAdd(c6, x, bv); d6 = AvxVnni.V512.MultiplyWideningAndAdd(d6, x, bw);
+            x = Vector512.Create(Unsafe.ReadUnaligned<int>(a7 + o)).AsByte();
+            c7 = AvxVnni.V512.MultiplyWideningAndAdd(c7, x, bv); d7 = AvxVnni.V512.MultiplyWideningAndAdd(d7, x, bw);
+        }
+        c0.Store(acc0); c1.Store(acc0 + 16); c2.Store(acc0 + 32); c3.Store(acc0 + 48);
+        c4.Store(acc0 + 64); c5.Store(acc0 + 80); c6.Store(acc0 + 96); c7.Store(acc0 + 112);
+        d0.Store(acc1); d1.Store(acc1 + 16); d2.Store(acc1 + 32); d3.Store(acc1 + 48);
+        d4.Store(acc1 + 64); d5.Store(acc1 + 80); d6.Store(acc1 + 96); d7.Store(acc1 + 112);
     }
 
     private static void TileScalar(int rows, int kp, byte* a, int lda, sbyte* b, int* acc)

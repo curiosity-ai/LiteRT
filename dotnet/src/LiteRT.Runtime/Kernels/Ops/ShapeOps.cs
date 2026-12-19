@@ -1748,16 +1748,24 @@ public static unsafe class PadKernel
         if (total == 0) return;
         byte* dst = output.Data;
         if (rank == 0) { new ReadOnlySpan<byte>(input.Data, es).CopyTo(new Span<byte>(dst, es)); return; }
+        // Merge trailing unpadded dims into the row (e.g. NHWC with C unpadded: rows of W·C).
         int last = rank - 1;
-        long outRow = output.Dims[last];
+        long inner = 1;
+        while (last > 0 && pads[2 * last] == 0 && pads[2 * last + 1] == 0) inner *= input.Dims[last--];
+        Span<long> inDims = stackalloc long[last + 1];
+        Span<long> outDims = stackalloc long[last + 1];
+        for (int d = 0; d <= last; d++) { inDims[d] = input.Dims[d]; outDims[d] = output.Dims[d]; }
+        inDims[last] *= inner;
+        outDims[last] *= inner;
+        long outRow = outDims[last];
         long outer = total / outRow;
-        int inRow = input.Dims[last];
-        int lo = pads[2 * last], hi = pads[2 * last + 1];
+        long inRow = inDims[last];
+        long lo = pads[2 * last] * inner, hi = pads[2 * last + 1] * inner;
         bool inputEmpty = input.NumElements == 0;
-        Span<long> inStrides = stackalloc long[rank];
+        Span<long> inStrides = stackalloc long[last + 1];
         long acc = 1;
-        for (int d = last; d >= 0; d--) { inStrides[d] = acc; acc *= input.Dims[d]; }
-        Span<int> idx = stackalloc int[rank];
+        for (int d = last; d >= 0; d--) { inStrides[d] = acc; acc *= inDims[d]; }
+        Span<long> idx = stackalloc long[last + 1];
         byte* src = input.Data;
         long rowBytes = outRow * es;
         for (long o = 0; o < outer; o++)
@@ -1766,21 +1774,21 @@ public static unsafe class PadKernel
             long inOff = 0;
             for (int d = 0; d < last && inside; d++)
             {
-                int iv = idx[d] - pads[2 * d];
-                if ((uint)iv >= (uint)input.Dims[d]) inside = false;
+                long iv = idx[d] - pads[2 * d];
+                if ((ulong)iv >= (ulong)inDims[d]) inside = false;
                 else inOff += iv * inStrides[d];
             }
             if (!inside) Fill(dst, outRow, value, es);
             else
             {
                 Fill(dst, lo, value, es);
-                Buffer.MemoryCopy(src + inOff * es, dst + (long)lo * es, (long)inRow * es, (long)inRow * es);
-                Fill(dst + ((long)lo + inRow) * es, hi, value, es);
+                Buffer.MemoryCopy(src + inOff * es, dst + lo * es, inRow * es, inRow * es);
+                Fill(dst + (lo + inRow) * es, hi, value, es);
             }
             dst += rowBytes;
             for (int d = last - 1; d >= 0; d--)
             {
-                if (++idx[d] < output.Dims[d]) break;
+                if (++idx[d] < outDims[d]) break;
                 idx[d] = 0;
             }
         }

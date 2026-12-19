@@ -30,7 +30,7 @@ public sealed class InterpreterOptions
     }
 
     /// <summary>
-    /// Port note (no upstream equivalent): requantize int8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED
+    /// Port note (no upstream equivalent): requantize int8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / MUL
     /// outputs with the reference kernels' fixed-point MultiplyByQuantizedMultiplier, bit-exact with
     /// upstream's builtin kernels. The default (false) uses XNNPACK's fp32 requantization
     /// (<c>(float)acc · scale</c>, round half to even), the arithmetic of upstream's default CPU path, which

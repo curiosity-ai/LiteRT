@@ -251,7 +251,15 @@ public static class MulKernel
         var data = (BinaryOpData)n.UserData!;
         data.Quant = null;
         if (QuantRange.IsQuantized8(o.Type) || (o.Type == TfLiteType.Int16 && o.Quantization.Type != TfLiteQuantizationType.NoQuantization))
+        {
             data.Quant = QuantArith.PrepareMul(a, b, o, ((TfLiteMulParams)n.BuiltinData!).Activation);
+            // Port note: default int8 MUL requantizes like XNNPACK (see InterpreterOptions.ExactRequantization).
+            if (o.Type == TfLiteType.Int8 && !c.CpuBackendContext.ExactRequantization)
+            {
+                data.Quant.Fp32 = true;
+                data.Quant.Fp32Scale = a.Params.Scale * b.Params.Scale / o.Params.Scale;
+            }
+        }
         return s;
     }
 

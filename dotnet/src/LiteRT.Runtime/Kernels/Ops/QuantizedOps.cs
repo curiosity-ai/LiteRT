@@ -461,6 +461,11 @@ internal sealed class QuantArithParams
     public int ActMin, ActMax;
     /// <summary>int16 power-of-two-scale path (add.cc / sub.cc "POT", used by LSTM cells).</summary>
     public bool Pot16;
+    /// <summary>int8 MUL with XNNPACK's fp32 requantization (qs8-vmul minmax-fp32): out =
+    /// cvt_rne(clamp((float)((x + off1)(y + off2)) · <see cref="Fp32Scale"/>, min − zp, max − zp)) + zp.</summary>
+    public bool Fp32;
+    /// <summary>XNNPACK's product_output_scale: (s1 · s2) / s_out in float.</summary>
+    public float Fp32Scale;
 }
 
 internal static unsafe partial class QuantArith
@@ -584,6 +589,19 @@ internal static unsafe partial class QuantArith
         }
         sbyte* x = g.X, y = g.Y, o = g.O;
         var p = g.P;
+        if (nd == 2 && a1 == 1 && a2 == 1 && g.K.Fp32 && Avx512BW.IsSupported)
+        {
+            // Rows of a channel-broadcast MUL (e.g. squeeze-excite x · gate[c]): one tight loop, no per-row dispatch.
+            long rs1 = g.S1[1], rs2 = g.S2[1];
+            for (long r = r0; r < r1; r++)
+            {
+                sbyte* xr = x + r * rs1, yr = y + r * rs2, dst = o + r * inner;
+                long j = MulInt8VecFp32(in g.K, xr, yr, dst, inner);
+                for (; j < inner; j++)
+                    dst[j] = (sbyte)Requantize.Fp32Scalar((p.Input1Offset + xr[j]) * (p.Input2Offset + yr[j]), p.Fp32Scale, p.OutputOffset, p.ActMin, p.ActMax);
+            }
+            return;
+        }
         for (long r = r0; r < r1; r++)
         {
             sbyte* dst = o + r * inner;
@@ -630,12 +648,24 @@ internal static unsafe partial class QuantArith
         public Vector512<int> Off1, Off2, OutOff, Mn, Mx;
         public Vector512<uint> Lsh;
         public Requantize.Params Q1, Q2, Qo;
+        public bool Fp32;
+        public Vector512<float> Scale, Lo, Hi;
     }
 
     private static Int8Arith MakeInt8Arith(Op op, QuantArithParams p)
     {
         static Requantize.Params Q(int m, int shift) => Requantize.Prepare(Vector512.Create(m),
             Vector512.Create(shift > 0 ? shift : 0), Vector512.Create(shift > 0 ? 0 : -shift));
+        if (op == Op.Mul && p.Fp32)
+        {
+            return new Int8Arith
+            {
+                Op = op, Fp32 = true,
+                Off1 = Vector512.Create(p.Input1Offset), Off2 = Vector512.Create(p.Input2Offset), OutOff = Vector512.Create(p.OutputOffset),
+                Scale = Vector512.Create(p.Fp32Scale),
+                Lo = Vector512.Create((float)(p.ActMin - p.OutputOffset)), Hi = Vector512.Create((float)(p.ActMax - p.OutputOffset)),
+            };
+        }
         if (!Requantize.IsSupported) return new Int8Arith { Op = op }; // the AVX2 / scalar loops read QuantArithParams
         return new Int8Arith
         {
@@ -668,6 +698,57 @@ internal static unsafe partial class QuantArith
             var xy = Avx512BW.MultiplyAddAdjacent(x.AsInt16(), (y & lo16).AsInt16());
             var r = Requantize.Apply(xy, in qo) + outOff;
             Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
+        }
+        return i;
+    }
+
+    /// <summary>fp32 MUL (see <see cref="QuantArithParams.Fp32"/>), 32 elements per step.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long MulInt8VecFp32(in Int8Arith k, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        var outOff = k.OutOff; var scale = k.Scale; var lo = k.Lo; var hi = k.Hi;
+        // Offsets fit int16 (zero points are int8).
+        var o1 = Vector512.Create((short)k.Off1.ToScalar());
+        var o2 = Vector512.Create((short)k.Off2.ToScalar());
+        long i = 0;
+        for (; i <= n - 32; i += 32)
+        {
+            // (x + off) and (y + off) fit int16; their product fits int32 (vpmullw / vpmulhw like XNNPACK's mul16).
+            var x = Avx512BW.ConvertToVector512Int16(Vector256.Load(a + i)) + o1;
+            var y = Avx512BW.ConvertToVector512Int16(Vector256.Load(b + i)) + o2;
+            var pl = Avx512BW.MultiplyLow(x, y);
+            var ph = Avx512BW.MultiplyHigh(x, y);
+            // Interleave per 128-bit lane, then restore element order with a permute.
+            var p0 = Avx512BW.UnpackLow(pl, ph).AsInt32();
+            var p1 = Avx512BW.UnpackHigh(pl, ph).AsInt32();
+            var r0 = Requantize.StageFp32(p0, Vector512<int>.Zero, scale, lo, hi, outOff);
+            var r1 = Requantize.StageFp32(p1, Vector512<int>.Zero, scale, lo, hi, outOff);
+            // r0 holds elements {0-3, 8-11, 16-19, 24-27}, r1 {4-7, 12-15, 20-23, 28-31}.
+            var w = Avx512BW.PackSignedSaturate(r0, r1); // int16, per 128-bit lane: r0[0..3], r1[0..3] = elements 0..7 etc.
+            var bytes = Avx512BW.ConvertToVector256SByteWithSaturation(w);
+            bytes.Store(o + i);
+        }
+        for (; i <= n - 16; i += 16)
+        {
+            var x = Avx512F.ConvertToVector512Int32(Vector128.Load(a + i)) + k.Off1;
+            var y = Avx512F.ConvertToVector512Int32(Vector128.Load(b + i)) + k.Off2;
+            Requantize.StoreInt8(o + i, Requantize.StageFp32(x * y, Vector512<int>.Zero, scale, lo, hi, outOff));
+        }
+        return i;
+    }
+
+    /// <summary>AVX2 form of <see cref="MulInt8VecFp32"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long MulInt8VecFp32x256(QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        var off1 = Vector256.Create(p.Input1Offset); var off2 = Vector256.Create(p.Input2Offset);
+        var outOff = Vector256.Create(p.OutputOffset); var scale = Vector256.Create(p.Fp32Scale);
+        var lo = Vector256.Create((float)(p.ActMin - p.OutputOffset)); var hi = Vector256.Create((float)(p.ActMax - p.OutputOffset));
+        long i = 0;
+        for (; i <= n - 8; i += 8)
+        {
+            var xy = (Load8(a + i) + off1) * (Load8(b + i) + off2);
+            Requantize.StoreInt8x8(o + i, Requantize.StageFp32(xy, Vector256<int>.Zero, scale, lo, hi, outOff));
         }
         return i;
     }
@@ -744,6 +825,13 @@ internal static unsafe partial class QuantArith
     private static void EvalInt8Flat(in Int8Arith k, QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
     {
         Op op = k.Op;
+        if (k.Fp32)
+        {
+            long j = Avx512BW.IsSupported ? MulInt8VecFp32(in k, a, b, o, n) : Avx2.IsSupported ? MulInt8VecFp32x256(p, a, b, o, n) : 0;
+            for (; j < n; j++)
+                o[j] = (sbyte)Requantize.Fp32Scalar((p.Input1Offset + a[j]) * (p.Input2Offset + b[j]), p.Fp32Scale, p.OutputOffset, p.ActMin, p.ActMax);
+            return;
+        }
         long i = Requantize.IsSupported ? (op == Op.Mul ? MulInt8Vec(in k, a, b, o, n) : AddInt8Vec(in k, a, b, o, n))
             : Requantize.IsSupported256 ? (op == Op.Mul ? MulInt8Vec256(p, a, b, o, n) : AddInt8Vec256(op, p, a, b, o, n))
             : 0;
@@ -871,7 +959,7 @@ internal static unsafe partial class QuantArith
             EnsureEq(p.Input2Offset, 0);
             EnsureEq(p.OutputOffset, 0);
         }
-        if (output.Type == TfLiteType.Int8 && (Requantize.IsSupported || Requantize.IsSupported256))
+        if (output.Type == TfLiteType.Int8 && (Requantize.IsSupported || Requantize.IsSupported256 || (op == Op.Mul && p.Fp32)))
         {
             EvalInt8Broadcast(op, p, in1, in2, output, ctx);
             return;

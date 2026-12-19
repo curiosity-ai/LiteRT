@@ -646,6 +646,31 @@ def _():
     return model, [x]
 
 
+@case("q_mul_swish_se")
+def _():
+    # int8 MUL as in EfficientNet: swish x * sigmoid(x) (same shape) and squeeze-excite x * gate (channel broadcast),
+    # with int8 output so the fp32-requantized MUL is compared exactly (output_xnnpack_*).
+    inp = tf.keras.Input((10, 10, 40), batch_size=1)
+    x = L.Conv2D(40, 1)(inp)
+    x = L.Multiply()([x, tf.keras.activations.sigmoid(x)])
+    g = L.GlobalAveragePooling2D(keepdims=True)(x)
+    g = L.Conv2D(40, 1, activation="sigmoid")(g)
+    x = L.Multiply()([x, g])
+    x = L.Conv2D(24, 1)(x)
+    m = tf.keras.Model(inp, x)
+    conv = tf.lite.TFLiteConverter.from_keras_model(m)
+    conv.optimizations = [tf.lite.Optimize.DEFAULT]
+    conv.representative_dataset = rep_data((1, 10, 10, 40))
+    conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+    conv.inference_input_type = tf.int8
+    conv.inference_output_type = tf.int8
+    model = conv.convert()
+    d = litert.Interpreter(model_content=model).get_input_details()[0]
+    scale, zp = d["quantization"]
+    x = np.clip(np.round(randn(1, 10, 10, 40) / scale) + zp, -128, 127).astype(np.int8)
+    return model, [x]
+
+
 @case("q_e2e_cnn")
 def _():
     inp = tf.keras.Input((32, 32, 3), batch_size=1)

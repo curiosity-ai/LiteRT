@@ -340,7 +340,11 @@ CPU: closing the XNNPACK gap (in progress)
       every case whose quantized ops are only conv / depthwise / FC (incl. q_e2e_mobilenet_v2, where XNNPACK and
       the builtin kernels differ by 7 steps) now matches XNNPACK exactly. `GemmFp32StageMatchesFormula` checks the
       stage on every tile and tier, with .5 ties. mobilenet_v2_int8 T=1 4.2 -> 3.0 ms (XNNPACK 2.75)
-- [ ] XNNPACK arithmetic for the other int8 ops (ADD / MUL `qs8-vadd`/`vmul`, MEAN, AVERAGE_POOL, LEAKY_RELU,
+- [x] int8 MUL: XNNPACK's `qs8-vmul` minmax-fp32 scheme by default (`QuantArithParams.Fp32`, scale =
+      (s1 · s2) / s_out in float; products formed with vpmullw / vpmulhw like XNNPACK's mul16 kernels, 32 per step;
+      channel-broadcast rows in one loop). New golden `q_mul_swish_se` (EfficientNet's swish and squeeze-excite MULs,
+      int8 output) matches XNNPACK exactly. q_efficientnet_b0 T=1 1.93 -> 1.23 ms (XNNPACK 1.05): MUL 648 -> ~200 us
+- [ ] XNNPACK arithmetic for the other int8 ops (ADD `qs8-vadd`, MEAN, AVERAGE_POOL, LEAKY_RELU,
       TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
       XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
@@ -476,7 +480,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1765 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1770 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

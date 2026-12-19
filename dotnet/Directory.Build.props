@@ -14,4 +14,20 @@
     <IsAotCompatible>true</IsAotCompatible>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
+  <!-- NuGet metadata (libraries only; tests and tools set IsPackable=false). -->
+  <PropertyGroup>
+    <Version>0.1.0-preview</Version>
+    <Authors>LiteRT .NET port contributors</Authors>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/curiosity-ai/LiteRT</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/curiosity-ai/LiteRT</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>litert;tflite;tensorflow-lite;machine-learning;inference;simd</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(IsPackable)' != 'false'">
+    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
 </Project>

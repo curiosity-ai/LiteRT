@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <Description>LiteRT / TFLite interpreter and CPU kernels for .NET (C# port of tflite/: SIMD, bit-exact quantized kernels).</Description>
     <RootNamespace>LiteRT.Runtime</RootNamespace>
   </PropertyGroup>
   <ItemGroup>

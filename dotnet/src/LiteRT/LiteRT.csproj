@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <Description>LiteRT CompiledModel API for .NET: Environment, Model, CompiledModel, TensorBuffer, Options (C# port of litert/cc).</Description>
     <RootNamespace>LiteRT</RootNamespace>
   </PropertyGroup>
   <ItemGroup>

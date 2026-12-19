@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
+    <Description>Zero-copy reader for the .tflite FlatBuffer schema (LiteRT for .NET).</Description>
     <RootNamespace>LiteRT.Schema</RootNamespace>
   </PropertyGroup>
 </Project>

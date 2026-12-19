@@ -304,4 +304,38 @@ public class CompiledModelTests
         using var model = Model.CreateFromFile(Path.Combine(AppContext.BaseDirectory, "testdata", "simple_model_custom_op.tflite"));
         Assert.Throws<LiteRtException>(() => CompiledModel.Create(env, model));
     }
+
+    /// <summary>The two examples in dotnet/README.md, verbatim apart from the model path and data.</summary>
+    [Fact]
+    public void ReadmeExamplesRun()
+    {
+        var io = Npz.Load(Golden("e2e_mlp.npz"));
+        float[] expected = io["output_0"].AsFloat();
+        ReadOnlySpan<float> myInput = io["input_0"].AsFloat();
+        int outputSize = expected.Length;
+
+        using var env = LiteRT.Environment.Create();
+        using var model = Model.CreateFromFile(Golden("e2e_mlp.tflite"));
+        var options = Options.Create();
+        options.Cpu.NumThreads = 4;
+        using var compiled = CompiledModel.Create(env, model, options);
+
+        TensorBuffer[] inputs = compiled.CreateInputBuffers();
+        TensorBuffer[] outputs = compiled.CreateOutputBuffers();
+        inputs[0].Write<float>(myInput);
+        compiled.Run(inputs, outputs);
+        var result = new float[outputSize];
+        outputs[0].Read<float>(result);
+        foreach (var b in inputs) b.Dispose();
+        foreach (var b in outputs) b.Dispose();
+        for (int i = 0; i < outputSize; i++) Assert.True(MathF.Abs(result[i] - expected[i]) <= 1e-4f * MathF.Max(1, MathF.Abs(expected[i])));
+
+        using var fb = LiteRT.Runtime.FlatBufferModel.BuildFromFile(Golden("e2e_mlp.tflite"));
+        using var interpreter = new LiteRT.Runtime.InterpreterBuilder(fb, new LiteRT.Runtime.Kernels.BuiltinOpResolver()).SetNumThreads(4).Build();
+        interpreter.AllocateTensors();
+        myInput.CopyTo(interpreter.InputTensor(0).AsSpan<float>());
+        interpreter.Invoke();
+        var output = interpreter.OutputTensor(0).AsSpan<float>();
+        for (int i = 0; i < outputSize; i++) Assert.True(MathF.Abs(output[i] - expected[i]) <= 1e-4f * MathF.Max(1, MathF.Abs(expected[i])));
+    }
 }

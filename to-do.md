@@ -372,6 +372,10 @@ CPU: closing the XNNPACK gap (in progress)
       NaN semantics. New `FloatDepthwiseMatchesReference` (no randomized test covered float depthwise before). Single
       layers T=1 vs XNNPACK: 112x112x32 186 -> 141 us (129), 56x56x144 200 -> 149 us (134), 112x112x96 s2 251 -> 242
       us (184; reads a 4.8 MB input)
+- [x] Float GEMM: panel-major tile order only when the packed weights are large (> 256 KB); small-K / small-N layers
+      now sweep row-major, writing C sequentially (was: 128-byte column slices of every row, three passes over a
+      4.8 MB output). Clamp with vmaxps / vminps (std:: semantics). 12544 x 96 x 16 GEMM 522 -> 330 us; single
+      112x112 16 -> 96 1x1 conv 420 -> 234 us (XNNPACK 255-344); mobilenet_v2 T=1 vs XNNPACK 1.13x -> 1.01x
 - [ ] XNNPACK arithmetic for the other int8 ops (MEAN, AVERAGE_POOL, LEAKY_RELU,
       TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
       XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)

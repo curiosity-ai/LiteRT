@@ -122,7 +122,9 @@ public static unsafe class Gemm
         // Multithreaded with enough row blocks: row-block-major tiles, so each worker's contiguous task range covers
         // whole output rows. With the pool's static task assignment, the next op (which splits rows the same way)
         // then finds its input rows in the same core's cache.
-        args.PanelMajor = (long)m * k * sizeof(float) <= (1 << 20) &&
+        // Panel-major also needs W to be worth keeping cached: when all of W fits in L1 / L2 anyway (small K x N),
+        // row-major order writes C sequentially instead of in column slices of every row.
+        args.PanelMajor = (long)m * k * sizeof(float) <= (1 << 20) && (long)w.Panels * k * NR * sizeof(float) > (256 << 10) &&
                           !(threads > 1 && flops >= (1 << 17) && args.RowBlocks >= threads * 4L);
         if (threads <= 1 || flops < (1 << 17) || totalTiles == 1)
         {
@@ -412,11 +414,10 @@ public static unsafe class Gemm
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector512<float> Clamp(Vector512<float> x, Vector512<float> lo, Vector512<float> hi)
-    {
-        x = Vector512.ConditionalSelect(Vector512.LessThan(x, lo), lo, x);
-        return Vector512.ConditionalSelect(Vector512.LessThan(hi, x), hi, x);
-    }
+    private static Vector512<float> Clamp(Vector512<float> x, Vector512<float> lo, Vector512<float> hi) =>
+        // std::min(std::max(x, lo), hi): vmaxps(lo, x) returns x unless lo > x (NaN x passes through), vminps(hi, x)
+        // returns x unless hi < x.
+        Avx512F.Min(hi, Avx512F.Max(lo, x));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector<float> Clamp(Vector<float> x, Vector<float> lo, Vector<float> hi)

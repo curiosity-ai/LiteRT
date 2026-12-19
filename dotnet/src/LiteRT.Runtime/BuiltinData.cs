@@ -112,6 +112,13 @@ public sealed class TfLiteRankParams { }
 public sealed class TfLiteTopKV2Params { }
 public sealed class TfLiteReverseSequenceParams { public int SeqDim, BatchDim; }
 public sealed class TfLiteBucketizeParams { public float[] Boundaries = []; }
+public sealed class TfLiteConv3DParams
+{
+    public TfLitePadding Padding;
+    public int StrideWidth, StrideHeight, StrideDepth;
+    public int DilationWidthFactor = 1, DilationHeightFactor = 1, DilationDepthFactor = 1;
+    public TfLiteFusedActivation Activation;
+}
 public sealed class TfLiteRandomParams { public long Seed, Seed2; }
 public sealed class TfLiteUniqueParams { public TfLiteType IndexOutType = TfLiteType.Int32; }
 public sealed class TfLiteIfParams { public int ThenSubgraphIndex, ElseSubgraphIndex; }

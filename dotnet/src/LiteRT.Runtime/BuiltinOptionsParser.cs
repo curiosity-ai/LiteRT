@@ -460,6 +460,21 @@ public static class BuiltinOptionsParser
                 if (!o.IsNull && o.HasBoundaries) p.Boundaries = o.Boundaries.ToArray();
                 return p;
             }
+            case BuiltinOperator.Conv3D:
+            case BuiltinOperator.Conv3DTranspose:
+            {
+                var p = new TfLiteConv3DParams();
+                var o = op.BuiltinOptionsAsConv3DOptions;
+                if (!o.IsNull)
+                {
+                    p.Padding = ConvertPadding(o.Padding);
+                    p.StrideDepth = o.StrideD; p.StrideHeight = o.StrideH; p.StrideWidth = o.StrideW;
+                    p.DilationDepthFactor = o.DilationDFactor; p.DilationHeightFactor = o.DilationHFactor;
+                    p.DilationWidthFactor = o.DilationWFactor;
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                }
+                return p;
+            }
             case BuiltinOperator.RandomUniform:
             case BuiltinOperator.RandomStandardNormal:
             case BuiltinOperator.Multinomial:

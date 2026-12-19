@@ -98,6 +98,8 @@ public sealed partial class BuiltinOpResolver
         add(BuiltinOperator.RandomUniform, RandomKernels.RegisterRandomUniform());
         add(BuiltinOperator.RandomStandardNormal, RandomKernels.RegisterRandomStandardNormal());
         add(BuiltinOperator.Multinomial, RandomKernels.RegisterMultinomial());
+        add(BuiltinOperator.Conv3D, Conv3DKernel.Register());
+        add(BuiltinOperator.Conv3DTranspose, Conv3DTransposeKernel.Register());
         add(BuiltinOperator.UnidirectionalSequenceLstm, UnidirectionalSequenceLstmKernel.Register());
         add(BuiltinOperator.If, IfKernel.Register());
         add(BuiltinOperator.While, WhileKernel.Register());

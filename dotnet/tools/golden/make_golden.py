@@ -782,6 +782,31 @@ def _():
     logits[1, 2] = -np.inf
     return convert(f, [spec(3, 7), spec(2, 3)]), [randn(3, 7), logits]
 
+@case("conv3d")
+def _():
+    inp = tf.keras.Input((5, 6, 7, 3), batch_size=2)
+    a = tf.keras.layers.Conv3D(4, (2, 3, 3), padding="same", activation="relu")(inp)
+    b = tf.keras.layers.Conv3D(5, 3, strides=(1, 2, 2), padding="valid", dilation_rate=1)(inp)
+    c = tf.keras.layers.Conv3D(2, (1, 2, 2), strides=(2, 1, 3), padding="same", use_bias=False)(inp)
+    m = tf.keras.Model(inp, [a, b, c])
+    return convert_keras(m), [randn(2, 5, 6, 7, 3)]
+
+
+@case("conv3d_dilated")
+def _():
+    w = randn(2, 2, 3, 3, 4)
+    f = lambda x: tf.nn.conv3d(x, w, strides=[1, 1, 1, 1, 1], padding="SAME", dilations=[1, 2, 1, 2, 1])
+    return convert(f, [spec(1, 5, 6, 7, 3)]), [randn(1, 5, 6, 7, 3)]
+
+
+@case("conv3d_transpose")
+def _():
+    inp = tf.keras.Input((3, 4, 5, 3), batch_size=1)
+    a = tf.keras.layers.Conv3DTranspose(4, 3, strides=2, padding="same", activation="relu6")(inp)
+    b = tf.keras.layers.Conv3DTranspose(2, (2, 3, 2), strides=(1, 2, 1), padding="valid")(inp)
+    m = tf.keras.Model(inp, [a, b])
+    return convert_keras(m), [randn(1, 3, 4, 5, 3)]
+
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")
 def _():

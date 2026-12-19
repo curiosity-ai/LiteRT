@@ -84,6 +84,15 @@ public sealed partial class BuiltinOpResolver
         add(BuiltinOperator.UnsortedSegmentMax, SegmentKernels.RegisterUnsorted(SegmentKernels.Kind.Max));
         add(BuiltinOperator.UnsortedSegmentMin, SegmentKernels.RegisterUnsorted(SegmentKernels.Kind.Min));
         add(BuiltinOperator.Bucketize, SegmentKernels.RegisterBucketize());
+        add(BuiltinOperator.Unique, UniqueKernel.Register());
+        add(BuiltinOperator.SparseToDense, SparseToDenseKernel.Register());
+        add(BuiltinOperator.BitwiseXor, BitwiseKernels.RegisterBitwiseXor());
+        add(BuiltinOperator.RightShift, BitwiseKernels.RegisterRightShift());
+        add(BuiltinOperator.Bitcast, BitcastKernel.Register());
+        add(BuiltinOperator.Real, ComplexKernels.RegisterReal());
+        add(BuiltinOperator.Imag, ComplexKernels.RegisterImag());
+        add(BuiltinOperator.ComplexAbs, ComplexKernels.RegisterComplexAbs());
+        add(BuiltinOperator.Rfft2D, Rfft2dKernel.Register());
         add(BuiltinOperator.UnidirectionalSequenceLstm, UnidirectionalSequenceLstmKernel.Register());
         add(BuiltinOperator.If, IfKernel.Register());
         add(BuiltinOperator.While, WhileKernel.Register());

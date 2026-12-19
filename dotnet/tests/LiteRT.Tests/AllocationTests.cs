@@ -17,7 +17,7 @@ public class AllocationTests
     private static readonly string[] DynamicByNature =
     [
         "if_", "while_", "where_indices", "segment_sum", "unsorted_segment", "resource_variable",
-        "fill_range", "broadcast_args", "gather", "scatter_nd", "reverse_sequence", "floor_div_int32",
+        "fill_range", "broadcast_args", "gather", "scatter_nd", "reverse_sequence", "floor_div_int32", "unique",
     ];
 
     public static IEnumerable<object[]> Models() =>

@@ -460,6 +460,13 @@ public static class BuiltinOptionsParser
                 if (!o.IsNull && o.HasBoundaries) p.Boundaries = o.Boundaries.ToArray();
                 return p;
             }
+            case BuiltinOperator.Unique:
+            {
+                var p = new TfLiteUniqueParams();
+                var o = op.BuiltinOptionsAsUniqueOptions;
+                if (!o.IsNull) p.IndexOutType = TfLiteTypeExtensions.FromSchema(o.IdxOutType);
+                return p;
+            }
             default:
                 return null;
         }

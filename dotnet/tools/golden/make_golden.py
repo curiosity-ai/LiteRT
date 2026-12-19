@@ -710,6 +710,48 @@ def _():
 
 
 
+@case("unique")
+def _():
+    f = lambda x, y: (tf.unique(x), tf.unique(y, out_idx=tf.int64))
+    def g(x, y):
+        (u1, i1), (u2, i2) = f(x, y)
+        return u1, i1, u2, i2
+    return (convert(g, [spec(9, dtype=tf.int32), spec(7)]),
+            [np.array([3, 1, 3, 7, 1, -2, 7, 0, 3], np.int32), np.array([0.5, -1, 0.5, 2, 2, -1, 3], np.float32)])
+
+
+@case("sparse_to_dense")
+def _():
+    def f(v, s):
+        a = tf.raw_ops.SparseToDense(sparse_indices=tf.constant([[0, 1], [2, 3], [1, 0]]), output_shape=[3, 4],
+                                     sparse_values=v, default_value=-1.0)
+        b = tf.raw_ops.SparseToDense(sparse_indices=tf.constant([4, 1, 6], tf.int64), output_shape=tf.constant([8], tf.int64),
+                                     sparse_values=s, default_value=7)
+        return a, b
+    return convert(f, [spec(3), spec(dtype=tf.int32)]), [randn(3), np.array(5, np.int32)]
+
+
+@case("bitwise_shift")
+def _():
+    f = lambda a, b, c, d: (tf.bitwise.bitwise_xor(a, b), tf.bitwise.right_shift(a, tf.abs(b) % 40),
+                            tf.bitwise.bitwise_xor(c, d), tf.bitwise.right_shift(c, d))
+    return (convert(f, [spec(2, 5, dtype=tf.int32), spec(5, dtype=tf.int32), spec(3, 4, dtype=tf.int8), spec(3, 4, dtype=tf.int8)]),
+            [RNG.integers(-1000, 1000, (2, 5)).astype(np.int32), RNG.integers(-50, 50, 5).astype(np.int32),
+             RNG.integers(-128, 128, (3, 4)).astype(np.int8), RNG.integers(0, 8, (3, 4)).astype(np.int8)])
+
+
+@case("bitcast")
+def _():
+    f = lambda x, y: (tf.bitcast(x, tf.int32), tf.bitcast(y, tf.uint8), tf.bitcast(tf.bitcast(y, tf.int8), tf.int16))
+    return convert(f, [spec(2, 3), spec(4, dtype=tf.int16)]), [randn(2, 3), np.array([1, -2, 300, -32768], np.int16)]
+
+@case("rfft2d_complex")
+def _():
+    def f(x):
+        y = tf.signal.rfft2d(x, fft_length=[8, 16])
+        return tf.math.real(y), tf.math.imag(y), tf.math.abs(y)
+    return convert(f, [spec(2, 6, 20)]), [randn(2, 6, 20)]
+
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")
 def _():

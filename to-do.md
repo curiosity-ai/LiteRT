@@ -512,7 +512,8 @@ Correctness work that can be validated here (pocl):
       converts partition inputs / outputs
 - [ ] OpenCL `TensorBuffer` type for `CompiledModel` (device buffers bound to inputs / outputs without a host round
       trip; uses the delegate buffer-handle API already ported)
-- [ ] `max_delegated_partitions` > 1 tested on models with several GPU-friendly regions
+- [x] `max_delegated_partitions` > 1: golden `two_gpu_regions` (two GPU regions split by REVERSE_V2);
+      `SeveralPartitionsAreDelegated` checks 1 -> the larger region only, 2 -> two delegate kernels, outputs match
 
 Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed):
 - [ ] fp16 storage and arithmetic (`GpuOptions.Precision` Fp16 / Default; today every setting computes in fp32)

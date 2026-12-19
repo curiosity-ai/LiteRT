@@ -17,17 +17,19 @@ public class GpuDelegateTests(ITestOutputHelper output)
     /// <summary>Runs a golden model with the GPU delegate; returns the number of delegated nodes (0 = nothing delegated).</summary>
     private static int RunGolden(string name, out string details) => RunGolden(name, out details, out _);
 
-    private static int RunGolden(string name, out string details, out int totalNodes, string? dir = null)
+    private static int RunGolden(string name, out string details, out int totalNodes, string? dir = null,
+        int maxPartitions = 1, List<BuiltinOperator>? plan = null)
     {
         dir ??= GoldenTests.GoldenDir;
         using var model = FlatBufferModel.BuildFromFile(Path.Combine(dir, name + ".tflite"));
-        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true, MaxDelegatedPartitions = maxPartitions });
         using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).Build();
         // Graphs with dynamic tensors reject a static-shape delegate (ApplicationError) and stay on the CPU.
         totalNodes = it.PrimarySubgraph.ExecutionPlan.Count;
         var status = it.ModifyGraphWithDelegate(gpu);
         details = string.Join("; ", gpu.RejectedNodes.Values.Distinct().Take(3));
         if (status != TfLiteStatus.Ok || gpu.DelegatedNodes.Count == 0) return 0;
+        plan?.AddRange(it.PrimarySubgraph.ExecutionPlan.Select(n => it.PrimarySubgraph.NodeAndRegistration(n).registration.BuiltinCode));
         Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
         var io = Npz.Load(Path.Combine(dir, name + ".npz"));
         for (int i = 0; i < it.Inputs.Count; i++)
@@ -88,6 +90,22 @@ public class GpuDelegateTests(ITestOutputHelper output)
         using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).AddDelegate(gpu).Build();
         Assert.Equal(2, gpu.Operations.Count);
         Assert.Equal(4, RunGolden("pad_then_valid_conv", out _));
+    }
+
+    /// <summary>
+    /// max_delegated_partitions: two GPU regions split by REVERSE_V2. With 1 only the larger region (4 nodes) is
+    /// delegated; with 2 both are, as two delegate kernels around the CPU node. Outputs match upstream either way.
+    /// </summary>
+    [Fact]
+    public void SeveralPartitionsAreDelegated()
+    {
+        if (!HaveOpenCL()) return;
+        var plan = new List<BuiltinOperator>();
+        Assert.Equal(4, RunGolden("two_gpu_regions", out _, out _, plan: plan));
+        Assert.Equal([BuiltinOperator.Conv2D, BuiltinOperator.ReverseV2, BuiltinOperator.Delegate], plan);
+        plan.Clear();
+        Assert.Equal(5, RunGolden("two_gpu_regions", out _, out _, maxPartitions: 2, plan: plan));
+        Assert.Equal([BuiltinOperator.Delegate, BuiltinOperator.ReverseV2, BuiltinOperator.Delegate], plan);
     }
 
     public static IEnumerable<object[]> FloatGoldens() =>

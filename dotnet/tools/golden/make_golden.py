@@ -397,6 +397,19 @@ def _():
     return m.build(), [randn(6, 8), randn(8, 5), randn(8, 6), randn(5, 8)]
 
 
+@case("two_gpu_regions")
+def _():
+    # Two GPU-friendly regions separated by REVERSE_V2 (not supported by the GPU delegate): with
+    # max_delegated_partitions = 2 both become delegate kernels.
+    w0 = RNG.standard_normal((3, 3, 4, 6)).astype(np.float32) * 0.3
+    w1 = RNG.standard_normal((1, 1, 6, 5)).astype(np.float32) * 0.3
+    def f(x):
+        y = tf.nn.relu(tf.nn.conv2d(x, w0, 1, "SAME") + 0.1)
+        y = tf.reverse(y, axis=[2])
+        return tf.tanh(tf.nn.conv2d(y * 0.5, w1, 1, "SAME")) + y[..., :5]
+    return convert(f, [spec(1, 8, 8, 4)]), [randn(1, 8, 8, 4)]
+
+
 @case("gather")
 def _():
     f = lambda x, i: tf.gather(x, i, axis=1)

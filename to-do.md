@@ -48,7 +48,10 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] String tensors (`string_util`): `StringUtil` / `DynamicBuffer`; string paths of RESHAPE, SQUEEZE, GATHER,
   GATHER_ND, TILE, SLICE, STRIDED_SLICE, FILL, EQUAL / NOT_EQUAL (golden `string_*`)
 - [~] External buffers / buffers beyond 2 GB (`Buffer.offset/size` handled; `external_buffer` not)
-- [ ] Profiler hooks (`tflite/profiling`) → `IProfiler` + EventSource
+- [x] Profiler hooks: `Profiler` / `ProfileEventType` (core/api/profiler.h), `SubgraphAwareProfiler`, scoped "Invoke" /
+      "AllocateTensors" / per-operator events in `Subgraph`, `Interpreter.SetProfiler`, `ProfileBuffer` + `BufferedProfiler`
+      (profiling/), `EventSourceProfiler` ("LiteRT" EventSource); allocation-free while profiling; the benchmark tool's
+      `--enable_op_profiling` uses it
 - [x] Cancellation (`Interpreter.Cancel`)
 - [x] FlatBuffer verifier (generated `Verify` per table + `Verifier` port; `VerifyAndBuildFrom*`; the public
       `LiteRT.Model` API always verifies; fuzz test with corrupted models)
@@ -75,8 +78,8 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] AVX-512 `MultiplyByQuantizedMultiplier` (bit-exact with scalar double rounding)
 - [ ] uint8 / int16×int8 GEMM; AVX2-VNNI (256-bit) and AdvSimd dot-product paths
 - [x] Hybrid (float activations × int8 weights) GEMM (`HybridEpilogue` on `GemmInt8`) + quantize helpers
-- [ ] Float16 / BFloat16 conversion helpers (`Half`, `BFloat16`)
-- [ ] Int4 / Int2 packing helpers
+- [x] Float16 / BFloat16 conversion helpers (`HalfUtil`: RNE float <-> half / bfloat16, Eigen's NaN handling)
+- [x] Int4 / Int2 packing helpers (`PackedInt`)
 
 ## Phase 3 — Builtin kernels (CPU)
 
@@ -274,7 +277,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1286 passing.
+- `dotnet test` → 1293 passing.
 
 ## Performance status (CPU)
 

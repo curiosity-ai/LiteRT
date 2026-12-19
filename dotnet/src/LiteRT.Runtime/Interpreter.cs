@@ -26,6 +26,16 @@ public sealed class Interpreter : IDisposable
     internal void SetSignatureDefs(List<SignatureDef> defs) => _signatureDefs = defs;
 
     public int SubgraphsSize => _subgraphs.Count;
+
+    /// <summary>Port of <c>Interpreter::SetProfiler</c>: every subgraph reports to <paramref name="profiler"/>
+    /// (null disables profiling).</summary>
+    public void SetProfiler(Profiling.Profiler? profiler)
+    {
+        foreach (var s in _subgraphs) s.SetProfiler(profiler);
+    }
+
+    /// <summary>Port of <c>Interpreter::GetProfiler</c>.</summary>
+    public Profiling.Profiler? GetProfiler() => _subgraphs.Count > 0 ? _subgraphs[0].Profiler : null;
     public Subgraph Subgraph(int index) => _subgraphs[index];
     public Subgraph PrimarySubgraph => _subgraphs[0];
 

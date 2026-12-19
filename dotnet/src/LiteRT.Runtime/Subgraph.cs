@@ -40,6 +40,21 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     }
 
     public int SubgraphIndex { get; }
+
+    private Profiling.Profiler? _profiler;
+    private string[]? _opNames;
+
+    /// <summary>Port of <c>Subgraph::SetProfiler</c> (wrapped in a SubgraphAwareProfiler).</summary>
+    public void SetProfiler(Profiling.Profiler? profiler) =>
+        _profiler = profiler == null ? null : new Profiling.SubgraphAwareProfiler(profiler, SubgraphIndex);
+
+    public Profiling.Profiler? Profiler => (_profiler as Profiling.SubgraphAwareProfiler)?.Inner;
+
+    private string OpNameOf(int nodeIndex, TfLiteRegistration reg)
+    {
+        if (_opNames == null || _opNames.Length < _nodes.Count) Array.Resize(ref _opNames, _nodes.Count);
+        return _opNames[nodeIndex] ??= reg.OpName;
+    }
     /// <summary>Resources, resource ids and CALL_ONCE status shared by all subgraphs of an interpreter.</summary>
     internal Resource.InterpreterResources Resources { get; }
     public string Name { get; set; } = "";
@@ -249,6 +264,15 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     /// <summary>Port of <c>Subgraph::AllocateTensors</c>.</summary>
     public TfLiteStatus AllocateTensors()
     {
+        var profiler = _profiler;
+        if (profiler == null) return AllocateTensorsImpl();
+        uint h = profiler.BeginEvent("AllocateTensors", Profiling.ProfileEventType.Default, 0);
+        try { return AllocateTensorsImpl(); }
+        finally { profiler.EndEvent(h); }
+    }
+
+    private TfLiteStatus AllocateTensorsImpl()
+    {
         if (!_consistent)
         {
             ReportError("AllocateTensors() called on inconsistent model.");
@@ -390,6 +414,16 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     /// <summary>Port of <c>Subgraph::Invoke</c>.</summary>
     public TfLiteStatus Invoke()
     {
+        // TFLITE_SCOPED_TAGGED_DEFAULT_PROFILE(profiler_, "Invoke")
+        var profiler = _profiler;
+        if (profiler == null) return InvokeImpl();
+        uint h = profiler.BeginEvent("Invoke", Profiling.ProfileEventType.Default, 0);
+        try { return InvokeImpl(); }
+        finally { profiler.EndEvent(h); }
+    }
+
+    private TfLiteStatus InvokeImpl()
+    {
         if (!_consistent)
         {
             ReportError("Invoke called on model that is not consistent.");
@@ -437,6 +471,10 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                 }
                 _tensorResizedSinceOpInvoke = false;
                 TfLiteStatus s;
+                var profiler = _profiler;
+                uint opEvent = profiler != null
+                    ? profiler.BeginEvent(OpNameOf(nodeIndex, reg), Profiling.ProfileEventType.OperatorInvokeEvent, nodeIndex)
+                    : 0;
                 try
                 {
                     s = OpInvoke(reg, node);
@@ -445,6 +483,10 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                 {
                     ReportError(e.Message);
                     s = e.Status == TfLiteStatus.Ok ? TfLiteStatus.Error : e.Status;
+                }
+                finally
+                {
+                    profiler?.EndEvent(opEvent);
                 }
                 if (s != TfLiteStatus.Ok)
                 {

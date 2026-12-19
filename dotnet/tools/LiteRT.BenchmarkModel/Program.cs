@@ -63,33 +63,48 @@ Console.WriteLine($"Arena: {arena / 1024.0 / 1024.0:F3} MB, persistent arena: {p
 
 if (profile)
 {
+    // Per-op times from real invokes, recorded by a BufferedProfiler (like benchmark_model's op profiling).
     var plan = interpreter.ExecutionPlan;
     var sg = interpreter.PrimarySubgraph;
-    var perOp = new Dictionary<string, double>();
-    var allocOp = new Dictionary<string, long>();
-    var perNode = new List<(double us, string desc)>();
-    // Re-run node by node is not possible through the public API; approximate per-op cost by timing kernels.
-    foreach (int ni in plan)
+    int profRuns = Math.Max(10, Math.Min(numRuns, 200));
+    var profiler = new LiteRT.Runtime.Profiling.BufferedProfiler((uint)((plan.Count + 4) * profRuns + 16), allowDynamicBufferIncrease: true);
+    interpreter.SetProfiler(profiler);
+    profiler.StartProfiling();
+    for (int r = 0; r < profRuns; r++) interpreter.Invoke();
+    profiler.StopProfiling();
+    interpreter.SetProfiler(null);
+    var perOp = new Dictionary<string, (double us, int count)>();
+    var perNode = new Dictionary<long, double>();
+    foreach (var e in profiler.GetProfileEvents())
     {
-        var (node, reg) = sg.NodeAndRegistration(ni);
-        var sw = Stopwatch.StartNew();
-        long a0 = GC.GetAllocatedBytesForCurrentThread();
-        for (int r = 0; r < 10; r++) reg.Invoke!(sg.Context, node);
-        long a1 = GC.GetAllocatedBytesForCurrentThread();
-        for (int r = 0; r < 10; r++) reg.Invoke!(sg.Context, node);
-        perOp[reg.OpName] = perOp.GetValueOrDefault(reg.OpName) + sw.Elapsed.TotalMilliseconds * 50;
-        long nodeAlloc = (GC.GetAllocatedBytesForCurrentThread() - a1) / 10;
-        perNode.Add((sw.Elapsed.TotalMilliseconds * 50, $"node {ni} {reg.OpName} in={string.Join(",", node.Inputs.ToArray().Select(i => i < 0 ? "-" : $"{sg.Tensor(i).Type}[{string.Join("x", sg.Tensor(i).Dims)}]"))} out=[{string.Join("x", sg.Tensor(node.Outputs[0]).Dims)}]"));
-        allocOp[reg.OpName] = allocOp.GetValueOrDefault(reg.OpName) + nodeAlloc;
-        if (nodeAlloc > 0 && Environment.GetEnvironmentVariable("LITERT_ALLOC_NODES") == "1")
-            Console.WriteLine($"  node {ni} {reg.OpName}: {nodeAlloc} B/invoke  in={string.Join(",", node.Inputs.ToArray().Select(i => i < 0 ? "-" : $"{sg.Tensor(i).Type}[{string.Join("x", sg.Tensor(i).Dims)}]"))}");
+        if (e.EventType != LiteRT.Runtime.Profiling.ProfileEventType.OperatorInvokeEvent || e.ExtraEventMetadata != 0) continue;
+        var cur = perOp.GetValueOrDefault(e.Tag);
+        perOp[e.Tag] = (cur.us + e.ElapsedTime, cur.count + 1);
+        perNode[e.EventMetadata] = perNode.GetValueOrDefault(e.EventMetadata) + e.ElapsedTime;
+    }
+    string Describe(long ni)
+    {
+        var (node, reg) = sg.NodeAndRegistration((int)ni);
+        return $"node {ni} {reg.OpName} in={string.Join(",", node.Inputs.ToArray().Select(i => i < 0 ? "-" : $"{sg.Tensor(i).Type}[{string.Join("x", sg.Tensor(i).Dims)}]"))} out=[{string.Join("x", sg.Tensor(node.Outputs[0]).Dims)}]";
     }
     if (Environment.GetEnvironmentVariable("LITERT_PROFILE_NODES") is { } top)
     {
         Console.WriteLine("Slowest nodes (us per invoke):");
-        foreach (var (us, desc) in perNode.OrderByDescending(x => x.us).Take(int.Parse(top))) Console.WriteLine($"  {us,9:F1}  {desc}");
+        foreach (var kv in perNode.OrderByDescending(x => x.Value).Take(int.Parse(top))) Console.WriteLine($"  {kv.Value / profRuns,9:F1}  {Describe(kv.Key)}");
     }
-    Console.WriteLine("Per-op-type time (us, avg per invoke):");
-    foreach (var kv in perOp.OrderByDescending(k => k.Value)) Console.WriteLine($"  {kv.Key,-24} {kv.Value,10:F1}   alloc/invoke (calling thread): {allocOp[kv.Key]} B");
+    if (Environment.GetEnvironmentVariable("LITERT_ALLOC_NODES") == "1")
+        foreach (int ni in plan)
+        {
+            var (node, reg) = sg.NodeAndRegistration(ni);
+            reg.Invoke!(sg.Context, node);
+            long a1 = GC.GetAllocatedBytesForCurrentThread();
+            for (int r = 0; r < 10; r++) reg.Invoke!(sg.Context, node);
+            long nodeAlloc = (GC.GetAllocatedBytesForCurrentThread() - a1) / 10;
+            if (nodeAlloc > 0) Console.WriteLine($"  {Describe(ni)}: {nodeAlloc} B/invoke");
+        }
+    double total = perOp.Values.Sum(v => v.us) / profRuns;
+    Console.WriteLine($"Per-op-type time over {profRuns} profiled invokes (us per invoke, % of op time, nodes):");
+    foreach (var kv in perOp.OrderByDescending(k => k.Value.us))
+        Console.WriteLine($"  {kv.Key,-24} {kv.Value.us / profRuns,10:F1} {100 * kv.Value.us / profRuns / Math.Max(total, 1e-9),6:F1}%  {kv.Value.count / profRuns,4}");
 }
 return 0;

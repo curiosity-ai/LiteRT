@@ -240,6 +240,8 @@ public static unsafe class Elementwise
         public void Run(long start, long end)
         {
             int cr = Rank, inner = Inner;
+            T* a = A, b = B, o = O;
+            var clamp = Clamp;
             int innerS1 = (int)St1[cr - 1], innerS2 = (int)St2[cr - 1];
             RankInts idx = default;
             long rem = start;
@@ -256,7 +258,7 @@ public static unsafe class Elementwise
                     off1 += idx[d] * St1[d];
                     off2 += idx[d] * St2[d];
                 }
-                RunInner<T, TOp>(A + off1, innerS1, B + off2, innerS2, O + ob * inner, inner, Clamp);
+                RunInner<T, TOp>(a + off1, innerS1, b + off2, innerS2, o + ob * inner, inner, clamp);
                 for (int d = cr - 2; d >= 0; d--)
                 {
                     if (++idx[d] < Ext[d]) break;

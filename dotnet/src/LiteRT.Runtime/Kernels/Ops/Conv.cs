@@ -315,6 +315,24 @@ public static unsafe class ConvKernel
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private readonly void Body(int y0, int y1)
         {
+            // Copy fields to locals so the JIT can enregister them (stores through pointers may alias `this`).
+            var cCount = this.cCount;
+            var cStart = this.cStart;
+            var dilH = this.dilH;
+            var dilW = this.dilW;
+            var fh = this.fh;
+            var fw = this.fw;
+            var inC = this.inC;
+            var inH = this.inH;
+            var inW = this.inW;
+            var k = this.k;
+            var outW = this.outW;
+            var padH = this.padH;
+            var padW = this.padW;
+            var strideH = this.strideH;
+            var strideW = this.strideW;
+            var col = this.col;
+            var input = this.input;
             for (int oy = y0; oy < y1; oy++)
             {
                 for (int ox = 0; ox < outW; ox++)
@@ -322,9 +340,19 @@ public static unsafe class ConvKernel
                     float* dst = col + ((long)oy * outW + ox) * k;
                     int iy0 = oy * strideH - padH;
                     int ix0 = ox * strideW - padW;
+                    bool rowContiguous = cCount == inC && dilW == 1 && ix0 >= 0 && ix0 + fw <= inW;
                     for (int ky = 0; ky < fh; ky++)
                     {
                         int iy = iy0 + ky * dilH;
+                        if (rowContiguous)
+                        {
+                            // All fw taps of this filter row are adjacent in the input: one copy of fw*inC floats.
+                            float* d0 = dst + ky * fw * cCount;
+                            int len = fw * cCount;
+                            if ((uint)iy < (uint)inH) CopyShort(input + ((long)iy * inW + ix0) * inC, d0, len);
+                            else new Span<float>(d0, len).Clear();
+                            continue;
+                        }
                         for (int kx = 0; kx < fw; kx++)
                         {
                             int ix = ix0 + kx * dilW;
@@ -332,8 +360,10 @@ public static unsafe class ConvKernel
                             if ((uint)iy < (uint)inH && (uint)ix < (uint)inW)
                             {
                                 float* s = input + (((long)iy * inW + ix) * inC) + cStart;
-                                new ReadOnlySpan<float>(s, cCount).CopyTo(new Span<float>(d, cCount));
+                                if (cCount <= 4) for (int q = 0; q < cCount; q++) d[q] = s[q];
+                                else new ReadOnlySpan<float>(s, cCount).CopyTo(new Span<float>(d, cCount));
                             }
+                            else if (cCount <= 4) for (int q = 0; q < cCount; q++) d[q] = 0f;
                             else
                             {
                                 new Span<float>(d, cCount).Clear();
@@ -342,6 +372,25 @@ public static unsafe class ConvKernel
                     }
                 }
             }
+        }
+    }
+
+    /// <summary>Copies a short float run without the call overhead of Memmove (masked AVX-512 tail).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CopyShort(float* src, float* dst, int len)
+    {
+        if (!System.Runtime.Intrinsics.X86.Avx512F.IsSupported || len > 64)
+        {
+            new ReadOnlySpan<float>(src, len).CopyTo(new Span<float>(dst, len));
+            return;
+        }
+        int i = 0;
+        for (; i <= len - 16; i += 16) System.Runtime.Intrinsics.Vector512.Store(System.Runtime.Intrinsics.Vector512.Load(src + i), dst + i);
+        if (i < len)
+        {
+            var m = DepthwiseConvKernel.PartialMask(len - i);
+            System.Runtime.Intrinsics.X86.Avx512F.MaskStore(dst + i, m,
+                System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(src + i, m, System.Runtime.Intrinsics.Vector512<float>.Zero));
         }
     }
 

@@ -71,6 +71,22 @@ public static unsafe class PoolingKernel
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private readonly void Body(int start, int end)
         {
+            // Copy fields to locals so the JIT can enregister them (stores through pointers may alias `this`).
+            var actMax = this.actMax;
+            var actMin = this.actMin;
+            var depth = this.depth;
+            var fhh = this.fhh;
+            var fww = this.fww;
+            var inH = this.inH;
+            var inW = this.inW;
+            var outH = this.outH;
+            var outW = this.outW;
+            var sh = this.sh;
+            var sw = this.sw;
+            var inData = this.inData;
+            var oData = this.oData;
+            var pad = this.pad;
+            var type = this.type;
             int vl = Vector<float>.Count;
             var lo = new Vector<float>(actMin);
             var hi = new Vector<float>(actMax);

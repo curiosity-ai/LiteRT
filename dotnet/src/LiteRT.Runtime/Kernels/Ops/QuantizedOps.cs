@@ -868,6 +868,34 @@ internal static unsafe class QuantDepthwise
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private readonly void Body(int r0, int r1)
         {
+            // Copy fields to locals so the JIT can enregister them (stores through pointers may alias `this`).
+            var actMax = this.actMax;
+            var actMin = this.actMin;
+            var dh = this.dh;
+            var dm = this.dm;
+            var dw = this.dw;
+            var fh = this.fh;
+            var fw = this.fw;
+            var inC = this.inC;
+            var inH = this.inH;
+            var inW = this.inW;
+            var inputOffset = this.inputOffset;
+            var outC = this.outC;
+            var outH = this.outH;
+            var outW = this.outW;
+            var outputOffset = this.outputOffset;
+            var sh = this.sh;
+            var sw = this.sw;
+            var bs = this.bs;
+            var pls = this.pls;
+            var pm = this.pm;
+            var prs = this.prs;
+            var flt = this.flt;
+            var inp = this.inp;
+            var outp = this.outp;
+            var mult = this.mult;
+            var shift = this.shift;
+            var pad = this.pad;
             int* acc = stackalloc int[outC];
             for (int r = r0; r < r1; r++)
             {

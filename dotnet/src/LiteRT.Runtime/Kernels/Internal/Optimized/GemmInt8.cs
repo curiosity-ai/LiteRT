@@ -118,6 +118,11 @@ public unsafe struct HybridEpilogue : IInt8Epilogue
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly void Apply(int rows, int cols, int* acc, int m0, int n0)
     {
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
+        {
+            ApplyVec(rows, cols, acc, m0, n0);
+            return;
+        }
         for (int r = 0; r < rows; r++)
         {
             int row = m0 + r;
@@ -140,6 +145,50 @@ public unsafe struct HybridEpilogue : IInt8Epilogue
             }
         }
     }
+
+    /// <summary>16 columns per register; same per-element float operations (separate mul and add) as the scalar loop.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private readonly void ApplyVec(int rows, int cols, int* acc, int m0, int n0)
+    {
+        var mask = ColMask(cols);
+        var rsum = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(RowSums + n0, mask, Vector512<int>.Zero);
+        var pcs = PerChannelScale != null
+            ? System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(PerChannelScale + n0, mask.AsSingle(), Vector512<float>.Zero) : Vector512<float>.One;
+        var bias = Bias != null ? System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(Bias + n0, mask.AsSingle(), Vector512<float>.Zero) : Vector512<float>.Zero;
+        var lo = Vector512.Create(ActMin);
+        var hi = Vector512.Create(ActMax);
+        int bPrev = -1;
+        Vector512<int> voff = default;
+        Vector512<float> vscale = default;
+        for (int r = 0; r < rows; r++)
+        {
+            int row = m0 + r;
+            int b = row / RowsPerBatch;
+            if (b != bPrev)
+            {
+                bPrev = b;
+                voff = Vector512.Create(InputOffsets[b] + 128);
+                float sf = ScalingFactors[b];
+                vscale = PerChannelScale != null ? Vector512.Create(sf) * pcs : Vector512.Create(sf);
+            }
+            float* res = Result + (long)row * Ldc + n0;
+            var dot = Vector512.Load(acc + r * 16) - rsum * voff;
+            var v = Vector512.ConvertToSingle(dot) * vscale;
+            if (Store)
+            {
+                if (Bias != null) v += bias;
+                v = Vector512.Max(Vector512.Min(v, hi), lo);
+            }
+            else v += System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(res, mask.AsSingle(), Vector512<float>.Zero);
+            if (cols == 16) v.Store(res);
+            else System.Runtime.Intrinsics.X86.Avx512F.MaskStore(res, mask.AsSingle(), v);
+        }
+    }
+
+    private static readonly Vector512<int> Iota = Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<int> ColMask(int n) => Vector512.LessThan(Iota, Vector512.Create(n));
 }
 
 /// <summary>

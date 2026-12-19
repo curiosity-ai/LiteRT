@@ -416,6 +416,11 @@ public static class ActivationsKernel
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         private readonly void Body(int start, int end)
         {
+            // Copy fields to locals so the JIT can enregister them (stores through pointers may alias `this`).
+            var beta = this.beta;
+            var depth = this.depth;
+            var ip = this.ip;
+            var op = this.op;
             for (int b = start; b < end; b++)
             {
                 var src = new ReadOnlySpan<float>(ip + (long)b * depth, depth);

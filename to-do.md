@@ -303,6 +303,10 @@ CPU: closing the XNNPACK gap (in progress)
       `AmxTests` (scalar == AMX on M / N / K tails, threaded), `Int8GemmTilesAgree` with the Amx tile, all
       quantized goldens. Interleaved T=1 vs XNNPACK: h_densenet121 1.82 vs 1.24 ms (was 2.1), h_resnet50 1.99 vs
       1.78 (was 2.5), q_resnet50 2.02 vs 1.66, q_densenet121 1.19 vs 1.09, transformer_int8 7.2 vs 9.8
+- [x] Hybrid input quantization (BatchQuantizeFloats): one fused min / max pass and a vector
+      round-half-away-from-zero via trunc(x + copysign(0.49999997, x)) (exact; `HybridQuantizeTests` checks .5 ties):
+      65k floats 31 -> 12 us. Interleaved T=1 vs XNNPACK: h_resnet50 1.69 vs 1.89 ms, h_densenet121 1.36 vs 1.21,
+      h_efficientnet_b0 2.22 vs 1.92, h_mobilenet_v3_small 0.58 vs 0.41
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms) and int8 depthwise (bit-exact requantization cost)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue
@@ -436,7 +440,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1489 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1491 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

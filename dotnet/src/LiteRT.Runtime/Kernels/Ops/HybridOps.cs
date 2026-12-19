@@ -54,9 +54,7 @@ internal static unsafe class HybridUtil
     /// </summary>
     public static void QuantizeRow(float* values, int size, byte* dst, int kp, bool asymmetric, out float scalingFactor, out int offset)
     {
-        var span = new ReadOnlySpan<float>(values, size);
-        float mn = System.Numerics.Tensors.TensorPrimitives.Min(span);
-        float mx = System.Numerics.Tensors.TensorPrimitives.Max(span);
+        MinMax(values, size, out float mn, out float mx);
         if (!asymmetric)
         {
             // PortableSymmetricQuantizeFloats
@@ -112,6 +110,43 @@ internal static unsafe class HybridUtil
     }
 
     /// <summary>
+    /// Minimum and maximum in one pass (std::minmax_element in BatchQuantizeFloats). Port note: vminps /
+    /// vmaxps keep the second operand when a NaN is involved, while minmax_element ignores NaNs after the first
+    /// element; inputs with NaNs have no meaningful quantization either way.
+    /// </summary>
+    internal static void MinMax(float* v, int size, out float mn, out float mx)
+    {
+        int i = 0;
+        if (Avx512F.IsSupported && size >= 64)
+        {
+            Vector512<float> lo0 = Vector512.Load(v), hi0 = lo0, lo1 = lo0, hi1 = lo0, lo2 = lo0, hi2 = lo0, lo3 = lo0, hi3 = lo0;
+            for (; i <= size - 64; i += 64)
+            {
+                var a = Vector512.Load(v + i); var b = Vector512.Load(v + i + 16);
+                var c = Vector512.Load(v + i + 32); var d = Vector512.Load(v + i + 48);
+                lo0 = Avx512F.Min(lo0, a); hi0 = Avx512F.Max(hi0, a);
+                lo1 = Avx512F.Min(lo1, b); hi1 = Avx512F.Max(hi1, b);
+                lo2 = Avx512F.Min(lo2, c); hi2 = Avx512F.Max(hi2, c);
+                lo3 = Avx512F.Min(lo3, d); hi3 = Avx512F.Max(hi3, d);
+            }
+            var lo = Avx512F.Min(Avx512F.Min(lo0, lo1), Avx512F.Min(lo2, lo3));
+            var hi = Avx512F.Max(Avx512F.Max(hi0, hi1), Avx512F.Max(hi2, hi3));
+            mn = lo[0]; mx = hi[0];
+            for (int j = 1; j < 16; j++) { mn = MathF.Min(mn, lo[j]); mx = MathF.Max(mx, hi[j]); }
+        }
+        else
+        {
+            if (size == 0) { mn = mx = 0; return; }
+            mn = mx = v[0];
+        }
+        for (; i < size; i++)
+        {
+            if (v[i] < mn) mn = v[i];
+            if (v[i] > mx) mx = v[i];
+        }
+    }
+
+    /// <summary>
     /// Vector form of <c>clamp(TfLiteRound(offset + v * inv)) + 128</c> (offset 0 gives the symmetric
     /// formula round(v * inv): adding 0f is exact). Rounding half away from zero is computed exactly as
     /// trunc(x) ± 1 when |x − trunc(x)| ≥ 0.5. Returns the number of elements processed.
@@ -121,21 +156,30 @@ internal static unsafe class HybridUtil
         if (!Avx512F.IsSupported) return 0;
         var vinv = Vector512.Create(inv);
         var voff = Vector512.Create((float)offset);
-        var half = Vector512.Create(0.5f);
-        var one = Vector512.Create(1.0f);
+        // round half away from zero = trunc(x + copysign(0.49999997, x)): exact for |x| < 2^23 (the largest float
+        // below 0.5 never carries an x below .5 over the next integer); larger |x| clamp to qmin / qmax anyway.
+        var almostHalf = Vector512.Create(0.49999997f);
+        var sign = Vector512.Create(int.MinValue).AsSingle();
         var lo = Vector512.Create(qmin);
         var hi = Vector512.Create(qmax);
-        var bias = Vector512.Create(128);
+        var flip = Vector128.Create((byte)0x80);
         int i = 0;
+        for (; i <= size - 32; i += 32)
+        {
+            var x0 = voff + Vector512.Load(values + i) * vinv;
+            var x1 = voff + Vector512.Load(values + i + 16) * vinv;
+            var q0 = Avx512F.ConvertToVector512Int32WithTruncation(x0 + ((x0 & sign) | almostHalf));
+            var q1 = Avx512F.ConvertToVector512Int32WithTruncation(x1 + ((x1 & sign) | almostHalf));
+            q0 = Vector512.Min(Vector512.Max(q0, lo), hi);
+            q1 = Vector512.Min(Vector512.Max(q1, lo), hi);
+            (Avx512F.ConvertToVector128SByte(q0).AsByte() ^ flip).Store(dst + i);
+            (Avx512F.ConvertToVector128SByte(q1).AsByte() ^ flip).Store(dst + i + 16);
+        }
         for (; i <= size - 16; i += 16)
         {
             var x = voff + Vector512.Load(values + i) * vinv;
-            var t = Vector512.Truncate(x);
-            var frac = Vector512.Abs(x - t);
-            var step = Vector512.ConditionalSelect(Vector512.LessThan(x, Vector512<float>.Zero), -one, one);
-            var r = Vector512.ConditionalSelect(Vector512.GreaterThanOrEqual(frac, half), t + step, t);
-            var q = Vector512.Min(Vector512.Max(Vector512.ConvertToInt32(r), lo), hi) + bias;
-            Avx512F.ConvertToVector128Byte(q.AsUInt32()).Store(dst + i);
+            var q = Vector512.Min(Vector512.Max(Avx512F.ConvertToVector512Int32WithTruncation(x + ((x & sign) | almostHalf)), lo), hi);
+            (Avx512F.ConvertToVector128SByte(q).AsByte() ^ flip).Store(dst + i);
         }
         return i;
     }

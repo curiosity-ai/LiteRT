@@ -195,3 +195,37 @@ public class AmxTests
         Assert.Equal(Run(GemmInt8.TileKind.Scalar), Run(GemmInt8.TileKind.Amx));
     }
 }
+
+public class HybridQuantizeTests
+{
+    /// <summary>BatchQuantizeFloats vector path == scalar TfLiteRound formula, incl. exact .5 ties.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void QuantizeRowMatchesScalar(bool asymmetric)
+    {
+        var rng = new Random(asymmetric ? 7 : 3);
+        int n = 4099;
+        var v = new float[n];
+        for (int i = 0; i < n; i++) v[i] = (float)(rng.NextDouble() * 20 - 10);
+        v[5] = 12.7f; v[6] = -12.7f; // range ends
+        var q = new byte[n + 13];
+        fixed (float* vp = v) fixed (byte* qp = q)
+        {
+            Runtime.Kernels.Ops.HybridUtil.QuantizeRow(vp, n, qp, n + 13, asymmetric, out float sf, out int off);
+            float inv = 1.0f / sf;
+            if (!asymmetric) inv = 127 / MathF.Max(MathF.Abs(v.Min()), MathF.Abs(v.Max()));
+            // Values landing exactly on .5 after scaling.
+            for (int i = 100; i < 140; i++) v[i] = ((i - 120) + 0.5f) / inv;
+            Runtime.Kernels.Ops.HybridUtil.QuantizeRow(vp, n, qp, n + 13, asymmetric, out sf, out off);
+            inv = asymmetric ? 1.0f / sf : 127 / MathF.Max(MathF.Abs(v.Min()), MathF.Abs(v.Max()));
+            int lo = asymmetric ? -128 : -127, hi = 127;
+            for (int i = 0; i < n; i++)
+            {
+                int expect = Math.Clamp((int)MathF.Round(off + v[i] * inv, MidpointRounding.AwayFromZero), lo, hi) + 128;
+                Assert.True(expect == q[i], $"{i}: {v[i]} -> {q[i]} vs {expect}");
+            }
+            for (int i = n; i < n + 13; i++) Assert.Equal(0, q[i]);
+        }
+    }
+}

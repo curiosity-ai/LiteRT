@@ -293,16 +293,16 @@ CPU: closing the XNNPACK gap (in progress)
       h_resnet50 went from 272 to 101 us) and 1x1 stride-1 convs without K padding read the quantized image directly
 - [x] Benchmarks interleave upstream and port runs (`bench_il.sh` in the scratch tools): back-to-back runs of the
       same binary on this machine vary by up to 40%
-- [ ] AMX int8 GEMM. The benchmark machine (Xeon, Sapphire Rapids) has AMX-INT8, and upstream's XNNPACK runs AMX
-      kernels on it (`qs8-qc8w-gemm-16x64c4-avx512amx`, `qd8-f32-qc8w-gemm-16x64c4-avx512amx`); the port's VNNI
-      tiles already run near the VNNI peak, which is the remaining int8 / hybrid gap (interleaved T=1:
-      h_densenet121 2.1 vs 1.2 ms, mobilenet_v2_int8 4.2 vs 2.8, h_resnet50 2.5 vs 2.2). .NET 11 has no AMX
-      intrinsics, so the plan is a native micro-kernel: `tools/amx/amx_gemm.s` (32x32 output block: 2 A x 2 B tiles,
-      TDPBUSD; written and assembled) whose bytes `tools/amx/gen_amx.py` emits for an `AmxInt8` class that maps them
-      executable, requests AMX with arch_prctl(ARCH_REQ_XCOMP_PERM) on Linux x64, and is called through a function
-      pointer from `GemmInt8.Run` (weights packed with K padded to 64 and an even panel count; the existing panel
-      layout is already AMX's B layout; C tiles stored in the epilogues' acc[r*16 + j] layout, so all epilogues stay
-      unchanged and results stay bit-exact). Remaining: the C# side, randomized AMX-vs-reference tests, benchmarks
+- [x] AMX int8 GEMM (`Kernels/Internal/Optimized/AmxInt8.cs`). The benchmark machine (Xeon, Sapphire Rapids) has
+      AMX-INT8 and upstream's XNNPACK runs AMX kernels on it (`qs8-qc8w-gemm-16x64c4-avx512amx`,
+      `qd8-f32-qc8w-gemm-16x64c4-avx512amx`); .NET 11 has no AMX intrinsics, so a native micro-kernel
+      (`tools/amx/amx_gemm.s`, 32x32 block: 2 A x 2 B tiles, TDPBUSD; bytes emitted by `tools/amx/gen_amx.py`) is
+      mapped executable and called through a function pointer on Linux x64 after arch_prctl(ARCH_REQ_XCOMP_PERM)
+      (`LITERT_DISABLE_AMX=1` turns it off). Weights pack with K padded to 64 and an even panel count (the panel
+      layout is AMX's B layout); C tiles land in the epilogues' acc layout, so outputs stay bit-exact. Tests:
+      `AmxTests` (scalar == AMX on M / N / K tails, threaded), `Int8GemmTilesAgree` with the Amx tile, all
+      quantized goldens. Interleaved T=1 vs XNNPACK: h_densenet121 1.82 vs 1.24 ms (was 2.1), h_resnet50 1.99 vs
+      1.78 (was 2.5), q_resnet50 2.02 vs 1.66, q_densenet121 1.19 vs 1.09, transformer_int8 7.2 vs 9.8
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms) and int8 depthwise (bit-exact requantization cost)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue
@@ -436,7 +436,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1468 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1489 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

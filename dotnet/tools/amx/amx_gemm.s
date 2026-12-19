@@ -23,8 +23,6 @@ amx_gemm:
     ldtilecfg [rdi]
     tilezero tmm0
     tilezero tmm1
-    tilezero tmm2
-    tilezero tmm3
     mov rax, rdx
     shl rax, 4
     add rax, rsi
@@ -32,6 +30,9 @@ amx_gemm:
     mov rbx, 64
     cmp r11, 2
     jne .Lone
+    # tmm2 / tmm3 / tmm5 are configured only for 32-row blocks (touching an unconfigured tile is #UD).
+    tilezero tmm2
+    tilezero tmm3
 .Ltwo:
     tileloadd tmm4, [rsi + rdx * 1]
     tileloadd tmm6, [rcx + rbx * 1]

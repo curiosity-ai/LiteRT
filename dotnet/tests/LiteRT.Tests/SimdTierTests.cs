@@ -141,3 +141,57 @@ public class SimdTierTests
         }
     }
 }
+
+public class AmxTests
+{
+    /// <summary>On Linux x64 CPUs with AMX-INT8, the AMX GEMM kernel must be active (else XNNPACK parity is lost).</summary>
+    [Fact]
+    public void AmxIsUsedWhereAvailable()
+    {
+        bool cpuHasAmx = OperatingSystem.IsLinux() && File.Exists("/proc/cpuinfo") &&
+                         File.ReadAllText("/proc/cpuinfo").Contains(" amx_int8") &&
+                         System.Environment.GetEnvironmentVariable("LITERT_DISABLE_AMX") != "1";
+        Assert.Equal(cpuHasAmx, GemmInt8.IsTileSupported(GemmInt8.TileKind.Amx));
+    }
+
+    /// <summary>AMX accumulators equal the scalar tile's on random shapes (M, N, K tails; threads).</summary>
+    [Theory]
+    [InlineData(1, 1, 1, 1)]
+    [InlineData(5, 17, 70, 1)]
+    [InlineData(31, 33, 64, 1)]
+    [InlineData(32, 32, 128, 1)]
+    [InlineData(47, 100, 300, 1)]
+    [InlineData(200, 96, 1152, 4)]
+    public unsafe void AmxGemmMatchesScalar(int m, int n, int k, int threads)
+    {
+        if (!GemmInt8.IsTileSupported(GemmInt8.TileKind.Amx)) return;
+        var rng = new Random(m * 1000 + n * 10 + k);
+        var w = new sbyte[n * k];
+        for (int i = 0; i < w.Length; i++) w[i] = (sbyte)rng.Next(-128, 128);
+        using var packed = new PackedInt8Matrix();
+        fixed (sbyte* wp = w) packed.Pack(wp, n, k, k);
+        var a = new byte[m * packed.Kp];
+        for (int r = 0; r < m; r++) for (int c = 0; c < k; c++) a[r * packed.Kp + c] = (byte)rng.Next(0, 256);
+        var bias = new int[n];
+        var mult = new int[n];
+        var shift = new int[n];
+        for (int i = 0; i < n; i++) { bias[i] = rng.Next(-5000, 5000); mult[i] = 1 << 30; shift[i] = -10; }
+        byte[] Run(GemmInt8.TileKind kind)
+        {
+            var c = new sbyte[m * n];
+            using var ctx = new CpuBackendContext { MaxNumThreads = threads };
+            GemmInt8.ForcedTile = kind;
+            try
+            {
+                fixed (byte* ap = a) fixed (sbyte* cp = c) fixed (int* bp = bias) fixed (int* mp = mult) fixed (int* sp = shift)
+                {
+                    var stage = new Int8OutputStage { EffectiveBias = bp, Multiplier = mp, Shift = sp, OutputOffset = 3, ActMin = -128, ActMax = 127 };
+                    GemmInt8.Run(m, n, ap, packed.Kp, packed, in stage, cp, n, ctx);
+                }
+            }
+            finally { GemmInt8.ForcedTile = GemmInt8.TileKind.Auto; }
+            return (byte[])(Array)c;
+        }
+        Assert.Equal(Run(GemmInt8.TileKind.Scalar), Run(GemmInt8.TileKind.Amx));
+    }
+}

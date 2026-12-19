@@ -186,26 +186,28 @@ public static unsafe class Gemm
                 Vector256<float> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
                 Vector256<float> c8 = default, c9 = default, c10 = default, c11 = default, c12 = default, c13 = default, c14 = default, c15 = default;
                 float* b = g.W;
-                for (int kk = 0; kk < k; kk++, b += nr)
+                // Six row pointers + la / la2 offsets: single addressing modes (see Narrow16Blocks).
+                long la = lda, la2 = 2L * lda;
+                float* p0 = a0, p3 = a0 + 3 * la, p6 = a0 + 6 * la, p9 = a0 + 9 * la, p12 = a0 + 12 * la, p15 = a0 + 15 * la;
+                for (int kk = 0; kk < k; kk++, b += nr, p0++, p3++, p6++, p9++, p12++, p15++)
                 {
                     var w = Vector256.Load(b);
-                    float* ak = a0 + kk;
-                    c0 = Fma.MultiplyAdd(Vector256.Create(ak[0]), w, c0);
-                    c1 = Fma.MultiplyAdd(Vector256.Create(ak[lda]), w, c1);
-                    c2 = Fma.MultiplyAdd(Vector256.Create(ak[2 * lda]), w, c2);
-                    c3 = Fma.MultiplyAdd(Vector256.Create(ak[3 * lda]), w, c3);
-                    c4 = Fma.MultiplyAdd(Vector256.Create(ak[4 * lda]), w, c4);
-                    c5 = Fma.MultiplyAdd(Vector256.Create(ak[5 * lda]), w, c5);
-                    c6 = Fma.MultiplyAdd(Vector256.Create(ak[6 * lda]), w, c6);
-                    c7 = Fma.MultiplyAdd(Vector256.Create(ak[7 * lda]), w, c7);
-                    c8 = Fma.MultiplyAdd(Vector256.Create(ak[8 * lda]), w, c8);
-                    c9 = Fma.MultiplyAdd(Vector256.Create(ak[9 * lda]), w, c9);
-                    c10 = Fma.MultiplyAdd(Vector256.Create(ak[10 * lda]), w, c10);
-                    c11 = Fma.MultiplyAdd(Vector256.Create(ak[11 * lda]), w, c11);
-                    c12 = Fma.MultiplyAdd(Vector256.Create(ak[12 * lda]), w, c12);
-                    c13 = Fma.MultiplyAdd(Vector256.Create(ak[13 * lda]), w, c13);
-                    c14 = Fma.MultiplyAdd(Vector256.Create(ak[14 * lda]), w, c14);
-                    c15 = Fma.MultiplyAdd(Vector256.Create(ak[15 * lda]), w, c15);
+                    c0 = Fma.MultiplyAdd(Vector256.Create(*p0), w, c0);
+                    c1 = Fma.MultiplyAdd(Vector256.Create(p0[la]), w, c1);
+                    c2 = Fma.MultiplyAdd(Vector256.Create(p0[la2]), w, c2);
+                    c3 = Fma.MultiplyAdd(Vector256.Create(*p3), w, c3);
+                    c4 = Fma.MultiplyAdd(Vector256.Create(p3[la]), w, c4);
+                    c5 = Fma.MultiplyAdd(Vector256.Create(p3[la2]), w, c5);
+                    c6 = Fma.MultiplyAdd(Vector256.Create(*p6), w, c6);
+                    c7 = Fma.MultiplyAdd(Vector256.Create(p6[la]), w, c7);
+                    c8 = Fma.MultiplyAdd(Vector256.Create(p6[la2]), w, c8);
+                    c9 = Fma.MultiplyAdd(Vector256.Create(*p9), w, c9);
+                    c10 = Fma.MultiplyAdd(Vector256.Create(p9[la]), w, c10);
+                    c11 = Fma.MultiplyAdd(Vector256.Create(p9[la2]), w, c11);
+                    c12 = Fma.MultiplyAdd(Vector256.Create(*p12), w, c12);
+                    c13 = Fma.MultiplyAdd(Vector256.Create(p12[la]), w, c13);
+                    c14 = Fma.MultiplyAdd(Vector256.Create(p12[la2]), w, c14);
+                    c15 = Fma.MultiplyAdd(Vector256.Create(*p15), w, c15);
                 }
                 float* cr = g.C + (long)m0 * g.Ldc;
                 NarrowStore(c0, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
@@ -297,26 +299,29 @@ public static unsafe class Gemm
                 Vector512<float> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
                 Vector512<float> c8 = default, c9 = default, c10 = default, c11 = default, c12 = default, c13 = default, c14 = default, c15 = default;
                 float* b = g.W;
-                for (int kk = 0; kk < k; kk++, b += nr)
+                // Rows 3j .. 3j+2 are addressed as p[0], p[la], p[la2] from six row pointers (single x86 addressing
+                // modes; indexing a0 by i * lda made the JIT recompute 16 offsets per k).
+                long la = lda, la2 = 2L * lda;
+                float* p0 = a0, p3 = a0 + 3 * la, p6 = a0 + 6 * la, p9 = a0 + 9 * la, p12 = a0 + 12 * la, p15 = a0 + 15 * la;
+                for (int kk = 0; kk < k; kk++, b += nr, p0++, p3++, p6++, p9++, p12++, p15++)
                 {
                     var w = Vector512.Load(b);
-                    float* ak = a0 + kk;
-                    c0 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[0]), w, c0);
-                    c1 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[lda]), w, c1);
-                    c2 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[2 * lda]), w, c2);
-                    c3 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[3 * lda]), w, c3);
-                    c4 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[4 * lda]), w, c4);
-                    c5 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[5 * lda]), w, c5);
-                    c6 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[6 * lda]), w, c6);
-                    c7 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[7 * lda]), w, c7);
-                    c8 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[8 * lda]), w, c8);
-                    c9 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[9 * lda]), w, c9);
-                    c10 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[10 * lda]), w, c10);
-                    c11 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[11 * lda]), w, c11);
-                    c12 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[12 * lda]), w, c12);
-                    c13 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[13 * lda]), w, c13);
-                    c14 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[14 * lda]), w, c14);
-                    c15 = Avx512F.FusedMultiplyAdd(Vector512.Create(ak[15 * lda]), w, c15);
+                    c0 = Avx512F.FusedMultiplyAdd(Vector512.Create(*p0), w, c0);
+                    c1 = Avx512F.FusedMultiplyAdd(Vector512.Create(p0[la]), w, c1);
+                    c2 = Avx512F.FusedMultiplyAdd(Vector512.Create(p0[la2]), w, c2);
+                    c3 = Avx512F.FusedMultiplyAdd(Vector512.Create(*p3), w, c3);
+                    c4 = Avx512F.FusedMultiplyAdd(Vector512.Create(p3[la]), w, c4);
+                    c5 = Avx512F.FusedMultiplyAdd(Vector512.Create(p3[la2]), w, c5);
+                    c6 = Avx512F.FusedMultiplyAdd(Vector512.Create(*p6), w, c6);
+                    c7 = Avx512F.FusedMultiplyAdd(Vector512.Create(p6[la]), w, c7);
+                    c8 = Avx512F.FusedMultiplyAdd(Vector512.Create(p6[la2]), w, c8);
+                    c9 = Avx512F.FusedMultiplyAdd(Vector512.Create(*p9), w, c9);
+                    c10 = Avx512F.FusedMultiplyAdd(Vector512.Create(p9[la]), w, c10);
+                    c11 = Avx512F.FusedMultiplyAdd(Vector512.Create(p9[la2]), w, c11);
+                    c12 = Avx512F.FusedMultiplyAdd(Vector512.Create(*p12), w, c12);
+                    c13 = Avx512F.FusedMultiplyAdd(Vector512.Create(p12[la]), w, c13);
+                    c14 = Avx512F.FusedMultiplyAdd(Vector512.Create(p12[la2]), w, c14);
+                    c15 = Avx512F.FusedMultiplyAdd(Vector512.Create(*p15), w, c15);
                 }
                 long ld = g.Ldc;
                 Narrow16Store(c0, bias, lo, hi, cr, mask); Narrow16Store(c1, bias, lo, hi, cr + ld, mask);
@@ -359,8 +364,8 @@ public static unsafe class Gemm
         v = Vector256.ConditionalSelect(Vector256.LessThan(v, lo), lo, v);
         v = Vector256.ConditionalSelect(Vector256.LessThan(hi, v), hi, v);
         if (n == 8) { v.Store(dst); return; }
-        v.Store(tmp);
-        for (int j = 0; j < n; j++) dst[j] = tmp[j];
+        // vmaskmovps: lanes j < n.
+        Avx.MaskStore(dst, Vector256.LessThan(Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7), Vector256.Create(n)).AsSingle(), v);
     }
 
     private struct TilesTask : IRangeTask

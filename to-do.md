@@ -329,6 +329,13 @@ CPU: closing the XNNPACK gap (in progress)
       `concat_channels_large`); float elementwise / broadcast threading threshold lowered 64K -> 16K elements
       (DenseNet's per-channel BN MUL on 16x16x192 ran single-threaded). f_densenet121 T=4 ~1.0-1.1x XNNPACK
       (within this host's noise; in-order the MULs still cost ~3x their isolated time from cross-core reads)
+- [x] Float GEMM narrow paths (N <= 16): row pointers + `la` / `2·la` offsets so every broadcast is one addressing
+      mode (indexing by i · lda made the JIT recompute 16 offsets per k: ~35 extra integer µops per 16 FMAs);
+      vmaskmovps stores for N < 8. 1024x16x32 87 -> ~120-160 GFLOP/s; MobileNetV2's 112x112 32->16 conv 196 -> 116 us
+- [x] Float 3x3 depthwise: rows touching the top / bottom padding run the fast row kernel against a shared zero row
+      (`DepthwiseConvKernel.ZeroRow`) instead of the generic loop; edge and remainder outputs use one FMA chain per
+      filter row. MobileNetV2 depthwise total 1062 -> 928 us; interleaved: mobilenet_v2 T=1 1.06x (was 1.10x),
+      f_densenet121 T=4 0.96x
 - Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
   f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
   mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7

@@ -6,6 +6,7 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using LiteRT.Runtime.Kernels.Internal;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -183,9 +184,12 @@ public static unsafe class DepthwiseConvKernel
             while (kyStart < fh && iy0 + dh * kyStart < 0) kyStart++;
             while (kyEnd > kyStart && iy0 + dh * (kyEnd - 1) >= inH) kyEnd--;
             int c3 = 0;
-            if (dm == 1 && fh == 3 && fw == 3 && kyStart == 0 && kyEnd == 3 && v512)
+            if (dm == 1 && fh == 3 && fw == 3 && kyEnd > kyStart && v512)
             {
-                c3 = Row3x3(inB, fData, bData, oData + ((long)b * outH + oy) * outW * outC, iy0, inW, inC, outW, outC, sw, dh, dw, padW, lo512, hi512);
+                // Filter rows outside the image read a row of zeros (top / bottom padding).
+                float* zeros = kyStart == 0 && kyEnd == 3 ? null : ZeroRow((long)inW * inC + 16);
+                c3 = Row3x3(inB, fData, bData, oData + ((long)b * outH + oy) * outW * outC, iy0, kyStart, kyEnd, zeros, inW, inC, outW, outC,
+                    sw, dh, dw, padW, lo512, hi512);
                 if (c3 == outC) continue;
             }
             else if (dm == 1 && v512 && Avx512F.IsSupported && outC >= 16)
@@ -321,8 +325,8 @@ public static unsafe class DepthwiseConvKernel
     /// processed (a multiple of 16); the caller handles the remainder.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static int Row3x3(float* inB, float* fData, float* bData, float* dstRow, int iy0, int inW, int inC, int outW, int outC,
-        int sw, int dh, int dw, int padW, Vector512<float> lo, Vector512<float> hi)
+    private static int Row3x3(float* inB, float* fData, float* bData, float* dstRow, int iy0, int kyStart, int kyEnd, float* zeros,
+        int inW, int inC, int outW, int outC, int sw, int dh, int dw, int padW, Vector512<float> lo, Vector512<float> hi)
     {
         int c = 0;
         long rowStride = (long)inW * inC;
@@ -333,9 +337,9 @@ public static unsafe class DepthwiseConvKernel
             var f3 = Vector512.Load(f + 3 * outC); var f4 = Vector512.Load(f + 4 * outC); var f5 = Vector512.Load(f + 5 * outC);
             var f6 = Vector512.Load(f + 6 * outC); var f7 = Vector512.Load(f + 7 * outC); var f8 = Vector512.Load(f + 8 * outC);
             var bias = bData != null ? Vector512.Load(bData + c) : Vector512<float>.Zero;
-            float* r0 = inB + (long)iy0 * rowStride + c;
-            float* r1 = r0 + dh * rowStride;
-            float* r2 = r1 + dh * rowStride;
+            float* r0 = 0 >= kyStart ? inB + (long)iy0 * rowStride + c : zeros + c;
+            float* r1 = 1 >= kyStart && 1 < kyEnd ? inB + (long)(iy0 + dh) * rowStride + c : zeros + c;
+            float* r2 = 2 < kyEnd ? inB + (long)(iy0 + 2 * dh) * rowStride + c : zeros + c;
             long dx = (long)dw * inC;
             // Interior outputs (all 9 taps in the image): ox in [oxa, oxb).
             int oxa = Math.Min(outW, (padW + sw - 1) / sw);
@@ -406,20 +410,23 @@ public static unsafe class DepthwiseConvKernel
                 Vector512<float> acc;
                 if (ix0 >= 0 && ix0 + 2 * dw < inW)
                 {
+                    // One chain per filter row (three independent FMA chains instead of one of nine).
                     long o = (long)ix0 * inC;
-                    acc = Vector512.Load(r0 + o) * f0;
-                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + o + dx), f1, acc);
-                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + o + 2 * dx), f2, acc);
-                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o), f3, acc);
-                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o + dx), f4, acc);
-                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o + 2 * dx), f5, acc);
-                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o), f6, acc);
-                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o + dx), f7, acc);
-                    acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o + 2 * dx), f8, acc);
+                    var s0 = Vector512.Load(r0 + o) * f0;
+                    var s1 = Vector512.Load(r1 + o) * f3;
+                    var s2 = Vector512.Load(r2 + o) * f6;
+                    s0 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + o + dx), f1, s0);
+                    s1 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o + dx), f4, s1);
+                    s2 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o + dx), f7, s2);
+                    s0 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + o + 2 * dx), f2, s0);
+                    s1 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o + 2 * dx), f5, s1);
+                    s2 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o + 2 * dx), f8, s2);
+                    acc = s0 + s1 + s2;
                 }
                 else
                 {
-                    acc = Vector512<float>.Zero;
+                    // Edge outputs: the taps inside the row, one chain per filter row.
+                    Vector512<float> s0 = default, s1 = default, s2 = default;
                     for (int kx = 0; kx < 3; kx++)
                     {
                         int ix = ix0 + dw * kx;
@@ -428,10 +435,11 @@ public static unsafe class DepthwiseConvKernel
                         var g0 = kx == 0 ? f0 : kx == 1 ? f1 : f2;
                         var g1 = kx == 0 ? f3 : kx == 1 ? f4 : f5;
                         var g2 = kx == 0 ? f6 : kx == 1 ? f7 : f8;
-                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + o), g0, acc);
-                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o), g1, acc);
-                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o), g2, acc);
+                        s0 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + o), g0, s0);
+                        s1 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + o), g1, s1);
+                        s2 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + o), g2, s2);
                     }
+                    acc = s0 + s1 + s2;
                 }
                 acc += bias;
                 Clamp(acc, lo, hi).Store(dstRow + (long)ox * outC + c);
@@ -499,6 +507,30 @@ public static unsafe class DepthwiseConvKernel
             }
         }
         return c;
+    }
+
+    private static float* s_zeros;
+    private static long s_zeroCount;
+    private static readonly object s_zeroLock = new();
+
+    /// <summary>
+    /// A read-only buffer of at least <paramref name="n"/> zero floats, shared by all depthwise kernels (grown once to
+    /// the largest row; earlier buffers stay allocated since other threads may still read them).
+    /// </summary>
+    internal static float* ZeroRow(long n)
+    {
+        if (n <= Volatile.Read(ref s_zeroCount)) return s_zeros;
+        lock (s_zeroLock)
+        {
+            if (n > s_zeroCount)
+            {
+                var p = (float*)NativeMemory.AlignedAlloc((nuint)(n * sizeof(float)), 64);
+                new Span<float>(p, checked((int)n)).Clear();
+                s_zeros = p;
+                Volatile.Write(ref s_zeroCount, n);
+            }
+            return s_zeros;
+        }
     }
 
     /// <summary>One filter row (taps g0, g1, g2) of four stride-1 outputs: input pixels p[0..5] (stride inC).</summary>

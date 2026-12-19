@@ -286,11 +286,11 @@ internal static unsafe partial class QuantArith
         {
             // Port note: upstream's builtin int8 ADD/MUL are single-threaded; elementwise work is split
             // across the CPU backend's threads here (results are per element, so identical).
-            int threads = ctx?.EffectiveNumThreads ?? 1;
-            if (threads > 1 && total >= 1 << 15)
+            int flatThreads = ctx?.EffectiveNumThreads ?? 1;
+            if (flatThreads > 1 && total >= 1 << 15)
             {
                 var task = new FlatTask { K = MakeInt8Arith(op, p), P = p, N = total, A = (sbyte*)in1.Data, B = (sbyte*)in2.Data, O = (sbyte*)output.Data };
-                ctx!.ExecuteRanges(threads, (total + 15) / 16, ref task);
+                ctx!.ExecuteRanges(flatThreads, (total + 15) / 16, ref task);
                 return;
             }
             EvalInt8Flat(op, p, (sbyte*)in1.Data, (sbyte*)in2.Data, (sbyte*)output.Data, total);
@@ -319,20 +319,65 @@ internal static unsafe partial class QuantArith
         }
         if (nd == 0) { dims[0] = 1; s1[0] = 1; s2[0] = 1; nd = 1; }
         // Now index 0 is the innermost run.
-        long inner = dims[0];
-        long a1 = s1[0], a2 = s2[0];
+        EnsureMsg(nd <= BcastRank, "int8 broadcast: rank too large.");
+        var args = new BcastArgs
+        {
+            K = MakeInt8Arith(op, p), P = p, X = (sbyte*)in1.Data, Y = (sbyte*)in2.Data, O = (sbyte*)output.Data, Nd = nd,
+        };
+        for (int k = 0; k < nd; k++) { args.Dims[k] = dims[k]; args.S1[k] = s1[k]; args.S2[k] = s2[k]; }
+        long outer = total / dims[0];
+        int threads = ctx?.EffectiveNumThreads ?? 1;
+        if (threads > 1 && total >= 1 << 15 && outer > 1)
+        {
+            var task = new BcastTask { A = args };
+            ctx!.ExecuteRanges((int)Math.Min(threads, outer), outer, ref task);
+        }
+        else BroadcastRows(in args, 0, outer);
+    }
+
+    private const int BcastRank = 16;
+    [System.Runtime.CompilerServices.InlineArray(BcastRank)] private struct BcastLongs { private long _e; }
+
+    private struct BcastArgs
+    {
+        public Int8Arith K;
+        public QuantArithParams P;
+        public sbyte* X, Y, O;
+        public int Nd;
+        public BcastLongs Dims, S1, S2;
+    }
+
+    private struct BcastTask : IRangeTask
+    {
+        public BcastArgs A;
+        public void Run(long start, long end) => BroadcastRows(in A, start, end);
+    }
+
+    /// <summary>Output rows [r0, r1) of the coalesced broadcast (dims[0] is the innermost run).</summary>
+    private static void BroadcastRows(in BcastArgs g, long r0, long r1)
+    {
+        int nd = g.Nd;
+        long inner = g.Dims[0];
+        long a1 = g.S1[0], a2 = g.S2[0];
         const int Chunk = 1024;
         sbyte* tmp = stackalloc sbyte[Chunk];
         Span<long> idx = stackalloc long[nd];
         idx.Clear();
-        long outer = total / inner;
-        long o1 = 0, o2 = 0;
-        sbyte* x = (sbyte*)in1.Data, y = (sbyte*)in2.Data, o = (sbyte*)output.Data;
-        var kk = MakeInt8Arith(op, p);
-        for (long r = 0; r < outer; r++)
+        // Offsets of row r0 (mixed-radix decomposition over dims[1..nd)).
+        long o1 = 0, o2 = 0, rem = r0;
+        for (int k = 1; k < nd; k++)
+        {
+            idx[k] = rem % g.Dims[k];
+            rem /= g.Dims[k];
+            o1 += idx[k] * g.S1[k];
+            o2 += idx[k] * g.S2[k];
+        }
+        sbyte* x = g.X, y = g.Y, o = g.O;
+        var p = g.P;
+        for (long r = r0; r < r1; r++)
         {
             sbyte* dst = o + r * inner;
-            if (a1 == 1 && a2 == 1) EvalInt8Flat(in kk, p, x + o1, y + o2, dst, inner);
+            if (a1 == 1 && a2 == 1) EvalInt8Flat(in g.K, p, x + o1, y + o2, dst, inner);
             else
             {
                 for (long c0 = 0; c0 < inner; c0 += Chunk)
@@ -342,15 +387,15 @@ internal static unsafe partial class QuantArith
                     sbyte* pb = a2 == 1 ? y + o2 + c0 : tmp;
                     if (a1 == 0) new Span<sbyte>(tmp, len).Fill(x[o1]);
                     if (a2 == 0) new Span<sbyte>(tmp, len).Fill(y[o2]);
-                    if (a1 == 0 && a2 == 0) { EvalInt8Flat(in kk, p, x + o1, y + o2, dst + c0, 1); new Span<sbyte>(dst + c0, len).Fill(dst[c0]); }
-                    else EvalInt8Flat(in kk, p, pa, pb, dst + c0, len);
+                    if (a1 == 0 && a2 == 0) { EvalInt8Flat(in g.K, p, x + o1, y + o2, dst + c0, 1); new Span<sbyte>(dst + c0, len).Fill(dst[c0]); }
+                    else EvalInt8Flat(in g.K, p, pa, pb, dst + c0, len);
                 }
             }
             for (int k = 1; k < nd; k++)
             {
-                o1 += s1[k]; o2 += s2[k];
-                if (++idx[k] < dims[k]) break;
-                o1 -= s1[k] * dims[k]; o2 -= s2[k] * dims[k];
+                o1 += g.S1[k]; o2 += g.S2[k];
+                if (++idx[k] < g.Dims[k]) break;
+                o1 -= g.S1[k] * g.Dims[k]; o2 -= g.S2[k] * g.Dims[k];
                 idx[k] = 0;
             }
         }

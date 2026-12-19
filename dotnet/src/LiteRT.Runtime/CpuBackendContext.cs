@@ -83,7 +83,8 @@ public sealed class CpuBackendContext : IDisposable
 /// </summary>
 internal sealed unsafe class WorkerPool : IDisposable
 {
-    private const int SpinIterations = 4000;
+    /// <summary>How long idle workers spin before blocking (2 ms).</summary>
+    private static readonly long SpinTicks = System.Diagnostics.Stopwatch.Frequency / 500;
     private readonly Thread[] _threads;
     private readonly SemaphoreSlim _wake = new(0);
     private volatile int _generation;
@@ -157,19 +158,22 @@ internal sealed unsafe class WorkerPool : IDisposable
         int seen = 0;
         while (true)
         {
+            long spinUntil = System.Diagnostics.Stopwatch.GetTimestamp() + SpinTicks;
             int spins = 0;
             while (_generation == seen && !_shutdown)
             {
-                if (++spins < SpinIterations)
+                // Spin for a fixed time budget (like ruy / pthreadpool), so the serial ops between
+                // two parallel kernels do not put the workers to sleep: waking a blocked thread
+                // costs tens of microseconds, more than most kernels take.
+                if ((++spins & 15) != 0 || System.Diagnostics.Stopwatch.GetTimestamp() < spinUntil)
                 {
-                    if ((spins & 63) == 0) Thread.Yield();
-                    else Thread.SpinWait(20);
+                    Thread.SpinWait(4);
                     continue;
                 }
                 Interlocked.Increment(ref _sleepers);
                 if (_generation == seen && !_shutdown) _wake.Wait(10);
                 Interlocked.Decrement(ref _sleepers);
-                spins = 0;
+                spinUntil = System.Diagnostics.Stopwatch.GetTimestamp() + SpinTicks;
             }
             if (_shutdown) return;
             seen = _generation;

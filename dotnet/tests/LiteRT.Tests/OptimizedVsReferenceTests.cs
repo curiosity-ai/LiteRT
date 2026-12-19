@@ -160,6 +160,8 @@ public unsafe class OptimizedVsReferenceTests
     [InlineData(1, 4, 17, 1, 1, 1)]
     [InlineData(2, 2, 48, 2, 1, 2)]
     [InlineData(3, 3, 7, 3, 3, 1)]
+    [InlineData(3, 3, 256, 1, 1, 4)] // few rows, many channels: tasks split the channel blocks
+    [InlineData(3, 3, 100, 2, 1, 4)]
     public void Int8DepthwisePairedMatchesReference(int fh, int fw, int c, int stride, int dilation, int threads)
     {
         if (!QuantDepthwise.PairedSupported) return;

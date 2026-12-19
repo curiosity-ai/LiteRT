@@ -350,6 +350,9 @@ CPU: closing the XNNPACK gap (in progress)
       golden `q_add_sub_residual` (residual, ReLU-fused, channel-broadcast ADD and SUB, int8 output) matches XNNPACK
       exactly. On random inputs XNNPACK's and the builtin ADD agree (16k of 16k elements), so the gain is speed:
       mobilenet_v2_int8 ADD 113 -> 34 us
+- [x] int8 paired depthwise: tasks split the 16-channel blocks instead of the output rows when that gives the
+      shorter critical path (few rows: 14x14 / 7x7 layers, where row tasks were uneven and each rebuilt ring - 1
+      input rows). mobilenet_v2_int8 T=4 depthwise node sum 616 -> 511 us
 - [ ] XNNPACK arithmetic for the other int8 ops (MEAN, AVERAGE_POOL, LEAKY_RELU,
       TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
       XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)
@@ -486,7 +489,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1775 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1777 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

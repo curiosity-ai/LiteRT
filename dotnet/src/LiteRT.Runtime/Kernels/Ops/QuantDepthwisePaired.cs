@@ -80,6 +80,8 @@ internal static unsafe partial class QuantDepthwise
         public float* Scale;
         public int InH, InW, C, Cp, Fh, Pairs, OutH, OutW, Sh, Sw, Dh, Dw, PadH, PadW, InputOffset, OutputOffset, ActMin, ActMax;
         public int Ring, PairW, Cs, RowInts, Tasks, TotalRows;
+        /// <summary>Tasks split the 16-channel blocks (every task runs all rows) instead of the rows.</summary>
+        public bool ChannelSplit;
         public bool UInt8;
     }
 
@@ -91,9 +93,12 @@ internal static unsafe partial class QuantDepthwise
         {
             for (long t = start; t < end; t++)
             {
-                int r0 = (int)((long)A.TotalRows * t / A.Tasks), r1 = (int)((long)A.TotalRows * (t + 1) / A.Tasks);
+                int blocks = A.Cp / 16;
+                int r0 = 0, r1 = A.TotalRows, b0 = 0, b1 = blocks;
+                if (A.ChannelSplit) { b0 = (int)(blocks * t / A.Tasks); b1 = (int)(blocks * (t + 1) / A.Tasks); }
+                else { r0 = (int)((long)A.TotalRows * t / A.Tasks); r1 = (int)((long)A.TotalRows * (t + 1) / A.Tasks); }
                 fixed (int* s = Scratch[t]) fixed (int* tags = Tags[t])
-                    PairedRows(in A, s, tags, r0, r1);
+                    PairedRows(in A, s, tags, r0, r1, b0, b1);
             }
         }
     }
@@ -118,6 +123,22 @@ internal static unsafe partial class QuantDepthwise
         int threads = ctx.EffectiveNumThreads;
         long work = (long)totalRows * outW * cp * fh * fw;
         int tasks = threads <= 1 || work < 1 << 16 ? 1 : Math.Min(threads, totalRows);
+        bool channelSplit = false;
+        if (tasks > 1)
+        {
+            // Row split: the busiest task runs ceil(rows / T) output rows and also builds the ring - 1 input rows
+            // above its first one (building costs about a third of a row's compute). Channel split: every task runs
+            // all rows for ceil(blocks / T) of the 16-channel blocks. Pick the smaller critical path.
+            int blocksTotal = cp / 16;
+            double rowsPer = Math.Ceiling((double)totalRows / threads);
+            double rowPath = (rowsPer + (ring - 1) / 3.0) / totalRows;
+            double chanPath = Math.Ceiling((double)blocksTotal / threads) / blocksTotal;
+            if (blocksTotal >= 2 && chanPath < rowPath)
+            {
+                channelSplit = true;
+                tasks = Math.Min(threads, blocksTotal);
+            }
+        }
         long need = ring * rowInts + stageInts;
         if (need > int.MaxValue / 2) return false;
         if (pd.Scratch.Length < tasks)
@@ -142,6 +163,7 @@ internal static unsafe partial class QuantDepthwise
                     OutH = outH, OutW = outW, Sh = sh, Sw = sw, Dh = dh, Dw = dw, PadH = pad.Height, PadW = pad.Width,
                     InputOffset = inputOffset, OutputOffset = outputOffset, ActMin = data.ActMin, ActMax = data.ActMax,
                     UInt8 = data.UInt8, Ring = ring, PairW = pairW, Cs = cs, RowInts = (int)rowInts, Tasks = tasks, TotalRows = totalRows,
+                    ChannelSplit = channelSplit,
                 },
                 Scratch = pd.Scratch, Tags = pd.Tags,
             };
@@ -153,7 +175,7 @@ internal static unsafe partial class QuantDepthwise
 
     /// <summary>Builds paired row <paramref name="iy"/> (may be outside the image) of batch <paramref name="b"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void BuildPairedRow(in PairedArgs a, int b, int iy, int* dst, short* stage)
+    private static void BuildPairedRow(in PairedArgs a, int b, int iy, int* dst, short* stage, int ch0, int ch1)
     {
         int cp = a.Cp, c = a.C, dw = a.Dw, pairW = a.PairW, cs = a.Cs;
         int stageW = (pairW - 1) * cs + 1 + dw;
@@ -175,7 +197,7 @@ internal static unsafe partial class QuantDepthwise
             bool in0 = (uint)ix0 < (uint)a.InW, in1 = (uint)ix1 < (uint)a.InW;
             sbyte* s0 = row + (long)ix0 * c, s1 = row + (long)ix1 * c;
             int* d = dst + (long)xp * cp;
-            for (int ch = 0; ch < cp; ch += 16)
+            for (int ch = ch0; ch < ch1; ch += 16)
             {
                 bool part = ch + 16 > c;
                 var lo = in0 ? Widen(s0 + ch, part, c - ch, u8, off, tailMask) : Vector256<short>.Zero;
@@ -201,7 +223,7 @@ internal static unsafe partial class QuantDepthwise
             : acc + Avx512BW.MultiplyAddAdjacent(x.AsInt16(), f.AsInt16());
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void PairedRows(in PairedArgs a, int* scratch, int* tags, int r0, int r1)
+    private static void PairedRows(in PairedArgs a, int* scratch, int* tags, int r0, int r1, int b0, int b1)
     {
         int cp = a.Cp, c = a.C, fh = a.Fh, pairs = a.Pairs, outW = a.OutW, outH = a.OutH, ring = a.Ring, rowInts = a.RowInts;
         int sw = a.Sw, dh = a.Dh;
@@ -230,13 +252,13 @@ internal static unsafe partial class QuantDepthwise
                 int* rp = scratch + (long)slot * rowInts;
                 if (tags[slot] != key)
                 {
-                    BuildPairedRow(in a, b, yp - a.PadH, rp, stage);
+                    BuildPairedRow(in a, b, yp - a.PadH, rp, stage, b0 * 16, b1 * 16);
                     tags[slot] = key;
                 }
                 rows[ky] = rp;
             }
             sbyte* orow = a.Out + (long)r * outW * c;
-            for (int blk = 0; blk < blocks; blk++)
+            for (int blk = b0; blk < b1; blk++)
             {
                 int c0 = blk * 16;
                 var bias = Vector512.Load(a.Bias + c0);

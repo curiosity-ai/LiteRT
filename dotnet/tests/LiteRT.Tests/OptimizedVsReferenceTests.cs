@@ -375,6 +375,43 @@ public unsafe class OptimizedVsReferenceTests
         NativeMemory.AlignedFree(input.Data);
     }
 
+    /// <summary>
+    /// int8 MUL with XNNPACK's fp32 requantization: the vector paths (float clamp, and the int8-clamp form used when no
+    /// scaled product can overflow) give exactly the scalar formula for every element, with and without a fused
+    /// activation range.
+    /// </summary>
+    [Theory]
+    [InlineData(0.004f, -128, 127)]
+    [InlineData(0.004f, -20, 90)]
+    [InlineData(0.9f, -128, 127)]
+    [InlineData(40000f, -128, 127)]
+    public void Int8MulFp32VectorMatchesScalar(float scale, int actMin, int actMax)
+    {
+        const int n = 1000;
+        var rng = new Random(n + actMin);
+        var a = NewTensor(TfLiteType.Int8, [n], 1);
+        var b = NewTensor(TfLiteType.Int8, [n], 1);
+        var o = NewTensor(TfLiteType.Int8, [n], 1);
+        rng.NextBytes(new Span<byte>(a.Data, n));
+        rng.NextBytes(new Span<byte>(b.Data, n));
+        var p = new LiteRT.Runtime.Kernels.Ops.QuantArithParams
+        {
+            Input1Offset = 7, Input2Offset = -128, OutputOffset = -5, ActMin = actMin, ActMax = actMax, Fp32 = true, Fp32Scale = scale,
+        };
+        LiteRT.Runtime.Kernels.Ops.QuantArith.Eval(LiteRT.Runtime.Kernels.Ops.QuantArith.Op.Mul, p, a, b, o);
+        var x = new ReadOnlySpan<sbyte>(a.Data, n);
+        var y = new ReadOnlySpan<sbyte>(b.Data, n);
+        var r = new ReadOnlySpan<sbyte>(o.Data, n);
+        for (int i = 0; i < n; i++)
+        {
+            int expect = LiteRT.Runtime.Kernels.Internal.Optimized.Requantize.Fp32Scalar((x[i] + 7) * (y[i] - 128), scale, -5, actMin, actMax);
+            Assert.True(expect == r[i], $"{i}: {r[i]} vs {expect}");
+        }
+        NativeMemory.AlignedFree(a.Data);
+        NativeMemory.AlignedFree(b.Data);
+        NativeMemory.AlignedFree(o.Data);
+    }
+
     [Fact]
     public void AffineQuantizeInt8VectorMatchesScalar()
     {

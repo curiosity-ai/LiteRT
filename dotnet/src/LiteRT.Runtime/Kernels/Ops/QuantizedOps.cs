@@ -656,6 +656,8 @@ internal static unsafe partial class QuantArith
         public Requantize.Params Q1, Q2, Qo;
         public bool Fp32;
         public Vector512<float> Scale, Lo, Hi;
+        /// <summary>fp32 MUL whose scaled products always fit int32: the float clamp is replaced by an int8 clamp.</summary>
+        public bool IntClamp;
         public bool XnnAdd;
         public Vector512<int> XBias, XMulA, XMulB;
         public Vector512<uint> XShift;
@@ -682,6 +684,10 @@ internal static unsafe partial class QuantArith
                 Off1 = Vector512.Create(p.Input1Offset), Off2 = Vector512.Create(p.Input2Offset), OutOff = Vector512.Create(p.OutputOffset),
                 Scale = Vector512.Create(p.Fp32Scale),
                 Lo = Vector512.Create((float)(p.ActMin - p.OutputOffset)), Hi = Vector512.Create((float)(p.ActMax - p.OutputOffset)),
+                // |(x + off1) · (y + off2)| <= 255 · 255; clamping before or after rounding to an integer bound gives
+                // the same integer, so when no product can overflow the int32 conversion the clamp can move to int8.
+                IntClamp = 65025f * MathF.Abs(p.Fp32Scale) < 1 << 30 && p.ActMin >= -128 && p.ActMax <= 127,
+                Mn = Vector512.Create(p.ActMin), Mx = Vector512.Create(p.ActMax),
             };
         }
         if (!Requantize.IsSupported) return new Int8Arith { Op = op }; // the AVX2 / scalar loops read QuantArithParams
@@ -729,6 +735,28 @@ internal static unsafe partial class QuantArith
         var o1 = Vector512.Create((short)k.Off1.ToScalar());
         var o2 = Vector512.Create((short)k.Off2.ToScalar());
         long i = 0;
+        if (k.IntClamp)
+        {
+            // Same results with fewer operations: convert, pack with saturation, add the output offset as saturating
+            // int16 (values outside int16 stay outside int8 after it), then clamp the bytes.
+            var off16 = Vector512.Create((short)k.OutOff.ToScalar());
+            var mnb = Vector256.Create((sbyte)k.Mn.ToScalar());
+            var mxb = Vector256.Create((sbyte)k.Mx.ToScalar());
+            for (; i <= n - 32; i += 32)
+            {
+                var x = Avx512BW.ConvertToVector512Int16(Vector256.Load(a + i)) + o1;
+                var y = Avx512BW.ConvertToVector512Int16(Vector256.Load(b + i)) + o2;
+                var pl = Avx512BW.MultiplyLow(x, y);
+                var ph = Avx512BW.MultiplyHigh(x, y);
+                var p0 = Avx512BW.UnpackLow(pl, ph).AsInt32();
+                var p1 = Avx512BW.UnpackHigh(pl, ph).AsInt32();
+                var r0 = Avx512F.ConvertToVector512Int32(Vector512.ConvertToSingle(p0) * scale);
+                var r1 = Avx512F.ConvertToVector512Int32(Vector512.ConvertToSingle(p1) * scale);
+                var w = Avx512BW.AddSaturate(Avx512BW.PackSignedSaturate(r0, r1), off16);
+                var bytes = Avx512BW.ConvertToVector256SByteWithSaturation(w);
+                Vector256.Min(Vector256.Max(bytes, mnb), mxb).Store(o + i);
+            }
+        }
         for (; i <= n - 32; i += 32)
         {
             // (x + off) and (y + off) fit int16; their product fits int32 (vpmullw / vpmulhw like XNNPACK's mul16).

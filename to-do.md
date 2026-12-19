@@ -346,6 +346,10 @@ CPU: closing the XNNPACK gap (in progress)
 - [x] int8 paired depthwise: remainder outputs (outW % 4) run 3 or 2 at a time, or as two chains (even / odd filter
       rows) for a single one, instead of one dependent vpdpwssd chain each (integer sums: still bit-exact). Small
       images: 3x3x1152 5x5 24.3 -> 13.6 us, 6x6x672 5x5 31.9 -> 27.4 us (best of 3)
+- [x] int8 fp32 MUL: when no scaled product can overflow the int32 conversion (65025 · |scale| < 2^30), the float
+      clamp becomes saturating packs + an int16 saturating output-offset add + an int8 clamp (same integers: the bounds
+      are integers). 48x48x96 swish MUL 21.2 -> 19.0 us. `Int8MulFp32VectorMatchesScalar` checks both forms bit-exact
+      against `Requantize.Fp32Scalar`
 - Investigated, not adopted: splitting threaded GEMMs by weight panels when W > A + C (f_densenet121 T=4 slightly
   worse), pinning workers to CPUs (inconclusive within noise). Measured: at T=4, MobileNetV2's layers cost ~1.9x their
   isolated time in sequence (isolated sum 1.33 ms, in order 2.5 ms) and DenseNet121's convs 2.3x, from activations /

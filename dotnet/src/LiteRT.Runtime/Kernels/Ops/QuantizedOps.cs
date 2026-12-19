@@ -1592,7 +1592,7 @@ internal static unsafe class QuantConv
         32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63); }
 
     /// <summary>im2col rows (one per output pixel) built inside the GEMM tiles; see <see cref="IInt8ASource"/>.</summary>
-    private struct Im2ColA : IInt8ASource
+    internal struct Im2ColA : IInt8ASource
     {
         public sbyte* In;
         public int InH, InW, InC, CStart, Fc, Fh, Fw, Sh, Sw, Dh, Dw, PadH, PadW, OutW, Kg, Kp;

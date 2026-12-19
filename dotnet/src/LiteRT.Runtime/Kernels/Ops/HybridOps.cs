@@ -370,7 +370,10 @@ internal static unsafe class HybridConv
         bool pointwise = fh == 1 && fw == 1 && p.StrideHeight == 1 && p.StrideWidth == 1;
         // A 1x1 stride-1 convolution with no K padding reads the quantized image directly (im2col would copy it).
         bool direct = pointwise && kp == k;
-        byte* col = direct ? null : EnsureBuffer(ref d.Col, ref d.ColCapacity, (long)rows * kp);
+        // Other shapes build their im2col rows inside the GEMM tasks (QuantConv.Im2ColA, as the int8 conv does),
+        // so the copy is split across threads with the GEMM instead of running serially before it.
+        bool fused = !direct && !pointwise;
+        byte* col = direct || fused ? null : EnsureBuffer(ref d.Col, ref d.ColCapacity, (long)rows * kp);
         d.Gemm.EnsureRows(batches, kp);
         CalculateActivationRange(p.Activation, out float actMin, out float actMax);
         for (int b = 0; b < batches; b++)
@@ -381,6 +384,7 @@ internal static unsafe class HybridConv
             d.Gemm.InputOffsets[b] = zp;
             byte padValue = (byte)(zp + 128);
             if (direct) col = image;
+            else if (fused) { }
             else for (int oy = 0; oy < outH; oy++)
                 for (int ox = 0; ox < outW; ox++)
                 {
@@ -440,7 +444,18 @@ internal static unsafe class HybridConv
                     PerChannelScale = d.PerChannel ? pcs : null, Store = true,
                     Bias = bias != null ? (float*)bias.Data : null, ActMin = actMin, ActMax = actMax,
                 };
-                GemmInt8.Run(rows, outC, col, kp, w, in epi, c.CpuBackendContext);
+                if (fused)
+                {
+                    // The quantized image already holds q + 128 (unsigned): copy without flipping, pad with zp + 128.
+                    var src2 = new QuantConv.Im2ColA
+                    {
+                        In = (sbyte*)image, InH = inH, InW = inW, InC = inC, CStart = 0, Fc = inC, Fh = fh, Fw = fw,
+                        Sh = p.StrideHeight, Sw = p.StrideWidth, Dh = p.DilationHeightFactor, Dw = p.DilationWidthFactor,
+                        PadH = pad.Height, PadW = pad.Width, OutW = outW, Kg = k, Kp = kp, PadValue = padValue, Xor = 0,
+                    };
+                    GemmInt8.Run(rows, outC, in src2, w, in epi, c.CpuBackendContext);
+                }
+                else GemmInt8.Run(rows, outC, col, kp, w, in epi, c.CpuBackendContext);
             }
         }
     }

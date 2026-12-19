@@ -367,6 +367,9 @@ CPU: closing the XNNPACK gap (in progress)
       the managed / native transition per 32-row block cost about as much as the block's TDPBUSDs. GEMM T=1:
       3136x24x144 52 -> 35 us, 3136x144x24 157 -> 92 us, 12544x96x16 306 -> 173 us; mobilenet_v2_int8 vs XNNPACK
       1.10x / 1.26x -> 1.02x / 1.07x
+- [x] Hybrid CONV_2D (non-1x1) builds its im2col rows inside the GEMM tasks (QuantConv.Im2ColA on the quantized image,
+      no flip) instead of serially before the GEMM. h_resnet50 T=4 per node: 7x7 stem 67 -> 29 us, 3x3 64->64
+      22 -> 13 us; vs XNNPACK T=4: h_resnet50 1.20x -> 0.94x, h_nasnet_mobile 1.21x -> 1.05x
 - [ ] AMX GEMM on small N / low K: still ~1.5x XNNPACK on those layers (and 2.5x at T=4); the kernel reloads A tiles
       for every panel pair and K pads to 64; the epilogue costs ~8 cycles per 16 outputs (XNNPACK packs 4 vectors
       with vpackssdw / vpacksswb)

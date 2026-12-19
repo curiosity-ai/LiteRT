@@ -1494,6 +1494,150 @@ def _():
     return m.build(), [randn(3, 50, scale=2.0)]
 
 
+# ---------------------------------------------------------------- StableHLO builtins (hand-built)
+def _binary_body(m, op, dtype, shape=()):
+    """A one-op body subgraph (x, y) -> op(x, y) for scatter / reduce_window."""
+    idx, b = m.sub()
+    x = b.input("x", list(shape), dtype)
+    y = b.input("y", list(shape), dtype)
+    z = b.tensor("z", list(shape), dtype)
+    b.op(op, [x, y], [z])
+    b.output(z)
+    return idx
+
+
+@case("stablehlo_elementwise")
+def _():
+    m = hand_model()
+    a = m.input("a", [3, 4], np.float32)
+    b = m.input("b", [3, 4], np.float32)
+    ia = m.input("ia", [3, 4], np.int32)
+    ib = m.input("ib", [3, 4], np.int32)
+    outs = []
+    for op in ["STABLEHLO_ADD", "STABLEHLO_MULTIPLY", "STABLEHLO_MAXIMUM", "STABLEHLO_MINIMUM"]:
+        o = m.tensor(op.lower(), [3, 4], np.float32)
+        m.op(op, [a, b], [o])
+        outs.append(o)
+    for op in ["STABLEHLO_AND", "STABLEHLO_SHIFT_LEFT", "STABLEHLO_ADD", "STABLEHLO_MAXIMUM"]:
+        o = m.tensor(op.lower() + "_i", [3, 4], np.int32)
+        m.op(op, [ia, ib], [o])
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(3, 4), randn(3, 4), RNG.integers(-50, 50, (3, 4)).astype(np.int32),
+                       RNG.integers(0, 6, (3, 4)).astype(np.int32)]
+
+
+@case("stablehlo_pad_gather")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [2, 3], np.float32)
+    pv = m.const("pv", np.array(-7.5, np.float32))
+    o1 = m.tensor("pad", [4, 4], np.float32)
+    po = fb.StablehloPadOptionsT()
+    po.edgePaddingLow, po.edgePaddingHigh, po.interiorPadding = [1, -1], [0, 2], [1, 0]
+    m.op("STABLEHLO_PAD", [x, pv], [o1], options2_type="StablehloPadOptions", options2=po)
+    operand = m.input("operand", [3, 4, 2], np.float32)
+    idx = m.input("idx", [2, 3, 2], np.int32)
+    o2 = m.tensor("gather", [2, 3, 2, 2], np.float32)
+    go = fb.StablehloGatherOptionsT()
+    go.offsetDims, go.collapsedSliceDims, go.startIndexMap = [2, 3], [0], [1, 0]
+    go.indexVectorDim, go.sliceSizes = 2, [1, 2, 2]
+    m.op("STABLEHLO_GATHER", [operand, idx], [o2], options2_type="StablehloGatherOptions", options2=go)
+    m.output(o1, o2)
+    return m.build(), [randn(2, 3), randn(3, 4, 2), RNG.integers(-1, 4, (2, 3, 2)).astype(np.int32)]
+
+
+@case("stablehlo_scatter_reduce_window")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    operand = m.input("operand", [3, 4, 2], np.float32)
+    idx = m.input("idx", [2, 3, 2], np.int32)
+    upd = m.input("upd", [2, 3, 2, 2], np.float32)
+    outs = []
+    for i, op in enumerate(["STABLEHLO_ADD", "STABLEHLO_MAXIMUM"]):
+        body = _binary_body(m, op, np.float32)
+        o = m.tensor(f"scatter{i}", [3, 4, 2], np.float32)
+        so = fb.StablehloScatterOptionsT()
+        so.updateWindowDims, so.insertedWindowDims, so.scatterDimsToOperandDims = [2, 3], [0], [1, 0]
+        so.indexVectorDim, so.updateComputationSubgraphIndex = 2, body
+        m.op("STABLEHLO_SCATTER", [operand, idx, upd], [o], options2_type="StablehloScatterOptions", options2=so)
+        outs.append(o)
+    x = m.input("x", [1, 5, 6, 2], np.float32)
+    init = m.const("init", np.array(0.0, np.float32))
+    for i, op in enumerate(["STABLEHLO_ADD", "STABLEHLO_MAXIMUM"]):
+        body = _binary_body(m, op, np.float32)
+        # padded H = (5-1)*2+1+1 = 10, window 2 stride 2 -> 5; padded W = 6+2 = 8, dilated window 5 -> 4
+        o = m.tensor(f"rw{i}", [1, 5, 4, 2], np.float32)
+        ro = fb.StablehloReduceWindowOptionsT()
+        ro.windowDimensions, ro.windowStrides = [1, 2, 3, 1], [1, 2, 1, 1]
+        ro.baseDilations, ro.windowDilations = [1, 2, 1, 1], [1, 1, 2, 1]
+        ro.padding, ro.bodySubgraphIndex = [0, 0, 1, 0, 0, 2, 0, 0], body
+        m.op("STABLEHLO_REDUCE_WINDOW", [x, init], [o], options2_type="StablehloReduceWindowOptions", options2=ro)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(3, 4, 2), RNG.integers(-1, 4, (2, 3, 2)).astype(np.int32), randn(2, 3, 2, 2),
+                       randn(1, 5, 6, 2)]
+
+
+@case("stablehlo_rng_bit_generator")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    state = m.input("state", [2], np.uint64)
+    outs = []
+    for i, (alg, dtype) in enumerate([(fb.RngAlgorithm.THREEFRY, np.uint32), (fb.RngAlgorithm.PHILOX, np.int64),
+                                      (fb.RngAlgorithm.DEFAULT, np.uint32)]):
+        key = m.tensor(f"key{i}", [2], np.uint64)
+        o = m.tensor(f"bits{i}", [3, 5], dtype)
+        ro = fb.StablehloRngBitGeneratorOptionsT()
+        ro.algorithm = alg
+        m.op("STABLEHLO_RNG_BIT_GENERATOR", [state], [key, o], options2_type="StablehloRngBitGeneratorOptions", options2=ro)
+        outs += [key, o]
+    m.output(*outs)
+    return m.build(), [np.array([0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFE], np.uint64)]
+
+
+@case("stablehlo_case_composite")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    index = m.input("index", [], np.int32)
+    x = m.input("x", [2, 3], np.float32)
+    y = m.input("y", [2, 3], np.float32)
+    branches = []
+    for op in ["STABLEHLO_ADD", "STABLEHLO_MULTIPLY", "STABLEHLO_MAXIMUM"]:
+        bi, b = m.sub()
+        bx, by = b.input("bx", [2, 3], np.float32), b.input("by", [2, 3], np.float32)
+        bz = b.tensor("bz", [2, 3], np.float32)
+        b.op(op, [bx, by], [bz])
+        b.output(bz)
+        branches.append(bi)
+    outs = []
+    for i, sel in enumerate([index, m.const("seven", np.array(7, np.int32))]):
+        o = m.tensor(f"case{i}", [2, 3], np.float32)
+        co = fb.StablehloCaseOptionsT()
+        co.branchSubgraphIndices = branches
+        m.op("STABLEHLO_CASE", [sel, x, y], [o], options2_type="StablehloCaseOptions", options2=co)
+        outs.append(o)
+    di, d = m.sub()
+    da, db = d.input("da", [2, 3], np.float32), d.input("db", [2, 3], np.float32)
+    dp, dq = d.tensor("dp", [2, 3], np.float32), d.tensor("dq", [2, 3], np.float32)
+    d.op("STABLEHLO_MULTIPLY", [da, db], [dp])
+    d.op("STABLEHLO_ADD", [dp, da], [dq])
+    d.output(dq)
+    oc = m.tensor("composite", [2, 3], np.float32)
+    cmp = fb.StableHLOCompositeOptionsT()
+    from flatbuffers import flexbuffers
+    cmp.name, cmp.decompositionSubgraphIndex, cmp.version = "test.mul_add", di, 1
+    cmp.compositeAttributes = list(flexbuffers.Dumps({"alpha": 1.5}))
+    cmp.compositeAttributesFormat = fb.CustomOptionsFormat.FLEXBUFFERS
+    m.op("STABLEHLO_COMPOSITE", [x, y], [oc], options2_type="StableHLOCompositeOptions", options2=cmp)
+    m.output(*outs, oc)
+    return m.build(), [np.array(1, np.int32), randn(2, 3), randn(2, 3)]
+
+
 # ---------------------------------------------------------------- recurrent
 @case("while_keras_lstm_seq")
 def _():

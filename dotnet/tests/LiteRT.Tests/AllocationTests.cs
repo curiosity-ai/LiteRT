@@ -16,7 +16,7 @@ public class AllocationTests
     // re-plans subgraph memory and resizes tensors on every invoke.
     private static readonly string[] DynamicByNature =
     [
-        "if_", "while_", "where_indices", "segment_sum", "unsorted_segment", "resource_variable",
+        "if_", "while_", "stablehlo_case", "where_indices", "segment_sum", "unsorted_segment", "resource_variable",
         "fill_range", "broadcast_args", "gather", "scatter_nd", "reverse_sequence", "floor_div_int32", "unique", "string_", "hashtable", "skip_gram",
     ];
 

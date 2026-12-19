@@ -566,6 +566,62 @@ public static class BuiltinOptionsParser
                 return o.IsNull ? new TfLiteFakeQuantParams()
                     : new TfLiteFakeQuantParams { Min = o.Min, Max = o.Max, NumBits = o.NumBits, NarrowRange = o.NarrowRange };
             }
+            case BuiltinOperator.StablehloGather:
+            {
+                var o = op.BuiltinOptions2AsStablehloGatherOptions;
+                return new TfLiteStablehloGatherParams
+                {
+                    OffsetDims = o.OffsetDims.ToArray(), CollapsedSliceDims = o.CollapsedSliceDims.ToArray(),
+                    StartIndexMap = o.StartIndexMap.ToArray(), SliceSizes = o.SliceSizes.ToArray(),
+                    IndexVectorDim = o.IndexVectorDim, IndicesAreSorted = o.IndicesAreSorted,
+                };
+            }
+            case BuiltinOperator.StablehloScatter:
+            {
+                var o = op.BuiltinOptions2AsStablehloScatterOptions;
+                return new TfLiteStablehloScatterParams
+                {
+                    IndicesAreSorted = o.IndicesAreSorted, UniqueIndices = o.UniqueIndices,
+                    UpdateWindowDims = o.UpdateWindowDims.ToArray(), InsertedWindowDims = o.InsertedWindowDims.ToArray(),
+                    ScatterDimsToOperandDims = o.ScatterDimsToOperandDims.ToArray(), IndexVectorDim = o.IndexVectorDim,
+                    UpdateComputationSubgraphIndex = o.UpdateComputationSubgraphIndex,
+                };
+            }
+            case BuiltinOperator.StablehloPad:
+            {
+                var o = op.BuiltinOptions2AsStablehloPadOptions;
+                return new TfLiteStablehloPadParams
+                {
+                    EdgePaddingLow = o.EdgePaddingLow.ToArray(), EdgePaddingHigh = o.EdgePaddingHigh.ToArray(),
+                    InteriorPadding = o.InteriorPadding.ToArray(),
+                };
+            }
+            case BuiltinOperator.StablehloReduceWindow:
+            {
+                var o = op.BuiltinOptions2AsStablehloReduceWindowOptions;
+                return new TfLiteStablehloReduceWindowParams
+                {
+                    WindowDimensions = o.WindowDimensions.ToArray(), WindowStrides = o.WindowStrides.ToArray(),
+                    BaseDilations = o.BaseDilations.ToArray(), WindowDilations = o.WindowDilations.ToArray(),
+                    Padding = o.Padding.ToArray(), BodySubgraphIndex = o.BodySubgraphIndex,
+                };
+            }
+            case BuiltinOperator.StablehloRngBitGenerator:
+                return new TfLiteStablehloRngBitGeneratorParams
+                {
+                    Algorithm = (TfLiteRngAlgorithm)op.BuiltinOptions2AsStablehloRngBitGeneratorOptions.Algorithm,
+                };
+            case BuiltinOperator.StablehloCase:
+                return new TfLiteStablehloCaseParams { BranchSubgraphIndices = op.BuiltinOptions2AsStablehloCaseOptions.BranchSubgraphIndices.ToArray() };
+            case BuiltinOperator.StablehloComposite:
+            {
+                var o = op.BuiltinOptions2AsStableHLOCompositeOptions;
+                return new TfLiteStablehloCompositeParams
+                {
+                    Name = o.Name ?? "", SubgraphIndex = o.DecompositionSubgraphIndex, Version = o.Version,
+                    Attributes = o.CompositeAttributes.ToArray(),
+                };
+            }
             case BuiltinOperator.SkipGram:
             {
                 var o = op.BuiltinOptionsAsSkipGramOptions;

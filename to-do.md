@@ -41,7 +41,8 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] `SignatureRunner`
 - [x] Resource variables (VAR_HANDLE, READ/ASSIGN_VARIABLE; shared per-interpreter `InterpreterResources`)
 - [x] Control flow subgraphs (WHILE static/dynamic incl. read-only-input elision, IF static/dynamic, CALL_ONCE)
-- [ ] STABLEHLO_COMPOSITE; WHILE lazy preparation (`ShouldOptimizeMemoryForLargeTensors`)
+- [x] STABLEHLO_COMPOSITE (via the generalized IF kernel)
+- [ ] WHILE lazy preparation (`ShouldOptimizeMemoryForLargeTensors`)
 - [x] DENSIFY (FormatConverter sparse→dense: CSR / dense levels, block maps; float / fp16 / int8)
 - [ ] Sparse FULLY_CONNECTED kernels (int8 / float sparse weights without DENSIFY)
 - [x] String tensors (`string_util`): `StringUtil` / `DynamicBuffer`; string paths of RESHAPE, SQUEEZE, GATHER,
@@ -168,7 +169,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [ ] Hybrid BIDIRECTIONAL_SEQUENCE_RNN, integer (int8) SVDF
 - [x] HASHTABLE / _FIND / _IMPORT / _SIZE (static hashtable resource), HASHTABLE_LOOKUP, LSH_PROJECTION (farmhash
   Fingerprint64 port), SKIP_GRAM, EMBEDDING_LOOKUP_SPARSE
-- [ ] StableHLO ops (ADD, MULTIPLY, MAXIMUM, MINIMUM, AND, SHIFT_LEFT, PAD, GATHER, SCATTER, REDUCE_WINDOW, RNG_BIT_GENERATOR, CASE, COMPOSITE)
+- [x] StableHLO ops (ADD, MULTIPLY, MAXIMUM, MINIMUM, AND, SHIFT_LEFT, PAD, GATHER, SCATTER, REDUCE_WINDOW, RNG_BIT_GENERATOR, CASE, COMPOSITE). Goldens: `stablehlo_*`. REDUCE_WINDOW/SCATTER follow the reference index-walking kernels (not vectorized).
 - [ ] Float16 / BFloat16 tensor support where upstream supports it
 
 ## Phase 4 — LiteRT API & end-to-end CPU validation
@@ -234,7 +235,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 910 passing.
+- `dotnet test` → 929 passing.
 
 ## Performance status (CPU)
 

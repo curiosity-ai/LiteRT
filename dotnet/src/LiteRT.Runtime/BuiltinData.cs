@@ -169,3 +169,35 @@ public sealed class TfLiteEmbeddingLookupSparseParams { public TfLiteCombinerTyp
 
 /// <summary>Port of <c>TfLiteFakeQuantParams</c>.</summary>
 public sealed class TfLiteFakeQuantParams { public float Min, Max; public int NumBits; public bool NarrowRange; }
+
+public sealed class TfLiteStablehloGatherParams
+{
+    public long[] OffsetDims = [], CollapsedSliceDims = [], StartIndexMap = [], SliceSizes = [];
+    public long IndexVectorDim;
+    public bool IndicesAreSorted;
+}
+
+public sealed class TfLiteStablehloScatterParams
+{
+    public bool IndicesAreSorted, UniqueIndices;
+    public long[] UpdateWindowDims = [], InsertedWindowDims = [], ScatterDimsToOperandDims = [];
+    public long IndexVectorDim;
+    public int UpdateComputationSubgraphIndex;
+}
+
+public sealed class TfLiteStablehloPadParams { public long[] EdgePaddingLow = [], EdgePaddingHigh = [], InteriorPadding = []; }
+
+public sealed class TfLiteStablehloReduceWindowParams
+{
+    public long[] WindowDimensions = [], WindowStrides = [], BaseDilations = [], WindowDilations = [], Padding = [];
+    public int BodySubgraphIndex;
+}
+
+/// <summary>Port of <c>TfLiteRngAlgorithm</c>.</summary>
+public enum TfLiteRngAlgorithm { Default = 0, Philox = 1, Threefry = 2 }
+
+public sealed class TfLiteStablehloRngBitGeneratorParams { public TfLiteRngAlgorithm Algorithm; }
+
+public sealed class TfLiteStablehloCaseParams { public int[] BranchSubgraphIndices = []; }
+
+public sealed class TfLiteStablehloCompositeParams { public string Name = ""; public int SubgraphIndex, Version; public byte[] Attributes = []; }

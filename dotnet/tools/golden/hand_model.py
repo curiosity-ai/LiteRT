@@ -16,7 +16,7 @@ from ai_edge_litert import schema_py_generated as fb
 _TYPES = {
     np.float32: fb.TensorType.FLOAT32, np.float16: fb.TensorType.FLOAT16, np.int32: fb.TensorType.INT32,
     np.int64: fb.TensorType.INT64, np.int8: fb.TensorType.INT8, np.uint8: fb.TensorType.UINT8,
-    np.int16: fb.TensorType.INT16, np.bool_: fb.TensorType.BOOL, np.float64: fb.TensorType.FLOAT64,
+    np.int16: fb.TensorType.INT16, np.uint64: fb.TensorType.UINT64, np.uint32: fb.TensorType.UINT32, np.bool_: fb.TensorType.BOOL, np.float64: fb.TensorType.FLOAT64,
 }
 
 
@@ -40,6 +40,16 @@ class HandModel:
     def __init__(self):
         self.tensors, self.buffers, self.ops, self.codes = [], [fb.BufferT()], [], []
         self.inputs, self.outputs = [], []
+        self.subs = []
+
+    def sub(self):
+        """A further subgraph (branch / body / decomposition) sharing buffers and opcodes.
+        Returns (subgraph_index, builder)."""
+        s = HandModel.__new__(HandModel)
+        s.tensors, s.ops, s.inputs, s.outputs, s.subs = [], [], [], [], None
+        s.buffers, s.codes = self.buffers, self.codes
+        self.subs.append(s)
+        return len(self.subs), s
 
     def _tensor(self, name, shape, dtype, data=None, quant=None, variable=False):
         t = fb.TensorT()
@@ -116,10 +126,14 @@ class HandModel:
             o.intermediates = list(intermediates)
         self.ops.append(o)
 
-    def build(self):
+    def _subgraph(self, name):
         sg = fb.SubGraphT()
         sg.tensors, sg.inputs, sg.outputs, sg.operators = self.tensors, self.inputs, self.outputs, self.ops
-        sg.name = "main"
+        sg.name = name
+        return sg
+
+    def build(self):
+        sg = self._subgraph("main")
         m = fb.ModelT()
         m.version = 3
         m.description = "hand-built golden model"
@@ -134,7 +148,7 @@ class HandModel:
                 oc.deprecatedBuiltinCode = min(c, 127)
             oc.version = 1
             codes.append(oc)
-        m.operatorCodes, m.subgraphs, m.buffers = codes, [sg], self.buffers
+        m.operatorCodes, m.subgraphs, m.buffers = codes, [sg] + [x._subgraph(f"sub{i + 1}") for i, x in enumerate(self.subs)], self.buffers
         b = flatbuffers.Builder(1024)
         b.Finish(m.Pack(b), file_identifier=b"TFL3")
         return bytes(b.Output())

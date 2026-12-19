@@ -102,18 +102,28 @@ internal static unsafe class ControlFlowCommon
 }
 
 // ------------------------------------------------------------------- IF
+/// <summary>
+/// IF (if.cc), STABLEHLO_CASE (stablehlo_case.cc) and STABLEHLO_COMPOSITE (stablehlo_composite.cc): run one
+/// of several branch subgraphs on the node inputs. The three upstream kernels share the same Prepare /
+/// Eval_static / Eval_dynamic logic and differ in how the branch is chosen and whether input 0 selects it.
+/// </summary>
 public static unsafe class IfKernel
 {
+    private enum Mode { If, Case, Composite }
+
     private sealed class OpData
     {
-        public int Then, Else;
+        public Mode Mode;
+        public int[] Branches = [];
+        /// <summary>Node inputs passed to the branch start here (1 when input 0 is the selector).</summary>
+        public int Offset;
         public bool SubgraphHasDynamicOutputTensors;
-        public int[]? NodeInputs; // node inputs minus the condition, cached so Eval does not slice per invoke
+        public int[]? NodeInputs; // node inputs minus the selector, cached so Eval does not slice per invoke
 
         public int[] Inputs(TfLiteNode n)
         {
-            if (NodeInputs == null || NodeInputs.Length != n.Inputs.Length - 1 || !n.Inputs.AsSpan(1).SequenceEqual(NodeInputs))
-                NodeInputs = n.Inputs[1..];
+            if (NodeInputs == null || NodeInputs.Length != n.Inputs.Length - Offset || !n.Inputs.AsSpan(Offset).SequenceEqual(NodeInputs))
+                NodeInputs = n.Inputs[Offset..];
             return NodeInputs;
         }
     }
@@ -123,8 +133,24 @@ public static unsafe class IfKernel
         Init = (c, n, b) =>
         {
             var p = (TfLiteIfParams)n.BuiltinData!;
-            return new OpData { Then = p.ThenSubgraphIndex, Else = p.ElseSubgraphIndex };
+            return new OpData { Mode = Mode.If, Branches = [p.ThenSubgraphIndex, p.ElseSubgraphIndex], Offset = 1 };
         },
+        Prepare = Prepare,
+        Invoke = Eval,
+    };
+
+    public static TfLiteRegistration RegisterCase() => new()
+    {
+        Init = (c, n, b) =>
+            new OpData { Mode = Mode.Case, Branches = ((TfLiteStablehloCaseParams)n.BuiltinData!).BranchSubgraphIndices, Offset = 1 },
+        Prepare = Prepare,
+        Invoke = Eval,
+    };
+
+    public static TfLiteRegistration RegisterComposite() => new()
+    {
+        Init = (c, n, b) =>
+            new OpData { Mode = Mode.Composite, Branches = [((TfLiteStablehloCompositeParams)n.BuiltinData!).SubgraphIndex], Offset = 0 },
         Prepare = Prepare,
         Invoke = Eval,
     };
@@ -133,25 +159,52 @@ public static unsafe class IfKernel
     {
         var d = (OpData)n.UserData!;
         Ensure(n.Inputs.Length > 0);
-        var cond = GetInput(c, n, 0);
-        EnsureTypesEq(cond.Type, TfLiteType.Bool);
-        EnsureEq(cond.NumElements, 1L);
-        int numInputs = n.Inputs.Length - 1, numOutputs = n.Outputs.Length;
+        switch (d.Mode)
+        {
+            case Mode.If:
+            {
+                var cond = GetInput(c, n, 0);
+                EnsureTypesEq(cond.Type, TfLiteType.Bool);
+                EnsureEq(cond.NumElements, 1L);
+                break;
+            }
+            case Mode.Case:
+            {
+                Ensure(d.Branches.Length > 0);
+                var index = GetInput(c, n, 0);
+                EnsureTypesEq(index.Type, TfLiteType.Int32);
+                EnsureEq(index.NumElements, 1L);
+                break;
+            }
+        }
+        int numInputs = n.Inputs.Length - d.Offset, numOutputs = n.Outputs.Length;
         var self = c.Subgraph;
         var subgraphs = self.Subgraphs;
-        Ensure(d.Then < subgraphs.Count && d.Else < subgraphs.Count);
-        var thenSg = subgraphs[d.Then]; var elseSg = subgraphs[d.Else];
-        foreach (var sg in new[] { thenSg, elseSg })
+        foreach (int b in d.Branches) Ensure(b < subgraphs.Count);
+        var branches = new Subgraph[d.Branches.Length];
+        for (int i = 0; i < branches.Length; i++) branches[i] = subgraphs[d.Branches[i]];
+        foreach (var sg in branches)
         {
             EnsureEq(numInputs, sg.Inputs.Count);
             EnsureEq(numOutputs, sg.Outputs.Count);
         }
-        thenSg.RemoveUnusedInputs();
-        elseSg.RemoveUnusedInputs();
-        var nodeInputs = n.Inputs[1..];
-        foreach (var sg in new[] { thenSg, elseSg })
+        foreach (var sg in branches) sg.RemoveUnusedInputs();
+        if (d.Mode == Mode.Case)
+        {
+            // stablehlo_case.cc: every branch must produce the same output types.
+            var first = TfLiteType.NoType;
+            foreach (var sg in branches)
+                for (int j = 0; j < numOutputs; j++)
+                {
+                    var t = sg.Tensor(sg.Outputs[j]).Type;
+                    if (first == TfLiteType.NoType) first = t;
+                    else EnsureTypesEq(t, first);
+                }
+        }
+        var nodeInputs = n.Inputs[d.Offset..];
+        foreach (var sg in branches)
             ControlFlowCommon.CopyTensorsShapeAndType(c, self, nodeInputs, sg, sg.Inputs, true);
-        foreach (var sg in new[] { thenSg, elseSg })
+        foreach (var sg in branches)
         {
             for (int i = 0; i < numInputs; i++)
             {
@@ -159,25 +212,36 @@ public static unsafe class IfKernel
                 if (idx == TfLiteConstants.OptionalTensor) continue;
                 var t = sg.Tensor(idx);
                 if (!ControlFlowCommon.IsResourceOrVariant(t)) t.AllocationType = TfLiteAllocationType.Custom;
+                if (d.Mode == Mode.Case) t.Params = GetInput(c, n, i + 1).Params;
             }
+            if (d.Mode == Mode.Case)
+                for (int i = 0; i < numOutputs; i++)
+                {
+                    var bo = sg.Tensor(sg.Outputs[i]);
+                    var output = GetOutput(c, n, i);
+                    bo.Params = output.Params;
+                    bo.Type = output.Type;
+                }
             ControlFlowCommon.EnsureOk(sg.AllocateTensors());
             d.SubgraphHasDynamicOutputTensors |= sg.HasDynamicTensors;
         }
         if (!d.SubgraphHasDynamicOutputTensors)
         {
-            for (int i = 0; i < numOutputs; i++)
-                if (!thenSg.Tensor(thenSg.Outputs[i]).Dims.AsSpan().SequenceEqual(elseSg.Tensor(elseSg.Outputs[i]).Dims))
-                {
-                    d.SubgraphHasDynamicOutputTensors = true;
-                    break;
-                }
+            var reference = branches[0];
+            for (int k = 1; k < branches.Length && !d.SubgraphHasDynamicOutputTensors; k++)
+                for (int i = 0; i < numOutputs; i++)
+                    if (!reference.Tensor(reference.Outputs[i]).Dims.AsSpan().SequenceEqual(branches[k].Tensor(branches[k].Outputs[i]).Dims))
+                    {
+                        d.SubgraphHasDynamicOutputTensors = true;
+                        break;
+                    }
         }
         for (int i = 0; i < numOutputs; i++)
         {
             if (n.Outputs[i] == TfLiteConstants.OptionalTensor) continue;
             var output = GetOutput(c, n, i);
             if (d.SubgraphHasDynamicOutputTensors) SetTensorToDynamic(output);
-            else ControlFlowCommon.EnsureOk(c.ResizeTensorLike(output, thenSg.Tensor(thenSg.Outputs[i]).Dims));
+            else ControlFlowCommon.EnsureOk(c.ResizeTensorLike(output, branches[0].Tensor(branches[0].Outputs[i]).Dims));
         }
         return TfLiteStatus.Ok;
     }
@@ -186,14 +250,32 @@ public static unsafe class IfKernel
     {
         var d = (OpData)n.UserData!;
         var self = c.Subgraph;
-        var active = self.Subgraphs[GetInput(c, n, 0).Data[0] != 0 ? d.Then : d.Else];
-        if (d.SubgraphHasDynamicOutputTensors) EvalDynamic(c, n, active);
-        else EvalStatic(c, n, active);
+        int branch;
+        switch (d.Mode)
+        {
+            case Mode.If:
+                branch = GetInput(c, n, 0).Data[0] != 0 ? d.Branches[0] : d.Branches[1];
+                break;
+            case Mode.Case:
+            {
+                int idx = *(int*)GetInput(c, n, 0).Data;
+                if (idx < 0 || idx >= d.Branches.Length) idx = d.Branches.Length - 1;
+                branch = d.Branches[idx];
+                Ensure(branch < self.Subgraphs.Count);
+                break;
+            }
+            default:
+                branch = d.Branches[0];
+                break;
+        }
+        var active = self.Subgraphs[branch];
+        if (d.SubgraphHasDynamicOutputTensors) EvalDynamic(c, n, active, d.Offset);
+        else EvalStatic(c, n, active, d.Offset);
         if (!self.PreserveAllTensors) ControlFlowCommon.EnsureOk(active.ReleaseMemory());
         return TfLiteStatus.Ok;
     }
 
-    private static void EvalDynamic(TfLiteContext c, TfLiteNode n, Subgraph active)
+    private static void EvalDynamic(TfLiteContext c, TfLiteNode n, Subgraph active, int offset)
     {
         var self = c.Subgraph;
         ControlFlowCommon.EnsureOk(active.AllocateTensors());
@@ -204,11 +286,11 @@ public static unsafe class IfKernel
         for (int i = 0; i < n.Outputs.Length; i++)
         {
             int pos = ControlFlowCommon.OutputIsInput(active.Outputs[i], active.Inputs);
-            if (pos != -1) TfLiteTensor.Copy(self.Tensor(n.Inputs[pos + 1]), self.Tensor(n.Outputs[i]));
+            if (pos != -1) TfLiteTensor.Copy(self.Tensor(n.Inputs[pos + offset]), self.Tensor(n.Outputs[i]));
         }
     }
 
-    private static void EvalStatic(TfLiteContext c, TfLiteNode n, Subgraph active)
+    private static void EvalStatic(TfLiteContext c, TfLiteNode n, Subgraph active, int offset)
     {
         var self = c.Subgraph;
         int numOutputs = n.Outputs.Length;
@@ -227,7 +309,7 @@ public static unsafe class IfKernel
             var thisOutput = self.Tensor(n.Outputs[i]);
             if (active.Outputs[i] == TfLiteConstants.OptionalTensor)
             {
-                var thisInput = self.Tensor(n.Inputs[i + 1]);
+                var thisInput = self.Tensor(n.Inputs[i + offset]);
                 thisOutput.ResizeMaybeCopy(thisInput.Bytes);
                 TfLiteTensor.Copy(thisInput, thisOutput);
                 continue;
@@ -236,7 +318,7 @@ public static unsafe class IfKernel
             int pos = ControlFlowCommon.OutputIsInput(active.Outputs[i], active.Inputs);
             if (pos != -1)
             {
-                var thisInput = self.Tensor(n.Inputs[pos + 1]);
+                var thisInput = self.Tensor(n.Inputs[pos + offset]);
                 thisOutput.ResizeMaybeCopy(thisInput.Bytes);
                 TfLiteTensor.Copy(thisInput, thisOutput);
             }

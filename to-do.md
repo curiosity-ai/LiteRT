@@ -387,6 +387,11 @@ CPU: closing the XNNPACK gap (in progress)
       slot and the generation flag has its own cache line (idle workers polled it on the line every finishing worker
       decremented); the caller polls with single pauses instead of SpinWait.SpinOnce (which escalates to
       Thread.Yield / Sleep(0)). Empty 4-thread fork-join 1.9-2.7 -> ~1.6 us; mobilenet_v2_int8 T=4 1.29x -> 1.10x
+- [x] Float reductions over the innermost axes (layer-norm MEAN) split rows across threads (they ran on the caller
+      and pulled the rows the previous row-split op left in the other cores' caches: 1.2 us at T=1, 3.4-7.7 us at
+      T=4); TRANSPOSE whose output's second-innermost axis is the input's contiguous one (attention K^T, [B,T,H,D] ->
+      [B,H,D,T]) as a blocked batched 2-D transpose instead of a strided gather (17 -> 13 us at T=4; T=1 24 -> 17 us).
+      `TransposeTests` checks every rank-3 / rank-4 permutation. transformer T=4 1.11x -> 0.99x
 - Investigated, not adopted: int8 depthwise on small maps (6x6x672, 3x3x1152 with 5x5 filters): pixel-major across
   eight channel blocks (more vpdpwssd chains), channel-block groups outermost to keep the ring in L1, both no faster
   (~1 ns per vpdpwssd either way); these layers are already faster than XNNPACK's

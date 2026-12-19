@@ -133,7 +133,9 @@ public static unsafe class ReduceKernel
         }
         switch (input.Type)
         {
-            case TfLiteType.Float32: Reduce<float, float>(input, output, resolved, type); break;
+            case TfLiteType.Float32:
+                if (!TryReduceContiguousFloat(input, output, resolved, type, c.CpuBackendContext)) ReduceGeneric<float, float>(input, output, resolved, type);
+                break;
             case TfLiteType.Int32: Reduce<int, long>(input, output, resolved, type); break;
             case TfLiteType.Int64: Reduce<long, long>(input, output, resolved, type); break;
             case TfLiteType.Int8: Reduce<sbyte, int>(input, output, resolved, type); break;
@@ -158,11 +160,33 @@ public static unsafe class ReduceKernel
         }
     }
 
+    /// <summary>Reductions of whole rows (the reduced axes are innermost): one output per row.</summary>
+    private struct LastAxisRows : IRangeTask
+    {
+        public float* In, Out;
+        public int Red;
+        public ReduceType Type;
+        public readonly void Run(long start, long end)
+        {
+            for (long o = start; o < end; o++)
+            {
+                var row = new ReadOnlySpan<float>(In + o * Red, Red);
+                Out[o] = Type switch
+                {
+                    ReduceType.Max => System.Numerics.Tensors.TensorPrimitives.Max(row),
+                    ReduceType.Min => System.Numerics.Tensors.TensorPrimitives.Min(row),
+                    ReduceType.Sum => System.Numerics.Tensors.TensorPrimitives.Sum(row),
+                    _ => System.Numerics.Tensors.TensorPrimitives.Sum(row) / Red,
+                };
+            }
+        }
+    }
+
     /// <summary>Port of reference_ops::ReduceGeneric / Mean: accumulates in input order.</summary>
     private static void Reduce<T, TAcc>(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type)
         where T : unmanaged, INumber<T>, IMinMaxValue<T> where TAcc : unmanaged, INumber<TAcc>
     {
-        if (typeof(T) == typeof(float) && TryReduceContiguousFloat(input, output, axes, type)) return;
+        if (typeof(T) == typeof(float) && TryReduceContiguousFloat(input, output, axes, type, null)) return;
         ReduceGeneric<T, TAcc>(input, output, axes, type);
     }
 
@@ -224,7 +248,8 @@ public static unsafe class ReduceKernel
     /// [outer, reduced, inner] and reduced along the middle axis with SIMD over `inner` (or over
     /// the reduced axis when inner == 1). Accumulation is in float, like the reference kernel.
     /// </summary>
-    private static bool TryReduceContiguousFloat(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type)
+    private static bool TryReduceContiguousFloat(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type,
+        CpuBackendContext? ctx)
     {
         if (type is not (ReduceType.Mean or ReduceType.Sum or ReduceType.Max or ReduceType.Min) || axes.Count == 0) return false;
         int lo = axes.Min(), hi = axes.Max();
@@ -238,17 +263,12 @@ public static unsafe class ReduceKernel
         float* outp = (float*)output.Data;
         if (inner == 1)
         {
-            for (long o = 0; o < outer; o++)
-            {
-                var row = new ReadOnlySpan<float>(inp + o * red, (int)red);
-                outp[o] = type switch
-                {
-                    ReduceType.Max => System.Numerics.Tensors.TensorPrimitives.Max(row),
-                    ReduceType.Min => System.Numerics.Tensors.TensorPrimitives.Min(row),
-                    ReduceType.Sum => System.Numerics.Tensors.TensorPrimitives.Sum(row),
-                    _ => System.Numerics.Tensors.TensorPrimitives.Sum(row) / red,
-                };
-            }
+            var rows = new LastAxisRows { In = inp, Out = outp, Red = (int)red, Type = type };
+            // Port note: upstream's reduction is single-threaded. Rows are split across the backend's threads like the
+            // row-split kernels around it (layer norm after a FULLY_CONNECTED), so each core reads the rows it wrote.
+            int threads = ctx?.EffectiveNumThreads ?? 1;
+            if (threads > 1 && outer >= threads && outer * red >= 1 << 13) ctx!.ExecuteRanges(threads, outer, ref rows);
+            else rows.Run(0, outer);
             return true;
         }
         int n = (int)inner;

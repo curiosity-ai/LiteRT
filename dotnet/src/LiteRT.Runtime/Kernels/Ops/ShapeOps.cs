@@ -1290,6 +1290,17 @@ public static unsafe class TransposeKernel
         EnsureMsg(rank <= TransposeArgs.MaxRank, "TRANSPOSE: rank too large.");
         var args = new TransposeArgs { Src = input.Data, Dst = output.Data, Es = es, Rank = rank };
         for (int i = 0; i < rank; i++) { args.St[i] = st[i]; args.Dims[i] = outDims[i]; }
+        if (es == 4 && rank >= 3 && st[rank - 2] == 1 && st[rank - 1] != 1 && outDims[rank - 1] >= 8 && outDims[rank - 2] >= 8)
+        {
+            // The output's second-innermost axis walks the input contiguously (e.g. [B, T, H, D] -> [B, H, D, T]): each
+            // output matrix is a 2-D transpose of a strided input block; blocked so both sides stay in cache lines.
+            long mats = total / ((long)outDims[rank - 1] * outDims[rank - 2]);
+            var bt = new BlockTransposeTask { A = args };
+            int bthreads = ctx?.EffectiveNumThreads ?? 1;
+            if (bthreads > 1 && total * es >= 1 << 16 && mats >= 2) ctx!.ExecuteRanges((int)Math.Min(bthreads, mats), mats, ref bt);
+            else bt.Run(0, mats);
+            return;
+        }
         // Rows of the output: whole innermost runs (copied contiguously when the innermost axis is preserved).
         long rows = total / outDims[rank - 1];
         int threads = ctx?.EffectiveNumThreads ?? 1;
@@ -1359,6 +1370,42 @@ public static unsafe class TransposeKernel
                 if (++idx[d] < a.Dims[d]) break;
                 off -= a.St[d] * a.Dims[d];
                 idx[d] = 0;
+            }
+        }
+    }
+
+    /// <summary>Output matrices [m0, m1) of a batched 2-D transpose (see <see cref="Transpose"/>), 4-byte elements.</summary>
+    private struct BlockTransposeTask : IRangeTask
+    {
+        public TransposeArgs A;
+        public readonly void Run(long m0, long m1)
+        {
+            int rank = A.Rank;
+            long rows = A.Dims[rank - 2], cols = A.Dims[rank - 1], colStride = A.St[rank - 1];
+            Span<long> idx = stackalloc long[rank];
+            for (long m = m0; m < m1; m++)
+            {
+                // Input offset of matrix m: mixed-radix decomposition over the outer output dimensions.
+                long rem = m, off = 0;
+                for (int d = rank - 3; d >= 0; d--)
+                {
+                    long i = rem % A.Dims[d];
+                    rem /= A.Dims[d];
+                    off += i * A.St[d];
+                }
+                uint* src = (uint*)A.Src + off;
+                uint* dst = (uint*)A.Dst + m * rows * cols;
+                const int B = 8;
+                for (long r0 = 0; r0 < rows; r0 += B)
+                    for (long c0 = 0; c0 < cols; c0 += B)
+                    {
+                        long r1 = Math.Min(rows, r0 + B), c1 = Math.Min(cols, c0 + B);
+                        for (long c = c0; c < c1; c++)
+                        {
+                            uint* sp = src + c * colStride;
+                            for (long r = r0; r < r1; r++) dst[r * cols + c] = sp[r];
+                        }
+                    }
             }
         }
     }

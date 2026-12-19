@@ -198,7 +198,7 @@ public static class ActivationsKernel
             var rd = (ReluOpData)n.UserData!;
             if (rd.Lut != null)
             {
-                QuantActivations.ApplyLut(rd.Lut, GetInput(c, n, 0), GetOutput(c, n, 0));
+                QuantActivations.ApplyLut(rd.Lut, GetInput(c, n, 0), GetOutput(c, n, 0), c.CpuBackendContext);
                 return TfLiteStatus.Ok;
             }
             if (rd.Quant is { } q)
@@ -254,7 +254,7 @@ public static class ActivationsKernel
             }
             if (d.Lut != null)
             {
-                QuantActivations.ApplyLut(d.Lut, GetInput(c, n, 0), GetOutput(c, n, 0));
+                QuantActivations.ApplyLut(d.Lut, GetInput(c, n, 0), GetOutput(c, n, 0), c.CpuBackendContext);
                 return TfLiteStatus.Ok;
             }
             return floatEval(c, n);
@@ -282,7 +282,7 @@ public static class ActivationsKernel
         {
             if (((HardSwishOpData)n.UserData!).Lut is { } lut)
             {
-                QuantActivations.ApplyLut(lut, GetInput(c, n, 0), GetOutput(c, n, 0));
+                QuantActivations.ApplyLut(lut, GetInput(c, n, 0), GetOutput(c, n, 0), c.CpuBackendContext);
                 return TfLiteStatus.Ok;
             }
             if (((HardSwishOpData)n.UserData!).Quant is { } q)

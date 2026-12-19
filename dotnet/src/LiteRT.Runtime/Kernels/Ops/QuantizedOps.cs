@@ -2193,8 +2193,54 @@ internal static unsafe class QuantActivations
         return lut;
     }
 
-    public static void ApplyLut(byte[] lut, TfLiteTensor input, TfLiteTensor output) =>
-        ApplyLut(lut, input.Data, output.Data, input.NumElements);
+    public static void ApplyLut(byte[] lut, TfLiteTensor input, TfLiteTensor output, CpuBackendContext? ctx = null)
+    {
+        long n = input.NumElements;
+        int threads = ctx?.EffectiveNumThreads ?? 1;
+        // Port note: upstream's LUT activations are single-threaded; large tensors are split across the backend's
+        // threads (per-element table lookups: identical results).
+        if (threads > 1 && n >= 1 << 16)
+        {
+            fixed (byte* t = lut)
+            {
+                var task = new LutTask { Lut = t, Src = input.Data, Dst = output.Data, N = n };
+                ctx!.ExecuteRanges(threads, (n + 4095) / 4096, ref task);
+            }
+            return;
+        }
+        ApplyLut(lut, input.Data, output.Data, n);
+    }
+
+    private struct LutTask : IRangeTask
+    {
+        public byte* Lut, Src, Dst;
+        public long N;
+        public readonly void Run(long start, long end)
+        {
+            long a = start * 4096, b = Math.Min(N, end * 4096);
+            if (b > a) ApplyLut(Lut, Src + a, Dst + a, b - a);
+        }
+    }
+
+    private static void ApplyLut(byte* t, byte* src, byte* dst, long n)
+    {
+        long i = 0;
+        if (System.Runtime.Intrinsics.X86.Avx512Vbmi.IsSupported && n >= 64)
+        {
+            var t0 = Vector512.Load(t); var t1 = Vector512.Load(t + 64);
+            var t2 = Vector512.Load(t + 128); var t3 = Vector512.Load(t + 192);
+            var hi = Vector512.Create((byte)0x80);
+            for (; i <= n - 64; i += 64)
+            {
+                var idx = Vector512.Load(src + i);
+                var lo = System.Runtime.Intrinsics.X86.Avx512Vbmi.PermuteVar64x8x2(t0, idx, t1);
+                var up = System.Runtime.Intrinsics.X86.Avx512Vbmi.PermuteVar64x8x2(t2, idx, t3);
+                var mask = Vector512.Equals(idx & hi, hi);
+                Vector512.ConditionalSelect(mask, up, lo).Store(dst + i);
+            }
+        }
+        for (; i < n; i++) dst[i] = t[src[i]];
+    }
 
     /// <summary>
     /// 8-bit table lookup (optimized_integer_ops::LookupTable). With AVX-512 VBMI the 256-entry table is
@@ -2202,25 +2248,7 @@ internal static unsafe class QuantActivations
     /// </summary>
     public static void ApplyLut(byte[] lut, byte* src, byte* dst, long n)
     {
-        long i = 0;
-        if (System.Runtime.Intrinsics.X86.Avx512Vbmi.IsSupported && n >= 64)
-        {
-            fixed (byte* t = lut)
-            {
-                var t0 = Vector512.Load(t); var t1 = Vector512.Load(t + 64);
-                var t2 = Vector512.Load(t + 128); var t3 = Vector512.Load(t + 192);
-                var hi = Vector512.Create((byte)0x80);
-                for (; i <= n - 64; i += 64)
-                {
-                    var idx = Vector512.Load(src + i);
-                    var lo = System.Runtime.Intrinsics.X86.Avx512Vbmi.PermuteVar64x8x2(t0, idx, t1);
-                    var up = System.Runtime.Intrinsics.X86.Avx512Vbmi.PermuteVar64x8x2(t2, idx, t3);
-                    var mask = Vector512.Equals(idx & hi, hi);
-                    Vector512.ConditionalSelect(mask, up, lo).Store(dst + i);
-                }
-            }
-        }
-        for (; i < n; i++) dst[i] = lut[src[i]];
+        fixed (byte* t = lut) ApplyLut(t, src, dst, n);
     }
 }
 

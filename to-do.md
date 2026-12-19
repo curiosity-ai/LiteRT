@@ -181,7 +181,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] Hybrid LSTM (LstmStepHybrid: per-step BatchQuantizeFloats, row sums, peephole / layer norm / projection)
 - [ ] LSTM BASIC kernel; int8x8_16 / int8x8_8 integer LSTM; hybrid bidirectional LSTM
 - [x] RNN, UNIDIRECTIONAL/BIDIRECTIONAL_SEQUENCE_RNN (incl. aux / non-stacking modes), SVDF (float); hybrid RNN, sequence RNN and SVDF
-- [ ] Hybrid BIDIRECTIONAL_SEQUENCE_RNN, integer (int8) SVDF
+- [x] Hybrid BIDIRECTIONAL_SEQUENCE_RNN (incl. upstream's repeated time-major loop), integer (int8) SVDF (EvalIntegerSVDF);
+      goldens `hybrid_bidirectional_rnn`, `q_svdf_int8` (upstream segfaults on time-major symmetric hybrid bidi RNN)
 - [x] HASHTABLE / _FIND / _IMPORT / _SIZE (static hashtable resource), HASHTABLE_LOOKUP, LSH_PROJECTION (farmhash
   Fingerprint64 port), SKIP_GRAM, EMBEDDING_LOOKUP_SPARSE
 - [x] StableHLO ops (ADD, MULTIPLY, MAXIMUM, MINIMUM, AND, SHIFT_LEFT, PAD, GATHER, SCATTER, REDUCE_WINDOW, RNG_BIT_GENERATOR, CASE, COMPOSITE). Goldens: `stablehlo_*`. REDUCE_WINDOW/SCATTER follow the reference index-walking kernels (not vectorized).
@@ -250,7 +251,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 977 passing.
+- `dotnet test` → 985 passing.
 
 ## Performance status (CPU)
 

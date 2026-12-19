@@ -115,8 +115,8 @@ def emit(out_dir, name, model_bytes, inputs, arg_names=None):
     if name.startswith("q_"):
         # Quantized cases: the bit-exact target is the reference kernels (build-flag independent);
         # the optimized kernels' outputs are kept for a +-1 LSB cross-check.
-        outputs = run_reference(model_bytes, inputs, litert.OpResolverType.BUILTIN_REF)
-        optimized = run_reference(model_bytes, inputs)
+        outputs = run_reference(model_bytes, inputs, litert.OpResolverType.BUILTIN_REF, invokes=INVOKES.get(name, 1))
+        optimized = run_reference(model_bytes, inputs, invokes=INVOKES.get(name, 1))
         arrays.update({f"output_opt_{i}": y for i, y in enumerate(optimized)})
     else:
         outputs = run_reference(model_bytes, inputs, invokes=INVOKES.get(name, 1))
@@ -972,6 +972,41 @@ def _():
     return m.build(), [randn(2, 5), randn(3, 2, 5)]
 
 
+@case("hybrid_bidirectional_rnn")
+def _():
+    # BIDIRECTIONAL_SEQUENCE_RNN with int8 weights (EvalHybrid): time / batch major, merge, aux input with
+    # and without aux weights, symmetric / asymmetric input quantization. (Upstream segfaults on time-major
+    # with symmetric quantization, so time-major cases use asymmetric inputs.)
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["hybrid_bidirectional_rnn"] = 2
+    m = hand_model()
+    x = m.input("x", [4, 2, 5], np.float32)
+    aux = m.input("aux", [4, 2, 5], np.float32)
+    outs = []
+    for i, (tm, merge, use_aux, aux_w, asym) in enumerate([(True, True, False, False, True), (False, False, False, False, True),
+                                                           (True, False, True, True, True), (False, True, True, True, False),
+                                                           (False, False, True, False, False)]):
+        fw = [_q8(m, f"fw{i}", 3, 5), _q8(m, f"fr{i}", 3, 3, scale=0.3), m.const(f"fb{i}", randn(3, scale=0.2))]
+        bw = [_q8(m, f"bw{i}", 4, 5), _q8(m, f"br{i}", 4, 4, scale=0.3), m.const(f"bb{i}", randn(4, scale=0.2))]
+        batch = 2 if tm else 4
+        fh = m.tensor(f"fh{i}", [batch, 3], np.float32, variable=True)
+        bh = m.tensor(f"bh{i}", [batch, 4], np.float32, variable=True)
+        fa = _q8(m, f"fa{i}", 3, 5, scale=0.3) if aux_w else -1
+        ba = _q8(m, f"ba{i}", 4, 5, scale=0.3) if aux_w else -1
+        ins = [x, *fw, fh, *bw, bh, aux if use_aux else -1, fa, ba]
+        o1 = m.tensor(f"fo{i}", [4, 2, 7 if merge else 3], np.float32)
+        res = [o1]
+        if not merge:
+            res.append(m.tensor(f"bo{i}", [4, 2, 4], np.float32))
+        opt = fb.BidirectionalSequenceRNNOptionsT(); opt.timeMajor = tm; opt.mergeOutputs = merge
+        opt.asymmetricQuantizeInputs = asym
+        opt.fusedActivationFunction = fb.ActivationFunctionType.TANH
+        m.op("BIDIRECTIONAL_SEQUENCE_RNN", ins, res, "BidirectionalSequenceRNNOptions", opt)
+        outs.extend(res)
+    m.output(*outs)
+    return m.build(), [randn(4, 2, 5), randn(4, 2, 5)]
+
+
 @case("hybrid_svdf")
 def _():
     from ai_edge_litert import schema_py_generated as fb
@@ -1060,6 +1095,28 @@ def _():
         outs.append(o)
     m.output(*outs)
     return m.build(), [randn(2, 6)]
+
+@case("q_svdf_int8")
+def _():
+    # Full-integer SVDF (EvalIntegerSVDF): int8 input / weights_feature, int16 weights_time / state, int32 bias.
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["q_svdf_int8"] = 4
+    m = hand_model()
+    x = m.input("x", [2, 6], np.int8, quant=(0.05, 3))
+    outs = []
+    for i, (rank, units, memory, bias) in enumerate([(1, 4, 5, True), (2, 3, 4, False)]):
+        filters = rank * units
+        wf = m.const(f"wf{i}", RNG.integers(-127, 128, (filters, 6)).astype(np.int8), quant=(0.01, 0))
+        wt = m.const(f"wt{i}", RNG.integers(-20000, 20000, (filters, memory)).astype(np.int16), quant=(0.00005, 0))
+        b = m.const(f"b{i}", RNG.integers(-5000, 5000, units).astype(np.int32), quant=(0.00001, 0)) if bias else -1
+        st = m.tensor(f"st{i}", [2, memory * filters], np.int16, quant=(0.0002, 0), variable=True)
+        o = m.tensor(f"o{i}", [2, units], np.int8, quant=(0.02, -5))
+        opt = fb.SVDFOptionsT(); opt.rank = rank
+        opt.fusedActivationFunction = fb.ActivationFunctionType.RELU
+        m.op("SVDF", [x, wf, wt, b, st], [o], "SVDFOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [RNG.integers(-128, 128, (2, 6)).astype(np.int8)]
 
 def _lstm_inputs(m, prefix, n_in, n_cell, n_out, batch, cifg=False, peephole=False, proj=False, proj_bias=False, ln=False):
     """The 20 (or 24 with layer norm) LSTM inputs after the input tensor (lstm_shared.h order)."""

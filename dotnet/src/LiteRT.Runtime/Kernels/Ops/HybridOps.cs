@@ -55,6 +55,71 @@ internal static unsafe class HybridUtil
     public static void QuantizeRow(float* values, int size, byte* dst, int kp, bool asymmetric, out float scalingFactor, out int offset)
     {
         MinMax(values, size, out float mn, out float mx);
+        QuantizeWithRange(values, size, dst, asymmetric, mn, mx, out scalingFactor, out offset);
+        for (int i = size; i < kp; i++) dst[i] = 0;
+    }
+
+    /// <summary>
+    /// <see cref="QuantizeRow"/> of a large tensor (a whole conv input image) split across the backend's threads:
+    /// per-chunk min / max combined (exact in any order), then every chunk quantized with the parameters of the
+    /// whole range (elementwise), so the bytes and the parameters are those of the single-threaded call.
+    /// </summary>
+    public static void QuantizeRow(float* values, int size, byte* dst, int kp, bool asymmetric, CpuBackendContext? ctx,
+        out float scalingFactor, out int offset)
+    {
+        int threads = ctx?.EffectiveNumThreads ?? 1;
+        if (threads <= 1 || size < 1 << 16)
+        {
+            QuantizeRow(values, size, dst, kp, asymmetric, out scalingFactor, out offset);
+            return;
+        }
+        float* mins = stackalloc float[threads];
+        float* maxs = stackalloc float[threads];
+        var mm = new MinMaxTask { V = values, Size = size, Chunks = threads, Mins = mins, Maxs = maxs };
+        ctx!.ExecuteRanges(threads, threads, ref mm);
+        float mn = mins[0], mx = maxs[0];
+        for (int t = 1; t < threads; t++) { mn = MathF.Min(mn, mins[t]); mx = MathF.Max(mx, maxs[t]); }
+        var qt = new QuantizeChunksTask { V = values, Dst = dst, Size = size, Chunks = threads, Asym = asymmetric, Mn = mn, Mx = mx };
+        ctx.ExecuteRanges(threads, threads, ref qt);
+        QuantizeWithRange(values, 0, dst, asymmetric, mn, mx, out scalingFactor, out offset);
+        for (int i = size; i < kp; i++) dst[i] = 0;
+    }
+
+    private struct MinMaxTask : IRangeTask
+    {
+        public float* V, Mins, Maxs;
+        public int Size, Chunks;
+        public readonly void Run(long start, long end)
+        {
+            for (long t = start; t < end; t++)
+            {
+                int a = (int)((long)Size * t / Chunks), b = (int)((long)Size * (t + 1) / Chunks);
+                MinMax(V + a, b - a, out Mins[t], out Maxs[t]);
+            }
+        }
+    }
+
+    private struct QuantizeChunksTask : IRangeTask
+    {
+        public float* V;
+        public byte* Dst;
+        public int Size, Chunks;
+        public bool Asym;
+        public float Mn, Mx;
+        public readonly void Run(long start, long end)
+        {
+            for (long t = start; t < end; t++)
+            {
+                int a = (int)((long)Size * t / Chunks), b = (int)((long)Size * (t + 1) / Chunks);
+                QuantizeWithRange(V + a, b - a, Dst + a, Asym, Mn, Mx, out _, out _);
+            }
+        }
+    }
+
+    /// <summary>The quantization step of <see cref="QuantizeRow"/> for a given value range [mn, mx].</summary>
+    private static void QuantizeWithRange(float* values, int size, byte* dst, bool asymmetric, float mn, float mx,
+        out float scalingFactor, out int offset)
+    {
         if (!asymmetric)
         {
             // PortableSymmetricQuantizeFloats
@@ -106,7 +171,6 @@ internal static unsafe class HybridUtil
                     dst[i] = (byte)(Math.Clamp(Round(offset + values[i] * inv), kMin, kMax) + 128);
             }
         }
-        for (int i = size; i < kp; i++) dst[i] = 0;
     }
 
     /// <summary>
@@ -379,7 +443,7 @@ internal static unsafe class HybridConv
         for (int b = 0; b < batches; b++)
         {
             float* src = (float*)input.Data + (long)b * imageSize;
-            HybridUtil.QuantizeRow(src, imageSize, image, imageSize, asymmetric: d.PerChannel, out float sf, out int zp);
+            HybridUtil.QuantizeRow(src, imageSize, image, imageSize, asymmetric: d.PerChannel, c.CpuBackendContext, out float sf, out int zp);
             d.Gemm.ScalingFactors[b] = d.PerChannel ? sf : sf * d.FilterScale;
             d.Gemm.InputOffsets[b] = zp;
             byte padValue = (byte)(zp + 128);
@@ -888,7 +952,7 @@ internal static unsafe class HybridDepthwise
             for (int b = 0; b < batches; b++)
             {
                 float* src = (float*)input.Data + (long)b * imageSize;
-                HybridUtil.QuantizeRow(src, imageSize, qp, imageSize, asymmetric: true, out float sf, out int zp);
+                HybridUtil.QuantizeRow(src, imageSize, qp, imageSize, asymmetric: true, ctx, out float sf, out int zp);
                 if (depthMultiplier == 1 && System.Runtime.Intrinsics.X86.Avx512BW.IsSupported && !ForceReference)
                 {
                     Array.Clear(d.BiasP);

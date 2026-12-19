@@ -408,6 +408,10 @@ CPU: closing the XNNPACK gap (in progress)
       passes ran on the caller and the taps split channel blocks, so every core read rows the others wrote).
       Interleaved T=4: h_nasnet_mobile 1.04-1.07x -> 0.88x, h_efficientnet_b0 0.97x -> 0.83x; h_mobilenet_v3_small
       still 1.10x. HybridDepthwiseVectorMatchesReference also checks 4 threads == 1 thread bit for bit
+- [x] Hybrid conv / depthwise input quantization (one QuantizeRow over the whole image, on the caller) split across
+      threads for inputs of 64K+ values: per-chunk min / max, then each chunk quantized with the whole range
+      (`HybridQuantizeThreadTests`: same bytes, scale and zero point). A/B at T=4: h_resnet50 ~1.14 -> ~1.03 ms;
+      h_densenet121 / h_mobilenet_v3_small within noise (a 16K threshold slowed h_mobilenet_v3_small)
 - Investigated, not adopted: int8 depthwise on small maps (6x6x672, 3x3x1152 with 5x5 filters): pixel-major across
   eight channel blocks (more vpdpwssd chains), channel-block groups outermost to keep the ring in L1, both no faster
   (~1 ns per vpdpwssd either way); these layers are already faster than XNNPACK's

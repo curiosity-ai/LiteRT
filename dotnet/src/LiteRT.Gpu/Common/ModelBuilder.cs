@@ -267,6 +267,7 @@ public static class ModelBuilder
     {
         [BuiltinOperator.Abs] = () => new ElementwiseOperationParser(OperationType.Abs),
         [BuiltinOperator.Add] = () => new ElementwiseOperationParser(OperationType.Add),
+        [BuiltinOperator.Lstm] = () => new LstmOperationParser(),
         [BuiltinOperator.Ceil] = () => new ElementwiseOperationParser(OperationType.Ceil),
         [BuiltinOperator.Cast] = () => new ElementwiseOperationParser(OperationType.Cast),
         [BuiltinOperator.Equal] = () => new ElementwiseOperationParser(OperationType.Equal),
@@ -472,6 +473,31 @@ public static class ModelBuilder
         return true;
     }
 
+    /// <summary>
+    /// Port of <c>CopyVariableTensorOutputs</c>: every variable input of the node gets a COPY of the parser's new value
+    /// into an update value bound to the variable tensor (ObjectReader::AddUpdate).
+    /// </summary>
+    private static void CopyVariableTensorOutputs(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg, GraphFloat32 graph,
+        Dictionary<int, Value> tensorToValue, IOperationParser parser)
+    {
+        var newValues = parser is IVariableInputParser vp ? vp.NewVariableInputValues : new Dictionary<int, Value>();
+        int used = 0;
+        for (int i = 0; i < node.Inputs.Length; i++)
+        {
+            int ti = node.Inputs[i];
+            if (ti < 0 || !tensorToValue.TryGetValue(ti, out var value) || !context.GetTensor(ti).IsVariable) continue;
+            if (!newValues.TryGetValue(i, out var newValue))
+                throw new GpuDelegateException($"{reg.OpName} did not provide a new value for the variable input tensor with index {ti}");
+            var copy = graph.NewNode(OperationType.Copy);
+            GraphFloat32.AddConsumer(copy, newValue);
+            var update = graph.NewValue(value.Shape, ti);
+            GraphFloat32.SetProducer(copy, update);
+            graph.VariableUpdates.Add(update);
+            used++;
+        }
+        if (used != newValues.Count) throw new GpuDelegateException("More input variable tensors asked to be copied than present on the node");
+    }
+
     /// <summary>Port of <c>BuildModel</c>: the GraphFloat32 of one delegated partition.</summary>
     public static GraphFloat32 BuildModel(TfLiteContext context, TfLiteDelegateParams p, out Dictionary<int, Value> tensorToValue) =>
         BuildModel(context, p, allowQuantOps: false, out tensorToValue);
@@ -485,6 +511,7 @@ public static class ModelBuilder
             var (node, reg) = context.GetNodeAndRegistration(nodeIndex);
             var parser = NewParser(reg.BuiltinCode, allowQuantOps) ?? throw new GpuDelegateException($"No parser for {reg.OpName}");
             parser.Parse(node, reg, graph, new ObjectReader(context, graph, tensorToValue, node, allowQuantOps));
+            CopyVariableTensorOutputs(context, node, reg, graph, tensorToValue, parser);
         }
         // BuildFinalModel with a quant_conversion_map applies AddQuantAdjustments (model_transformations.cc), then
         // the general transformations the port implements.

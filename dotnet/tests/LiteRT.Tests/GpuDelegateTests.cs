@@ -36,7 +36,9 @@ public class GpuDelegateTests(ITestOutputHelper output)
         for (int i = 0; i < it.Inputs.Count; i++)
             if (io.TryGetValue($"input_{i}", out var arr) && it.InputTensor(i).Bytes == arr.Data.LongLength)
                 arr.Data.CopyTo(it.InputTensor(i).AsBytes());
-        Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+        // Stateful cases record the outputs after `invokes` invocations.
+        int invokes = io.TryGetValue("invokes", out var inv) ? BitConverter.ToInt32(inv.Data, 0) : 1;
+        for (int k = 0; k < invokes; k++) Assert.Equal(TfLiteStatus.Ok, it.Invoke());
         // The CPU rounds float16 runtime tensors to half precision between ops; the GPU keeps float32.
         bool halfTensors = false;
         foreach (var t in it.PrimarySubgraph.Tensors)
@@ -109,6 +111,22 @@ public class GpuDelegateTests(ITestOutputHelper output)
         Assert.Equal(2, gpu.Operations.Count(o => o == nameof(PadOperation)));
         Assert.DoesNotContain(gpu.Operations, o => o.Contains("Concat") || o.Contains("Resize"));
         Assert.Equal(7, RunGolden("gpu_noop_transforms", out _));
+    }
+
+    /// <summary>
+    /// Full-kernel LSTM (lstm_parser.cc): the three batch-1 LSTM ops run on the GPU, their variable state written back
+    /// after every invoke, and after three invokes match upstream. Batched LSTMs (lstm_variants) stay on the CPU.
+    /// </summary>
+    [Fact]
+    public void LstmRunsOnTheGpuWithState()
+    {
+        if (!HaveOpenCL()) return;
+        Assert.Equal(3, RunGolden("lstm_batch1", out _, out int nodes));
+        Assert.Equal(3, nodes);
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "lstm_variants.tflite"));
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).AddDelegate(gpu).Build();
+        Assert.Contains(gpu.RejectedNodes.Values, r => r.Contains("Batched execution"));
     }
 
     /// <summary>

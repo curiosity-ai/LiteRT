@@ -93,6 +93,7 @@ public sealed unsafe class InferenceContext : IDisposable
         try
         {
             var outputSet = new HashSet<int>(outputTensors);
+            var updates = new HashSet<Value>(graph.VariableUpdates);
             // Intermediate values share buffers (cl/inference_context.cc AllocateBufferBasedTensors: usage
             // records from producer to last consumer, GREEDY_BEST); constants and the partition's inputs and
             // outputs get their own.
@@ -110,7 +111,7 @@ public sealed unsafe class InferenceContext : IDisposable
                     var dev = ToDevice(v.ConstData, s);
                     _buffers[v] = Own(ClBuffer.Create<float>(env.Context, dev, readOnly: true));
                 }
-                else if (v.Producer == null || outputSet.Contains(v.TensorIndex)) _buffers[v] = Own(new ClBuffer(env.Context, bytes));
+                else if (v.Producer == null || outputSet.Contains(v.TensorIndex) || updates.Contains(v)) _buffers[v] = Own(new ClBuffer(env.Context, bytes));
                 else
                 {
                     int first = taskOf[v.Producer], last = first;
@@ -128,6 +129,8 @@ public sealed unsafe class InferenceContext : IDisposable
                 if (v.TensorIndex >= 0 && v.Consumers.Count > 0)
                     _inputs.Add(NewBinding(v, v.TensorIndex, input: true));
             foreach (int t in outputTensors) _outputs.Add(NewBinding(tensorToValue[t], t, input: false));
+            // New contents of variable tensors are written back after the outputs (inputs were read before).
+            foreach (var u in graph.VariableUpdates) _outputs.Add(NewBinding(u, u.TensorIndex, input: false));
             foreach (var node in graph.Nodes)
             {
                 var op = OperationSelector.FromNode(node);

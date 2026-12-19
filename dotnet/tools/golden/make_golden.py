@@ -1368,6 +1368,28 @@ def _lstm_inputs(m, prefix, n_in, n_cell, n_out, batch, cifg=False, peephole=Fal
     return ins
 
 
+@case("lstm_batch1")
+def _():
+    # Single-step LSTM ops with batch 1 (the GPU delegate's limit), run three times so the variable state carries:
+    # peephole + projection with bias and clipping; CIFG + layer norm; plain.
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["lstm_batch1"] = 3
+    m = hand_model()
+    x = m.input("x", [1, 5], np.float32)
+    outs = []
+    for i, (kw, n_cell, n_out, act, cc, pc) in enumerate([
+            (dict(peephole=True, proj=True, proj_bias=True), 8, 4, "TANH", 1.5, 0.8),
+            (dict(cifg=True, ln=True), 8, 8, "TANH", 0.0, 0.0),
+            (dict(), 6, 6, "TANH", 0.0, 0.0)]):
+        o = m.tensor(f"o{i}", [1, n_out], np.float32)
+        opt = fb.LSTMOptionsT(); opt.fusedActivationFunction = getattr(fb.ActivationFunctionType, act)
+        opt.cellClip = cc; opt.projClip = pc
+        m.op("LSTM", [x] + _lstm_inputs(m, "l%d" % i, 5, n_cell, n_out, 1, **kw), [o], "LSTMOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(1, 5)]
+
+
 @case("lstm_variants")
 def _():
     from ai_edge_litert import schema_py_generated as fb

@@ -478,9 +478,13 @@ a real GPU and is out of reach in this container.
 ### Remaining GPU work
 
 Correctness work that can be validated here (pocl):
-- [ ] LSTM (upstream LSTMOperationParser: BASIC kernel as CONCAT + FULLY_CONNECTED + LSTM nodes, FULL kernel
-      decomposed into FC / elementwise nodes). Needs variable (state) tensors written back across invokes
-      (upstream's GetNewValueIdsForVariableInputNodes), which the delegate does not support yet
+- [x] LSTM, full kernel (lstm_parser.cc `ParseLSTMAttributes`: gates as FULLY_CONNECTED + elementwise nodes, CIFG,
+      peephole, layer norm via a new MEAN_STDDEV_NORMALIZATION task, projection, cell / projection clipping) with
+      variable state written back after every run (`IVariableInputParser` = GetNewValueIdsForVariableInputNodes,
+      `CopyVariableTensorOutputs` / AddUpdate -> `GraphFloat32.VariableUpdates`). Batch 1 only, like upstream. Golden
+      `lstm_batch1` (3 stateful invokes) + `LstmRunsOnTheGpuWithState`; GPU golden runs now honour `invokes`
+- [ ] LSTM leftovers: the BASIC kernel (upstream's dedicated LSTM task) and int8 weights (FULLY_CONNECTED_INT8) stay
+      on the CPU
 - [x] Quantized-model mode (upstream `allow_quant_ops`, on by default as TFLITE_GPU_EXPERIMENTAL_FLAGS_ENABLE_QUANT):
       `GpuDelegateOptions.EnableQuantizedInference`. int8 / uint8 runtime tensors become float values with
       `PopulateQuantParams` ranges; QUANTIZE and runtime DEQUANTIZE parse to QUANTIZE_AND_DEQUANTIZE (elementwise

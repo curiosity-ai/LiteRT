@@ -51,6 +51,7 @@ public static class OperationSelector
                 or OperationType.ReduceMinimum => new ReduceOperation(node),
             OperationType.Resize => new ResizeOperation(node),
             OperationType.BatchedMatMul => new MatMulOperation(node),
+            OperationType.MeanStddevNormalization => new MeanStddevNormalizationOperation(node),
             _ => throw new GpuDelegateException($"No GPU task for {node.Type}."),
         };
     }

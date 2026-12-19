@@ -404,6 +404,28 @@ public sealed class ReduceOperation : ChannelMapOperation
     }
 }
 
+/// <summary>
+/// MEAN_STDDEV_NORMALIZATION (tasks/mean_stddev_normalization.cc): (x - mean) · rsqrt(variance + 1e-8) over the
+/// channels, two-step variance (mean of squared deviations), accumulated in float.
+/// </summary>
+public sealed class MeanStddevNormalizationOperation : ChannelMapOperation
+{
+    public MeanStddevNormalizationOperation(Node node) : base(node)
+    {
+        Build("__global FLT4* src, int4 sshape, int schan,", """
+                  float sum = 0.0f;
+                  for (int c = 0; c < schan; c++) sum += read_scalar(src, sshape, o[0], o[1], o[2], c);
+                  float mean = sum / (float)schan;
+                  float var = 0.0f;
+                  for (int c = 0; c < schan; c++) { float d = read_scalar(src, sshape, o[0], o[1], o[2], c) - mean; var += d * d; }
+                  var /= (float)schan;
+                  v = (FLT)((read_scalar(src, sshape, o[0], o[1], o[2], o[3]) - mean) * rsqrt(var + 1.0e-8f));
+            """);
+        AddTensor(node.Inputs[0]);
+        AddOutput();
+    }
+}
+
 /// <summary>RESIZE_BILINEAR / RESIZE_NEAREST_NEIGHBOR (reference/resize_bilinear.h, resize_nearest_neighbor.h).</summary>
 public sealed class ResizeOperation : SimpleOperation
 {

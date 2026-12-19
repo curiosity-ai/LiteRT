@@ -48,7 +48,7 @@ public enum OperationType
     MirrorPad, Pack, Slice, SpaceToDepth, Tile, Convolution2D, Copy, Cos, DepthwiseConvolution, Div, Elu, Exp, Floor, FullyConnected,
     Gelu, HardSwish, Log, Maximum, Mean, Minimum, Mul, Neg, Pad, Pooling2D, Pow, Prelu, ReduceMaximum, ReduceMinimum,
     ReduceProduct, ReduceSum, Relu, Reshape, Resize, Rsqrt, Sigmoid, Sign, Sin, Softmax, Sqrt, Square, SquaredDiff, Sub,
-    Tanh, Transpose, QuantizeAndDequantize,
+    Tanh, Transpose, QuantizeAndDequantize, MeanStddevNormalization,
 }
 
 /// <summary>Port of <c>Value</c>: a tensor of the graph (runtime or constant).</summary>
@@ -135,6 +135,13 @@ public sealed class GraphFloat32
         foreach (var v in node.Outputs) if (v.Producer == node) v.Producer = null;
         _nodes.Remove(node);
     }
+
+    /// <summary>
+    /// Values holding the new contents of variable input tensors (upstream: ObjectReader::AddUpdate values, graph
+    /// outputs bound to the variable tensor). Their <see cref="Value.TensorIndex"/> is the variable tensor's; the
+    /// partition writes them back to it after every run.
+    /// </summary>
+    public List<Value> VariableUpdates { get; } = [];
 
     /// <summary>Graph inputs: runtime values without a producer.</summary>
     public IEnumerable<Value> Inputs => _values.Where(v => v.Producer == null && v.ConstData == null);

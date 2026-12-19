@@ -99,4 +99,78 @@ public unsafe class OptimizedVsReferenceTests
         for (int i = 0; i < a.Length; i++) Assert.True(MathF.Abs(a[i] - b[i]) <= 1e-5f * MathF.Max(1, MathF.Abs(b[i])), $"{i}: {a[i]} vs {b[i]}");
         foreach (var t in new[] { input, filter, bias, outVec, outRef }) NativeMemory.AlignedFree(t.Data);
     }
+
+    [Theory]
+    [InlineData(3, 3, 32, 1, 1, 1)]
+    [InlineData(3, 3, 144, 2, 1, 1)]
+    [InlineData(3, 3, 22, 1, 2, 1)]
+    [InlineData(5, 5, 40, 2, 1, 4)]
+    [InlineData(7, 7, 11, 1, 1, 4)]
+    [InlineData(1, 4, 17, 1, 1, 1)]
+    [InlineData(2, 2, 48, 2, 1, 2)]
+    [InlineData(3, 3, 7, 3, 3, 1)]
+    public void Int8DepthwisePairedMatchesReference(int fh, int fw, int c, int stride, int dilation, int threads)
+    {
+        if (!QuantDepthwise.PairedSupported) return;
+        var rng = new Random(fh * 1000 + c * 7 + stride);
+        foreach (var padding in new[] { TfLitePadding.Same, TfLitePadding.Valid })
+        {
+            int h = 17 + stride, w = 21, batches = 2;
+            var input = NewTensor(TfLiteType.Int8, [batches, h, w, c], 1);
+            var filter = NewTensor(TfLiteType.Int8, [1, fh, fw, c], 1);
+            var bias = NewTensor(TfLiteType.Int32, [c], 4);
+            filter.AllocationType = TfLiteAllocationType.MmapRo;
+            var scales = new float[c];
+            for (int i = 0; i < c; i++) scales[i] = (float)(0.001 + rng.NextDouble() * 0.05);
+            filter.Quantization = new TfLiteQuantization
+            {
+                Type = TfLiteQuantizationType.AffineQuantization,
+                Params = new TfLiteAffineQuantization { Scale = scales, ZeroPoint = new int[c], QuantizedDimension = 3 },
+            };
+            input.Params = new TfLiteQuantizationParams { Scale = 0.05f, ZeroPoint = rng.Next(-128, 128) };
+            input.Quantization = new TfLiteQuantization
+            {
+                Type = TfLiteQuantizationType.AffineQuantization,
+                Params = new TfLiteAffineQuantization { Scale = [0.05f], ZeroPoint = [input.Params.ZeroPoint] },
+            };
+            rng.NextBytes(new Span<byte>(input.Data, (int)input.Bytes));
+            for (int i = 0; i < fh * fw * c; i++) ((sbyte*)filter.Data)[i] = (sbyte)rng.Next(-127, 128);
+            for (int i = 0; i < c; i++) ((int*)bias.Data)[i] = rng.Next(-20000, 20000);
+            var p = new TfLiteDepthwiseConvParams
+            {
+                Padding = padding, StrideHeight = stride, StrideWidth = stride, DepthMultiplier = 1,
+                Activation = TfLiteFusedActivation.Relu6, DilationHeightFactor = dilation, DilationWidthFactor = dilation,
+            };
+            var pad = PaddingUtil.ComputePaddingHeightWidth(stride, stride, dilation, dilation, h, w, fh, fw, padding,
+                out int outH, out int outW);
+            TfLiteTensor NewOut()
+            {
+                var o = NewTensor(TfLiteType.Int8, [batches, outH, outW, c], 1);
+                o.Params = new TfLiteQuantizationParams { Scale = 0.02f, ZeroPoint = -5 };
+                o.Quantization = new TfLiteQuantization
+                {
+                    Type = TfLiteQuantizationType.AffineQuantization,
+                    Params = new TfLiteAffineQuantization { Scale = [0.02f], ZeroPoint = [-5] },
+                };
+                return o;
+            }
+            var outVec = NewOut();
+            var outRef = NewOut();
+            using var ctx = new CpuBackendContext { MaxNumThreads = threads };
+            var dv = new QuantDepthwise.Data();
+            QuantDepthwise.Prepare(input, filter, bias, outVec, p, dv);
+            Assert.NotNull(dv.Paired);
+            QuantDepthwise.Eval(input, filter, bias, outVec, p, pad, 1, dv, ctx);
+            QuantDepthwise.Eval(input, filter, bias, outVec, p, pad, 1, dv, ctx); // ring reuse across invokes
+            var dr = new QuantDepthwise.Data();
+            QuantDepthwise.Prepare(input, filter, bias, outRef, p, dr);
+            dr.Paired = null;
+            dr.Filter32 = null; // scalar-accumulator reference-order path
+            QuantDepthwise.Eval(input, filter, bias, outRef, p, pad, 1, dr, ctx);
+            var a = new ReadOnlySpan<sbyte>(outVec.Data, (int)outVec.Bytes);
+            var b = new ReadOnlySpan<sbyte>(outRef.Data, (int)outRef.Bytes);
+            Assert.True(a.SequenceEqual(b), $"{padding}: first mismatch at {a.ToArray().Zip(b.ToArray()).TakeWhile(x => x.First == x.Second).Count()}");
+            foreach (var t in new[] { input, filter, bias, outVec, outRef }) NativeMemory.AlignedFree(t.Data);
+        }
+    }
 }

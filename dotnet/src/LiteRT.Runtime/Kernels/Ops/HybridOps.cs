@@ -2,6 +2,7 @@
 // Ports of EvalHybridDense (tflite/kernels/fully_connected.cc) and the tensor_utils helpers it uses
 // (BatchQuantizeFloats / SymmetricQuantizeFloats / AsymmetricQuantizeFloats in
 // tflite/kernels/internal/reference/portable_tensor_utils.cc).
+using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Runtime.InteropServices;
@@ -436,8 +437,8 @@ internal static unsafe class HybridDepthwise
     /// <summary>Tests: run the scalar reference path instead of the vectorized one (per thread).</summary>
     [ThreadStatic] internal static bool ForceReference;
 
-    private static readonly Vector512<short> InterleaveIdx = Vector512.Create(
-        (short)0, 32, 1, 33, 2, 34, 3, 35, 4, 36, 5, 37, 6, 38, 7, 39, 8, 40, 9, 41, 10, 42, 11, 43, 12, 44, 13, 45, 14, 46, 15, 47);
+    private static Vector512<short> InterleaveIdx { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(
+        (short)0, 32, 1, 33, 2, 34, 3, 35, 4, 36, 5, 37, 6, 38, 7, 39, 8, 40, 9, 41, 10, 42, 11, 43, 12, 44, 13, 45, 14, 46, 15, 47); }
 
     /// <summary>
     /// Vectorized depth-multiplier-1 path: 16 channels per register, vpmaddwd on (q − zp) (fits int16) and

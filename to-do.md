@@ -132,7 +132,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] int8 *per-channel* FULLY_CONNECTED: reference float-scale requantization (`FloatScaleEpilogue`), golden with biases
 - [ ] FULLY_CONNECTED uint8, int4/int2 weights, non-constant int8 weights
 - [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
-- [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses vpmaddwd
+- [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses paired taps + vpdpwssd
 - [ ] CONV_2D / DEPTHWISE_CONV_2D uint8; vectorized int16x8 conv/FC
 - [x] AVERAGE/MAX_POOL int8/uint8
 - [x] pooling int16
@@ -227,7 +227,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 846 passing.
+- `dotnet test` → 854 passing.
 
 ## Performance status (CPU)
 
@@ -265,7 +265,12 @@ The port is faster than upstream's builtin kernels on every model at 1 and 4 thr
 float ConvNeXt / DenseNet / NASNet / ResNet50 (T=1), on int8 ConvNeXt / NASNet / MobileNetV3, and on hybrid
 models where XNNPACK falls back. XNNPACK remains ahead on int8/hybrid ResNet, EfficientNet and MobileNetV2.
 
-Next perf items: int8 depthwise and small-K int8 GEMM vs. XNNPACK; multithreaded hybrid depthwise and input
+Update (int8 epilogue + paired depthwise, table not yet re-run): mobilenet_v2_int8 is now ~4.6 ms (T=1) /
+~2.4 ms (T=4). Changes: requantization folded into one 64-bit rounding shift (`Requantize.Params`), masked
+partial-panel epilogue, vectorized small-K input flip, contiguous im2col rows, and a paired-tap int8
+depthwise kernel (`QuantDepthwisePaired.cs`, ring of zero-padded int16 rows, vpdpwssd).
+
+Next perf items: small-K int8 GEMM vs. XNNPACK; multithreaded hybrid depthwise and input
 quantization (hybrid models scale poorly with threads); fused softmax; BatchMatMul without per-batch repacking;
 im2col-free 3x3 conv. Benchmarks need warm-up (tiered JIT): the tool runs 100 warm-up invocations by default.
 

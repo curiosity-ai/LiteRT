@@ -184,7 +184,7 @@ public static unsafe class Gemm
         return Vector.ConditionalSelect(Vector.LessThan(hi, x), hi, x);
     }
 
-    private static readonly Vector512<float> LaneIndex = Vector512.Create(0f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    private static Vector512<float> LaneIndex { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(0f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15); }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Kernel8x32(int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax, int cols)

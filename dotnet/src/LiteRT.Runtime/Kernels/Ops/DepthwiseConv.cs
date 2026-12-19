@@ -156,7 +156,7 @@ public static unsafe class DepthwiseConvKernel
         public void Run(long start, long end) => Rows(in A, (int)start, (int)end);
     }
 
-    private static readonly Vector512<int> Iota16 = Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    private static Vector512<int> Iota16 { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15); }
 
     /// <summary>Float lane mask selecting the first <paramref name="n"/> (&lt; 16) lanes.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

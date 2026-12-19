@@ -806,6 +806,10 @@ internal static unsafe class QuantConv
         }
     }
 
+    private static Vector512<byte> ByteIota { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(
+        (byte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63); }
+
     private struct Im2ColTask : IRangeTask
     {
         public Im2ColArgs A;
@@ -832,9 +836,20 @@ internal static unsafe class QuantConv
             {
                 byte* dst = a.Col + ((long)oy * a.OutW + ox) * kp;
                 int iy0 = oy * a.Sh - a.PadH, ix0 = ox * a.Sw - a.PadW;
+                bool rowContiguous = a.Dw == 1 && fc == inC && ix0 >= 0 && ix0 + fw <= inW && fw * fc <= 64 && Avx512BW.IsSupported;
                 for (int ky = 0; ky < fh; ky++)
                 {
                     int iy = iy0 + ky * a.Dh;
+                    if (rowContiguous && (uint)iy < (uint)inH)
+                    {
+                        // The fw taps of this row are fw·C contiguous input bytes: one masked copy.
+                        int n = fw * fc;
+                        byte* s = (byte*)(inB + ((long)iy * inW + ix0) * inC);
+                        var m = Vector512.LessThan(ByteIota, Vector512.Create((byte)n));
+                        var v = Avx512BW.MaskLoad(s, m, Vector512<byte>.Zero) ^ Vector512.Create((byte)0x80);
+                        Avx512BW.MaskStore(dst + ky * n, m, v);
+                        continue;
+                    }
                     for (int kx = 0; kx < fw; kx++)
                     {
                         int ix = ix0 + kx * a.Dw;
@@ -859,7 +874,7 @@ internal static unsafe class QuantConv
 }
 
 // ------------------------------------------------------------------- DEPTHWISE_CONV_2D (int8)
-internal static unsafe class QuantDepthwise
+internal static unsafe partial class QuantDepthwise
 {
     public sealed class Data
     {
@@ -874,6 +889,8 @@ internal static unsafe class QuantDepthwise
         /// <summary>Channel count rounded up to 16; per-channel arrays below are zero-padded to it.</summary>
         public int OutCp;
         public int[] MultP = [], LsP = [], RsP = [], BiasP = [];
+        /// <summary>Paired-tap kernel state (QuantDepthwisePaired.cs), null when it does not apply.</summary>
+        public PairedData? Paired;
     }
 
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
@@ -895,6 +912,8 @@ internal static unsafe class QuantDepthwise
         data.OutCp = outCp;
         data.MultP = new int[outCp]; data.LsP = new int[outCp]; data.RsP = new int[outCp]; data.BiasP = new int[outCp];
         data.Multiplier.CopyTo(data.MultP, 0); data.LeftShift.CopyTo(data.LsP, 0); data.RightShift.CopyTo(data.RsP, 0);
+        if (p.DepthMultiplier <= 1 && input.Dims[3] == outC && PairedSupported && IsConstantTensor(filter)) PreparePaired(filter, data);
+        else data.Paired = null;
         if (IsConstantTensor(filter) && data.FilterSource != (nint)filter.Data)
         {
             int taps = filter.Dims[1] * filter.Dims[2];
@@ -986,7 +1005,7 @@ internal static unsafe class QuantDepthwise
         return v;
     }
 
-    private static readonly Vector128<sbyte> Iota = Vector128.Create((sbyte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    private static Vector128<sbyte> Iota { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector128.Create((sbyte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15); }
 
     /// <summary>Byte mask selecting the first <paramref name="n"/> (&lt;= 16) lanes.</summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
@@ -1133,6 +1152,8 @@ internal static unsafe class QuantDepthwise
         int sh = p.StrideHeight, sw = p.StrideWidth, dh = p.DilationHeightFactor, dw = p.DilationWidthFactor;
         int totalRows = batches * outH;
 
+        if (dm == 1 && EvalPaired(inp, outp, bs, batches, inH, inW, inC, fh, fw, outH, outW, p, pad, inputOffset, outputOffset, data, ctx))
+            return;
         if (dm == 1 && Requantize.IsSupported && Avx512BW.IsSupported && data.Filter32 != null)
         {
             Array.Clear(data.BiasP);
@@ -1170,8 +1191,6 @@ internal static unsafe class QuantDepthwise
         }
     }
 }
-
-internal static unsafe partial class QuantDepthwiseVec { }
 
 // ------------------------------------------------------------------- POOLING (int8 / uint8 / int16)
 internal static unsafe class QuantPooling

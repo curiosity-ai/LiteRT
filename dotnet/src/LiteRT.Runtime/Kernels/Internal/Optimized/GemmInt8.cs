@@ -185,7 +185,7 @@ public unsafe struct HybridEpilogue : IInt8Epilogue
         }
     }
 
-    private static readonly Vector512<int> Iota = Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    private static Vector512<int> Iota { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15); }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector512<int> ColMask(int n) => Vector512.LessThan(Iota, Vector512.Create(n));
@@ -224,6 +224,9 @@ public unsafe struct FloatScaleEpilogue : IInt8Epilogue
 
 public static unsafe class GemmInt8
 {
+    private static Vector512<int> ColMask(int n) =>
+        Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(n));
+
     public static bool UseVnni => AvxVnni.V512.IsSupported;
     private const int MR = 8;
 
@@ -283,9 +286,10 @@ public static unsafe class GemmInt8
     private static void RunTiles<TEpi>(in Args g, in TEpi epi, long start, long end) where TEpi : struct, IInt8Epilogue
     {
         int* acc = stackalloc int[MR * PackedInt8Matrix.Panel];
-        for (long i = start; i < end; i++)
+        int p = (int)(start % g.Panels), rb = (int)(start / g.Panels);
+        for (long i = start; i < end; i++, p++)
         {
-            int p = (int)(i % g.Panels), rb = (int)(i / g.Panels);
+            if (p == g.Panels) { p = 0; rb++; }
             int m0 = rb * MR;
             int rows = Math.Min(MR, g.M - m0);
             int n0 = p * PackedInt8Matrix.Panel;
@@ -361,18 +365,39 @@ public static unsafe class GemmInt8
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void OutputStage(int rows, int cols, int* acc, int n0, in Int8OutputStage st, sbyte* c, int ldc)
     {
-        if (cols == 16 && Requantize.IsSupported && st.LeftShift != null)
+        if (Requantize.IsSupported && st.LeftShift != null)
         {
-            var bias = Vector512.Load(st.EffectiveBias + n0);
-            var mult = Vector512.Load(st.Multiplier + n0);
-            var ls = Vector512.Load(st.LeftShift + n0);
-            var rs = Vector512.Load(st.RightShift + n0);
             var off = Vector512.Create(st.OutputOffset);
             var mn = Vector512.Create(st.ActMin);
             var mx = Vector512.Create(st.ActMax);
-            for (int r = 0; r < rows; r++)
-                Requantize.StoreInt8(c + (long)r * ldc, Requantize.Stage(Vector512.Load(acc + r * 16), bias, mult, ls, rs, off, mn, mx));
-            return;
+            if (cols == 16)
+            {
+                var bias = Vector512.Load(st.EffectiveBias + n0);
+                var mult = Vector512.Load(st.Multiplier + n0);
+                var ls = Vector512.Load(st.LeftShift + n0);
+                var rs = Vector512.Load(st.RightShift + n0);
+                var q = Requantize.Prepare(mult, ls, rs);
+                for (int r = 0; r < rows; r++)
+                    Requantize.StoreInt8(c + (long)r * ldc, Requantize.Stage(Vector512.Load(acc + r * 16), bias, in q, off, mn, mx));
+                return;
+            }
+            if (Avx512BW.VL.IsSupported)
+            {
+                // Partial panel: masked loads of the per-channel parameters and masked int8 stores.
+                var m32 = ColMask(cols);
+                var bias = Avx512F.MaskLoad(st.EffectiveBias + n0, m32, Vector512<int>.Zero);
+                var mult = Avx512F.MaskLoad(st.Multiplier + n0, m32, Vector512<int>.Zero);
+                var ls = Avx512F.MaskLoad(st.LeftShift + n0, m32, Vector512<int>.Zero);
+                var rs = Avx512F.MaskLoad(st.RightShift + n0, m32, Vector512<int>.Zero);
+                var m8 = Avx512F.ConvertToVector128SByte(m32);
+                var q = Requantize.Prepare(mult, ls, rs);
+                for (int r = 0; r < rows; r++)
+                {
+                    var v = Requantize.Stage(Vector512.Load(acc + r * 16), bias, in q, off, mn, mx);
+                    Avx512BW.VL.MaskStore(c + (long)r * ldc, m8, Avx512F.ConvertToVector128SByteWithSaturation(v));
+                }
+                return;
+            }
         }
         for (int r = 0; r < rows; r++)
         {
@@ -402,6 +427,22 @@ public static unsafe class GemmInt8
             {
                 var bias = Vector512.Create((byte)0x80);
                 for (; i <= k - 64; i += 64) (Vector512.Load((byte*)s + i) ^ bias).Store(d + i);
+            }
+            if (Avx512BW.VL.IsSupported)
+            {
+                var flip = Vector128.Create((byte)0x80);
+                for (; i <= k - 16; i += 16) (Vector128.Load((byte*)s + i) ^ flip).Store(d + i);
+                if (i < kp)
+                {
+                    // Tail: flipped bytes up to k, zeros up to kp (kp - i < 16 + 4).
+                    var m = Vector128.LessThan(Vector128.Create((sbyte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+                        Vector128.Create((sbyte)(k - i))).AsByte();
+                    var v = Avx512BW.VL.MaskLoad((byte*)s + i, m, Vector128<byte>.Zero) ^ (flip & m);
+                    int n = Math.Min(16, kp - i);
+                    Avx512BW.VL.MaskStore(d + i, Vector128.LessThan(Vector128.Create((sbyte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+                        Vector128.Create((sbyte)n)).AsByte(), v);
+                    i += n;
+                }
             }
             for (; i < k; i++) d[i] = (byte)(s[i] + 128);
             for (; i < kp; i++) d[i] = 0;

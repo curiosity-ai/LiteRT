@@ -286,8 +286,16 @@ public class RequantizeTests
             var v = LiteRT.Runtime.Kernels.Internal.Optimized.Requantize.Apply(
                 System.Runtime.Intrinsics.Vector512.Create(xs), System.Runtime.Intrinsics.Vector512.Create(ms),
                 System.Runtime.Intrinsics.Vector512.Create(ls), System.Runtime.Intrinsics.Vector512.Create(rs));
+            var q = LiteRT.Runtime.Kernels.Internal.Optimized.Requantize.Prepare(
+                System.Runtime.Intrinsics.Vector512.Create(ms), System.Runtime.Intrinsics.Vector512.Create(ls),
+                System.Runtime.Intrinsics.Vector512.Create(rs));
+            var v2 = LiteRT.Runtime.Kernels.Internal.Optimized.Requantize.Apply(System.Runtime.Intrinsics.Vector512.Create(xs), in q);
             for (int i = 0; i < 16; i++)
-                Assert.Equal(QuantizationUtil.MultiplyByQuantizedMultiplier(xs[i], ms[i], sh[i]), v[i]);
+            {
+                int expected = QuantizationUtil.MultiplyByQuantizedMultiplier(xs[i], ms[i], sh[i]);
+                Assert.Equal(expected, v[i]);
+                Assert.Equal(expected, v2[i]);
+            }
         }
     }
 }

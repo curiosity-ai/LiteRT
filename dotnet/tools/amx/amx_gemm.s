@@ -1,7 +1,8 @@
 # AMX int8 GEMM micro-kernel for LiteRT.Runtime (GemmInt8 AMX path), System V x86-64 ABI.
 # Regenerate the embedded bytes with: python3 dotnet/tools/amx/gen_amx.py
 #
-# void amx_gemm(const TileConfig* cfg,      rdi
+# void amx_gemm(const TileConfig* cfg,      rdi   loaded with LDTILECFG when not null; tiles stay configured
+#                                                 after the call (amx_release ends the sequence)
 #               const uint8_t* a,           rsi   rows of (x + 128), stride lda, K padded (see AmxInt8.Config)
 #               long lda,                   rdx
 #               const int8_t* b,            rcx   first panel of PackedInt8Matrix ([K/4][16 n][4 k])
@@ -14,9 +15,13 @@
 # acc[r][j] = sum_k a[r][k] * b[k][j] (u8 x s8 -> s32), exactly the VNNI tiles' accumulators.
 # Tiles: tmm0..3 C (row tile i, panel j -> tmm(2i + j)), tmm4 / tmm5 A rows 0-15 / 16-31, tmm6 / tmm7 B panels.
 # tmm2 / tmm3 / tmm5 are configured only for 32-row blocks (touching an unconfigured tile is #UD).
+#
+# void amx_release(void): TILERELEASE (the caller runs it once after its last amx_gemm call; configuring
+# and releasing around every block cost more than the block's TDPBUSDs on small K / N).
 .intel_syntax noprefix
 .text
 .globl amx_gemm
+.globl amx_release
 amx_gemm:
     push rbx
     push rbp
@@ -27,7 +32,10 @@ amx_gemm:
     mov r14, [rsp + 56]
     mov r11, [rsp + 64]
     mov r15, [rsp + 72]
+    test rdi, rdi
+    jz .Lcfgdone
     ldtilecfg [rdi]
+.Lcfgdone:
     mov rbx, 64
     mov rbp, rdx
     shl rbp, 4
@@ -85,11 +93,13 @@ amx_gemm:
     lea rcx, [rcx + r8 * 2]
     dec r15
     jnz .Lpair
-    tilerelease
     pop r15
     pop r14
     pop r13
     pop r12
     pop rbp
     pop rbx
+    ret
+amx_release:
+    tilerelease
     ret

@@ -470,41 +470,63 @@ public static unsafe class GemmInt8
         where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
         if (start >= end) return;
-        const int Panel = PackedInt8Matrix.Panel, PanelInts = AmxInt8.BlockRows * Panel;
+        const int Panel = PackedInt8Matrix.Panel, PanelInts = AmxInt8.BlockRows * Panel, AccInts = 2 * AmxPairs * PanelInts;
         int totalPairs = (g.Panels + 1) / 2;
         int chunks = (totalPairs + AmxPairs - 1) / AmxPairs;
-        int* acc = stackalloc int[2 * AmxPairs * PanelInts];
-        int* sums = stackalloc int[AmxInt8.BlockRows];
+        // Two accumulator / row-sum buffers: block i's epilogue runs after block i + 1's AMX call. Vector loads of
+        // freshly TILESTORED data stall until the tile stores complete, so the epilogue reads the previous block's
+        // results while the current block's tiles are computed and stored.
+        int* accBuf = stackalloc int[2 * AccInts];
+        int* sumsBuf = stackalloc int[2 * AmxInt8.BlockRows];
         byte* cfg = stackalloc byte[64];
-        int* rs = epi.NeedsRowSums ? sums : null;
+        bool needSums = epi.NeedsRowSums;
         byte* scratch = Scratch((long)AmxInt8.BlockRows * g.Kp);
-        int lda = a.Lda, curRb = -1, cfgRows = -1;
+        int lda = a.Lda, curRb = -1, cfgRows = -1, cur = 0;
         byte* ap = null;
+        // Pending block (epilogue not yet applied).
+        bool pending = false;
+        int pM0 = 0, pRows = 0, pPair0 = 0, pPairs = 0, pBuf = 0;
         for (long i = start; i < end; i++)
         {
             int rb = (int)(i / chunks), ch = (int)(i % chunks);
             int m0 = rb * AmxInt8.BlockRows;
             int rows = Math.Min(AmxInt8.BlockRows, g.M - m0);
+            int* sums = sumsBuf + cur * AmxInt8.BlockRows;
             if (rb != curRb)
             {
                 ap = a.Rows(m0, rows, scratch);
                 curRb = rb;
-                if (epi.NeedsRowSums) RowSums(ap, lda, rows, g.Kp, sums);
             }
+            if (needSums) RowSums(ap, lda, rows, g.Kp, sums);
+            byte* load = null;
             if (rows != cfgRows)
             {
                 AmxInt8.Config(cfg, rows, Math.Min(g.Kp, AmxInt8.KBlock));
                 cfgRows = rows;
+                load = cfg;
             }
             int pair0 = ch * AmxPairs, pairs = Math.Min(AmxPairs, totalPairs - pair0);
-            AmxInt8.Run(cfg, rows, ap, lda, g.W + (long)pair0 * 2 * g.Kp * Panel, g.Kp, pairs, acc);
-            for (int j = 0; j < 2 * pairs; j++)
-            {
-                int p = pair0 * 2 + j;
-                if (p >= g.Panels) break;
-                int n0 = p * Panel;
-                epi.Apply(rows, Math.Min(Panel, g.N - n0), acc + j * PanelInts, m0, n0, rs);
-            }
+            AmxInt8.Run(load, rows, ap, lda, g.W + (long)pair0 * 2 * g.Kp * Panel, g.Kp, pairs, accBuf + cur * AccInts);
+            if (pending) AmxEpilogue(in g, in epi, accBuf + pBuf * AccInts, needSums ? sumsBuf + pBuf * AmxInt8.BlockRows : null, pM0, pRows, pPair0, pPairs);
+            pending = true;
+            pM0 = m0; pRows = rows; pPair0 = pair0; pPairs = pairs; pBuf = cur;
+            cur ^= 1;
+        }
+        AmxInt8.Release();
+        if (pending) AmxEpilogue(in g, in epi, accBuf + pBuf * AccInts, needSums ? sumsBuf + pBuf * AmxInt8.BlockRows : null, pM0, pRows, pPair0, pPairs);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AmxEpilogue<TEpi>(in Args g, in TEpi epi, int* acc, int* rs, int m0, int rows, int pair0, int pairs)
+        where TEpi : struct, IInt8Epilogue
+    {
+        const int Panel = PackedInt8Matrix.Panel, PanelInts = AmxInt8.BlockRows * Panel;
+        for (int j = 0; j < 2 * pairs; j++)
+        {
+            int p = pair0 * 2 + j;
+            if (p >= g.Panels) break;
+            int n0 = p * Panel;
+            epi.Apply(rows, Math.Min(Panel, g.N - n0), acc + j * PanelInts, m0, n0, rs);
         }
     }
 

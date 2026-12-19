@@ -359,6 +359,13 @@ CPU: closing the XNNPACK gap (in progress)
 - [x] TRANSPOSE threaded over output rows (row-copy and strided paths); `TransposeThreadedMatchesIndexing` checks
       every rank-4 permutation. transformer T=4 TRANSPOSE 173 -> 64 us; transformer T=4 vs XNNPACK 4.11 vs 2.82 ms ->
       3.03 vs 2.81 ms
+- [x] AMX GEMM: LDTILECFG once per GEMM call and thread (and when the block row count changes), one TILERELEASE
+      at the end (`amx_release` entry in `tools/amx/amx_gemm.s`), instead of both around every 32-row block; block
+      epilogues run one block behind the AMX calls. Single 1x1 layers T=1: 56x56 144 -> 24 97 -> 61 us, 56x56
+      24 -> 144 130 -> 112 us (XNNPACK 38 / 79)
+- [ ] AMX GEMM on small N / low K: still ~1.5x XNNPACK on those layers (and 2.5x at T=4); the kernel reloads A tiles
+      for every panel pair and K pads to 64; the epilogue costs ~8 cycles per 16 outputs (XNNPACK packs 4 vectors
+      with vpackssdw / vpacksswb)
 - [ ] XNNPACK arithmetic for the other int8 ops (MEAN, AVERAGE_POOL, LEAKY_RELU,
       TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
       XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)

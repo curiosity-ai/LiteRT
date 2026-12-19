@@ -6,6 +6,7 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using LiteRT.Runtime.Kernels.Internal;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
@@ -155,6 +156,12 @@ public static unsafe class DepthwiseConvKernel
         public void Run(long start, long end) => Rows(in A, (int)start, (int)end);
     }
 
+    private static readonly Vector512<int> Iota16 = Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+
+    /// <summary>Float lane mask selecting the first <paramref name="n"/> (&lt; 16) lanes.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector512<float> PartialMask(int n) => Vector512.LessThan(Iota16, Vector512.Create(n)).AsSingle();
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Rows(in DwArgs a, int start, int end)
     {
@@ -207,6 +214,25 @@ public static unsafe class DepthwiseConvKernel
                             acc = Vector512.ConditionalSelect(Vector512.LessThan(hi512, acc), hi512, acc);
                             acc.Store(dst + c);
                         }
+                    }
+                    if (v512 && Avx512F.IsSupported && c < outC)
+                    {
+                        // Remaining (< 16) channels: one masked 512-bit block instead of 8-wide + scalar tails.
+                        var m = PartialMask(outC - c);
+                        var acc = Vector512<float>.Zero;
+                        for (int ky = kyStart; ky < kyEnd; ky++)
+                        {
+                            float* irow = inB + ((long)(iy0 + dh * ky) * inW) * inC + c;
+                            float* frow = fData + (long)ky * fw * outC + c;
+                            for (int kx = kxStart; kx < kxEnd; kx++)
+                                acc = Vector512.FusedMultiplyAdd(Avx512F.MaskLoad(irow + (long)(ix0 + dw * kx) * inC, m, Vector512<float>.Zero),
+                                    Avx512F.MaskLoad(frow + (long)kx * outC, m, Vector512<float>.Zero), acc);
+                        }
+                        if (bData != null) acc += Avx512F.MaskLoad(bData + c, m, Vector512<float>.Zero);
+                        acc = Vector512.ConditionalSelect(Vector512.LessThan(acc, lo512), lo512, acc);
+                        acc = Vector512.ConditionalSelect(Vector512.LessThan(hi512, acc), hi512, acc);
+                        Avx512F.MaskStore(dst + c, m, acc);
+                        c = outC;
                     }
                     for (; c <= outC - 8; c += 8)
                     {

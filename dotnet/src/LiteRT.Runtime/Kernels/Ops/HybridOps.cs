@@ -427,7 +427,17 @@ internal static unsafe class HybridDepthwise
         public nint Filter16Source;
         public int OutCp;
         public float[] PcsP = [], BiasP = [];
+        /// <summary>Filter taps paired along x: int32 lane = (ushort)f[kx] | f[kx+1] &lt;&lt; 16, [fh, ceil(fw/2), outCp].</summary>
+        public int[] FilterPairs = [];
+        /// <summary>(q − 128 − zp) as int16, channels padded to OutCp (+32 slack), [H, W, outCp].</summary>
+        public short[] Input16 = [];
     }
+
+    /// <summary>Tests: run the scalar reference path instead of the vectorized one (per thread).</summary>
+    [ThreadStatic] internal static bool ForceReference;
+
+    private static readonly Vector512<short> InterleaveIdx = Vector512.Create(
+        (short)0, 32, 1, 33, 2, 34, 3, 35, 4, 36, 5, 37, 6, 38, 7, 39, 8, 40, 9, 41, 10, 42, 11, 43, 12, 44, 13, 45, 14, 46, 15, 47);
 
     /// <summary>
     /// Vectorized depth-multiplier-1 path: 16 channels per register, vpmaddwd on (q − zp) (fits int16) and
@@ -442,10 +452,28 @@ internal static unsafe class HybridDepthwise
         var vmin = Vector512.Create(actMin);
         var vmax = Vector512.Create(actMax);
         int cp = d.OutCp;
+        int pairs = (fw + 1) / 2;
+        long dxw = (long)p.DilationWidthFactor * cp;
+        // (q − 128 − zp) as int16 with padded channels, built once per image.
+        long need = (long)inH * inW * cp + 32;
+        if (d.Input16.Length < need) d.Input16 = new short[need];
         fixed (int* f16 = d.Filter16)
+        fixed (int* fpairs = d.FilterPairs)
+        fixed (short* in16 = d.Input16)
         fixed (float* ps = pcs)
         fixed (float* bp = d.BiasP)
         {
+            short o16 = (short)(-128 - zp);
+            for (long px = 0; px < (long)inH * inW; px++)
+            {
+                byte* src = q + px * c;
+                short* dst = in16 + px * cp;
+                int ch = 0;
+                for (; ch <= c - 16; ch += 16)
+                    (Avx2.ConvertToVector256Int16(Vector128.Load(src + ch)) + Vector256.Create(o16)).Store(dst + ch);
+                for (; ch < c; ch++) dst[ch] = (short)(src[ch] + o16);
+                for (; ch < cp; ch++) dst[ch] = 0;
+            }
             for (int oy = 0; oy < outH; oy++)
             {
                 int iy0 = oy * p.StrideHeight - pad.Height;
@@ -453,6 +481,35 @@ internal static unsafe class HybridDepthwise
                 {
                     int ix0 = ox * p.StrideWidth - pad.Width;
                     float* o = outB + ((long)oy * outW + ox) * c;
+                    if (ix0 >= 0 && ix0 + (fw - 1) * p.DilationWidthFactor < inW)
+                    {
+                        // Interior column: taps paired along x, 32 MACs per vpmaddwd (same integer sums).
+                        for (int c0 = 0; c0 < c; c0 += 16)
+                        {
+                            int cl = Math.Min(16, c - c0);
+                            var acc = Vector512<int>.Zero;
+                            for (int ky = 0; ky < fh; ky++)
+                            {
+                                int iy = iy0 + ky * p.DilationHeightFactor;
+                                if ((uint)iy >= (uint)inH) continue;
+                                short* row = in16 + ((long)iy * inW + ix0) * cp + c0;
+                                int* fp = fpairs + (long)ky * pairs * cp + c0;
+                                for (int pi = 0; pi < pairs; pi++)
+                                {
+                                    int kx0 = 2 * pi, kx1 = Math.Min(kx0 + 1, fw - 1);
+                                    var a = Vector256.Load(row + (long)kx0 * dxw).ToVector512Unsafe();
+                                    var bv = Vector256.Load(row + (long)kx1 * dxw).ToVector512Unsafe();
+                                    var ab = Avx512BW.PermuteVar32x16x2(a, InterleaveIdx, bv);
+                                    acc += Avx512BW.MultiplyAddAdjacent(ab, Vector512.Load(fp + (long)pi * cp).AsInt16());
+                                }
+                            }
+                            var v = Vector512.ConvertToSingle(acc) * vsf * Vector512.Load(ps + c0) + Vector512.Load(bp + c0);
+                            v = Vector512.Min(Vector512.Max(v, vmin), vmax);
+                            if (cl == 16) v.Store(o + c0);
+                            else Avx512F.MaskStore(o + c0, DepthwiseConvKernel.PartialMask(cl), v);
+                        }
+                        continue;
+                    }
                     for (int c0 = 0; c0 < c; c0 += 16)
                     {
                         int cl = Math.Min(16, c - c0);
@@ -509,6 +566,16 @@ internal static unsafe class HybridDepthwise
             for (int t = 0; t < taps; t++)
                 for (int ch = 0; ch < outC; ch++)
                     d.Filter16[t * outCp + ch] = (ushort)(short)((sbyte*)filter.Data)[(long)t * outC + ch];
+            int pairs = (fw + 1) / 2;
+            d.FilterPairs = new int[fh * pairs * outCp];
+            for (int y = 0; y < fh; y++)
+                for (int pi = 0; pi < pairs; pi++)
+                    for (int ch = 0; ch < outC; ch++)
+                    {
+                        int f0 = ((sbyte*)filter.Data)[((long)y * fw + 2 * pi) * outC + ch];
+                        int f1 = 2 * pi + 1 < fw ? ((sbyte*)filter.Data)[((long)y * fw + 2 * pi + 1) * outC + ch] : 0;
+                        d.FilterPairs[((long)y * pairs + pi) * outCp + ch] = (ushort)(short)f0 | ((ushort)(short)f1 << 16);
+                    }
             d.PcsP = new float[outCp];
             pcs.CopyTo(d.PcsP, 0);
             d.BiasP = new float[outCp];
@@ -531,7 +598,7 @@ internal static unsafe class HybridDepthwise
             {
                 float* src = (float*)input.Data + (long)b * imageSize;
                 HybridUtil.QuantizeRow(src, imageSize, qp, imageSize, asymmetric: true, out float sf, out int zp);
-                if (depthMultiplier == 1 && System.Runtime.Intrinsics.X86.Avx512BW.IsSupported)
+                if (depthMultiplier == 1 && System.Runtime.Intrinsics.X86.Avx512BW.IsSupported && !ForceReference)
                 {
                     Array.Clear(d.BiasP);
                     if (biasP != null) new ReadOnlySpan<float>(biasP, outC).CopyTo(d.BiasP);

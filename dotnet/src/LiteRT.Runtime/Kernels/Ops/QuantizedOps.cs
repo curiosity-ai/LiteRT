@@ -183,9 +183,11 @@ internal sealed class QuantArithParams
     public int Input1Offset, Input2Offset, OutputOffset;
     public int Input1Multiplier, Input1Shift, Input2Multiplier, Input2Shift, OutputMultiplier, OutputShift;
     public int ActMin, ActMax;
+    /// <summary>int16 power-of-two-scale path (add.cc / sub.cc "POT", used by LSTM cells).</summary>
+    public bool Pot16;
 }
 
-internal static unsafe class QuantArith
+internal static unsafe partial class QuantArith
 {
     /// <summary>Vectorized same-shape int8 ADD/SUB/MUL, bit-exact with AddFunc/SubFunc/MulElementwise.</summary>
     /// <summary>
@@ -365,14 +367,39 @@ internal static unsafe class QuantArith
         return p;
     }
 
-    public static QuantArithParams PrepareAddSub(TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output, TfLiteFusedActivation act)
+    public static QuantArithParams PrepareAddSub(TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output, TfLiteFusedActivation act,
+        bool potScaleInt16 = false)
     {
+        // add.cc / sub.cc: int16 uses the general path (left_shift 15) unless pot_scale_int16 is set and
+        // every scale is a power of two, in which case the symmetric fixed-point POT path is used.
+        bool int16 = in1.Type == TfLiteType.Int16 && in2.Type == TfLiteType.Int16 && output.Type == TfLiteType.Int16;
+        bool general16 = false;
+        if (int16)
+        {
+            EnsureEq(in1.Params.ZeroPoint, 0);
+            EnsureEq(in2.Params.ZeroPoint, 0);
+            EnsureEq(output.Params.ZeroPoint, 0);
+            general16 = !potScaleInt16;
+            int l1 = 0, l2 = 0, lo = 0;
+            if (!general16)
+                general16 = !(Int16Kernels.CheckedLog2(in1.Params.Scale, out l1) & Int16Kernels.CheckedLog2(in2.Params.Scale, out l2) &
+                              Int16Kernels.CheckedLog2(output.Params.Scale, out lo));
+            if (!general16)
+            {
+                var pp = new QuantArithParams { Pot16 = true, Input1Shift = l1 - lo, Input2Shift = l2 - lo };
+                Ensure(pp.Input1Shift == 0 || pp.Input2Shift == 0);
+                Ensure(pp.Input1Shift <= 0);
+                Ensure(pp.Input2Shift <= 0);
+                CalculateActivationRangeQuantized(act, output, out pp.ActMin, out pp.ActMax);
+                return pp;
+            }
+        }
         var p = new QuantArithParams
         {
             Input1Offset = -in1.Params.ZeroPoint,
             Input2Offset = -in2.Params.ZeroPoint,
             OutputOffset = output.Params.ZeroPoint,
-            LeftShift = 20,
+            LeftShift = general16 ? 15 : 20,
         };
         double twiceMax = 2 * (double)Math.Max(in1.Params.Scale, in2.Params.Scale);
         double r1 = in1.Params.Scale / twiceMax;
@@ -404,6 +431,18 @@ internal static unsafe class QuantArith
 
     public static void Eval(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
     {
+        if (p.Pot16)
+        {
+            EvalPot16(op, p, in1, in2, output);
+            return;
+        }
+        if (op == Op.Mul && output.Type == TfLiteType.Int16)
+        {
+            // mul.cc: int16 products can overflow int32 unless the quantization is symmetric.
+            EnsureEq(p.Input1Offset, 0);
+            EnsureEq(p.Input2Offset, 0);
+            EnsureEq(p.OutputOffset, 0);
+        }
         if (output.Type == TfLiteType.Int8 && Requantize.IsSupported)
         {
             EvalInt8Broadcast(op, p, in1, in2, output);
@@ -415,14 +454,34 @@ internal static unsafe class QuantArith
     // Port note: kept out of Eval so the closure below is only allocated on this (reference) path.
     private static void EvalGeneric(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
     {
-        int Get(TfLiteTensor t, long i) => t.Type == TfLiteType.Int8 ? ((sbyte*)t.Data)[i] : t.Data[i];
-        bool isInt8 = output.Type == TfLiteType.Int8;
-        byte* o = output.Data;
-        BroadcastIter.ForEach2(output.Dims, in1.Dims, in2.Dims, (i, i1, i2) =>
+        var body = new GenericBody
         {
-            int x = Get(in1, i1), y = Get(in2, i2);
+            A = in1.Data, B = in2.Data, O = output.Data, Op = op, P = p,
+            TA = in1.Type, TB = in2.Type, TO = output.Type,
+        };
+        BroadcastIter.ForEach2(output.Dims, in1.Dims, in2.Dims, ref body);
+    }
+
+    private struct GenericBody : IBroadcastBody2
+    {
+        public byte* A, B, O;
+        public Op Op;
+        public QuantArithParams P;
+        public TfLiteType TA, TB, TO;
+
+        private static int Get(byte* d, TfLiteType t, long i) => t switch
+        {
+            TfLiteType.Int8 => ((sbyte*)d)[i],
+            TfLiteType.Int16 => ((short*)d)[i],
+            _ => d[i],
+        };
+
+        public readonly void Invoke(long i, long i1, long i2)
+        {
+            var p = P;
+            int x = Get(A, TA, i1), y = Get(B, TB, i2);
             int raw;
-            if (op == Op.SquaredDiff)
+            if (Op == Op.SquaredDiff)
             {
                 // squared_difference.cc SquaredDifference(int8_t, int8_t, ArithmeticParams)
                 int s1 = (p.Input1Offset + x) * (1 << p.LeftShift);
@@ -432,7 +491,7 @@ internal static unsafe class QuantArith
                 int diff = sc1 - sc2;
                 raw = MultiplyByQuantizedMultiplierSmallerThanOneExp(diff * diff, p.OutputMultiplier, p.OutputShift) + p.OutputOffset;
             }
-            else if (op == Op.Mul)
+            else if (Op == Op.Mul)
             {
                 // reference_integer_ops::MulElementwise
                 int v1 = p.Input1Offset + x, v2 = p.Input2Offset + y;
@@ -440,17 +499,64 @@ internal static unsafe class QuantArith
             }
             else
             {
-                // reference_integer_ops::AddFunc / SubFunc
+                // reference_integer_ops::AddFunc / SubFunc (left_shift 20 for 8-bit, 15 for 16-bit)
                 int s1 = (p.Input1Offset + x) * (1 << p.LeftShift);
                 int s2 = (p.Input2Offset + y) * (1 << p.LeftShift);
                 int sc1 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s1, p.Input1Multiplier, p.Input1Shift);
                 int sc2 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s2, p.Input2Multiplier, p.Input2Shift);
-                int sum = op == Op.Add ? sc1 + sc2 : sc1 - sc2;
+                int sum = Op == Op.Add ? sc1 + sc2 : sc1 - sc2;
                 raw = MultiplyByQuantizedMultiplierSmallerThanOneExp(sum, p.OutputMultiplier, p.OutputShift) + p.OutputOffset;
             }
             int clamped = Math.Min(p.ActMax, Math.Max(p.ActMin, raw));
-            if (isInt8) ((sbyte*)o)[i] = (sbyte)clamped; else o[i] = (byte)clamped;
-        });
+            if (TO == TfLiteType.Int8) ((sbyte*)O)[i] = (sbyte)clamped;
+            else if (TO == TfLiteType.Int16) ((short*)O)[i] = (short)clamped;
+            else O[i] = (byte)clamped;
+        }
+    }
+}
+
+internal static unsafe partial class QuantArith
+{
+    /// <summary>
+    /// reference_ops::Add (int16, pot_scale) / Sub16 for same shapes and BroadcastSub16POTSlow otherwise:
+    /// gemmlowp F0 saturating add/sub after a rounding right shift of one input.
+    /// </summary>
+    private static void EvalPot16(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
+    {
+        short* a = (short*)in1.Data, b = (short*)in2.Data, o = (short*)output.Data;
+        long n = output.NumElements;
+        bool same = in1.NumElements == n && in2.NumElements == n;
+        if (op == Op.Sub && !same)
+        {
+            var body = new Sub16Broadcast { A = a, B = b, O = o, P = p };
+            BroadcastIter.ForEach2(output.Dims, in1.Dims, in2.Dims, ref body);
+            return;
+        }
+        EnsureMsg(same, "int16 POT ADD requires equal input shapes.");
+        bool shiftFirst = p.Input1Shift != 0;
+        short* notShift = shiftFirst ? b : a, shift = shiftFirst ? a : b;
+        int rs = shiftFirst ? -p.Input1Shift : -p.Input2Shift;
+        for (long i = 0; i < n; i++)
+        {
+            int scaled = RoundingDivideByPOT((int)shift[i], rs);
+            int ready = notShift[i];
+            int r = op == Op.Add ? ready + scaled : (shiftFirst ? scaled - ready : ready - scaled);
+            r = Math.Clamp(r, short.MinValue, short.MaxValue); // SaturatingAdd / SaturatingSub on int16
+            o[i] = (short)Math.Min(p.ActMax, Math.Max(p.ActMin, r));
+        }
+    }
+
+    private struct Sub16Broadcast : IBroadcastBody2
+    {
+        public short* A, B, O;
+        public QuantArithParams P;
+
+        public readonly void Invoke(long i, long i1, long i2)
+        {
+            int s1 = RoundingDivideByPOT((int)A[i1], -P.Input1Shift);
+            int s2 = RoundingDivideByPOT((int)B[i2], -P.Input2Shift);
+            O[i] = (short)Math.Min(P.ActMax, Math.Max(P.ActMin, s1 - s2));
+        }
     }
 }
 

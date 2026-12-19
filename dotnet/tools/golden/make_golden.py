@@ -511,6 +511,18 @@ qkeras("q_i16_depthwise", seq((1, 8, 8, 5), L.DepthwiseConv2D(3, depth_multiplie
        float_io=True, a16=True)
 qkeras("q_i16_pool", seq((1, 9, 9, 4), L.AveragePooling2D(3, 2, padding="same"), L.MaxPooling2D(2)), (1, 9, 9, 4),
        float_io=True, a16=True)
+def _i16_arith_model():
+    inp = tf.keras.Input((4, 6, 8), batch_size=2)
+    a = L.Dense(8)(inp)
+    b = L.Dense(8)(inp)
+    s = L.Add()([a, b])
+    d = L.Subtract()([a, b])
+    m = L.Multiply()([a, b])
+    bc = L.Lambda(lambda t: t[0] * t[1] + t[1] - t[0])([s, L.Lambda(lambda t: tf.reduce_mean(t, axis=[1, 2], keepdims=True))(d)])
+    return tf.keras.Model(inp, [s, d, m, bc])
+
+
+qkeras("q_i16_arith", _i16_arith_model, (2, 4, 6, 8), float_io=True, a16=True)
 qkeras("q_i16_fc", seq((3, 40), L.Dense(24, activation="relu"), L.Dense(10)), (3, 40), float_io=True, a16=True)
 qkeras("q_i16_tanh", seq((3, 20), L.Dense(20, activation="tanh")), (3, 20), float_io=True, a16=True)
 qkeras("q_i16_logistic", seq((3, 20), L.Dense(20, activation="sigmoid")), (3, 20), float_io=True, a16=True)
@@ -849,6 +861,29 @@ def _():
         outs.append(o)
     m.output(*outs)
     return m.build(), [randn(2, 7, 9, 3), RNG.integers(-4, 5, (5, 6)).astype(np.int32)]
+
+@case("q_i16_pot_add_sub")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    a = m.input("a", [2, 3, 8], np.int16, quant=(2.0 ** -12, 0))
+    b = m.input("b", [2, 3, 8], np.int16, quant=(2.0 ** -10, 0))
+    c = m.input("c", [1, 8], np.int16, quant=(2.0 ** -10, 0))
+    o1 = m.tensor("add", [2, 3, 8], np.int16, quant=(2.0 ** -10, 0))
+    o2 = m.tensor("sub", [2, 3, 8], np.int16, quant=(2.0 ** -10, 0))
+    o3 = m.tensor("sub_bc", [2, 3, 8], np.int16, quant=(2.0 ** -10, 0))
+    o4 = m.tensor("add_relu", [2, 3, 8], np.int16, quant=(2.0 ** -10, 0))
+    def add_opt(act=fb.ActivationFunctionType.NONE):
+        o = fb.AddOptionsT(); o.potScaleInt16 = True; o.fusedActivationFunction = act; return o
+    def sub_opt():
+        o = fb.SubOptionsT(); o.potScaleInt16 = True; return o
+    m.op("ADD", [a, b], [o1], "AddOptions", add_opt())
+    m.op("SUB", [b, a], [o2], "SubOptions", sub_opt())
+    m.op("SUB", [a, c], [o3], "SubOptions", sub_opt())
+    m.op("ADD", [b, a], [o4], "AddOptions", add_opt(fb.ActivationFunctionType.RELU))
+    m.output(o1, o2, o3, o4)
+    ri = lambda *sh: RNG.integers(-32768, 32768, sh).astype(np.int16)
+    return m.build(), [ri(2, 3, 8), ri(2, 3, 8), ri(1, 8)]
 
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")

@@ -170,8 +170,8 @@ public static class AddKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         var data = (BinaryOpData)n.UserData!;
         data.Quant = null;
-        if (QuantRange.IsQuantized8(o.Type))
-            data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteAddParams)n.BuiltinData!).Activation);
+        if (QuantRange.IsQuantized8(o.Type) || (o.Type == TfLiteType.Int16 && a.Quantization.Type != TfLiteQuantizationType.NoQuantization))
+            data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteAddParams)n.BuiltinData!).Activation, ((TfLiteAddParams)n.BuiltinData!).PotScaleInt16);
         return s;
     }
 
@@ -186,6 +186,9 @@ public static class AddKernel
             case TfLiteType.Int64: BinaryKernel.Run<long, AddOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
             case TfLiteType.Int8:
             case TfLiteType.UInt8:
+                QuantArith.Eval(QuantArith.Op.Add, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                break;
+            case TfLiteType.Int16 when ((BinaryOpData)n.UserData!).Quant != null:
                 QuantArith.Eval(QuantArith.Op.Add, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
                 break;
             default: return UnsupportedType(o.Type, "ADD");
@@ -207,8 +210,8 @@ public static class SubKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         var data = (BinaryOpData)n.UserData!;
         data.Quant = null;
-        if (QuantRange.IsQuantized8(o.Type))
-            data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteSubParams)n.BuiltinData!).Activation);
+        if (QuantRange.IsQuantized8(o.Type) || (o.Type == TfLiteType.Int16 && a.Quantization.Type != TfLiteQuantizationType.NoQuantization))
+            data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteSubParams)n.BuiltinData!).Activation, ((TfLiteSubParams)n.BuiltinData!).PotScaleInt16);
         return s;
     }
 
@@ -223,6 +226,9 @@ public static class SubKernel
             case TfLiteType.Int64: BinaryKernel.Run<long, SubOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
             case TfLiteType.Int8:
             case TfLiteType.UInt8:
+                QuantArith.Eval(QuantArith.Op.Sub, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                break;
+            case TfLiteType.Int16 when ((BinaryOpData)n.UserData!).Quant != null:
                 QuantArith.Eval(QuantArith.Op.Sub, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
                 break;
             default: return UnsupportedType(o.Type, "SUB");
@@ -244,7 +250,7 @@ public static class MulKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         var data = (BinaryOpData)n.UserData!;
         data.Quant = null;
-        if (QuantRange.IsQuantized8(o.Type))
+        if (QuantRange.IsQuantized8(o.Type) || (o.Type == TfLiteType.Int16 && o.Quantization.Type != TfLiteQuantizationType.NoQuantization))
             data.Quant = QuantArith.PrepareMul(a, b, o, ((TfLiteMulParams)n.BuiltinData!).Activation);
         return s;
     }
@@ -260,6 +266,9 @@ public static class MulKernel
             case TfLiteType.Int64: BinaryKernel.Run<long, MulOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
             case TfLiteType.Int8:
             case TfLiteType.UInt8:
+                QuantArith.Eval(QuantArith.Op.Mul, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                break;
+            case TfLiteType.Int16 when ((BinaryOpData)n.UserData!).Quant != null:
                 QuantArith.Eval(QuantArith.Op.Mul, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
                 break;
             default: return UnsupportedType(o.Type, "MUL");

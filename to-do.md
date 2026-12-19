@@ -358,6 +358,11 @@ CPU: closing the XNNPACK gap (in progress)
 - [x] int8 paired depthwise: eight outputs per step (eight vpdpwssd chains; four were latency-bound on 3x3 layers):
       56x56x144 3x3 274 -> ~193 us, 112x112x32 254 -> ~171-235 us (noisy). Processing channel-block groups outermost (to
       keep the ring in L1) made no consistent difference and was dropped
+- Spot check after the int8 epilogue / depthwise changes (interleaved, best of 3; this host currently swings 1.05-1.44 ms
+  on q_efficientnet_b0 for the same binary): T=1 transformer 1.01x, mobilenet_v2_int8 0.90x, f_mobilenet_v3_small 1.15x,
+  q_efficientnet_b0 1.06-1.14x; T=4 f_densenet121 1.00x, f_efficientnet_b0 1.01x, q_efficientnet_b0 1.11x,
+  h_mobilenet_v3_small 1.12x, mobilenet_v2_int8 1.17x (faster than XNNPACK at T=1, so its T=4 gap is scaling: isolated
+  T=4 layers sum to 0.97 ms, in order 1.31 ms)
 - Investigated, not adopted: splitting threaded GEMMs by weight panels when W > A + C (f_densenet121 T=4 slightly
   worse), pinning workers to CPUs (inconclusive within noise). Measured: at T=4, MobileNetV2's layers cost ~1.9x their
   isolated time in sequence (isolated sum 1.33 ms, in order 2.5 ms) and DenseNet121's convs 2.3x, from activations /

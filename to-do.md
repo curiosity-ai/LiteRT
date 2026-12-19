@@ -660,3 +660,8 @@ transformer thread scaling. Benchmarks need warm-up (tiered JIT): the tool now w
   (PortableAsymmetricQuantizeFloats). The ai-edge-litert 2.5 wheel used to record goldens behaves
   like `TfLiteRound(v * inv) + offset`; the two differ only when `offset + v * inv` rounds to an exact
   .5 in float. (Switching the formula made hybrid ResNet50 / DenseNet121 match the wheel exactly.)
+
+## CI
+
+- [x] Upstream GitHub Actions workflows disabled (renamed to `*.yml.disabled`); CI will move to Azure DevOps
+- [ ] Azure DevOps pipeline: install the .NET 11 SDK, `dotnet/build.sh` (build + tests on the SIMD tiers)

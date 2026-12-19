@@ -142,6 +142,13 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       fast NMS with libstdc++ partial_sort tie order, regular NMS; goldens with tied scores)
 - [x] Remaining custom ops of the builtin resolver: AudioSpectrogram, Mfcc, NumericVerify, aeq.hadamard_rotation
       (golden `audio_custom_ops`; the spectrogram uses a radix-2 double FFT in place of Ooura's rdft)
+- [x] Perception custom ops (`PerceptionOps.AddPerceptionOps`, tflite/kernels/perception): MaxPoolWithArgmax,
+      MaxUnpooling2D, DenseImageWarp. `PerceptionOpsTests` runs upstream's unit-test data on hand-built models in
+      `tests/golden/perception` (the ai-edge-litert wheel does not register these ops)
+- [x] MediaPipe custom ops on the CPU (`MediaPipeOps`, registered by BuiltinOpResolver): Convolution2DTransposeBias,
+      MaxPoolingWithArgmax2D, MaxUnpooling2D with XNNPACK's semantics and checks (port note: upstream runs them only
+      through the XNNPACK delegate, which the port does not have). Goldens `mp_*` are recorded with OpResolverType.AUTO
+      (XNNPACK); `MediaPipeOpsTests` compares the argmax indices bit for bit
 - [x] RANDOM_UNIFORM, RANDOM_STANDARD_NORMAL, MULTINOMIAL (Philox4x32-10 port; bit-exact streams across invokes)
 - [x] RFFT2D, COMPLEX_ABS, REAL, IMAG
 - [x] BITCAST, BITWISE_XOR, RIGHT_SHIFT
@@ -538,8 +545,14 @@ Correctness work that can be validated here (pocl):
       goldens delegate (q_e2e_mobilenet_v2 and q_e2e_attention fully), within 1-3 quantization steps of the
       reference kernels (7 on q_e2e_mobilenet_v2, as XNNPACK). New float goldens for configurations that came up:
       `conv2d_valid_stride2_c6to5`, `depthwise_conv2d_stride2_same_odd`, `depthwise_conv2d_mult2_c8`
-- [ ] Upstream's custom GPU ops (model_builder.cc custom parsers, e.g. Convolution2DTransposeBias,
-      MaxPoolingWithArgmax2D, MaxUnpooling2D, Resampler, landmarks ops)
+- [x] Upstream's custom GPU ops (model_builder.cc kTfLiteBuiltinCustom parsers, `Common/CustomParsers.cs`):
+      Convolution2DTransposeBias, MaxPoolingWithArgmax2D (pooling with an INT32 index output, `Value.Int32Data`:
+      written as int bits into the float32-declared tensor), MaxUnpooling2D, Resampler (new tasks
+      `MaxUnpoolingOperation`, `ResamplerOperation`). `NewCustomOperationParser` is upstream's default (none): the
+      landmarks ops live in MediaPipe, not in this repository. Tests `GpuCustomOpsTests`: XNNPACK goldens `mp_*`;
+      upstream's GPU numbers argmax windows row-major, XNNPACK column-major (each pairs with its own unpooling, both
+      kept); a Convolution2DTransposeBias whose GPU SAME padding disagrees with the model's output shape stays on the
+      CPU (port note: upstream would compute shifted results); Resampler checked against a bilinear reference
 - [x] BATCH_MATMUL of a runtime tensor and a constant 2-D matrix becomes a 1x1 CONVOLUTION_2D (upstream's
       BatchedMatMulOperationParser; the port also honours adj_y, which upstream ignores there). Golden
       `batch_matmul_const_rhs` (hand-built: the converter lowers this to FULLY_CONNECTED)

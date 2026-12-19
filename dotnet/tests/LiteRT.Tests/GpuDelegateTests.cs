@@ -285,3 +285,120 @@ public class GpuDelegateTests(ITestOutputHelper output)
         }
     }
 }
+
+public class GpuCustomOpsTests
+{
+    private static bool HaveOpenCL() => GpuClTests.Env() is { } e && Dispose(e);
+    private static bool Dispose(IDisposable d) { d.Dispose(); return true; }
+
+    private static Interpreter Delegated(string path, GpuDelegate gpu, out FlatBufferModel model, BuiltinOpResolver? resolver = null)
+    {
+        model = FlatBufferModel.BuildFromFile(path);
+        var it = new InterpreterBuilder(model, resolver ?? new BuiltinOpResolver()).AddDelegate(gpu).Build();
+        Assert.True(it.PrimarySubgraph.IsFullyDelegated, string.Join("; ", gpu.RejectedNodes.Values));
+        Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+        return it;
+    }
+
+    /// <summary>
+    /// Convolution2DTransposeBias, MaxPoolingWithArgmax2D and MaxUnpooling2D run on the GPU and give XNNPACK's pooled,
+    /// unpooled and deconvolved values. The GPU numbers each window row-major (ky · kw + kx) where XNNPACK numbers it
+    /// column-major (kx · kh + ky), like upstream's two backends; both name the same maximum.
+    /// </summary>
+    [Theory]
+    [InlineData("mp_argmax_unpool", 2, 2)]
+    [InlineData("mp_argmax_unpool_3x2", 3, 2)]
+    [InlineData("mp_argmax_same", 2, 2)]
+    [InlineData("mp_deconv_same", 0, 0)]
+    [InlineData("mp_deconv_valid", 0, 0)]
+    public void MediaPipeOpsRunOnTheGpu(string name, int kh, int kw)
+    {
+        if (!HaveOpenCL()) return;
+        var io = Npz.Load(Path.Combine(GoldenTests.GoldenDir, name + ".npz"));
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        using var it = Delegated(Path.Combine(GoldenTests.GoldenDir, name + ".tflite"), gpu, out var model);
+        using (model)
+        {
+            io["input_0"].Data.CopyTo(it.InputTensor(0).AsBytes());
+            Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+            for (int o = 0; o < it.Outputs.Count; o++)
+            {
+                var exp = io[$"output_{o}"];
+                if (kh > 0 && o == 1)
+                {
+                    var xnn = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, int>(exp.Data).ToArray();
+                    var act = it.OutputTensor(1).AsSpan<int>();
+                    for (int i = 0; i < xnn.Length; i++)
+                        Assert.Equal(xnn[i] % kh * kw + xnn[i] / kh, act[i]);
+                    continue;
+                }
+                var e = exp.AsFloat();
+                var a = it.OutputTensor(o).AsSpan<float>();
+                for (int i = 0; i < e.Length; i++)
+                    Assert.True(MathF.Abs(e[i] - a[i]) <= 2e-4f * MathF.Max(1, MathF.Abs(e[i])), $"{name} output {o}[{i}]: {a[i]} vs {e[i]}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Upstream's GPU parser takes SAME padding from the input size ((5 − 1) % 2 → 2 rows, a 9×9 output) where the model
+    /// and XNNPACK use TFLite's padding of a 10×10 output; the port leaves such a node on the CPU (XNNPACK's results).
+    /// </summary>
+    [Fact]
+    public void TransposeConvWithAnotherOutputShapeStaysOnTheCpu()
+    {
+        if (!HaveOpenCL()) return;
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "mp_deconv_same_k3.tflite"));
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).AddDelegate(gpu).Build();
+        Assert.Empty(gpu.DelegatedNodes);
+        Assert.Contains(gpu.RejectedNodes.Values, r => r.Contains("differs from the computed [2, 9, 9, 3]"));
+    }
+
+    /// <summary>
+    /// "Resampler" has no upstream CPU kernel. A static-shape delegate prepares every node before claiming any, so,
+    /// as in upstream, the op needs a registration (MediaPipe apps register their own); a placeholder that cannot run
+    /// stands in here. Bilinear sampling at the warp coordinates, zero outside the source (tasks/resampler.cc).
+    /// </summary>
+    [Fact]
+    public void ResamplerRunsOnTheGpu()
+    {
+        if (!HaveOpenCL()) return;
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        var resolver = new BuiltinOpResolver();
+        resolver.AddCustom("Resampler", new TfLiteRegistration
+        {
+            CustomName = "Resampler", Prepare = (c, n) => TfLiteStatus.Ok, Invoke = (c, n) => TfLiteStatus.Error,
+        });
+        using var it = Delegated(Path.Combine(GoldenTests.GoldenDir, "perception", "resampler.tflite"), gpu, out var model, resolver);
+        using (model)
+        {
+            var rng = new Random(5);
+            var x = it.InputTensor(0).AsSpan<float>();
+            var w = it.InputTensor(1).AsSpan<float>();
+            for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+            for (int i = 0; i < w.Length; i++) w[i] = (float)(rng.NextDouble() * 8.5 - 1.25);
+            Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+            var o = it.OutputTensor(0).AsSpan<float>();
+            int B = 2, H = 5, W = 6, C = 3, OH = 4, OW = 3;
+            var xs = x.ToArray();
+            float At(int b, int yy, int xx, int c) => (uint)yy < (uint)H && (uint)xx < (uint)W ? xs[((b * H + yy) * W + xx) * C + c] : 0;
+            for (int b = 0; b < B; b++)
+                for (int y = 0; y < OH; y++)
+                    for (int xx = 0; xx < OW; xx++)
+                    {
+                        float fx = w[((b * OH + y) * OW + xx) * 2], fy = w[((b * OH + y) * OW + xx) * 2 + 1];
+                        int x0 = (int)MathF.Floor(fx), y0 = (int)MathF.Floor(fy);
+                        float tx = fx - x0, ty = fy - y0;
+                        for (int c = 0; c < C; c++)
+                        {
+                            float top = At(b, y0, x0, c) + (At(b, y0, x0 + 1, c) - At(b, y0, x0, c)) * tx;
+                            float bot = At(b, y0 + 1, x0, c) + (At(b, y0 + 1, x0 + 1, c) - At(b, y0 + 1, x0, c)) * tx;
+                            float e = top + (bot - top) * ty;
+                            float a = o[((b * OH + y) * OW + xx) * C + c];
+                            Assert.True(MathF.Abs(e - a) <= 1e-5f, $"[{b},{y},{xx},{c}]: {a} vs {e}");
+                        }
+                    }
+        }
+    }
+}

@@ -21,6 +21,9 @@ public sealed partial class BuiltinOpResolver : MutableOpResolver
         AddCustom(MfccKernel.CustomName, MfccKernel.Register());
         AddCustom(AudioSpectrogramKernel.CustomName, AudioSpectrogramKernel.Register());
         AddCustom(HadamardRotationKernel.CustomName, HadamardRotationKernel.Register());
+        // Port note: upstream runs the MediaPipe custom ops through the XNNPACK delegate (its default CPU path); the
+        // port has no XNNPACK delegate, so their kernels are registered here.
+        MediaPipeOps.AddMediaPipeOps(this);
 
         Add(BuiltinOperator.Add, AddKernel.Register());
         Add(BuiltinOperator.Sub, SubKernel.Register());

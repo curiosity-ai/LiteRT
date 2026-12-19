@@ -1,6 +1,6 @@
 // Minimal reader for FlexBuffers (flatbuffers/flexbuffers.h), the format of custom op options
 // (Operator.custom_options with CustomOptionsFormat.FLEXBUFFERS). Supports what kernels read:
-// GetRoot(...).AsMap()[key] with AsInt32 / AsInt64 / AsFloat / AsBool / AsString / IsNull.
+// GetRoot(...).AsMap()[key] with AsInt32 / AsInt64 / AsFloat / AsBool / AsString / AsIntVector / IsNull.
 using System.Buffers.Binary;
 using System.Text;
 
@@ -83,6 +83,24 @@ public static class FlexBuffers
             if (Type == Type.Key) return Encoding.UTF8.GetString(_b, p, Array.IndexOf(_b, (byte)0, p) - p);
             int len = (int)ReadUInt(_b, p - ByteWidth, ByteWidth);
             return Encoding.UTF8.GetString(_b, p, len);
+        }
+
+        /// <summary>Elements of a typed int / uint vector, or of an untyped vector of numbers (AsTypedVector / AsVector).</summary>
+        public long[] AsIntVector()
+        {
+            if (Type is not (Type.VectorInt or Type.VectorUInt or Type.Vector)) return [];
+            int p = Indirect(_b, pos, parentWidth);
+            int w = ByteWidth;
+            int len = (int)ReadUInt(_b, p - w, w);
+            var r = new long[len];
+            for (int i = 0; i < len; i++)
+                r[i] = Type switch
+                {
+                    Type.VectorInt => ReadInt(_b, p + i * w, w),
+                    Type.VectorUInt => (long)ReadUInt(_b, p + i * w, w),
+                    _ => new Reference(_b, p + i * w, w, _b[p + len * w + i]).AsInt64(),
+                };
+            return r;
         }
 
         public Map AsMap()

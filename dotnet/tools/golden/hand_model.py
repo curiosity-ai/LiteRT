@@ -171,7 +171,11 @@ class HandModel:
         o = fb.OperatorT()
         o.opcodeIndex = self.codes.index(key)
         o.inputs, o.outputs = list(inputs), list(outputs)
-        if options is not None:
+        if isinstance(options, (bytes, bytearray)):
+            # Raw custom options (e.g. a C struct such as TfLitePoolParams, as some upstream custom ops expect).
+            o.customOptions = list(options)
+            o.customOptionsFormat = fb.CustomOptionsFormat.FLEXBUFFERS
+        elif options is not None:
             o.customOptions = list(flexbuffers.Dumps(options))
             o.customOptionsFormat = fb.CustomOptionsFormat.FLEXBUFFERS
         self.ops.append(o)

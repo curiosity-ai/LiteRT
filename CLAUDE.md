@@ -113,6 +113,8 @@ runtime, run it, and compare. Never edit golden outputs by hand.
   Mark inner kernels `[MethodImpl(MethodImplOptions.AggressiveOptimization)]`.
 - Golden models must be generated with default delegates disabled
   (`BUILTIN_WITHOUT_DEFAULT_DELEGATES`) so outputs come from the kernels being ported.
+  Exception: ops that upstream runs only through XNNPACK (the MediaPipe custom ops, goldens `mp_*`) are recorded
+  with `OpResolverType.AUTO` (`RESOLVERS` in `make_golden.py`).
 - Keep a reference implementation for every optimized kernel; tests must check
   optimized == reference (bit-exact for integer paths, in exact mode; fp32-requantized paths are
   checked bit-exact against XNNPACK's formula and against `output_xnnpack_*` golden arrays, which

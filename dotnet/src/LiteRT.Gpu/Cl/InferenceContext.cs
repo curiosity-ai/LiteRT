@@ -234,13 +234,20 @@ public sealed unsafe class InferenceContext : IDisposable
             }
             b.Converter.SetMemory(1, b.Flat.Handle);
             Convert(b);
-            if (t.Type == TfLiteType.Float32)
+            if (t.Type == TfLiteType.Float32 && !b.Value.Int32Data)
             {
                 b.Flat.Read(_env.Queue, t.AsSpan<float>());
                 continue;
             }
             var host = Scratch(t.NumElements);
             b.Flat.Read(_env.Queue, host);
+            if (t.Type == TfLiteType.Float32)
+            {
+                // An INT32 value in a float32-declared tensor (MaxPoolingWithArgmax2D indices): the integers' bits.
+                var d = t.AsSpan<int>();
+                for (int i = 0; i < host.Length; i++) d[i] = (int)host[i];
+                continue;
+            }
             StoreHost(host, t);
         }
         if (owner != null) _env.Queue.WaitForCompletion();

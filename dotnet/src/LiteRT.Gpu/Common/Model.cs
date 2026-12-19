@@ -48,7 +48,7 @@ public enum OperationType
     MirrorPad, Pack, Slice, SpaceToDepth, Tile, Convolution2D, Copy, Cos, DepthwiseConvolution, Div, Elu, Exp, Floor, FullyConnected,
     Gelu, HardSwish, Log, Maximum, Mean, Minimum, Mul, Neg, Pad, Pooling2D, Pow, Prelu, ReduceMaximum, ReduceMinimum,
     ReduceProduct, ReduceSum, Relu, Reshape, Resize, Rsqrt, Sigmoid, Sign, Sin, Softmax, Sqrt, Square, SquaredDiff, Sub,
-    Tanh, Transpose, QuantizeAndDequantize, MeanStddevNormalization, LstmCellState, LstmCellActivation,
+    Tanh, Transpose, QuantizeAndDequantize, MeanStddevNormalization, LstmCellState, LstmCellActivation, MaxUnpooling2D, Resampler,
 }
 
 /// <summary>Port of <c>Value</c>: a tensor of the graph (runtime or constant).</summary>
@@ -62,6 +62,11 @@ public sealed class Value
     public float[]? ConstData { get; set; }
     /// <summary><c>Value::quant_params</c>: set on the float value of a quantized runtime tensor (quantized mode).</summary>
     public QuantizeAndDequantizeAttributes? QuantParams { get; set; }
+    /// <summary>
+    /// <c>tensor.type = DataType::INT32</c>: the value holds integers whose TfLite tensor may be declared float32 (the
+    /// MediaPipe argmax indices); host copies to a float32 tensor write the integers' bits.
+    /// </summary>
+    public bool Int32Data { get; set; }
     public Node? Producer { get; set; }
     public List<Node> Consumers { get; } = [];
 }
@@ -206,6 +211,14 @@ public sealed class Pooling2DAttributes
 {
     public bool Max;
     public int KH, KW, StrideH, StrideW, PadTop, PadLeft;
+    /// <summary><c>output_indices</c>: a second output holds the row-major window index of each maximum.</summary>
+    public bool OutputIndices;
+}
+
+/// <summary>Port of <c>MaxUnpooling2DAttributes</c>; Pad* are <c>padding.appended</c> (what the kernel reads).</summary>
+public sealed class MaxUnpooling2DAttributes
+{
+    public int KH, KW, StrideH, StrideW, PadH, PadW;
 }
 
 public sealed class SoftmaxAttributes { public float Beta = 1; }

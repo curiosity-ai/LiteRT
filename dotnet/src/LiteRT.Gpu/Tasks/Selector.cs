@@ -42,6 +42,8 @@ public static class OperationSelector
             OperationType.DepthwiseConvolution => new DepthwiseConvolutionOperation(node),
             OperationType.FullyConnected => new FullyConnectedOperation(node),
             OperationType.Pooling2D => new Pooling2DOperation(node),
+            OperationType.MaxUnpooling2D => new MaxUnpoolingOperation(node),
+            OperationType.Resampler => new ResamplerOperation(node),
             OperationType.Softmax => new SoftmaxOperation(node),
             OperationType.Concat => new ConcatOperation(node),
             OperationType.Reshape => new ReshapeOperation(node),

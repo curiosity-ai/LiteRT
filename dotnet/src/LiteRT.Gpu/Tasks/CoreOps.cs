@@ -176,11 +176,16 @@ public sealed class FullyConnectedOperation : SimpleOperation
 }
 
 /// <summary>AVERAGE_POOL_2D / MAX_POOL_2D over the in-bounds part of each window.</summary>
-public sealed class Pooling2DOperation : SimpleOperation
+public sealed partial class Pooling2DOperation : SimpleOperation
 {
     public Pooling2DOperation(Node node) : base(node)
     {
         var a = (Pooling2DAttributes)node.Attributes!;
+        if (a.OutputIndices)
+        {
+            WithIndices(node, a);
+            return;
+        }
         string init = a.Max ? "INIT_FLT4(-FLT_MAX)" : "INIT_FLT4(0.0f)";
         string acc = a.Max ? "r = max(r, v);" : "r += v;";
         string fin = a.Max ? "" : "r /= (FLT)max(count, 1);";
@@ -208,6 +213,46 @@ public sealed class Pooling2DOperation : SimpleOperation
         ArgList.Add(new TensorArg(node.Outputs[0]));
         ArgList.Add(ShapeArg(Dst));
         ArgList.Add(new IntArg(Dst.C));
+    }
+}
+
+public sealed partial class Pooling2DOperation
+{
+    /// <summary>
+    /// GetMaxPoolingKernelCode with <c>output_indices</c>: per lane, the first in-bounds maximum above −10000 and its
+    /// row-major window index ky · kernel_w + kx (0 when no position beats the initial value), like upstream.
+    /// </summary>
+    private void WithIndices(Node node, Pooling2DAttributes a)
+    {
+        Source = Prelude + $$"""
+            __kernel void main_function(__global FLT4* src, int4 sshape, int schan, __global FLT4* dst, int4 dshape, int dchan,
+                                        __global FLT4* dst_indices) {
+            {{Head}}
+              FLT4 r = INIT_FLT4(-10000.0f);
+              int4 indexes = (int4)(0);
+              for (int ky = 0; ky < {{a.KH}}; ky++) {
+                int iy = Y * {{a.StrideH}} - {{a.PadTop}} + ky;
+                if (iy < 0 || iy >= sshape.y) continue;
+                for (int kx = 0; kx < {{a.KW}}; kx++) {
+                  int ix = x * {{a.StrideW}} - {{a.PadLeft}} + kx;
+                  if (ix < 0 || ix >= sshape.x) continue;
+                  FLT4 v = src[TIDX(ix, iy, S, b, sshape.x, sshape.y, sshape.w)];
+                  int index_counter = ky * {{a.KW}} + kx;
+                  if (v.x > r.x) { indexes.x = index_counter; r.x = v.x; }
+                  if (v.y > r.y) { indexes.y = index_counter; r.y = v.y; }
+                  if (v.z > r.z) { indexes.z = index_counter; r.z = v.z; }
+                  if (v.w > r.w) { indexes.w = index_counter; r.w = v.w; }
+                }
+              }
+              {{Store}}
+              dst_indices[TIDX(x, Y, S, b, dshape.x, dshape.y, dshape.w)] = mask_lanes(convert_float4(indexes), S, dchan);
+            }
+            """;
+        AddTensor(node.Inputs[0]);
+        ArgList.Add(new TensorArg(node.Outputs[0]));
+        ArgList.Add(ShapeArg(Dst));
+        ArgList.Add(new IntArg(Dst.C));
+        ArgList.Add(new TensorArg(node.Outputs[1]));
     }
 }
 

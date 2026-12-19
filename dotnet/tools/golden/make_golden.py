@@ -89,6 +89,8 @@ ARG_NAMES = None
 
 
 INVOKES = {}
+# Cases recorded with another resolver: the MediaPipe custom ops only run upstream through XNNPACK (AUTO).
+RESOLVERS = {}
 
 
 def run_reference(model_bytes, inputs, resolver=litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES, invokes=1):
@@ -119,7 +121,8 @@ def emit(out_dir, name, model_bytes, inputs, arg_names=None):
         optimized = run_reference(model_bytes, inputs, invokes=INVOKES.get(name, 1))
         arrays.update({f"output_opt_{i}": y for i, y in enumerate(optimized)})
     else:
-        outputs = run_reference(model_bytes, inputs, invokes=INVOKES.get(name, 1))
+        outputs = run_reference(model_bytes, inputs, RESOLVERS.get(name, litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES),
+                                invokes=INVOKES.get(name, 1))
     if INVOKES.get(name, 1) != 1:
         arrays["invokes"] = np.array(INVOKES[name], np.int32)
     # String tensors come back as object arrays of bytes; store them as fixed-width bytes ('|S<n>') so the
@@ -355,6 +358,70 @@ def _():
     # adj_x with enough batches (6) that the multi-threaded run splits batches across tasks.
     f = lambda a, b: tf.matmul(a, b, transpose_a=True)
     return convert(f, [spec(2, 3, 7, 5), spec(2, 3, 7, 6)]), [randn(2, 3, 7, 5), randn(2, 3, 7, 6)]
+
+
+def mediapipe_case(name, build):
+    """MediaPipe custom ops (raw TfLitePoolParams / TfLiteTransposeConvParams options): upstream's builtin resolver
+    has no kernel for them, its default CPU path (XNNPACK) runs them, so these outputs come from XNNPACK."""
+    RESOLVERS[name] = litert.OpResolverType.AUTO
+    case(name)(build)
+
+
+def _pool_params(padding, sh, sw, fh, fw):
+    import struct
+    return struct.pack("<10i", {"SAME": 1, "VALID": 2}[padding], sw, sh, fw, fh, 0, 0, 0, 0, 0)
+
+
+def _mp_argmax(shape, pool, padding, unpool, idx_type=np.float32):
+    def build():
+        m = hand_model()
+        x = m.input("x", list(shape), np.float32)
+        if padding == "SAME":
+            oh, ow = -(-shape[1] // pool[0]), -(-shape[2] // pool[1])
+        else:
+            oh, ow = shape[1] // pool[0], shape[2] // pool[1]
+        out = [shape[0], oh, ow, shape[3]]
+        o = m.tensor("o", out, np.float32)
+        idx = m.tensor("idx", out, idx_type)
+        params = _pool_params(padding, pool[0], pool[1], pool[0], pool[1])
+        m.custom_op("MaxPoolingWithArgmax2D", [x], [o, idx], params)
+        outs = [o, idx]
+        if unpool:
+            u = m.tensor("u", list(shape), np.float32)
+            m.custom_op("MaxUnpooling2D", [o, idx], [u], params)
+            outs.append(u)
+        m.output(*outs)
+        return m.build(), [randn(*shape)]
+    return build
+
+
+mediapipe_case("mp_argmax_unpool", _mp_argmax((1, 6, 8, 3), (2, 2), "VALID", True, np.float32))
+mediapipe_case("mp_argmax_unpool_3x2", _mp_argmax((2, 6, 6, 5), (3, 2), "VALID", True, np.float32))
+mediapipe_case("mp_argmax_same", _mp_argmax((1, 5, 7, 6), (2, 2), "SAME", False, np.float32))
+
+
+def _mp_deconv(shape, oc, k, stride, padding):
+    def build():
+        import struct
+        m = hand_model()
+        x = m.input("x", list(shape), np.float32)
+        w = m.const("w", (RNG.standard_normal((oc, k[0], k[1], shape[3])) * 0.5).astype(np.float32))
+        b = m.const("b", RNG.standard_normal(oc).astype(np.float32))
+        if padding == "SAME":
+            oh, ow = shape[1] * stride[0], shape[2] * stride[1]
+        else:
+            oh, ow = (shape[1] - 1) * stride[0] + k[0], (shape[2] - 1) * stride[1] + k[1]
+        o = m.tensor("o", [shape[0], oh, ow, oc], np.float32)
+        params = struct.pack("<4i", {"SAME": 1, "VALID": 2}[padding], stride[1], stride[0], 0)
+        m.custom_op("Convolution2DTransposeBias", [x, w, b], [o], params)
+        m.output(o)
+        return m.build(), [randn(*shape)]
+    return build
+
+
+mediapipe_case("mp_deconv_same", _mp_deconv((1, 4, 4, 3), 5, (4, 4), (2, 2), "SAME"))
+mediapipe_case("mp_deconv_same_k3", _mp_deconv((2, 5, 5, 6), 3, (3, 3), (2, 2), "SAME"))
+mediapipe_case("mp_deconv_valid", _mp_deconv((1, 3, 5, 2), 4, (3, 3), (2, 2), "VALID"))
 
 
 @case("batch_matmul_const_rhs")
@@ -3029,10 +3096,66 @@ def _():
     return m.build(), [w, RNG.integers(-128, 128, (3, 4)).astype(np.int8), randn(3, 4), randn(2, 3, 64)]
 
 
+def perception_models(out_dir):
+    """Models for the perception custom ops (tflite/kernels/perception), which the ai-edge-litert wheel does not
+    register: written without golden outputs; the C# tests (PerceptionOpsTests) use upstream's unit-test data."""
+    import struct
+    d = os.path.join(out_dir, "perception")
+    os.makedirs(d, exist_ok=True)
+
+    def argmax(name, shape, stride, filt, padding, unpool=False):
+        m = hand_model()
+        x = m.input("x", list(shape), np.float32)
+        o = m.tensor("o", [1], np.float32)
+        idx = m.tensor("idx", [1], np.int32)
+        m.custom_op("MaxPoolWithArgmax", [x], [o, idx], {
+            "include_batch_in_index": False, "padding": padding,
+            "ksize": [1, filt[0], filt[1], 1], "strides": [1, stride[0], stride[1], 1]})
+        outs = [o, idx]
+        if unpool:
+            u = m.tensor("u", [1], np.float32)
+            pad = 1 if padding == "SAME" else 2  # kTfLitePaddingSame / Valid
+            params = struct.pack("<10i", pad, stride[1], stride[0], filt[1], filt[0], 0, 0, 0, 0, 0)
+            m.custom_op("MaxUnpooling2D", [o, idx], [u], params)
+            outs.append(u)
+        m.output(*outs)
+        with open(os.path.join(d, name + ".tflite"), "wb") as f:
+            f.write(m.build())
+
+    argmax("argmax_simple", (1, 2, 4, 1), (2, 2), (2, 2), "SAME", unpool=True)
+    argmax("argmax_strides2x1", (1, 4, 2, 2), (2, 1), (2, 2), "SAME", unpool=True)
+    argmax("argmax_strides2x2", (1, 4, 8, 1), (2, 2), (2, 2), "SAME", unpool=True)
+    argmax("argmax_strides2x2_unfit", (1, 4, 7, 1), (2, 2), (2, 2), "SAME")
+    argmax("argmax_valid", (1, 4, 5, 1), (2, 2), (2, 3), "VALID", unpool=True)
+    argmax("argmax_valid_unfit", (1, 4, 6, 1), (2, 2), (2, 3), "VALID")
+    for name, shape, fshape in [("warp", (1, 4, 4, 1), (1, 4, 4, 2)), ("warp_batch", (2, 4, 4, 3), (2, 4, 4, 2))]:
+        m = hand_model()
+        x = m.input("x", list(shape), np.float32)
+        fl = m.input("flow", list(fshape), np.float32)
+        o = m.tensor("o", list(shape), np.float32)
+        m.custom_op("DenseImageWarp", [x, fl], [o])
+        m.output(o)
+        with open(os.path.join(d, name + ".tflite"), "wb") as f:
+            f.write(m.build())
+    # "Resampler" (tensorflow_addons): no upstream CPU kernel, the GPU delegate parses it (GpuDelegateTests checks
+    # it against a bilinear reference).
+    m = hand_model()
+    x = m.input("x", [2, 5, 6, 3], np.float32)
+    w = m.input("warp", [2, 4, 3, 2], np.float32)
+    o = m.tensor("o", [2, 4, 3, 3], np.float32)
+    m.custom_op("Resampler", [x, w], [o])
+    m.output(o)
+    with open(os.path.join(d, "resampler.tflite"), "wb") as f:
+        f.write(m.build())
+    print("ok   perception models")
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None
     os.makedirs(out_dir, exist_ok=True)
+    if not filt or filt == "perception":
+        perception_models(out_dir)
     failed = []
     for name, fn in CASES.items():
         if filt and filt not in name:

@@ -306,3 +306,82 @@ public sealed class OneHotOperation : ChannelMapOperation
         AddOutput();
     }
 }
+
+/// <summary>
+/// Port of tasks/max_unpooling.cc: output (X, Y) reads the input cell (X + pad) / stride and keeps each lane whose
+/// row-major window index equals the stored index (pad = <c>padding.appended</c>, as upstream passes it).
+/// </summary>
+public sealed class MaxUnpoolingOperation : SimpleOperation
+{
+    public MaxUnpoolingOperation(Node node) : base(node)
+    {
+        var a = (MaxUnpooling2DAttributes)node.Attributes!;
+        Source = Prelude + $$"""
+            __kernel void main_function(__global FLT4* src, int4 sshape, int schan, __global FLT4* ind_t, int4 ishape, int ichan,
+                                        __global FLT4* dst, int4 dshape, int dchan) {
+            {{Head}}
+              int src_x = (x + {{a.PadW}}) / {{a.StrideW}};
+              int t_x = x - (src_x * {{a.StrideW}} - {{a.PadW}});
+              int src_y = (Y + {{a.PadH}}) / {{a.StrideH}};
+              int t_y = Y - (src_y * {{a.StrideH}} - {{a.PadH}});
+              int t_index = t_y * {{a.KW}} + t_x;
+              bool inside = src_x >= 0 && src_x < sshape.x && src_y >= 0 && src_y < sshape.y;
+              src_x = clamp(src_x, 0, sshape.x - 1);
+              src_y = clamp(src_y, 0, sshape.y - 1);
+              FLT4 v = src[TIDX(src_x, src_y, S, b, sshape.x, sshape.y, sshape.w)];
+              int4 ind = convert_int4(ind_t[TIDX(src_x, src_y, S, b, ishape.x, ishape.y, ishape.w)]);
+              v *= (FLT)(inside ? 1 : 0);
+              ind *= inside ? 1 : 0;
+              FLT4 r;
+              r.x = t_index == ind.x ? v.x : INIT_FLT(0.0f);
+              r.y = t_index == ind.y ? v.y : INIT_FLT(0.0f);
+              r.z = t_index == ind.z ? v.z : INIT_FLT(0.0f);
+              r.w = t_index == ind.w ? v.w : INIT_FLT(0.0f);
+              {{Store}}
+            }
+            """;
+        AddTensor(node.Inputs[0]);
+        AddTensor(node.Inputs[1]);
+        ArgList.Add(new TensorArg(node.Outputs[0]));
+        ArgList.Add(ShapeArg(Dst));
+        ArgList.Add(new IntArg(Dst.C));
+    }
+}
+
+/// <summary>
+/// Port of tasks/resampler.cc: bilinear interpolation of src at warp's (x, y) coordinates, reading zero outside the
+/// source (the kernel variant without hardware zero clamp).
+/// </summary>
+public sealed class ResamplerOperation : SimpleOperation
+{
+    public ResamplerOperation(Node node) : base(node)
+    {
+        Source = Prelude + $$"""
+            __kernel void main_function(__global FLT4* src, int4 sshape, int schan, __global FLT4* warp, int4 wshape, int wchan,
+                                        __global FLT4* dst, int4 dshape, int dchan) {
+            {{Head}}
+              float2 f_coords = convert_float4(warp[TIDX(x, Y, 0, b, wshape.x, wshape.y, wshape.w)]).xy;
+              float2 f_coords_floor = floor(f_coords);
+              int4 st;
+              st.xy = convert_int2(f_coords_floor);
+              st.zw = st.xy + (int2)(1, 1);
+              float2 t = f_coords - f_coords_floor;
+              bool stx_in = st.x >= 0 && st.x < sshape.x;
+              bool stz_in = st.z >= 0 && st.z < sshape.x;
+              bool sty_in = st.y >= 0 && st.y < sshape.y;
+              bool stw_in = st.w >= 0 && st.w < sshape.y;
+              float4 src0 = (stx_in && sty_in) ? convert_float4(src[TIDX(st.x, st.y, S, b, sshape.x, sshape.y, sshape.w)]) : (float4)(0.0f);
+              float4 src1 = (stz_in && sty_in) ? convert_float4(src[TIDX(st.z, st.y, S, b, sshape.x, sshape.y, sshape.w)]) : (float4)(0.0f);
+              float4 src2 = (stx_in && stw_in) ? convert_float4(src[TIDX(st.x, st.w, S, b, sshape.x, sshape.y, sshape.w)]) : (float4)(0.0f);
+              float4 src3 = (stz_in && stw_in) ? convert_float4(src[TIDX(st.z, st.w, S, b, sshape.x, sshape.y, sshape.w)]) : (float4)(0.0f);
+              FLT4 r = (FLT4)(mix(mix(src0, src1, t.x), mix(src2, src3, t.x), t.y));
+              {{Store}}
+            }
+            """;
+        AddTensor(node.Inputs[0]);
+        AddTensor(node.Inputs[1]);
+        ArgList.Add(new TensorArg(node.Outputs[0]));
+        ArgList.Add(ShapeArg(Dst));
+        ArgList.Add(new IntArg(Dst.C));
+    }
+}

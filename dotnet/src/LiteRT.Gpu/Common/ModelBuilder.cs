@@ -349,6 +349,9 @@ public static class ModelBuilder
     /// <summary>Registers an additional parser (the port's tasks for further ops plug in here).</summary>
     public static void Register(BuiltinOperator op, Func<IOperationParser> factory) => Parsers[op] = factory;
 
+    internal static IOperationParser? NewParser(TfLiteRegistration reg, bool allowQuantOps = false) =>
+        reg.BuiltinCode == BuiltinOperator.Custom ? CustomParsers.New(reg.CustomName) : NewParser(reg.BuiltinCode, allowQuantOps);
+
     internal static IOperationParser? NewParser(BuiltinOperator op, bool allowQuantOps = false) => op switch
     {
         // NewOperationParser: QUANTIZE (and DEQUANTIZE of runtime tensors) only in the quantized mode.
@@ -367,7 +370,7 @@ public static class ModelBuilder
     public static bool IsNodeSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg, bool allowQuantOps, out string? reason)
     {
         reason = null;
-        var parser = NewParser(reg.BuiltinCode, allowQuantOps);
+        var parser = NewParser(reg, allowQuantOps);
         if (parser == null)
         {
             reason = $"Operation is not supported: {reg.OpName}";
@@ -509,7 +512,7 @@ public static class ModelBuilder
         foreach (int nodeIndex in p.NodesToReplace)
         {
             var (node, reg) = context.GetNodeAndRegistration(nodeIndex);
-            var parser = NewParser(reg.BuiltinCode, allowQuantOps) ?? throw new GpuDelegateException($"No parser for {reg.OpName}");
+            var parser = NewParser(reg, allowQuantOps) ?? throw new GpuDelegateException($"No parser for {reg.OpName}");
             parser.Parse(node, reg, graph, new ObjectReader(context, graph, tensorToValue, node, allowQuantOps));
             CopyVariableTensorOutputs(context, node, reg, graph, tensorToValue, parser);
         }

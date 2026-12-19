@@ -160,48 +160,36 @@ internal static unsafe partial class QuantDepthwise
             new Span<int>(dst, pairW * cp).Clear();
             return;
         }
-        // Stage: (x + offset) as int16, zero outside the image and in padded channels.
-        var off = Vector256.Create((short)a.InputOffset);
+        // One pass: lane (j, ch) = v(x, ch) | v(x + dw, ch) << 16 with x = j·cs − pad, where v = input + offset as
+        // int16, zero outside the image and in padded channels (so those taps contribute nothing).
         sbyte* row = a.In + ((long)b * a.InH + iy) * a.InW * c;
-        for (int xp = 0; xp < stageW; xp++)
-        {
-            short* s = stage + (long)xp * cp;
-            int ix = xp - a.PadW;
-            if ((uint)ix >= (uint)a.InW)
-            {
-                new Span<short>(s, cp).Clear();
-                continue;
-            }
-            sbyte* src = row + (long)ix * c;
-            int ch = 0;
-            bool u8 = a.UInt8;
-            for (; ch <= c - 16; ch += 16)
-                ((u8 ? Avx2.ConvertToVector256Int16(Vector128.Load((byte*)src + ch)) : Avx2.ConvertToVector256Int16(Vector128.Load(src + ch))) + off)
-                    .Store(s + ch);
-            if (ch < c)
-            {
-                var raw = LoadPartial(src + ch, c - ch);
-                var v = (u8 ? Avx2.ConvertToVector256Int16(raw.AsByte()) : Avx2.ConvertToVector256Int16(raw)) + off;
-                // Zero the padded channels so they contribute nothing.
-                v &= Vector256.LessThan(Vector256.Create((short)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
-                    Vector256.Create((short)(c - ch)));
-                v.Store(s + ch);
-                ch += 16;
-            }
-        }
-        // Pair j: lane (j, ch) = stage[x][ch] | stage[x + dw][ch] << 16 with x = j·cs.
-        long dwOff = (long)dw * cp;
+        var off = Vector256.Create((short)a.InputOffset);
+        bool u8 = a.UInt8;
+        int tail = c % 16;
+        var tailMask = Vector256.LessThan(Vector256.Create((short)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector256.Create((short)tail));
         for (int xp = 0; xp < pairW; xp++)
         {
-            short* s0 = stage + (long)xp * cs * cp;
+            int ix0 = xp * cs - a.PadW, ix1 = ix0 + dw;
+            bool in0 = (uint)ix0 < (uint)a.InW, in1 = (uint)ix1 < (uint)a.InW;
+            sbyte* s0 = row + (long)ix0 * c, s1 = row + (long)ix1 * c;
             int* d = dst + (long)xp * cp;
             for (int ch = 0; ch < cp; ch += 16)
             {
-                var lo = Vector256.Load(s0 + ch).ToVector512Unsafe();
-                var hi = Vector256.Load(s0 + dwOff + ch).ToVector512Unsafe();
-                Avx512BW.PermuteVar32x16x2(lo, PairIdx, hi).AsInt32().Store(d + ch);
+                bool part = ch + 16 > c;
+                var lo = in0 ? Widen(s0 + ch, part, c - ch, u8, off, tailMask) : Vector256<short>.Zero;
+                var hi = in1 ? Widen(s1 + ch, part, c - ch, u8, off, tailMask) : Vector256<short>.Zero;
+                Avx512BW.PermuteVar32x16x2(lo.ToVector512Unsafe(), PairIdx, hi.ToVector512Unsafe()).AsInt32().Store(d + ch);
             }
         }
+    }
+
+    /// <summary>16 channels as (x + offset) int16; a partial block loads only its <paramref name="n"/> channels and zeroes the rest.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<short> Widen(sbyte* src, bool partial, int n, bool u8, Vector256<short> off, Vector256<short> tailMask)
+    {
+        var raw = partial ? LoadPartial(src, n) : Vector128.Load(src);
+        var v = (u8 ? Avx2.ConvertToVector256Int16(raw.AsByte()) : Avx2.ConvertToVector256Int16(raw)) + off;
+        return partial ? v & tailMask : v;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

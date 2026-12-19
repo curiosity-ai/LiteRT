@@ -515,8 +515,11 @@ epilogue, 8x32 VNNI tile, A rows (flip / im2col) built inside the GEMM tiles, pa
 (`QuantDepthwisePaired.cs`), threaded int8 elementwise, PAD row merging, and a worker pool that spins on a 2 ms
 budget (blocking after a few microseconds cost ~50 us per parallel kernel that followed a serial one).
 
-Next perf items: direct 3-channel stem convolution (HWC 3x3s2); int8 depthwise loop order (channel block outermost,
-as in the hybrid kernel); thread scaling of small float ops; fused softmax. Benchmarks need warm-up (tiered JIT): the tool runs 100 warm-up invocations by default.
+int8 depthwise paired rows are now built in one pass (int8 -> int16 + offset -> pair interleave, no int16 stage
+buffer): mobilenet_v2_int8 depthwise total ~1.8 -> ~1.6 ms. Measured there: requantization ~25% of the depthwise
+time, row building ~20%, the multiply loop the rest (not latency-bound: 8 accumulators instead of 4 changed nothing).
+
+Next perf items: direct 3-channel stem convolution (HWC 3x3s2); thread scaling of small float ops; fused softmax. Benchmarks need warm-up (tiered JIT): the tool runs 100 warm-up invocations by default.
 
 ## Known deviations from upstream
 

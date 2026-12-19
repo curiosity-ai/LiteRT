@@ -116,7 +116,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] SEGMENT_SUM, UNSORTED_SEGMENT_*, BUCKETIZE
 - [x] UNIQUE, SPARSE_TO_DENSE
 - [x] NON_MAX_SUPPRESSION_V4/V5 (libstdc++ heap order for tied scores)
-- [ ] DETECTION_POSTPROCESS (custom)
+- [x] DETECTION_POSTPROCESS (custom "TFLite_Detection_PostProcess": FlexBuffers options reader, float / uint8 inputs,
+      fast NMS with libstdc++ partial_sort tie order, regular NMS; goldens with tied scores)
 - [x] RANDOM_UNIFORM, RANDOM_STANDARD_NORMAL, MULTINOMIAL (Philox4x32-10 port; bit-exact streams across invokes)
 - [x] RFFT2D, COMPLEX_ABS, REAL, IMAG
 - [x] BITCAST, BITWISE_XOR, RIGHT_SHIFT
@@ -231,7 +232,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 894 passing.
+- `dotnet test` → 902 passing.
 
 ## Performance status (CPU)
 
@@ -288,6 +289,8 @@ im2col-free 3x3 conv. Benchmarks need warm-up (tiered JIT): the tool runs 100 wa
 - String paths of the element-moving kernels (GATHER, GATHER_ND, TILE, SLICE, STRIDED_SLICE) run the numeric int32
   kernel on an index map and then gather the strings in output order (upstream walks the indices with a
   `DynamicBuffer` per kernel); string EQUAL / NOT_EQUAL intern strings to int32 ids. Same outputs, shared validation.
+- DETECTION_POSTPROCESS regular NMS runs single-threaded (upstream splits classes across threads and merges
+  the per-thread top lists with a total order, so the result is the same).
 - Hashtable resources live in their own map (`InterpreterResources.Hashtables`) instead of sharing the typed
   `ResourceMap` with resource variables; ids from VAR_HANDLE and HASHTABLE options therefore cannot collide.
 

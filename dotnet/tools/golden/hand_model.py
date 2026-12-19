@@ -83,6 +83,20 @@ class HandModel:
     def output(self, *idx):
         self.outputs.extend(idx)
 
+    def custom_op(self, custom_code, inputs, outputs, options=None):
+        """Custom operator; `options` is a dict written as a FlexBuffers map (custom_options)."""
+        from flatbuffers import flexbuffers
+        key = ("CUSTOM", custom_code)
+        if key not in self.codes:
+            self.codes.append(key)
+        o = fb.OperatorT()
+        o.opcodeIndex = self.codes.index(key)
+        o.inputs, o.outputs = list(inputs), list(outputs)
+        if options is not None:
+            o.customOptions = list(flexbuffers.Dumps(options))
+            o.customOptionsFormat = fb.CustomOptionsFormat.FLEXBUFFERS
+        self.ops.append(o)
+
     def op(self, name, inputs, outputs, options_type=None, options=None, options2_type=None, options2=None,
            intermediates=None):
         code = getattr(fb.BuiltinOperator, name)
@@ -112,8 +126,12 @@ class HandModel:
         codes = []
         for c in self.codes:
             oc = fb.OperatorCodeT()
-            oc.builtinCode = c
-            oc.deprecatedBuiltinCode = min(c, 127)
+            if isinstance(c, tuple):
+                oc.builtinCode = oc.deprecatedBuiltinCode = fb.BuiltinOperator.CUSTOM
+                oc.customCode = c[1]
+            else:
+                oc.builtinCode = c
+                oc.deprecatedBuiltinCode = min(c, 127)
             oc.version = 1
             codes.append(oc)
         m.operatorCodes, m.subgraphs, m.buffers = codes, [sg], self.buffers

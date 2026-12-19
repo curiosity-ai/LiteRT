@@ -15,6 +15,9 @@ public sealed partial class BuiltinOpResolver : MutableOpResolver
     {
         void Add(BuiltinOperator op, TfLiteRegistration r) => AddBuiltin(op, r, 1, MaxVersion);
 
+        // Custom ops registered by upstream's BuiltinOpResolver (tflite/kernels/register.cc).
+        AddCustom(DetectionPostprocessKernel.CustomName, DetectionPostprocessKernel.Register());
+
         Add(BuiltinOperator.Add, AddKernel.Register());
         Add(BuiltinOperator.Sub, SubKernel.Register());
         Add(BuiltinOperator.Mul, MulKernel.Register());

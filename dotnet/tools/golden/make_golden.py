@@ -1413,6 +1413,59 @@ def _():
     return m.build(), [RNG.integers(0, 256, size=(1, 9, 9, 6)).astype(np.uint8)]
 
 
+def _ssd_inputs(num_boxes, num_classes_bg):
+    # Centers on a coarse grid with jitter so boxes overlap; scores quantized to 1/16 to create ties.
+    enc = (RNG.standard_normal((1, num_boxes, 4)) * 0.5).astype(np.float32)
+    cls = (np.round(RNG.uniform(0, 1, (1, num_boxes, num_classes_bg)) * 16) / 16).astype(np.float32)
+    yc = RNG.uniform(0.2, 0.8, num_boxes)
+    xc = RNG.uniform(0.2, 0.8, num_boxes)
+    hw = RNG.uniform(0.1, 0.4, (num_boxes, 2))
+    anchors = np.stack([yc, xc, hw[:, 0], hw[:, 1]], 1).astype(np.float32)
+    return enc, cls, anchors
+
+
+@case("detection_postprocess")
+def _():
+    m = hand_model()
+    nb, nc = 24, 4
+    enc, cls, anchors = _ssd_inputs(nb, nc + 1)
+    b = m.input("boxes", [1, nb, 4], np.float32)
+    s = m.input("scores", [1, nb, nc + 1], np.float32)
+    a = m.const("anchors", anchors)
+    outs = []
+    for i, (regular, per_det) in enumerate([(False, 1), (False, 3), (True, 1)]):
+        md = 6
+        o = [m.tensor(f"boxes{i}", [1, md * per_det, 4], np.float32), m.tensor(f"classes{i}", [1, md * per_det], np.float32),
+             m.tensor(f"scores{i}", [1, md * per_det], np.float32), m.tensor(f"num{i}", [1], np.float32)]
+        m.custom_op("TFLite_Detection_PostProcess", [b, s, a], o, {
+            "max_detections": md, "max_classes_per_detection": per_det, "detections_per_class": 4,
+            "use_regular_nms": regular, "nms_score_threshold": 0.3, "nms_iou_threshold": 0.45, "num_classes": nc,
+            "y_scale": 10.0, "x_scale": 10.0, "h_scale": 5.0, "w_scale": 5.0})
+        outs += o
+    m.output(*outs)
+    return m.build(), [enc, cls]
+
+
+@case("detection_postprocess_uint8")
+def _():
+    m = hand_model()
+    nb, nc = 20, 3
+    enc, cls, anchors = _ssd_inputs(nb, nc + 1)
+    qb = np.clip(np.round(enc / 0.02) + 128, 0, 255).astype(np.uint8)
+    qs = np.clip(np.round(cls / (1 / 255)), 0, 255).astype(np.uint8)
+    qa = np.clip(np.round(anchors / 0.005), 0, 255).astype(np.uint8)
+    b = m.input("boxes", [1, nb, 4], np.uint8, quant=(0.02, 128))
+    s = m.input("scores", [1, nb, nc + 1], np.uint8, quant=(1 / 255, 0))
+    a = m.const("anchors", qa, quant=(0.005, 0))
+    o = [m.tensor("boxes", [1, 5, 4], np.float32), m.tensor("classes", [1, 5], np.float32),
+         m.tensor("scores_o", [1, 5], np.float32), m.tensor("num", [1], np.float32)]
+    m.custom_op("TFLite_Detection_PostProcess", [b, s, a], o, {
+        "max_detections": 5, "max_classes_per_detection": 1, "nms_score_threshold": 0.2, "nms_iou_threshold": 0.5,
+        "num_classes": nc, "y_scale": 10.0, "x_scale": 10.0, "h_scale": 5.0, "w_scale": 5.0})
+    m.output(*o)
+    return m.build(), [qb, qs]
+
+
 # ---------------------------------------------------------------- recurrent
 @case("while_keras_lstm_seq")
 def _():

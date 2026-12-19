@@ -299,7 +299,7 @@ internal static unsafe class LstmInteger
         for (int i = 0; i < count; i++) output[i] = FixedPoint16.Tanh(input[i], integerBits);
     }
 
-    private static void CwiseMul(short* a, short* b, int count, int shift, short* output)
+    internal static void CwiseMul(short* a, short* b, int count, int shift, short* output)
     {
         for (int i = 0; i < count; i++) output[i] = (short)QuantizationUtil.RoundingDivideByPOT(a[i] * b[i], shift);
     }
@@ -334,7 +334,7 @@ internal static unsafe class LstmInteger
         else ApplyTanh(3, gate, nBatch * nCell, gate);
     }
 
-    private static void UpdateCell(int nBatch, int nCell, short* cellState, int cellStateScale, short* inputGate, short* forgetGate,
+    internal static void UpdateCell(int nBatch, int nCell, short* cellState, int cellStateScale, short* inputGate, short* forgetGate,
         short* cellGate, bool useCifg, short clip)
     {
         int count = nBatch * nCell;

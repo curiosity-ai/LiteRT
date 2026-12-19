@@ -1246,8 +1246,9 @@ def _():
     return m.build(), [randn(3, 2, 5), randn(3, 2, 5)]
 
 def _int_lstm(m, prefix, x, n_in, n_cell, n_out, batch, cifg=False, peephole=False, proj=False, ln=False, cell_clip=0.0,
-              proj_clip=0.0, seq=True, tm=False, out_shape=None):
-    """A full-integer (8x8 -> 16) LSTM op with hand-picked quantization (5 intermediates)."""
+              proj_clip=0.0, seq=True, tm=False, out_shape=None, x8=False):
+    """A full-integer LSTM op with hand-picked quantization: 8x8 -> 16 (5 intermediates) or, with x8,
+    8x8 -> 8 (12 intermediates, cell state scale 2^-15)."""
     from ai_edge_litert import schema_py_generated as fb
     q8 = lambda name, *shape, s=0.02: m.const(prefix + name, RNG.integers(-127, 128, shape).astype(np.int8), quant=(s, 0))
     q16 = lambda name, *shape, s=2.0 ** -10: m.const(prefix + name, RNG.integers(-20000, 20000, shape).astype(np.int16), quant=(s, 0))
@@ -1259,12 +1260,16 @@ def _int_lstm(m, prefix, x, n_in, n_cell, n_out, batch, cifg=False, peephole=Fal
            -1 if cifg else b32("ib", n_cell), b32("fb", n_cell), b32("cb", n_cell), b32("ob", n_cell),
            q8("pw", n_out, n_cell) if proj else -1, b32("pb", n_out) if proj else -1,
            m.tensor(prefix + "os", [batch, n_out], np.int8, quant=(0.03, 2), variable=True),
-           m.tensor(prefix + "cs", [batch, n_cell], np.int16, quant=(2.0 ** -11, 0), variable=True)]
+           m.tensor(prefix + "cs", [batch, n_cell], np.int16, quant=(2.0 ** (-15 if x8 else -11), 0), variable=True)]
     if ln:
         ins += [-1 if cifg else q16("lni", n_cell, s=2.0 ** -12), q16("lnf", n_cell, s=2.0 ** -12),
                 q16("lnc", n_cell, s=2.0 ** -12), q16("lno", n_cell, s=2.0 ** -12)]
-    inter = [m.tensor(prefix + f"inter{k}", [0], np.int16, quant=(0.0007 + 0.0001 * k, 0)) for k in range(4)]
-    inter.append(m.tensor(prefix + "hidden", [0], np.int8, quant=(0.006, -3)))
+    if x8:
+        inter = [m.tensor(prefix + f"inter{k}", [0], np.int16, quant=(2.0 ** -12, 0)) if k % 3 == 0 else
+                 m.tensor(prefix + f"inter{k}", [0], np.int8, quant=(0.04 + 0.005 * k, k % 5 - 2)) for k in range(12)]
+    else:
+        inter = [m.tensor(prefix + f"inter{k}", [0], np.int16, quant=(0.0007 + 0.0001 * k, 0)) for k in range(4)]
+        inter.append(m.tensor(prefix + "hidden", [0], np.int8, quant=(0.006, -3)))
     o = m.tensor(prefix + "out", out_shape, np.int8, quant=(0.03, 2))
     if seq:
         opt = fb.UnidirectionalSequenceLSTMOptionsT(); opt.timeMajor = tm
@@ -1292,6 +1297,20 @@ def _():
     ]
     m.output(*outs)
     return m.build(), [RNG.integers(-128, 128, (2, 3, 6)).astype(np.int8), RNG.integers(-128, 128, (2, 6)).astype(np.int8)]
+
+
+@case("q_lstm_int8x8_8")
+def _():
+    # Full-integer LSTM op, 8x8 -> 8 (12 intermediates): CIFG and non-CIFG (input gate ignored upstream), clips.
+    INVOKES["q_lstm_int8x8_8"] = 3
+    m = hand_model()
+    x1 = m.input("x1", [2, 6], np.int8, quant=(0.04, -1))
+    outs = [
+        _int_lstm(m, "a", x1, 6, 8, 4, 2, cifg=True, ln=True, proj=True, seq=False, out_shape=[2, 4], x8=True),
+        _int_lstm(m, "b", x1, 6, 8, 8, 2, ln=True, proj=True, seq=False, cell_clip=0.5, proj_clip=1.0, out_shape=[2, 8], x8=True),
+    ]
+    m.output(*outs)
+    return m.build(), [RNG.integers(-128, 128, (2, 6)).astype(np.int8)]
 
 
 @case("lstm_basic")

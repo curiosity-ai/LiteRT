@@ -318,6 +318,7 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         public bool UseLayerNorm, Hybrid, Integer;
         public LstmEvalHybrid.Cell? HybridCell;
         public LstmInteger.Params? IntegerParams;
+        public LstmInteger8x8_8.Params? Integer8Params;
         public readonly LstmEvalFloat.Cell Cell = new();
         public void Dispose() => Cell.Dispose();
     }
@@ -345,10 +346,10 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         d.Integer = input.Type == TfLiteType.Int8;
         if (d.Integer)
         {
-            // Full-integer LSTM: 5 intermediates select the 8x8 -> 16 kernel (lstm.cc also has an 8x8 -> 8
-            // variant with 12 intermediates).
-            EnsureMsg(n.Intermediates.Length == 5,
-                $"Integer LSTM with {n.Intermediates.Length} intermediates (8x8->8) is not supported yet by the C# port.");
+            // Full-integer LSTM: 5 intermediates select the 8x8 -> 16 kernel; the LSTM op (lstm.cc) also has
+            // the 8x8 -> 8 variant with 12 intermediates.
+            if (p.IsLstmOp) Ensure(n.Intermediates.Length is 5 or 12);
+            else Ensure(n.Intermediates.Length == 5);
             EnsureTypesEq(i2o.Type, TfLiteType.Int8);
         }
         else
@@ -384,7 +385,10 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         if (s != TfLiteStatus.Ok) return s;
         if (d.Integer)
         {
-            d.IntegerParams = LstmInteger.Populate(c, n, d.UseLayerNorm, p.CellClip, p.ProjClip);
+            d.IntegerParams = null;
+            d.Integer8Params = null;
+            if (n.Intermediates.Length == 12) d.Integer8Params = LstmInteger8x8_8.Populate(c, n, p.CellClip, p.ProjClip, nBatch, nCell);
+            else d.IntegerParams = LstmInteger.Populate(c, n, d.UseLayerNorm, p.CellClip, p.ProjClip);
             return TfLiteStatus.Ok;
         }
 
@@ -545,6 +549,18 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         };
         var i2o = GetInput(c, n, LstmTensors.InputToOutputWeights);
         var r2o = GetInput(c, n, LstmTensors.RecurrentToOutputWeights);
+        if (d.Integer8Params != null)
+        {
+            var w8 = new LstmInteger8x8_8.Weights
+            {
+                I2f = w.I2f, I2c = w.I2c, I2o = w.I2o, R2f = w.R2f, R2c = w.R2c, R2o = w.R2o, Proj = w.Proj,
+                LnF = w.LnF, LnC = w.LnC, LnO = w.LnO, BiasF = w.BiasF, BiasC = w.BiasC, BiasO = w.BiasO,
+                ProjBias = S32(Opt(LstmTensors.ProjectionBias)),
+            };
+            LstmInteger8x8_8.Eval(d.Integer8Params, w8, GetInput(c, n, LstmTensors.Input), GetInput(c, n, LstmTensors.OutputState),
+                GetInput(c, n, LstmTensors.CellState), GetOutput(c, n, 0), i2o.Dims[0], r2o.Dims[1]);
+            return TfLiteStatus.Ok;
+        }
         // The LSTM op (one time step) runs time-major, as upstream.
         LstmInteger.Eval(d.IntegerParams!, w, GetInput(c, n, LstmTensors.Input), p.TimeMajor || p.IsLstmOp,
             GetInput(c, n, LstmTensors.OutputState), GetInput(c, n, LstmTensors.CellState), GetOutput(c, n, 0), i2o.Dims[0], r2o.Dims[1]);

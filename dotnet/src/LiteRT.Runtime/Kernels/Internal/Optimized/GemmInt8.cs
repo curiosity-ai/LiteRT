@@ -86,6 +86,40 @@ public unsafe struct Int8OutputStage
     public int ActMin, ActMax;
 }
 
+/// <summary>
+/// Supplies rows of the unsigned (x + 128) A operand to the GEMM tiles. Sources that build rows (int8 flip,
+/// im2col) do it inside the worker that consumes them, on a per-thread scratch of MR·Kp bytes, so the
+/// input never makes a serial pass through one core's cache.
+/// </summary>
+public unsafe interface IInt8ASource
+{
+    /// <summary>Returns rows [m0, m0 + rows) with stride <see cref="Lda"/>; may fill and return <paramref name="scratch"/>.</summary>
+    byte* Rows(int m0, int rows, byte* scratch);
+    int Lda { get; }
+}
+
+/// <summary>A already in (x + 128) form.</summary>
+public unsafe struct DirectA : IInt8ASource
+{
+    public byte* A;
+    public int Ld;
+    public readonly byte* Rows(int m0, int rows, byte* scratch) => A + (long)m0 * Ld;
+    public readonly int Lda => Ld;
+}
+
+/// <summary>Int8 rows of K values (stride LdSrc), flipped to (x + 128) and zero padded to Kp on the fly.</summary>
+public unsafe struct FlipA : IInt8ASource
+{
+    public sbyte* Src;
+    public int LdSrc, K, Kp;
+    public readonly byte* Rows(int m0, int rows, byte* scratch)
+    {
+        GemmInt8.ToUnsignedPadded(Src + (long)m0 * LdSrc, rows, K, LdSrc, scratch, Kp);
+        return scratch;
+    }
+    public readonly int Lda => Kp;
+}
+
 /// <summary>Consumes a tile of raw accumulators acc[r*16 + j] = Σ_k (A[m0+r,k]+128)·W[n0+j,k].</summary>
 public unsafe interface IInt8Epilogue
 {
@@ -237,40 +271,79 @@ public static unsafe class GemmInt8
     /// </summary>
     public static void Run(int m, int n, byte* a, int lda, PackedInt8Matrix w, in Int8OutputStage stage,
         sbyte* c, int ldc, CpuBackendContext? ctx) =>
-        Run(m, n, a, lda, w, new RequantEpilogue { Stage = stage, C = c, Ldc = ldc }, ctx);
+        Run(m, n, new DirectA { A = a, Ld = lda }, w, new RequantEpilogue { Stage = stage, C = c, Ldc = ldc }, ctx);
+
+    /// <summary>Requantizing GEMM with A rows produced by <typeparamref name="TA"/> inside the tiles.</summary>
+    public static void Run<TA>(int m, int n, in TA a, PackedInt8Matrix w, in Int8OutputStage stage,
+        sbyte* c, int ldc, CpuBackendContext? ctx) where TA : struct, IInt8ASource =>
+        Run(m, n, in a, w, new RequantEpilogue { Stage = stage, C = c, Ldc = ldc }, ctx);
+
+    public static void Run<TEpi>(int m, int n, byte* a, int lda, PackedInt8Matrix w, in TEpi epi, CpuBackendContext? ctx)
+        where TEpi : struct, IInt8Epilogue =>
+        Run(m, n, new DirectA { A = a, Ld = lda }, w, in epi, ctx);
 
     /// <summary>Σ_k Ŵ·Â for every tile, handed to <typeparamref name="TEpi"/> (requantize or hybrid float output).</summary>
-    public static void Run<TEpi>(int m, int n, byte* a, int lda, PackedInt8Matrix w, in TEpi epi, CpuBackendContext? ctx)
-        where TEpi : struct, IInt8Epilogue
+    public static void Run<TA, TEpi>(int m, int n, in TA a, PackedInt8Matrix w, in TEpi epi, CpuBackendContext? ctx)
+        where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
         if (m == 0 || n == 0) return;
-        var g = new Args { M = m, N = n, A = a, Lda = lda, W = w.Data, Kp = w.Kp, Panels = w.Panels };
+        var g = new Args { M = m, N = n, W = w.Data, Kp = w.Kp, Panels = w.Panels };
         int rowBlocks = (m + MR - 1) / MR;
         long tiles = (long)rowBlocks * g.Panels;
         long work = (long)m * n * w.Kp;
         int threads = ctx?.EffectiveNumThreads ?? 1;
         if (threads <= 1 || work < (1 << 18) || tiles == 1)
         {
-            RunTiles(in g, in epi, 0, tiles);
+            RunTiles(in g, in a, in epi, 0, tiles);
             return;
         }
+        // Whole row blocks per task where possible, so A rows are built once.
         int tasks = (int)Math.Min(tiles, threads * 4L);
-        var task = new TilesTask<TEpi> { G = g, E = epi };
+        if (rowBlocks >= tasks)
+        {
+            var rtask = new RowBlocksTask<TA, TEpi> { G = g, A = a, E = epi };
+            ctx!.ExecuteRanges(tasks, rowBlocks, ref rtask);
+            return;
+        }
+        var task = new TilesTask<TA, TEpi> { G = g, A = a, E = epi };
         ctx!.ExecuteRanges(tasks, tiles, ref task);
     }
 
-    private struct TilesTask<TEpi> : IRangeTask where TEpi : struct, IInt8Epilogue
+    private struct TilesTask<TA, TEpi> : IRangeTask where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
         public Args G;
+        public TA A;
         public TEpi E;
-        public void Run(long start, long end) => RunTiles(in G, in E, start, end);
+        public void Run(long start, long end) => RunTiles(in G, in A, in E, start, end);
+    }
+
+    private struct RowBlocksTask<TA, TEpi> : IRangeTask where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
+    {
+        public Args G;
+        public TA A;
+        public TEpi E;
+        public void Run(long start, long end) => RunTiles(in G, in A, in E, start * G.Panels, end * G.Panels);
     }
 
     private struct Args
     {
-        public int M, N, Lda, Kp, Panels;
-        public byte* A;
+        public int M, N, Kp, Panels;
         public sbyte* W;
+    }
+
+    [ThreadStatic] private static byte* _scratch;
+    [ThreadStatic] private static long _scratchCap;
+
+    /// <summary>Per-thread A scratch (grown once, never freed: pool threads live as long as the process).</summary>
+    private static byte* Scratch(long bytes)
+    {
+        if (_scratchCap < bytes)
+        {
+            if (_scratch != null) NativeMemory.AlignedFree(_scratch);
+            _scratch = (byte*)NativeMemory.AlignedAlloc((nuint)bytes, 64);
+            _scratchCap = bytes;
+        }
+        return _scratch;
     }
 
     private struct RequantEpilogue : IInt8Epilogue
@@ -283,10 +356,16 @@ public static unsafe class GemmInt8
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void RunTiles<TEpi>(in Args g, in TEpi epi, long start, long end) where TEpi : struct, IInt8Epilogue
+    private static void RunTiles<TA, TEpi>(in Args g, in TA a, in TEpi epi, long start, long end)
+        where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
+        if (start >= end) return;
         int* acc = stackalloc int[MR * PackedInt8Matrix.Panel];
         int p = (int)(start % g.Panels), rb = (int)(start / g.Panels);
+        byte* scratch = Scratch((long)MR * g.Kp);
+        int lda = a.Lda;
+        int curRb = -1;
+        byte* ap = null;
         for (long i = start; i < end; i++, p++)
         {
             if (p == g.Panels) { p = 0; rb++; }
@@ -295,9 +374,13 @@ public static unsafe class GemmInt8
             int n0 = p * PackedInt8Matrix.Panel;
             int cols = Math.Min(PackedInt8Matrix.Panel, g.N - n0);
             sbyte* bp = g.W + (long)p * g.Kp * PackedInt8Matrix.Panel;
-            byte* ap = g.A + (long)m0 * g.Lda;
-            if (UseVnni) TileVnni(rows, g.Kp, ap, g.Lda, bp, acc);
-            else TileScalar(rows, g.Kp, ap, g.Lda, bp, acc);
+            if (rb != curRb)
+            {
+                ap = a.Rows(m0, rows, scratch);
+                curRb = rb;
+            }
+            if (UseVnni) TileVnni(rows, g.Kp, ap, lda, bp, acc);
+            else TileScalar(rows, g.Kp, ap, lda, bp, acc);
             epi.Apply(rows, cols, acc, m0, n0);
         }
     }

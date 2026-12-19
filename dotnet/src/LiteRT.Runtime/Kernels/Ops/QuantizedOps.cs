@@ -261,13 +261,38 @@ internal static unsafe partial class QuantArith
     /// run is processed contiguously (a broadcast scalar operand is expanded into a small buffer).
     /// Element-wise arithmetic is unchanged, so results equal the reference broadcast kernels.
     /// </summary>
-    private static void EvalInt8Broadcast(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
+    private struct FlatTask : IRangeTask
+    {
+        public Int8Arith K;
+        public QuantArithParams P;
+        public sbyte* A, B, O;
+        public long N;
+        public void Run(long start, long end)
+        {
+            // Ranges are in 16-element blocks; the last one also covers the tail.
+            long n = N;
+            long s0 = start * 16, e0 = Math.Min(end * 16, n);
+            EvalInt8Flat(in K, P, A + s0, B + s0, O + s0, e0 - s0);
+        }
+    }
+
+    private static void EvalInt8Broadcast(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output,
+        CpuBackendContext? ctx)
     {
         int rank = output.Dims.Length;
         long total = output.NumElements;
         if (total == 0) return;
         if (in1.NumElements == total && in2.NumElements == total)
         {
+            // Port note: upstream's builtin int8 ADD/MUL are single-threaded; elementwise work is split
+            // across the CPU backend's threads here (results are per element, so identical).
+            int threads = ctx?.EffectiveNumThreads ?? 1;
+            if (threads > 1 && total >= 1 << 15)
+            {
+                var task = new FlatTask { K = MakeInt8Arith(op, p), P = p, N = total, A = (sbyte*)in1.Data, B = (sbyte*)in2.Data, O = (sbyte*)output.Data };
+                ctx!.ExecuteRanges(threads, (total + 15) / 16, ref task);
+                return;
+            }
             EvalInt8Flat(op, p, (sbyte*)in1.Data, (sbyte*)in2.Data, (sbyte*)output.Data, total);
             return;
         }
@@ -303,10 +328,11 @@ internal static unsafe partial class QuantArith
         long outer = total / inner;
         long o1 = 0, o2 = 0;
         sbyte* x = (sbyte*)in1.Data, y = (sbyte*)in2.Data, o = (sbyte*)output.Data;
+        var kk = MakeInt8Arith(op, p);
         for (long r = 0; r < outer; r++)
         {
             sbyte* dst = o + r * inner;
-            if (a1 == 1 && a2 == 1) EvalInt8Flat(op, p, x + o1, y + o2, dst, inner);
+            if (a1 == 1 && a2 == 1) EvalInt8Flat(in kk, p, x + o1, y + o2, dst, inner);
             else
             {
                 for (long c0 = 0; c0 < inner; c0 += Chunk)
@@ -316,8 +342,8 @@ internal static unsafe partial class QuantArith
                     sbyte* pb = a2 == 1 ? y + o2 + c0 : tmp;
                     if (a1 == 0) new Span<sbyte>(tmp, len).Fill(x[o1]);
                     if (a2 == 0) new Span<sbyte>(tmp, len).Fill(y[o2]);
-                    if (a1 == 0 && a2 == 0) { EvalInt8Flat(op, p, x + o1, y + o2, dst + c0, 1); new Span<sbyte>(dst + c0, len).Fill(dst[c0]); }
-                    else EvalInt8Flat(op, p, pa, pb, dst + c0, len);
+                    if (a1 == 0 && a2 == 0) { EvalInt8Flat(in kk, p, x + o1, y + o2, dst + c0, 1); new Span<sbyte>(dst + c0, len).Fill(dst[c0]); }
+                    else EvalInt8Flat(in kk, p, pa, pb, dst + c0, len);
                 }
             }
             for (int k = 1; k < nd; k++)
@@ -342,53 +368,79 @@ internal static unsafe partial class QuantArith
         }
     }
 
+    /// <summary>Vector constants of the int8 ADD/SUB/MUL/SQUARED_DIFFERENCE kernel, built once per Eval.</summary>
+    private struct Int8Arith
+    {
+        public Op Op;
+        public Vector512<int> Off1, Off2, OutOff, Mn, Mx;
+        public Vector512<uint> Lsh;
+        public Requantize.Params Q1, Q2, Qo;
+    }
+
+    private static Int8Arith MakeInt8Arith(Op op, QuantArithParams p)
+    {
+        static Requantize.Params Q(int m, int shift) => Requantize.Prepare(Vector512.Create(m),
+            Vector512.Create(shift > 0 ? shift : 0), Vector512.Create(shift > 0 ? 0 : -shift));
+        return new Int8Arith
+        {
+            Op = op,
+            Off1 = Vector512.Create(p.Input1Offset), Off2 = Vector512.Create(p.Input2Offset), OutOff = Vector512.Create(p.OutputOffset),
+            Mn = Vector512.Create(p.ActMin), Mx = Vector512.Create(p.ActMax), Lsh = Vector512.Create((uint)p.LeftShift),
+            // MultiplyByQuantizedMultiplierSmallerThanOneExp(x, m, s) == MBQM with shift s <= 0.
+            Q1 = Q(p.Input1Multiplier, p.Input1Shift), Q2 = Q(p.Input2Multiplier, p.Input2Shift), Qo = Q(p.OutputMultiplier, p.OutputShift),
+        };
+    }
+
     private static void EvalInt8Flat(Op op, QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
     {
+        var k = MakeInt8Arith(op, p);
+        EvalInt8Flat(in k, p, a, b, o, n);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long MulInt8Vec(in Int8Arith k, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        var off1 = k.Off1; var off2 = k.Off2; var outOff = k.OutOff; var mn = k.Mn; var mx = k.Mx;
+        var qo = k.Qo;
+        var lo16 = Vector512.Create(0xFFFF);
         long i = 0;
-        var off1 = Vector512.Create(p.Input1Offset);
-        var off2 = Vector512.Create(p.Input2Offset);
-        var outOff = Vector512.Create(p.OutputOffset);
-        var mn = Vector512.Create(p.ActMin);
-        var mx = Vector512.Create(p.ActMax);
-        var zero = Vector512<int>.Zero;
-        static (Vector512<int> ls, Vector512<int> rs) Sh(int shift) =>
-            (Vector512.Create(shift > 0 ? shift : 0), Vector512.Create(shift > 0 ? 0 : -shift));
-        var (ols, ors) = Sh(p.OutputShift);
-        var om = Vector512.Create(p.OutputMultiplier);
-        var qo = Requantize.Prepare(om, ols, ors);
-        if (op == Op.Mul)
+        for (; i <= n - 16; i += 16)
         {
-            for (; i <= n - 16; i += 16)
-            {
-                var x = Avx512F.ConvertToVector512Int32(Vector128.Load(a + i)) + off1;
-                var y = Avx512F.ConvertToVector512Int32(Vector128.Load(b + i)) + off2;
-                var r = Requantize.Apply(x * y, in qo) + outOff;
-                Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
-            }
+            var x = Avx512F.ConvertToVector512Int32(Vector128.Load(a + i)) + off1;
+            var y = Avx512F.ConvertToVector512Int32(Vector128.Load(b + i)) + off2;
+            // (x + off) and (y + off) fit int16: vpmaddwd with y's high halves cleared is exactly x·y.
+            var xy = Avx512BW.MultiplyAddAdjacent(x.AsInt16(), (y & lo16).AsInt16());
+            var r = Requantize.Apply(xy, in qo) + outOff;
+            Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
         }
-        else
+        return i;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long AddInt8Vec(in Int8Arith k, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        var off1 = k.Off1; var off2 = k.Off2; var outOff = k.OutOff; var mn = k.Mn; var mx = k.Mx; var vlsh = k.Lsh;
+        var q1 = k.Q1; var q2 = k.Q2; var qo = k.Qo;
+        Op op = k.Op;
+        long i = 0;
+        for (; i <= n - 16; i += 16)
         {
-            // MultiplyByQuantizedMultiplierSmallerThanOneExp(x, m, s) == MBQM with shift s <= 0.
-            var (l1, r1) = Sh(p.Input1Shift);
-            var (l2, r2) = Sh(p.Input2Shift);
-            var m1 = Vector512.Create(p.Input1Multiplier);
-            var m2 = Vector512.Create(p.Input2Multiplier);
-            var vlsh = Vector512.Create((uint)p.LeftShift);
-            var q1 = Requantize.Prepare(m1, l1, r1);
-            var q2 = Requantize.Prepare(m2, l2, r2);
-            for (; i <= n - 16; i += 16)
-            {
-                var x = Avx512F.ShiftLeftLogicalVariable(Avx512F.ConvertToVector512Int32(Vector128.Load(a + i)) + off1, vlsh);
-                var y = Avx512F.ShiftLeftLogicalVariable(Avx512F.ConvertToVector512Int32(Vector128.Load(b + i)) + off2, vlsh);
-                var sx = Requantize.Apply(x, in q1);
-                var sy = Requantize.Apply(y, in q2);
-                var sum = op == Op.Add ? sx + sy : sx - sy;
-                if (op == Op.SquaredDiff) sum *= sum;
-                var r = Requantize.Apply(sum, in qo) + outOff;
-                Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
-            }
+            var x = Avx512F.ShiftLeftLogicalVariable(Avx512F.ConvertToVector512Int32(Vector128.Load(a + i)) + off1, vlsh);
+            var y = Avx512F.ShiftLeftLogicalVariable(Avx512F.ConvertToVector512Int32(Vector128.Load(b + i)) + off2, vlsh);
+            var sx = Requantize.Apply(x, in q1);
+            var sy = Requantize.Apply(y, in q2);
+            var sum = op == Op.Add ? sx + sy : sx - sy;
+            if (op == Op.SquaredDiff) sum *= sum;
+            var r = Requantize.Apply(sum, in qo) + outOff;
+            Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
         }
-        _ = zero;
+        return i;
+    }
+
+    private static void EvalInt8Flat(in Int8Arith k, QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        Op op = k.Op;
+        long i = op == Op.Mul ? MulInt8Vec(in k, a, b, o, n) : AddInt8Vec(in k, a, b, o, n);
         for (; i < n; i++)
         {
             int x = a[i], y = b[i], raw;
@@ -498,7 +550,8 @@ internal static unsafe partial class QuantArith
 
     public enum Op { Add, Sub, Mul, SquaredDiff }
 
-    public static void Eval(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
+    public static void Eval(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output,
+        CpuBackendContext? ctx = null)
     {
         if (p.Pot16)
         {
@@ -514,7 +567,7 @@ internal static unsafe partial class QuantArith
         }
         if (output.Type == TfLiteType.Int8 && Requantize.IsSupported)
         {
-            EvalInt8Broadcast(op, p, in1, in2, output);
+            EvalInt8Broadcast(op, p, in1, in2, output, ctx);
             return;
         }
         EvalGeneric(op, p, in1, in2, output);
@@ -804,35 +857,29 @@ internal static unsafe class QuantConv
         {
             var gd = data.Groups[g];
             int kp = gd.Packed.Kp;
-            byte* col = gd.Scratch.Ensure((long)rows * kp);
             for (int b = 0; b < batches; b++)
             {
                 sbyte* inB = (sbyte*)input.Data + (long)b * inH * inW * inC;
-                if (pointwise)
-                {
-                    GemmInt8.ToUnsignedPadded(inB, rows, inC, inC, col, kp);
-                }
-                else
-                {
-                    var args = new Im2ColArgs
-                    {
-                        In = inB, Col = col, InH = inH, InW = inW, InC = inC, CStart = g * fc, Fc = fc, Fh = fh, Fw = fw,
-                        Sh = p.StrideHeight, Sw = p.StrideWidth, Dh = p.DilationHeightFactor, Dw = p.DilationWidthFactor,
-                        PadH = pad.Height, PadW = pad.Width, OutW = outW, Kg = kg, Kp = kp, PadValue = padValue,
-                    };
-                    int threads = ctx.EffectiveNumThreads;
-                    if (threads <= 1 || (long)rows * kp < 1 << 16) Im2Col(in args, 0, outH);
-                    else
-                    {
-                        var task = new Im2ColTask { A = args };
-                        ctx.ExecuteRanges(Math.Min(threads, outH), outH, ref task);
-                    }
-                }
+                sbyte* outB = (sbyte*)output.Data + (long)b * rows * outC + g * cg;
                 fixed (int* eb = gd.EffectiveBias) fixed (int* m = gd.Multiplier) fixed (int* s = gd.Shift)
                 fixed (int* ls = gd.LeftShift) fixed (int* rs = gd.RightShift)
                 {
-                    GemmInt8.Run(rows, cg, col, kp, gd.Packed, gd.Stage(eb, m, s, ls, rs),
-                        (sbyte*)output.Data + (long)b * rows * outC + g * cg, outC, ctx);
+                    var stage = gd.Stage(eb, m, s, ls, rs);
+                    if (pointwise)
+                    {
+                        var src = new FlipA { Src = inB, LdSrc = inC, K = inC, Kp = kp };
+                        GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
+                    }
+                    else
+                    {
+                        var src = new Im2ColA
+                        {
+                            In = inB, InH = inH, InW = inW, InC = inC, CStart = g * fc, Fc = fc, Fh = fh, Fw = fw,
+                            Sh = p.StrideHeight, Sw = p.StrideWidth, Dh = p.DilationHeightFactor, Dw = p.DilationWidthFactor,
+                            PadH = pad.Height, PadW = pad.Width, OutW = outW, Kg = kg, Kp = kp, PadValue = padValue,
+                        };
+                        GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
+                    }
                 }
             }
         }
@@ -842,68 +889,69 @@ internal static unsafe class QuantConv
         (byte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
         32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63); }
 
-    private struct Im2ColTask : IRangeTask
-    {
-        public Im2ColArgs A;
-        public void Run(long start, long end) => Im2Col(in A, (int)start, (int)end);
-    }
-
-    private struct Im2ColArgs
+    /// <summary>im2col rows (one per output pixel) built inside the GEMM tiles; see <see cref="IInt8ASource"/>.</summary>
+    private struct Im2ColA : IInt8ASource
     {
         public sbyte* In;
-        public byte* Col;
         public int InH, InW, InC, CStart, Fc, Fh, Fw, Sh, Sw, Dh, Dw, PadH, PadW, OutW, Kg, Kp;
         public byte PadValue;
+        public readonly int Lda => Kp;
+        public readonly byte* Rows(int m0, int rows, byte* scratch)
+        {
+            Im2Col(in this, m0, rows, scratch);
+            return scratch;
+        }
     }
 
     /// <summary>im2col in the (x + 128) unsigned domain; padding with the input zero point makes
     /// out-of-image taps contribute W·(zp + input_offset) = 0, exactly as the reference kernel skips them.</summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-    private static void Im2Col(in Im2ColArgs a, int y0, int y1)
+    private static void Im2Col(in Im2ColA a, int m0, int count, byte* col)
     {
         sbyte* inB = a.In;
         int inH = a.InH, inW = a.InW, inC = a.InC, fc = a.Fc, fh = a.Fh, fw = a.Fw, kp = a.Kp, kg = a.Kg;
-        for (int oy = y0; oy < y1; oy++)
-            for (int ox = 0; ox < a.OutW; ox++)
+        for (int r = 0; r < count; r++)
+        {
+            int oy = (m0 + r) / a.OutW, ox = (m0 + r) % a.OutW;
+            byte* dst = col + (long)r * kp;
+            int iy0 = oy * a.Sh - a.PadH, ix0 = ox * a.Sw - a.PadW;
+            bool rowContiguous = a.Dw == 1 && fc == inC && ix0 >= 0 && ix0 + fw <= inW && fw * fc <= 64 && Avx512BW.IsSupported;
+            for (int ky = 0; ky < fh; ky++)
             {
-                byte* dst = a.Col + ((long)oy * a.OutW + ox) * kp;
-                int iy0 = oy * a.Sh - a.PadH, ix0 = ox * a.Sw - a.PadW;
-                bool rowContiguous = a.Dw == 1 && fc == inC && ix0 >= 0 && ix0 + fw <= inW && fw * fc <= 64 && Avx512BW.IsSupported;
-                for (int ky = 0; ky < fh; ky++)
+                int iy = iy0 + ky * a.Dh;
+                if (rowContiguous && (uint)iy < (uint)inH)
                 {
-                    int iy = iy0 + ky * a.Dh;
-                    if (rowContiguous && (uint)iy < (uint)inH)
+                    // The fw taps of this row are fw·C contiguous input bytes: one masked copy.
+                    int n = fw * fc;
+                    byte* s = (byte*)(inB + ((long)iy * inW + ix0) * inC);
+                    var m = Vector512.LessThan(ByteIota, Vector512.Create((byte)n));
+                    var v = Avx512BW.MaskLoad(s, m, Vector512<byte>.Zero) ^ Vector512.Create((byte)0x80);
+                    Avx512BW.MaskStore(dst + ky * n, m, v);
+                    continue;
+                }
+                for (int kx = 0; kx < fw; kx++)
+                {
+                    int ix = ix0 + kx * a.Dw;
+                    byte* d = dst + (ky * fw + kx) * fc;
+                    if ((uint)iy < (uint)inH && (uint)ix < (uint)inW)
                     {
-                        // The fw taps of this row are fw·C contiguous input bytes: one masked copy.
-                        int n = fw * fc;
-                        byte* s = (byte*)(inB + ((long)iy * inW + ix0) * inC);
-                        var m = Vector512.LessThan(ByteIota, Vector512.Create((byte)n));
-                        var v = Avx512BW.MaskLoad(s, m, Vector512<byte>.Zero) ^ Vector512.Create((byte)0x80);
-                        Avx512BW.MaskStore(dst + ky * n, m, v);
-                        continue;
+                        byte* s = (byte*)(inB + ((long)iy * inW + ix) * inC + a.CStart);
+                        int ch = 0;
+                        var flip = Vector128.Create((byte)0x80);
+                        for (; ch <= fc - 16; ch += 16) (Vector128.Load(s + ch) ^ flip).Store(d + ch);
+                        for (; ch < fc; ch++) d[ch] = (byte)(s[ch] ^ 0x80);
                     }
-                    for (int kx = 0; kx < fw; kx++)
+                    else
                     {
-                        int ix = ix0 + kx * a.Dw;
-                        byte* d = dst + (ky * fw + kx) * fc;
-                        if ((uint)iy < (uint)inH && (uint)ix < (uint)inW)
-                        {
-                            byte* s = (byte*)(inB + ((long)iy * inW + ix) * inC + a.CStart);
-                            int ch = 0;
-                            var flip = Vector128.Create((byte)0x80);
-                            for (; ch <= fc - 16; ch += 16) (Vector128.Load(s + ch) ^ flip).Store(d + ch);
-                            for (; ch < fc; ch++) d[ch] = (byte)(s[ch] ^ 0x80);
-                        }
-                        else
-                        {
-                            new Span<byte>(d, fc).Fill(a.PadValue);
-                        }
+                        new Span<byte>(d, fc).Fill(a.PadValue);
                     }
                 }
-                for (int kk = kg; kk < kp; kk++) dst[kk] = 0;
             }
+            for (int kk = kg; kk < kp; kk++) dst[kk] = 0;
+        }
     }
 }
+
 
 // ------------------------------------------------------------------- DEPTHWISE_CONV_2D (int8)
 internal static unsafe partial class QuantDepthwise
@@ -1590,8 +1638,12 @@ internal static unsafe class QuantMean
         if (_tempSum == null || _tempSum.Length < Math.Max(numOutputs, 1)) _tempSum = new int[Math.Max(numOutputs, 1)];
         var tempSum = _tempSum;
         Array.Clear(tempSum, 0, (int)Math.Max(numOutputs, 1));
-        for (long i = 0; i < numOutputs; i++) QuantizeKernel.Store(output, i, 0);
-        foreach (int d in input.Dims) if (d == 0) return;
+        foreach (int d in input.Dims)
+            if (d == 0)
+            {
+                for (long i = 0; i < numOutputs; i++) QuantizeKernel.Store(output, i, 0);
+                return;
+            }
         // ReduceSumImpl over raw values.
         int rank = input.Dims.Length;
         long total = input.NumElements;
@@ -1631,7 +1683,23 @@ internal static unsafe class QuantMean
             sh = outputShift - shift;
         }
         int inZp = input.Params.ZeroPoint, outZp = output.Params.ZeroPoint;
-        for (long o = 0; o < numOutputs; o++)
+        long o0 = 0;
+        if (output.Type == TfLiteType.Int8 && Requantize.IsSupported)
+        {
+            var q = Requantize.Prepare(Vector512.Create(mult), Vector512.Create(sh > 0 ? sh : 0), Vector512.Create(sh > 0 ? 0 : -sh));
+            var zpN = Vector512.Create(unchecked((int)(inZp * numElementsInAxis)));
+            var vzp = Vector512.Create(outZp);
+            var vmin = Vector512.Create(kMin);
+            var vmax = Vector512.Create(kMax);
+            sbyte* dst = (sbyte*)output.Data;
+            fixed (int* ts = tempSum)
+                for (; o0 <= numOutputs - 16; o0 += 16)
+                {
+                    var v = Requantize.Apply(Vector512.Load(ts + o0) - zpN, in q) + vzp;
+                    Requantize.StoreInt8(dst + o0, Vector512.Min(Vector512.Max(v, vmin), vmax));
+                }
+        }
+        for (long o = o0; o < numOutputs; o++)
         {
             int shifted = unchecked((int)(tempSum[o] - inZp * numElementsInAxis));
             int v = MultiplyByQuantizedMultiplier(shifted, mult, sh) + outZp;

@@ -186,10 +186,10 @@ public static class AddKernel
             case TfLiteType.Int64: BinaryKernel.Run<long, AddOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
             case TfLiteType.Int8:
             case TfLiteType.UInt8:
-                QuantArith.Eval(QuantArith.Op.Add, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                QuantArith.Eval(QuantArith.Op.Add, ((BinaryOpData)n.UserData!).Quant!, a, b, o, c.CpuBackendContext);
                 break;
             case TfLiteType.Int16 when ((BinaryOpData)n.UserData!).Quant != null:
-                QuantArith.Eval(QuantArith.Op.Add, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                QuantArith.Eval(QuantArith.Op.Add, ((BinaryOpData)n.UserData!).Quant!, a, b, o, c.CpuBackendContext);
                 break;
             default: return UnsupportedType(o.Type, "ADD");
         }
@@ -226,10 +226,10 @@ public static class SubKernel
             case TfLiteType.Int64: BinaryKernel.Run<long, SubOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
             case TfLiteType.Int8:
             case TfLiteType.UInt8:
-                QuantArith.Eval(QuantArith.Op.Sub, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                QuantArith.Eval(QuantArith.Op.Sub, ((BinaryOpData)n.UserData!).Quant!, a, b, o, c.CpuBackendContext);
                 break;
             case TfLiteType.Int16 when ((BinaryOpData)n.UserData!).Quant != null:
-                QuantArith.Eval(QuantArith.Op.Sub, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                QuantArith.Eval(QuantArith.Op.Sub, ((BinaryOpData)n.UserData!).Quant!, a, b, o, c.CpuBackendContext);
                 break;
             default: return UnsupportedType(o.Type, "SUB");
         }
@@ -266,10 +266,10 @@ public static class MulKernel
             case TfLiteType.Int64: BinaryKernel.Run<long, MulOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
             case TfLiteType.Int8:
             case TfLiteType.UInt8:
-                QuantArith.Eval(QuantArith.Op.Mul, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                QuantArith.Eval(QuantArith.Op.Mul, ((BinaryOpData)n.UserData!).Quant!, a, b, o, c.CpuBackendContext);
                 break;
             case TfLiteType.Int16 when ((BinaryOpData)n.UserData!).Quant != null:
-                QuantArith.Eval(QuantArith.Op.Mul, ((BinaryOpData)n.UserData!).Quant!, a, b, o);
+                QuantArith.Eval(QuantArith.Op.Mul, ((BinaryOpData)n.UserData!).Quant!, a, b, o, c.CpuBackendContext);
                 break;
             default: return UnsupportedType(o.Type, "MUL");
         }
@@ -365,7 +365,7 @@ public static class SquaredDifferenceKernel
         {
             case TfLiteType.Float32: BinaryKernel.Run<float, SquaredDifferenceOp<float>>(c, a, b, o, default); break;
             case TfLiteType.Int32: BinaryKernel.Run<int, SquaredDifferenceOp<int>>(c, a, b, o, default); break;
-            case TfLiteType.Int8: QuantArith.Eval(QuantArith.Op.SquaredDiff, ((BinaryOpData)n.UserData!).Quant!, a, b, o); break;
+            case TfLiteType.Int8: QuantArith.Eval(QuantArith.Op.SquaredDiff, ((BinaryOpData)n.UserData!).Quant!, a, b, o, c.CpuBackendContext); break;
             default: return UnsupportedType(o.Type, "SQUARED_DIFFERENCE");
         }
         return TfLiteStatus.Ok;

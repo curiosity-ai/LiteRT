@@ -2623,6 +2623,37 @@ def _():
 
 
 
+@case("q_batch_matmul_int8")
+def _():
+    # int8 x int8 BATCH_MATMUL (int8 / int32 / float outputs) on shapes that exercise the GEMM path: K not a
+    # multiple of 4, N > 16, adj flags, batch broadcast, non-zero zero points, constant and runtime rhs.
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    a = m.input("a", [2, 3, 17, 37], np.int8, quant=(0.04, 5))
+    b = m.input("b", [2, 3, 37, 21], np.int8, quant=(0.03, -7))
+    bt = m.input("bt", [1, 3, 21, 37], np.int8, quant=(0.03, 3))
+    at = m.input("at", [2, 1, 37, 17], np.int8, quant=(0.05, -2))
+    a0 = m.input("a0", [2, 3, 17, 37], np.int8, quant=(0.04, 0))
+    outs = []
+
+    def bmm(lhs, rhs, out, adj_x=False, adj_y=False):
+        bo = fb.BatchMatMulOptionsT(); bo.adjX, bo.adjY = adj_x, adj_y
+        m.op("BATCH_MATMUL", [lhs, rhs], [out], "BatchMatMulOptions", bo)
+        outs.append(out)
+
+    bmm(a, b, m.tensor("o0", [2, 3, 17, 21], np.int8, quant=(0.5, 3)))
+    bmm(a, bt, m.tensor("o1", [2, 3, 17, 21], np.int8, quant=(0.4, -1)), adj_y=True)
+    bmm(at, b, m.tensor("o2", [2, 3, 17, 21], np.int8, quant=(0.6, 0)), adj_x=True)
+    w = m.const("w", RNG.integers(-128, 128, (37, 70)).astype(np.int8), quant=(0.02, 4))
+    bmm(a, w, m.tensor("o3", [2, 3, 17, 70], np.int8, quant=(0.3, 2)))
+    bmm(a, w, m.tensor("o4", [2, 3, 17, 70], np.float32))
+    w0 = m.const("w0", RNG.integers(-128, 128, (3, 70, 37)).astype(np.int8), quant=(0.02, 0))
+    bmm(a0, w0, m.tensor("o5", [2, 3, 17, 70], np.int32, quant=(0.0008, 0)), adj_y=True)
+    m.output(*outs)
+    i8 = lambda *s: RNG.integers(-128, 128, s).astype(np.int8)
+    return m.build(), [i8(2, 3, 17, 37), i8(2, 3, 37, 21), i8(1, 3, 21, 37), i8(2, 1, 37, 17), i8(2, 3, 17, 37)]
+
+
 @case("audio_custom_ops")
 def _():
     # Custom ops of the builtin resolver: AudioSpectrogram -> Mfcc, NumericVerify, aeq.hadamard_rotation.

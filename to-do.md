@@ -182,7 +182,10 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] BATCH_MATMUL int8/int16 (reference loops), SQUARED_DIFFERENCE int8, RSQRT int8
       (GetInvSqrtQuantizedMultiplierExp); int8 attention block golden (LayerNorm + MHA + GELU MLP) is bit-exact
 - [x] int16 RSQRT / LOG LUTs (float LUTPopulate<int16_t>), int8 / int16 LOG / SQRT / ABS; golden `q_unary_quant`
-- [ ] Vectorize int8 BATCH_MATMUL (VNNI GEMM)
+- [x] Vectorize int8 BATCH_MATMUL (VNNI GEMM): int8 x int8 -> int8 / int32 / float32 / float16 through `GemmInt8`
+      with zero-point corrections (bit-exact; rhs packed once when constant); `Int8BatchMatMulGemmMatchesReference`
+- [x] int8 / uint8 SOFTMAX: reference fixed-point exp tabulated per input difference in Prepare (bit-exact,
+      16x faster: 4-layer int8 transformer 37 ms -> 7.9 ms at T=1)
 - [x] Hybrid FULLY_CONNECTED (EvalHybridDense, sym/asym inputs, per-channel), CONV_2D (EvalHybrid +
       EvalHybridPerChannel) and DEPTHWISE_CONV_2D (EvalHybridPerChannel) on the VNNI int8 GEMM; fp16 weights golden
 - [x] Grouped hybrid CONV_2D (reference HybridConvPerChannel)
@@ -322,6 +325,7 @@ weights in float (`f_`), dynamic-range (`h_`) and full-int8 (`q_`) form. The mac
 | q_mobilenet_v3_small | 1.61 | 1.03 | **0.57** | 13.05 | 1.17 | **0.45** |
 | q_nasnet_mobile | 55.13 | 91.04 | **12.61** | 252.16 | 37.02 | **10.26** |
 | q_resnet50 | 13.24 | 2.03 | **2.71** | 5.53 | 0.82 | **1.28** |
+| transformer_int8 | 19.86 | 12.51 | **7.86** | 21.16 | 10.41 | **5.10** |
 
 The port is faster than upstream's builtin kernels on every model at 1 and 4 threads (1.2-20x). Against XNNPACK
 (this run) it is faster at T=1 on MobileNetV2, the transformer, float ConvNeXt / DenseNet / EfficientNet / NASNet /
@@ -337,7 +341,7 @@ epilogue, 8x32 VNNI tile, A rows (flip / im2col) built inside the GEMM tiles, pa
 budget (blocking after a few microseconds cost ~50 us per parallel kernel that followed a serial one).
 
 Next perf items: float EfficientNet (swish / SE blocks); hybrid conv input quantization; multithreaded hybrid depthwise and input
-quantization (hybrid models scale poorly with threads); fused softmax; BatchMatMul without per-batch repacking;
+quantization (hybrid models scale poorly with threads); fused softmax; vectorized int8 softmax output loop;
 im2col-free 3x3 conv. Benchmarks need warm-up (tiered JIT): the tool runs 100 warm-up invocations by default.
 
 ## Known deviations from upstream

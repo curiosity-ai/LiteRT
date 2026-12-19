@@ -19,6 +19,10 @@ public static unsafe partial class BatchMatMulKernel
         public ScratchBuffer HybridQuant, HybridRow, HybridScales, HybridOffsets, HybridRowSums;
         public ScratchBuffer RhsUnpacked, XRow, BlockSums;
         public float[] Scales = [], ZeroPoints = [0f];
+        // int8 x int8 GEMM path (see EvalInt8Gemm).
+        public bool UseGemm, RhsPacked;
+        public PackedInt8Matrix[] RhsPacks = [];
+        public ScratchBuffer QBias, QMult, QShift, QLeft, QRight, LhsT;
         public void EnsureLhs(long n)
         {
             if (n <= LhsScratchSize) return;
@@ -39,6 +43,8 @@ public static unsafe partial class BatchMatMulKernel
             HybridRowSums.Free();
             XRow.Free();
             BlockSums.Free();
+            foreach (var pk in RhsPacks) pk.Dispose();
+            QBias.Free(); QMult.Free(); QShift.Free(); QLeft.Free(); QRight.Free(); LhsT.Free();
         }
     }
 
@@ -173,6 +179,7 @@ public static unsafe partial class BatchMatMulKernel
         int accumLhs = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
         int accumRhs = p.AdjY ? rhs.Dims[^1] : rhs.Dims[^2];
         EnsureEq(accumLhs, accumRhs);
+        PrepareInt8Gemm(p, od, lhs, rhs, output, accumLhs);
         return c.ResizeTensor(output, OutputShape(lhs, rhs, p.AdjX, p.AdjY));
     }
 
@@ -191,6 +198,11 @@ public static unsafe partial class BatchMatMulKernel
         if (data.Hybrid)
         {
             EvalHybrid(p, data, lhs, rhs, output);
+            return TfLiteStatus.Ok;
+        }
+        if (data.UseGemm && !ForceReference)
+        {
+            EvalInt8Gemm(c, p, data, lhs, rhs, output);
             return TfLiteStatus.Ok;
         }
         if (lhs.Type != TfLiteType.Float32)
@@ -517,6 +529,137 @@ public static unsafe partial class BatchMatMulKernel
                     v = Math.Min(v, d.ActMax);
                     if (mode == QuantMode.Int8) ((sbyte*)output.Data)[oi] = (sbyte)v; else ((short*)output.Data)[oi] = (short)v;
                 }
+            for (int dd = nb - 1; dd >= 0; dd--)
+            {
+                lb += ls[dd]; rb += rs[dd];
+                if (++idx[dd] < outBatch[dd]) break;
+                lb -= ls[dd] * idx[dd]; rb -= rs[dd] * idx[dd];
+                idx[dd] = 0;
+            }
+        }
+    }
+
+    /// <summary>Test hook: run the reference int8 loop instead of the GEMM path.</summary>
+    [ThreadStatic] internal static bool ForceReference;
+
+    /// <summary>
+    /// Port note: upstream's optimized int8 BATCH_MATMUL runs ruy; the port runs <see cref="GemmInt8"/>, whose
+    /// accumulators plus the zero-point corrections below equal the reference int32 accumulator
+    /// Σ_k (l + lhs_offset)(r + rhs_offset) exactly (integer arithmetic mod 2^32), so outputs are bit-exact.
+    /// Float outputs need the sum to fit int32 like the reference's int64 one: K · 255² &lt; 2^31.
+    /// </summary>
+    private static void PrepareInt8Gemm(TfLiteBatchMatMulParams p, OpData od, TfLiteTensor lhs, TfLiteTensor rhs,
+        TfLiteTensor output, int k)
+    {
+        od.UseGemm = !od.BlockwiseRhs && !od.Hybrid && lhs.Type == TfLiteType.Int8 && rhs.Type == TfLiteType.Int8 &&
+                     (output.Type is TfLiteType.Int8 or TfLiteType.Int32 ||
+                      (output.Type is TfLiteType.Float32 or TfLiteType.Float16 && k <= 33000));
+        if (!od.UseGemm) return;
+        int nn = p.AdjY ? rhs.Dims[^2] : rhs.Dims[^1];
+        int m = p.AdjX ? lhs.Dims[^1] : lhs.Dims[^2];
+        int rhsBatches = (int)(rhs.NumElements / Math.Max(1L, (long)k * nn));
+        if (od.RhsPacks.Length != rhsBatches)
+        {
+            foreach (var pk in od.RhsPacks) pk.Dispose();
+            od.RhsPacks = new PackedInt8Matrix[rhsBatches];
+            for (int i = 0; i < rhsBatches; i++) od.RhsPacks[i] = new PackedInt8Matrix();
+        }
+        od.RhsPacked = false;
+        od.QBias.Get<int>((long)rhsBatches * nn);
+        if (p.AdjX) od.LhsT.Get<sbyte>((long)m * k);
+        if (output.Type == TfLiteType.Int8)
+        {
+            int* mu = od.QMult.Get<int>(nn), sh = od.QShift.Get<int>(nn), le = od.QLeft.Get<int>(nn), ri = od.QRight.Get<int>(nn);
+            for (int j = 0; j < nn; j++)
+            {
+                mu[j] = od.OutputMultiplier;
+                sh[j] = od.OutputShift;
+                le[j] = Math.Max(od.OutputShift, 0);
+                ri[j] = Math.Max(-od.OutputShift, 0);
+            }
+        }
+    }
+
+    private static void EvalInt8Gemm(TfLiteContext c, TfLiteBatchMatMulParams p, OpData d, TfLiteTensor lhs, TfLiteTensor rhs,
+        TfLiteTensor output)
+    {
+        int outRank = output.Dims.Length;
+        int m = output.Dims[^2], nn = output.Dims[^1];
+        int k = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
+        long batches = output.NumElements / Math.Max(1L, (long)m * nn);
+        if (batches == 0) return;
+        int lOff = -lhs.Params.ZeroPoint, rOff = -rhs.Params.ZeroPoint;
+        int cOff = lOff - 128;
+        long rhsMat = (long)rhs.Dims[^1] * rhs.Dims[^2];
+        long lhsMat = (long)lhs.Dims[^1] * lhs.Dims[^2];
+        long rK = p.AdjY ? 1 : nn, rJ = p.AdjY ? k : 1;
+        int* qBias = d.QBias.As<int>();
+        if (!d.RhsPacked)
+        {
+            for (int rbi = 0; rbi < d.RhsPacks.Length; rbi++)
+            {
+                var pk = d.RhsPacks[rbi];
+                pk.Pack((sbyte*)rhs.Data + rbi * rhsMat, nn, k, rJ, rK);
+                int* eb = qBias + (long)rbi * nn;
+                int kc = unchecked(rOff * k * cOff);
+                for (int j = 0; j < nn; j++) eb[j] = unchecked(cOff * pk.RowSums[j] + kc);
+            }
+            d.RhsPacked = IsConstantTensor(rhs);
+        }
+        int nb = outRank - 2;
+        Span<long> ls = stackalloc long[Math.Max(nb, 1)];
+        Span<long> rs = stackalloc long[Math.Max(nb, 1)];
+        var outBatch = output.Dims.AsSpan(0, nb);
+        Elementwise.BroadcastStrides(lhs.Dims.AsSpan(0, lhs.Dims.Length - 2), outBatch, ls[..nb]);
+        Elementwise.BroadcastStrides(rhs.Dims.AsSpan(0, rhs.Dims.Length - 2), outBatch, rs[..nb]);
+        Span<int> idx = stackalloc int[Math.Max(nb, 1)];
+        idx.Clear();
+        long lb = 0, rb = 0;
+        var ctx = c.CpuBackendContext;
+        for (long b = 0; b < batches; b++)
+        {
+            var pk = d.RhsPacks[rb];
+            sbyte* l = (sbyte*)lhs.Data + lb * lhsMat;
+            if (p.AdjX)
+            {
+                // lhs is [K, M]: transpose into scratch [M, K].
+                sbyte* t = d.LhsT.As<sbyte>();
+                for (int i = 0; i < m; i++)
+                    for (int kk = 0; kk < k; kk++)
+                        t[(long)i * k + kk] = l[(long)kk * m + i];
+                l = t;
+            }
+            var a = new FlipA { Src = l, LdSrc = k, K = k, Kp = pk.Kp, Xor = 0x80 };
+            int* eb = qBias + rb * nn;
+            if (output.Type == TfLiteType.Int8)
+            {
+                var stage = new Int8OutputStage
+                {
+                    EffectiveBias = eb, Multiplier = d.QMult.As<int>(), Shift = d.QShift.As<int>(),
+                    LeftShift = d.QLeft.As<int>(), RightShift = d.QRight.As<int>(),
+                    OutputOffset = output.Params.ZeroPoint, ActMin = d.ActMin, ActMax = d.ActMax,
+                };
+                // Bytes of the clamped int8 values; UInt8RequantEpilogue adds RowCoef · Σ_k (l + 128).
+                var epi = new UInt8RequantEpilogue { Stage = stage, RowCoef = rOff, C = (byte*)output.Data + b * m * nn, Ldc = nn };
+                GemmInt8.Run(m, nn, in a, pk, in epi, ctx);
+            }
+            else
+            {
+                var kind = output.Type switch
+                {
+                    TfLiteType.Int32 => RawInt32Epilogue.Kind.Int32,
+                    TfLiteType.Float16 => RawInt32Epilogue.Kind.Float16,
+                    _ => RawInt32Epilogue.Kind.Float32,
+                };
+                int es = output.Type == TfLiteType.Int32 || output.Type == TfLiteType.Float32 ? 4 : 2;
+                var epi = new RawInt32Epilogue
+                {
+                    Output = kind, EffectiveBias = eb, RowCoef = rOff, Ldc = nn,
+                    Scale = (double)lhs.Params.Scale * (double)rhs.Params.Scale,
+                    C = (byte*)output.Data + b * m * nn * es,
+                };
+                GemmInt8.Run(m, nn, in a, pk, in epi, ctx);
+            }
             for (int dd = nb - 1; dd >= 0; dd--)
             {
                 lb += ls[dd]; rb += rs[dd];

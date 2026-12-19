@@ -12,7 +12,7 @@ public class SimdTierTests
     {
         var d = new TheoryData<string, string>();
         string[] models = ["q_conv2d", "q_conv2d_1x1", "q_conv2d_stride2_valid", "q_conv_groups_dw", "q_e2e_cnn", "q_e2e_attention",
-            "q_fc_per_channel_bias", "q_fc_nonconst_weights", "hybrid_fc", "hybrid_conv", "hybrid_lstm_seq", "q_conv_int4"];
+            "q_fc_per_channel_bias", "q_fc_nonconst_weights", "hybrid_fc", "hybrid_conv", "hybrid_lstm_seq", "q_conv_int4", "q_batch_matmul_int8", "q_batch_matmul_mixed"];
         foreach (var kind in Enum.GetNames<GemmInt8.TileKind>())
             if (kind != nameof(GemmInt8.TileKind.Auto))
                 foreach (var m in models)
@@ -20,14 +20,16 @@ public class SimdTierTests
         return d;
     }
 
-    private static byte[][] Run(string name)
+    private static byte[][] Run(string name, int threads = 1, int seed = -1)
     {
         using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, name + ".tflite"));
-        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).SetNumThreads(1).Build();
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).SetNumThreads(threads).Build();
         Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
         var io = Npz.Load(Path.Combine(GoldenTests.GoldenDir, name + ".npz"));
+        var rng = new Random(seed);
         for (int i = 0; i < it.Inputs.Count; i++)
-            if (io.TryGetValue($"input_{i}", out var arr) && it.InputTensor(i).Bytes == arr.Data.LongLength)
+            if (seed >= 0) rng.NextBytes(it.InputTensor(i).AsBytes());
+            else if (io.TryGetValue($"input_{i}", out var arr) && it.InputTensor(i).Bytes == arr.Data.LongLength)
                 arr.Data.CopyTo(it.InputTensor(i).AsBytes());
         Assert.Equal(TfLiteStatus.Ok, it.Invoke());
         var outs = new byte[it.Outputs.Count][];
@@ -50,6 +52,24 @@ public class SimdTierTests
             got = Run(model);
         }
         finally { GemmInt8.ForcedTile = GemmInt8.TileKind.Auto; }
+        for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+    }
+
+    /// <summary>int8 BATCH_MATMUL on the GEMM path must equal the reference loop bit for bit (random int8 inputs).</summary>
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(4, 2)]
+    [InlineData(2, 3)]
+    public void Int8BatchMatMulGemmMatchesReference(int threads, int seed)
+    {
+        byte[][] expected, got;
+        try
+        {
+            Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = true;
+            expected = Run("q_batch_matmul_int8", threads, seed);
+        }
+        finally { Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = false; }
+        got = Run("q_batch_matmul_int8", threads, seed);
         for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
     }
 }

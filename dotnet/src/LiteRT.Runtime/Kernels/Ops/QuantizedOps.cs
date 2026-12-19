@@ -7,6 +7,7 @@
 //   pooling.cc                            reference_integer_ops::AveragePool / MaxPool
 //   activations.cc                        reference_ops::Softmax (gemmlowp), LUT logistic / tanh
 //   reduce.cc                             reference_ops::QuantizedMeanOrSum
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -1849,6 +1850,12 @@ internal static unsafe class QuantActivations
         public float[]? Table;
         public float OutputScale;
         public int OutputZeroPoint;
+        /// <summary>
+        /// exp(diff) (Q0.31, <see cref="FixedPoint.ExpOnNegativeValues"/>) and its Q12 rescale for diff = −idx,
+        /// idx in [0, 255]; 0 / excluded where diff &lt; DiffMin (<see cref="Valid"/>).
+        /// </summary>
+        public int[] ExpTable = [], SumTable = [];
+        public bool[] Valid = [];
     }
 
     /// <summary>Port of activations.cc SoftmaxPrepare (kReference, 8-bit).</summary>
@@ -1872,12 +1879,27 @@ internal static unsafe class QuantActivations
             return new SoftmaxData { Table = table, OutputScale = output.Params.Scale, OutputZeroPoint = output.Params.ZeroPoint };
         }
         FixedPoint.PreprocessSoftmaxScaling(beta, input.Params.Scale, kScaledDiffIntegerBits, out int mult, out int shift);
-        return new SoftmaxData
+        var sd = new SoftmaxData
         {
             InputMultiplier = mult,
             InputLeftShift = shift,
             DiffMin = (int)(-1.0 * CalculateInputRadius(kScaledDiffIntegerBits, shift)),
+            ExpTable = new int[256], SumTable = new int[256], Valid = new bool[256],
         };
+        // Port note: reference_ops::Softmax evaluates the fixed-point exp of (x − max) twice per element. The
+        // difference takes at most 256 values, so the port tabulates exactly those results (same functions,
+        // same inputs: bit-exact) once here.
+        for (int idx = 0; idx < 256; idx++)
+        {
+            int diff = -idx;
+            if (diff < sd.DiffMin) continue;
+            int rescaled = MultiplyByQuantizedMultiplierGreaterThanOne(diff, mult, shift);
+            int e = FixedPoint.ExpOnNegativeValues(rescaled, kScaledDiffIntegerBits);
+            sd.Valid[idx] = true;
+            sd.ExpTable[idx] = e;
+            sd.SumTable[idx] = FixedPoint.Rescale(e, 0, 12);
+        }
+        return sd;
     }
 
     /// <summary>Port of optimized_ops::Softmax (8-bit, float lookup table).</summary>
@@ -1916,50 +1938,45 @@ internal static unsafe class QuantActivations
             SoftmaxLut(d, input, output);
             return;
         }
-        const int kScaledDiffIntegerBits = 5, kAccumulationIntegerBits = 12;
         int depth = input.Dims[^1];
         long outer = input.NumElements / depth;
         bool inI8 = input.Type == TfLiteType.Int8, outI8 = output.Type == TfLiteType.Int8;
-        int inMin = inI8 ? sbyte.MinValue : 0;
+        if (inI8) SoftmaxRows<sbyte>(d, (sbyte*)input.Data, output.Data, outer, depth, outI8);
+        else SoftmaxRows<byte>(d, input.Data, output.Data, outer, depth, outI8);
+    }
+
+    /// <summary>reference_ops::Softmax (8-bit) row loop over the tabulated exp values (see PrepareSoftmax).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SoftmaxRows<T>(SoftmaxData d, T* input, byte* output, long outer, int depth, bool outI8)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        const int kAccumulationIntegerBits = 12, outBits = 8;
         int outMin = outI8 ? sbyte.MinValue : 0, outMax = outI8 ? sbyte.MaxValue : byte.MaxValue;
-        int outBits = 8;
-        for (long i = 0; i < outer; i++)
+        fixed (int* expT = d.ExpTable, sumT = d.SumTable)
+        fixed (bool* valid = d.Valid)
         {
-            int In(int c) => inI8 ? ((sbyte*)input.Data)[i * depth + c] : input.Data[i * depth + c];
-            int maxInRow = inMin;
-            for (int c = 0; c < depth; c++) maxInRow = Math.Max(maxInRow, In(c));
-            int sumOfExps = 0; // Q12
-            for (int c = 0; c < depth; c++)
+            for (long i = 0; i < outer; i++)
             {
-                int diff = In(c) - maxInRow;
-                if (diff >= d.DiffMin)
+                T* row = input + i * depth;
+                byte* orow = output + i * depth;
+                int maxInRow = int.CreateTruncating(row[0]);
+                for (int c = 1; c < depth; c++) maxInRow = Math.Max(maxInRow, int.CreateTruncating(row[c]));
+                int sumOfExps = 0; // Q12
+                for (int c = 0; c < depth; c++) sumOfExps = unchecked(sumOfExps + sumT[maxInRow - int.CreateTruncating(row[c])]);
+                int shiftedScale = FixedPoint.GetReciprocal(sumOfExps, kAccumulationIntegerBits, out int numBitsOverUnit);
+                int exponent = numBitsOverUnit + 31 - outBits;
+                Ensure(0 <= exponent && exponent <= 31);
+                for (int c = 0; c < depth; c++)
                 {
-                    int rescaled = MultiplyByQuantizedMultiplierGreaterThanOne(diff, d.InputMultiplier, d.InputLeftShift);
-                    int e = FixedPoint.ExpOnNegativeValues(rescaled, kScaledDiffIntegerBits);
-                    sumOfExps = unchecked(sumOfExps + FixedPoint.Rescale(e, 0, kAccumulationIntegerBits));
+                    int idx = maxInRow - int.CreateTruncating(row[c]);
+                    int outV = outMin;
+                    if (valid[idx])
+                    {
+                        int unsat = RoundingDivideByPOT(FixedPoint.Mul(shiftedScale, expT[idx]), exponent);
+                        outV = Math.Max(Math.Min(unsat + outMin, outMax), outMin);
+                    }
+                    orow[c] = (byte)outV;
                 }
-            }
-            int shiftedScale = FixedPoint.GetReciprocal(sumOfExps, kAccumulationIntegerBits, out int numBitsOverUnit);
-            int exponent = numBitsOverUnit + 31 - outBits;
-            Ensure(0 <= exponent && exponent <= 31);
-            for (int c = 0; c < depth; c++)
-            {
-                int diff = In(c) - maxInRow;
-                int outV;
-                if (diff >= d.DiffMin)
-                {
-                    int rescaled = MultiplyByQuantizedMultiplierGreaterThanOne(diff, d.InputMultiplier, d.InputLeftShift);
-                    int e = FixedPoint.ExpOnNegativeValues(rescaled, kScaledDiffIntegerBits);
-                    int unsat = RoundingDivideByPOT(FixedPoint.Mul(shiftedScale, e), exponent);
-                    int shifted = unsat + outMin;
-                    outV = Math.Max(Math.Min(shifted, outMax), outMin);
-                }
-                else
-                {
-                    outV = outMin;
-                }
-                long oi = i * depth + c;
-                if (outI8) ((sbyte*)output.Data)[oi] = (sbyte)outV; else output.Data[oi] = (byte)outV;
             }
         }
     }

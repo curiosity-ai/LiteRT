@@ -28,7 +28,10 @@ public sealed unsafe class PackedInt8Matrix : IDisposable
 
     public int Panels => (N + Panel - 1) / Panel;
 
-    public void Pack(sbyte* w, int n, int k, int ldw)
+    public void Pack(sbyte* w, int n, int k, int ldw) => Pack(w, n, k, ldw, 1);
+
+    /// <summary>Packs W[r, kk] = w[r·strideN + kk·strideK] (strideK ≠ 1 packs a [K, N] matrix as its transpose).</summary>
+    public void Pack(sbyte* w, int n, int k, long strideN, long strideK)
     {
         N = n;
         K = k;
@@ -45,7 +48,7 @@ public sealed unsafe class PackedInt8Matrix : IDisposable
         for (int r = 0; r < n; r++)
         {
             int sum = 0;
-            for (int kk = 0; kk < k; kk++) sum += w[(long)r * ldw + kk];
+            for (int kk = 0; kk < k; kk++) sum += w[r * strideN + kk * strideK];
             RowSums[r] = sum;
         }
         for (int p = 0; p < Panels; p++)
@@ -55,9 +58,9 @@ public sealed unsafe class PackedInt8Matrix : IDisposable
             {
                 int row = p * Panel + j;
                 if (row >= n) break;
-                sbyte* src = w + (long)row * ldw;
+                sbyte* src = w + row * strideN;
                 for (int kk = 0; kk < k; kk++)
-                    dst[(kk >> 2) * (Panel * 4) + j * 4 + (kk & 3)] = src[kk];
+                    dst[(kk >> 2) * (Panel * 4) + j * 4 + (kk & 3)] = src[kk * strideK];
             }
         }
     }
@@ -316,6 +319,42 @@ public unsafe struct UInt8RequantEpilogue : IInt8Epilogue
                 if (Int16Output) ((short*)C)[(long)(m0 + r) * Ldc + n] = (short)v;
                 else C[(long)(m0 + r) * Ldc + n] = (byte)v;
             }
+    }
+}
+
+/// <summary>
+/// Raw int32 / float output of int8 BATCH_MATMUL: <c>v = acc + RowCoef·Σ_k Â[m, k] + EffectiveBias[n]</c>
+/// (the reference accumulator, see <see cref="UInt8RequantEpilogue"/>), stored as int32, or as
+/// <c>(float)(v · Scale)</c> in float32 / float16.
+/// </summary>
+public unsafe struct RawInt32Epilogue : IInt8Epilogue
+{
+    public enum Kind { Int32, Float32, Float16 }
+    public Kind Output;
+    public int* EffectiveBias;
+    public int RowCoef;
+    public double Scale;
+    public void* C;
+    public int Ldc;
+
+    public readonly bool NeedsRowSums => RowCoef != 0;
+    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
+    {
+        for (int r = 0; r < rows; r++)
+        {
+            int rc = rowSums == null ? 0 : unchecked(RowCoef * rowSums[r]);
+            long o = (long)(m0 + r) * Ldc + n0;
+            for (int j = 0; j < cols; j++)
+            {
+                int v = unchecked(acc[r * 16 + j] + rc + EffectiveBias[n0 + j]);
+                switch (Output)
+                {
+                    case Kind.Int32: ((int*)C)[o + j] = v; break;
+                    case Kind.Float32: ((float*)C)[o + j] = (float)(v * Scale); break;
+                    default: ((Half*)C)[o + j] = (Half)(float)(v * Scale); break;
+                }
+            }
+        }
     }
 }
 

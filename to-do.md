@@ -383,6 +383,10 @@ CPU: closing the XNNPACK gap (in progress)
       swish pair (LOGISTIC + MUL) was 23 vs 4 us. The table is the MUL kernel run on all 256 x with the activation's own
       table, so outputs are the same bytes (`LutFusionTests`: every q_ golden fused vs unfused, both requantization
       modes). Interleaved q_efficientnet_b0: T=1 1.14x -> 0.99x, T=4 1.16x -> 0.93x
+- [x] Worker pool join without shared counters: each worker publishes the generation it finished in its own padded
+      slot and the generation flag has its own cache line (idle workers polled it on the line every finishing worker
+      decremented); the caller polls with single pauses instead of SpinWait.SpinOnce (which escalates to
+      Thread.Yield / Sleep(0)). Empty 4-thread fork-join 1.9-2.7 -> ~1.6 us; mobilenet_v2_int8 T=4 1.29x -> 1.10x
 - Investigated, not adopted: int8 depthwise on small maps (6x6x672, 3x3x1152 with 5x5 filters): pixel-major across
   eight channel blocks (more vpdpwssd chains), channel-block groups outermost to keep the ring in L1, both no faster
   (~1 ns per vpdpwssd either way); these layers are already faster than XNNPACK's

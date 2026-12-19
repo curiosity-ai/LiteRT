@@ -95,7 +95,8 @@ internal sealed unsafe class WorkerPool : IDisposable
     private static readonly long SpinTicks = System.Diagnostics.Stopwatch.Frequency / 500;
     private readonly Thread[] _threads;
     private readonly SemaphoreSlim _wake = new(0);
-    private volatile int _generation;
+    /// <summary>Generation counter on its own cache line: idle workers poll it, nothing else is written next to it.</summary>
+    private PaddedInt _gen;
     private volatile bool _shutdown;
     private delegate*<void*, long, long, void> _fn;
     private void* _state;
@@ -113,8 +114,16 @@ internal sealed unsafe class WorkerPool : IDisposable
     {
         [System.Runtime.InteropServices.FieldOffset(0)] public int Next;
         [System.Runtime.InteropServices.FieldOffset(4)] public int End;
+        /// <summary>The generation this participant last finished (the caller joins on these, not on a shared
+        /// counter that every worker would write while the others poll next to it).</summary>
+        [System.Runtime.InteropServices.FieldOffset(8)] public int Done;
     }
-    private int _pending;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 192)]
+    private struct PaddedInt
+    {
+        [System.Runtime.InteropServices.FieldOffset(64)] public int Value;
+    }
     private int _sleepers;
     private Exception? _error;
     private readonly object _runLock = new();
@@ -147,13 +156,28 @@ internal sealed unsafe class WorkerPool : IDisposable
                 _slots[w].End = (int)((long)taskCount * (w + 1) / Size);
             }
             _error = null;
-            Volatile.Write(ref _pending, _threads.Length);
-            Interlocked.Increment(ref _generation);
+            int gen = _gen.Value + 1;
+            Volatile.Write(ref _gen.Value, gen);
             int sleepers = Volatile.Read(ref _sleepers);
             if (sleepers > 0) _wake.Release(sleepers);
             Work(0);
-            var sw = new SpinWait();
-            while (Volatile.Read(ref _pending) > 0) sw.SpinOnce(-1);
+            // Join: poll each worker's Done (one pause per poll) for up to half the workers' spin budget, then back
+            // off. (SpinWait.SpinOnce escalates to Thread.Yield / Sleep(0) after a few polls.)
+            long giveUp = 0;
+            int polls = 0;
+            for (int w = 1; w < Size; w++)
+            {
+                while (Volatile.Read(ref _slots[w].Done) != gen)
+                {
+                    if ((++polls & 63) == 0)
+                    {
+                        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                        if (giveUp == 0) giveUp = now + SpinTicks / 2;
+                        else if (now > giveUp) Thread.Yield();
+                    }
+                    Thread.SpinWait(1);
+                }
+            }
             _fn = null;
             _state = null;
             if (_error is { } e) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(e);
@@ -202,25 +226,25 @@ internal sealed unsafe class WorkerPool : IDisposable
         {
             long spinUntil = System.Diagnostics.Stopwatch.GetTimestamp() + SpinTicks;
             int spins = 0;
-            while (_generation == seen && !_shutdown)
+            while (Volatile.Read(ref _gen.Value) == seen && !_shutdown)
             {
                 // Spin for a fixed time budget (like ruy / pthreadpool), so the serial ops between
                 // two parallel kernels do not put the workers to sleep: waking a blocked thread
                 // costs tens of microseconds, more than most kernels take.
                 if ((++spins & 15) != 0 || System.Diagnostics.Stopwatch.GetTimestamp() < spinUntil)
                 {
-                    Thread.SpinWait(4);
+                    Thread.SpinWait(1);
                     continue;
                 }
                 Interlocked.Increment(ref _sleepers);
-                if (_generation == seen && !_shutdown) _wake.Wait(10);
+                if (Volatile.Read(ref _gen.Value) == seen && !_shutdown) _wake.Wait(10);
                 Interlocked.Decrement(ref _sleepers);
                 spinUntil = System.Diagnostics.Stopwatch.GetTimestamp() + SpinTicks;
             }
             if (_shutdown) return;
-            seen = _generation;
+            seen = Volatile.Read(ref _gen.Value);
             Work(participant);
-            Interlocked.Decrement(ref _pending);
+            Volatile.Write(ref _slots[participant].Done, seen);
         }
     }
 

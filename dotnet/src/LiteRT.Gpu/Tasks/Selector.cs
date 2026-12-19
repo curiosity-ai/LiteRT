@@ -24,6 +24,7 @@ public static class OperationSelector
                 or OperationType.Mul or OperationType.Neg or OperationType.Pow or OperationType.Relu or OperationType.Rsqrt
                 or OperationType.Sigmoid or OperationType.Sign or OperationType.Sin or OperationType.Sqrt
                 or OperationType.Square or OperationType.SquaredDiff or OperationType.Sub or OperationType.Tanh
+                or OperationType.QuantizeAndDequantize
                 => new ElementwiseOperation(node),
             OperationType.Convolution2D when ((Convolution2DAttributes)node.Attributes!).Groups > 1 => new GroupedConvolutionOperation(node),
             OperationType.Convolution2D => new Convolution2DOperation(node),

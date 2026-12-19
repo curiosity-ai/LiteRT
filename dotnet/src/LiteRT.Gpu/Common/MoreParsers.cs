@@ -401,18 +401,51 @@ internal sealed class TransposeConvOperationParser : IOperationParser
 /// DequantizeOperationParser for constant inputs: the output becomes a constant value (GetOpsToReplace maps fp16 /
 /// int8 weight dequantization onto the constant, so the consumers read weights directly).
 /// </summary>
-internal sealed class DequantizeOperationParser : IOperationParser
+internal sealed class DequantizeOperationParser(bool allowQuantOps = false) : IOperationParser
 {
     public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg)
     {
         ModelBuilder.CheckMaxSupportedOpVersion(reg, 3);
         var t = context.GetTensor(node.Inputs[0]);
-        if (t.AllocationType != TfLiteAllocationType.MmapRo || !ObjectReader.IsReadableConstant(t))
-            throw new GpuDelegateException("Only DEQUANTIZE of constant fp16 / int8 / uint8 tensors is supported.");
+        bool constant = t.AllocationType == TfLiteAllocationType.MmapRo;
+        if (constant && ObjectReader.IsReadableConstant(t)) return;
+        // Runtime DEQUANTIZE: only in the quantized mode (upstream registers the parser only then).
+        if (!constant && allowQuantOps && t.Type is TfLiteType.Int8 or TfLiteType.UInt8) return;
+        throw new GpuDelegateException("Only DEQUANTIZE of constant fp16 / int8 / uint8 tensors is supported.");
     }
 
-    public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader) =>
-        reader.SetConstantOutput(0, ObjectReader.ReadFloats(reader.GetInputTensor(0)));
+    public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader)
+    {
+        if (reader.IsConstant(0))
+        {
+            reader.SetConstantOutput(0, ObjectReader.ReadFloats(reader.GetInputTensor(0)));
+            return;
+        }
+        // 'Dequantize' is rewritten as QuantizeAndDequantize since the tensors are floating-point versions of the
+        // original ones; the quantization attributes come from the input value.
+        var node = graph.NewNode(OperationType.QuantizeAndDequantize);
+        reader.AddInput(node, 0);
+        reader.AddOutputs(node);
+        var q = node.Inputs[0].QuantParams ?? throw new GpuDelegateException("Encountered Dequantize input with no quant params");
+        node.Attributes = new QuantizeAndDequantizeAttributes { Min = q.Min, Max = q.Max, Scale = q.Scale };
+    }
+}
+
+/// <summary>Port of <c>QuantizeOperationParser</c> (quantized mode only).</summary>
+internal sealed class QuantizeOperationParser : IOperationParser
+{
+    public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg) =>
+        ModelBuilder.CheckMaxSupportedOpVersion(reg, 2);
+
+    public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader)
+    {
+        // 'Quantize' is rewritten as QuantizeAndDequantize; the attributes come from the output value.
+        var node = graph.NewNode(OperationType.QuantizeAndDequantize);
+        reader.AddInput(node, 0);
+        reader.AddOutputs(node);
+        var q = node.Outputs[0].QuantParams ?? throw new GpuDelegateException("Encountered Quantize output with no quant params");
+        node.Attributes = new QuantizeAndDequantizeAttributes { Min = q.Min, Max = q.Max, Scale = q.Scale };
+    }
 }
 
 /// <summary>SelectOperationParser / SelectV2OperationParser (operands broadcast to the output's rank).</summary>

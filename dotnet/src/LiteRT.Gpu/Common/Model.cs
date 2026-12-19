@@ -48,7 +48,7 @@ public enum OperationType
     MirrorPad, Pack, Slice, SpaceToDepth, Tile, Convolution2D, Copy, Cos, DepthwiseConvolution, Div, Elu, Exp, Floor, FullyConnected,
     Gelu, HardSwish, Log, Maximum, Mean, Minimum, Mul, Neg, Pad, Pooling2D, Pow, Prelu, ReduceMaximum, ReduceMinimum,
     ReduceProduct, ReduceSum, Relu, Reshape, Resize, Rsqrt, Sigmoid, Sign, Sin, Softmax, Sqrt, Square, SquaredDiff, Sub,
-    Tanh, Transpose,
+    Tanh, Transpose, QuantizeAndDequantize,
 }
 
 /// <summary>Port of <c>Value</c>: a tensor of the graph (runtime or constant).</summary>
@@ -60,6 +60,8 @@ public sealed class Value
     public int TensorIndex { get; init; } = -1;
     /// <summary>Data of a constant value, in BHWC order (port: upstream embeds constants in attributes).</summary>
     public float[]? ConstData { get; set; }
+    /// <summary><c>Value::quant_params</c>: set on the float value of a quantized runtime tensor (quantized mode).</summary>
+    public QuantizeAndDequantizeAttributes? QuantParams { get; set; }
     public Node? Producer { get; set; }
     public List<Node> Consumers { get; } = [];
 }
@@ -118,11 +120,25 @@ public sealed class GraphFloat32
         v.Producer = node;
     }
 
+    /// <summary>A node placed right after <paramref name="after"/> in execution order (InsertNodeAfter).</summary>
+    public Node NewNodeAfter(Node after, OperationType type, object? attributes = null)
+    {
+        var n = new Node { Id = _nodes.Count, Type = type, Attributes = attributes };
+        _nodes.Insert(_nodes.IndexOf(after) + 1, n);
+        return n;
+    }
+
     /// <summary>Graph inputs: runtime values without a producer.</summary>
     public IEnumerable<Value> Inputs => _values.Where(v => v.Producer == null && v.ConstData == null);
 }
 
 // ---- attributes (operations.h) ----
+
+/// <summary>Port of <c>QuantizeAndDequantizeAttributes</c> (also <c>QuantizationParams</c>: min / max / scale).</summary>
+public sealed class QuantizeAndDequantizeAttributes
+{
+    public float Min, Max, Scale;
+}
 
 /// <summary>Port of <c>ElementwiseAttributes</c>: optional scalar or per-channel (linear) second operand.</summary>
 public sealed class ElementwiseAttributes

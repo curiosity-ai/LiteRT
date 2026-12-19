@@ -17,6 +17,13 @@ public sealed class GpuDelegateOptions
     /// on machines without one. Upstream only uses GPU devices.
     /// </summary>
     public bool AllowNonGpuDevices { get; set; }
+
+    /// <summary>
+    /// Upstream <c>TFLITE_GPU_EXPERIMENTAL_FLAGS_ENABLE_QUANT</c> (on in TfLiteGpuDelegateOptionsV2Default): quantized
+    /// models run on the GPU in float, with int8 / uint8 partition inputs dequantized, outputs quantized, and
+    /// QUANTIZE_AND_DEQUANTIZE after every op whose output is quantized.
+    /// </summary>
+    public bool EnableQuantizedInference { get; set; } = true;
 }
 
 /// <summary>Port of the GPU delegate (OpenCL backend).</summary>
@@ -46,7 +53,7 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
         foreach (int n in context.GetExecutionPlan())
         {
             var (node, reg) = context.GetNodeAndRegistration(n);
-            if (ModelBuilder.IsNodeSupported(context, node, reg, out var why)) supported.Add(n);
+            if (ModelBuilder.IsNodeSupported(context, node, reg, _options.EnableQuantizedInference, out var why)) supported.Add(n);
             else rejected[n] = why ?? "";
         }
         RejectedNodes = rejected;
@@ -106,7 +113,7 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
         {
             try
             {
-                var graph = ModelBuilder.BuildModel(c, p, out var map);
+                var graph = ModelBuilder.BuildModel(c, p, d._options.EnableQuantizedInference, out var map);
                 _context = new InferenceContext(d.Environment, graph, map, p.OutputTensors);
             }
             catch (Exception e) when (e is GpuException or GpuDelegateException)

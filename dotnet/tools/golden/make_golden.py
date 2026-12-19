@@ -238,6 +238,7 @@ conv_case("conv2d_grouped", (1, 8, 8, 8), 12, 3, groups=4)
 conv_case("conv2d_groups_dw", (1, 9, 9, 6), 12, 3, strides=2, groups=6, act="relu")
 conv_case("conv2d_groups_dw_7x7", (2, 10, 10, 8), 8, 7, groups=8)
 conv_case("conv2d_5x5_same_stride2", (1, 15, 13, 6), 7, 5, strides=2)
+conv_case("conv2d_valid_stride2_c6to5", (1, 9, 9, 6), 5, 3, strides=2, padding="valid")
 
 
 def dw_case(name, in_shape, kernel, strides=1, padding="same", mult=1, dilation=1):
@@ -254,6 +255,8 @@ dw_case("depthwise_conv2d", (1, 10, 10, 16), 3)
 dw_case("depthwise_conv2d_stride2_valid", (2, 9, 9, 12), 3, strides=2, padding="valid")
 dw_case("depthwise_conv2d_mult2", (1, 8, 8, 5), 3, mult=2)
 dw_case("depthwise_conv2d_dilated", (1, 12, 12, 9), 3, dilation=2)
+dw_case("depthwise_conv2d_stride2_same_odd", (1, 9, 9, 16), 3, strides=2)
+dw_case("depthwise_conv2d_mult2_c8", (1, 9, 9, 8), 3, mult=2)
 
 
 def pool_case(name, layer, in_shape):

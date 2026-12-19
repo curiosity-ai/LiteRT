@@ -112,6 +112,78 @@ public class GpuDelegateTests(ITestOutputHelper output)
         Assert.True(delegatedModels > 0);
     }
 
+    /// <summary>
+    /// Quantized mode (EnableQuantizedInference, upstream's default): int8 / uint8 golden models run on the GPU in float
+    /// with QUANTIZE_AND_DEQUANTIZE after each quantized output. Results are not bit-exact with the integer kernels
+    /// (upstream's GPU delegate is not either); outputs must stay within a few quantization steps.
+    /// </summary>
+    [Fact]
+    public void QuantizedGoldenModelsRunOnTheGpu()
+    {
+        if (!HaveOpenCL()) return;
+        int delegatedModels = 0;
+        var failures = new List<string>();
+        foreach (var name in GoldenTests.Cases().Select(c => (string)c[0]).Where(n => !n.Contains('/') && n.StartsWith("q_")))
+        {
+            try
+            {
+                var (n, nodes, maxSteps, why) = RunQuantized(name);
+                if (n > 0) delegatedModels++;
+                output.WriteLine($"{name}: {n}/{nodes} nodes on the GPU, max diff {maxSteps:F2} quantization steps{(why.Length > 0 ? "; rejected: " + why : "")}");
+                if (n > 0 && maxSteps > QuantStepTolerance(name)) failures.Add($"{name}: {maxSteps:F2} steps");
+            }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            {
+                failures.Add($"{name}: {e.Message.Split('\n')[0]}");
+            }
+        }
+        output.WriteLine($"{delegatedModels} quantized golden models had nodes delegated to the GPU.");
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+        Assert.True(delegatedModels > 0);
+    }
+
+    /// <summary>A few steps per model; q_e2e_mobilenet_v2's differences compound through 18 layers (upstream's XNNPACK
+    /// path differs from the reference kernels by 7 steps on it too).</summary>
+    private static double QuantStepTolerance(string name) => name == "q_e2e_mobilenet_v2" ? 8 : 3;
+
+    /// <summary>Runs a quantized golden with the GPU delegate; the max output difference in units of the output's scale.</summary>
+    private static (int Delegated, int Nodes, double MaxSteps, string Why) RunQuantized(string name)
+    {
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, name + ".tflite"));
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).Build();
+        int nodes = it.PrimarySubgraph.ExecutionPlan.Count;
+        var status = it.ModifyGraphWithDelegate(gpu);
+        string why = string.Join("; ", gpu.RejectedNodes.Values.Distinct().Take(3));
+        if (status != TfLiteStatus.Ok || gpu.DelegatedNodes.Count == 0) return (0, nodes, 0, why);
+        Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+        var io = Npz.Load(Path.Combine(GoldenTests.GoldenDir, name + ".npz"));
+        for (int i = 0; i < it.Inputs.Count; i++)
+            if (io.TryGetValue($"input_{i}", out var arr) && it.InputTensor(i).Bytes == arr.Data.LongLength)
+                arr.Data.CopyTo(it.InputTensor(i).AsBytes());
+        int invokes = io.TryGetValue("invokes", out var inv) ? BitConverter.ToInt32(inv.Data, 0) : 1;
+        for (int k = 0; k < invokes; k++) Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+        double maxSteps = 0;
+        for (int o = 0; o < it.Outputs.Count; o++)
+        {
+            if (!io.TryGetValue($"output_{o}", out var exp)) continue;
+            var t = it.OutputTensor(o);
+            var act = new NpyArray(exp.Dtype, exp.Shape, t.AsBytes().ToArray());
+            // Steps of an 8-bit grid: one LSB for int8 / uint8, 256 LSBs for int16 (e.g. a CPU op after the partition
+            // with an int16 output), max|x| / 127 for float outputs.
+            double step = exp.Kind == 'f' ? Math.Max(1e-6, MaxAbs(exp) / 127.0) : exp.ElementSize == 2 ? 256 : 1;
+            for (long i = 0; i < exp.Count; i++) maxSteps = Math.Max(maxSteps, Math.Abs(exp.Get(i) - act.Get(i)) / step);
+        }
+        return (gpu.DelegatedNodes.Count, nodes, maxSteps, why);
+    }
+
+    private static double MaxAbs(NpyArray a)
+    {
+        double m = 0;
+        for (long i = 0; i < a.Count; i++) m = Math.Max(m, Math.Abs(a.Get(i)));
+        return m;
+    }
+
     /// <summary>Float real networks of LITERT_EXTRA_GOLDEN_DIR (f_*: e.g. Keras applications), when set.</summary>
     [Fact]
     public void ExtraFloatModelsMatchUpstreamWhereDelegated()

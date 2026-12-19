@@ -119,8 +119,18 @@ public sealed class ElementwiseOperation : GpuOperation
         OperationType.Square => "$0 = $1 * $1;",
         OperationType.Tanh => "$0 = tanh($1);",
         OperationType.Relu => ReluCode((ReLUAttributes)node.Attributes!),
+        OperationType.QuantizeAndDequantize => QuantizeAndDequantizeCode((QuantizeAndDequantizeAttributes)node.Attributes!),
         _ => throw new GpuDelegateException($"No elementwise code for {node.Type}."),
     };
+
+    /// <summary>quantize_and_dequantize.cc CreateQuantizeAndDequantize (F32 precision: the attributes as floats).</summary>
+    private static string QuantizeAndDequantizeCode(QuantizeAndDequantizeAttributes a) => $$"""
+        {
+          FLT4 clamped_value = min(INIT_FLT4({{F(a.Max)}}), max(INIT_FLT4({{F(a.Min)}}), $1));
+          FLT4 quantized_value = round((clamped_value - INIT_FLT4({{F(a.Min)}})) / INIT_FLT4({{F(a.Scale)}}));
+          $0 = quantized_value * INIT_FLT4({{F(a.Scale)}}) + INIT_FLT4({{F(a.Min)}});
+        }
+        """;
 
     /// <summary>relu.cc CreateReLU.</summary>
     private static string ReluCode(ReLUAttributes a)

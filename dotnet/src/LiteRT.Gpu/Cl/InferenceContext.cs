@@ -180,6 +180,19 @@ public sealed unsafe class InferenceContext : IDisposable
             case TfLiteType.Float16: { var src = t.AsSpan<Half>(); for (int i = 0; i < h.Length; i++) h[i] = (float)src[i]; break; }
             case TfLiteType.Int32: { var src = t.AsSpan<int>(); for (int i = 0; i < h.Length; i++) h[i] = src[i]; break; }
             case TfLiteType.Bool: { var src = t.AsBytes(); for (int i = 0; i < h.Length; i++) h[i] = src[i] != 0 ? 1 : 0; break; }
+            // quantization_util.cc DequantizeInputs: optimized_ops::Dequantize, scale · (q − zero_point).
+            case TfLiteType.Int8:
+            {
+                var src = t.AsSpan<sbyte>(); float scale = t.Params.Scale; int zp = t.Params.ZeroPoint;
+                for (int i = 0; i < h.Length; i++) h[i] = scale * (src[i] - zp);
+                break;
+            }
+            case TfLiteType.UInt8:
+            {
+                var src = t.AsBytes(); float scale = t.Params.Scale; int zp = t.Params.ZeroPoint;
+                for (int i = 0; i < h.Length; i++) h[i] = scale * (src[i] - zp);
+                break;
+            }
             default: throw new GpuDelegateException($"Unsupported GPU tensor type {t.Type}.");
         }
         return h;
@@ -196,9 +209,15 @@ public sealed unsafe class InferenceContext : IDisposable
             case TfLiteType.Float16: { var d = t.AsSpan<Half>(); for (int i = 0; i < h.Length; i++) d[i] = (Half)h[i]; break; }
             case TfLiteType.Int32: { var d = t.AsSpan<int>(); for (int i = 0; i < h.Length; i++) d[i] = (int)h[i]; break; }
             case TfLiteType.Bool: { var d = t.AsBytes(); for (int i = 0; i < h.Length; i++) d[i] = h[i] != 0 ? (byte)1 : (byte)0; break; }
+            // quantization_util.cc QuantizeOutputs: optimized_ops::AffineQuantize, round(x / scale) + zero_point clamped.
+            case TfLiteType.Int8: { var d = t.AsSpan<sbyte>(); for (int i = 0; i < h.Length; i++) d[i] = (sbyte)AffineQuantize(h[i], t, -128, 127); break; }
+            case TfLiteType.UInt8: { var d = t.AsBytes(); for (int i = 0; i < h.Length; i++) d[i] = (byte)AffineQuantize(h[i], t, 0, 255); break; }
             default: throw new GpuDelegateException($"Unsupported GPU tensor type {t.Type}.");
         }
     }
+
+    private static int AffineQuantize(float x, TfLiteTensor t, int min, int max) =>
+        Math.Clamp((int)LiteRT.Runtime.Kernels.Internal.QuantizationUtil.TfLiteRound(x / t.Params.Scale) + t.Params.ZeroPoint, min, max);
 
     /// <summary>BHWC (host) -> slices (device): element (b, y, x, c) goes to float ((s*H + y)*W + x)*B + b)*4 + c%4.</summary>
     public static float[] ToDevice(ReadOnlySpan<float> src, BHWC s)

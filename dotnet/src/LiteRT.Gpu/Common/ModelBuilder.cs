@@ -6,7 +6,8 @@ using LiteRT.Schema.Tflite;
 namespace LiteRT.Gpu.Common;
 
 /// <summary>Port of <c>ObjectReader</c>: maps TfLite tensors of the partition to graph values.</summary>
-public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 graph, Dictionary<int, Value> tensorToValue, TfLiteNode node)
+public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 graph, Dictionary<int, Value> tensorToValue, TfLiteNode node,
+    bool allowQuantOps = false)
 {
     public TfLiteContext Context => context;
     public TfLiteNode TfLiteNode => node;
@@ -22,8 +23,26 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
         var t = context.GetTensor(tensorIndex);
         v = graph.NewValue(BHWC.FromTensor(t), tensorIndex);
         if (t.AllocationType == TfLiteAllocationType.MmapRo) v.ConstData = ReadFloats(t);
+        else if (allowQuantOps && t.Type is TfLiteType.Int8 or TfLiteType.UInt8) v.QuantParams = PopulateQuantParams(t);
         tensorToValue[tensorIndex] = v;
         return v;
+    }
+
+    /// <summary>
+    /// Port of <c>PopulateQuantParams</c> (model_builder_helper.cc): the float range of a per-tensor quantized
+    /// int8 / uint8 tensor. Port note: upstream (ReadNonConstantTensor) adds a float32 twin of the tensor to the TfLite
+    /// graph (quant_conversion_map) and dequantizes / quantizes partition inputs / outputs into it; the port keeps the
+    /// value bound to the quantized tensor and converts at the host copy (InferenceContext), with the same arithmetic.
+    /// </summary>
+    public static QuantizeAndDequantizeAttributes PopulateQuantParams(TfLiteTensor t)
+    {
+        if (t.Quantization.Type != TfLiteQuantizationType.AffineQuantization)
+            throw new GpuDelegateException($"Tensor not quantized: {t.Name}");
+        if (t.Quantization.Affine is { Scale.Length: > 1 })
+            throw new GpuDelegateException($"Non-constant per-channel quantized tensor: {t.Name}");
+        float scale = t.Params.Scale, zp = t.Params.ZeroPoint;
+        float qmin = t.Type == TfLiteType.UInt8 ? 0 : -128, qmax = t.Type == TfLiteType.UInt8 ? 255 : 127;
+        return new QuantizeAndDequantizeAttributes { Min = scale * (qmin - zp), Max = scale * (qmax - zp), Scale = scale };
     }
 
     public void AddInput(Node n, int inputIndex) => GraphFloat32.AddConsumer(n, ValueFor(node.Inputs[inputIndex]));
@@ -91,6 +110,7 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
             return;
         }
         var v = graph.NewValue(BHWC.FromTensor(t), tensorIndex);
+        if (allowQuantOps && t.Type is TfLiteType.Int8 or TfLiteType.UInt8) v.QuantParams = PopulateQuantParams(t);
         tensorToValue[tensorIndex] = v;
         GraphFloat32.SetProducer(n, v);
     }
@@ -136,6 +156,25 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
         return r;
     }
 
+    /// <summary>
+    /// Port of <c>DequantizeConstantTensor</c>: reference_ops::Dequantize / PerChannelDequantize, i.e.
+    /// (float)(scale · (q − zero_point)) with a double scale; per-channel zero points fall back to zero_point[0].
+    /// </summary>
+    private static void Dequantize(TfLiteTensor t, long n, float[] r, Func<long, int> q)
+    {
+        var a = t.Quantization.Affine;
+        int ch = a != null && a.Scale.Length > 1 ? a.QuantizedDimension : -1;
+        long inner = 1;
+        if (ch >= 0) for (int d = ch + 1; d < t.Dims.Length; d++) inner *= t.Dims[d];
+        for (long i = 0; i < n; i++)
+        {
+            int c = ch >= 0 ? (int)(i / inner % a!.Scale.Length) : 0;
+            double scale = ch >= 0 ? a!.Scale[c] : t.Params.Scale;
+            int zp = ch >= 0 ? (a!.ZeroPoint.Length == a.Scale.Length ? a.ZeroPoint[c] : a.ZeroPoint.Length > 0 ? a.ZeroPoint[0] : 0) : t.Params.ZeroPoint;
+            r[i] = (float)(scale * (q(i) - zp));
+        }
+    }
+
     /// <summary>Constant types <see cref="ReadFloats"/> converts.</summary>
     public static bool IsReadableConstant(TfLiteTensor t) =>
         t.Type is TfLiteType.Float32 or TfLiteType.Float16 or TfLiteType.Int32 or TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Bool
@@ -147,25 +186,14 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
         {
             case TfLiteType.Float32: new ReadOnlySpan<float>(data, (int)n).CopyTo(r); break;
             case TfLiteType.Float16: for (long i = 0; i < n; i++) r[i] = (float)((Half*)data)[i]; break;
+            case TfLiteType.Int32 when t.Quantization.Affine != null:
+                // CreateVectorCopyData<float>: int32 constants (quantized biases) are dequantized too.
+                Dequantize(t, n, r, i => ((int*)data)[i]);
+                break;
             case TfLiteType.Int32: for (long i = 0; i < n; i++) r[i] = ((int*)data)[i]; break;
             case TfLiteType.Bool: for (long i = 0; i < n; i++) r[i] = data[i] != 0 ? 1 : 0; break;
-            case TfLiteType.Int8:
-            case TfLiteType.UInt8:
-            {
-                var a = t.Quantization.Affine;
-                int ch = a != null && a.Scale.Length > 1 ? a.QuantizedDimension : -1;
-                long inner = 1;
-                if (ch >= 0) for (int d = ch + 1; d < t.Dims.Length; d++) inner *= t.Dims[d];
-                for (long i = 0; i < n; i++)
-                {
-                    int q = t.Type == TfLiteType.Int8 ? ((sbyte*)data)[i] : data[i];
-                    int c = ch >= 0 ? (int)(i / inner % a!.Scale.Length) : 0;
-                    float scale = ch >= 0 ? a!.Scale[c] : t.Params.Scale;
-                    int zp = ch >= 0 ? (a!.ZeroPoint.Length > c ? a.ZeroPoint[c] : 0) : t.Params.ZeroPoint;
-                    r[i] = scale * (q - zp);
-                }
-                break;
-            }
+            case TfLiteType.Int8: Dequantize(t, n, r, i => ((sbyte*)data)[i]); break;
+            case TfLiteType.UInt8: Dequantize(t, n, r, i => data[i]); break;
             default: throw new GpuDelegateException($"Unsupported constant tensor type {t.Type}.");
         }
     }
@@ -320,16 +348,25 @@ public static class ModelBuilder
     /// <summary>Registers an additional parser (the port's tasks for further ops plug in here).</summary>
     public static void Register(BuiltinOperator op, Func<IOperationParser> factory) => Parsers[op] = factory;
 
-    internal static IOperationParser? NewParser(BuiltinOperator op) => Parsers.TryGetValue(op, out var f) ? f() : null;
+    internal static IOperationParser? NewParser(BuiltinOperator op, bool allowQuantOps = false) => op switch
+    {
+        // NewOperationParser: QUANTIZE (and DEQUANTIZE of runtime tensors) only in the quantized mode.
+        BuiltinOperator.Quantize => allowQuantOps ? new QuantizeOperationParser() : null,
+        BuiltinOperator.Dequantize => new DequantizeOperationParser(allowQuantOps),
+        _ => Parsers.TryGetValue(op, out var f) ? f() : null,
+    };
 
     /// <summary>
     /// Port of <c>IsSupported</c> checks in GetOpsToReplace: a parser exists, accepts the node, and every runtime
     /// tensor it touches is float32 (constants may be float32 / float16 / quantized weights).
     /// </summary>
-    public static bool IsNodeSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg, out string? reason)
+    public static bool IsNodeSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg, out string? reason) =>
+        IsNodeSupported(context, node, reg, allowQuantOps: false, out reason);
+
+    public static bool IsNodeSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg, bool allowQuantOps, out string? reason)
     {
         reason = null;
-        var parser = NewParser(reg.BuiltinCode);
+        var parser = NewParser(reg.BuiltinCode, allowQuantOps);
         if (parser == null)
         {
             reason = $"Operation is not supported: {reg.OpName}";
@@ -348,6 +385,12 @@ public static class ModelBuilder
         // GetOpsToReplace: allowed types of the non-constant (arena) tensors per op; rank >= 5 is never allowed.
         List<TfLiteType> inTypes = [TfLiteType.Float32, TfLiteType.Float16], outTypes = [TfLiteType.Float32, TfLiteType.Float16];
         var code = reg.BuiltinCode;
+        if (allowQuantOps)
+        {
+            // Since only non-constant tensors are checked, the type cannot be int32.
+            inTypes.AddRange([TfLiteType.Int8, TfLiteType.UInt8]);
+            outTypes.AddRange([TfLiteType.Int8, TfLiteType.UInt8]);
+        }
         if (IsLogicalCode(code)) outTypes.Add(TfLiteType.Bool);
         if (code == BuiltinOperator.Cast)
         {
@@ -379,6 +422,37 @@ public static class ModelBuilder
         }
     }
 
+    /// <summary>
+    /// Port of transformations/add_quant_adjustments.cc: after every node (other than QUANTIZE_AND_DEQUANTIZE) whose
+    /// output carries quantization parameters and has consumers, a QUANTIZE_AND_DEQUANTIZE node rounds the value to
+    /// the quantized grid; the consumers read the adjusted value.
+    /// </summary>
+    internal static void AddQuantAdjustments(GraphFloat32 graph)
+    {
+        foreach (var node in graph.Nodes.ToArray())
+        {
+            if (node.Type == OperationType.QuantizeAndDequantize) continue;
+            foreach (var output in node.Outputs.ToArray())
+            {
+                if (output.QuantParams is not { } q || output.Consumers.Count == 0) continue;
+                var qd = graph.NewNodeAfter(node, OperationType.QuantizeAndDequantize,
+                    new QuantizeAndDequantizeAttributes { Min = q.Min, Max = q.Max, Scale = q.Scale });
+                var adjusted = graph.NewValue(output.Shape);
+                foreach (var consumer in output.Consumers)
+                {
+                    for (int i = 0; i < consumer.Inputs.Count; i++)
+                        if (consumer.Inputs[i] == output) consumer.Inputs[i] = adjusted;
+                    adjusted.Consumers.Add(consumer);
+                }
+                output.Consumers.Clear();
+                GraphFloat32.AddConsumer(qd, output);
+                GraphFloat32.SetProducer(qd, adjusted);
+                // Idempotent, like upstream.
+                output.QuantParams = null;
+            }
+        }
+    }
+
     /// <summary>Port of <c>IsLogicalCode</c>.</summary>
     internal static bool IsLogicalCode(BuiltinOperator code) => code is BuiltinOperator.Greater or BuiltinOperator.GreaterEqual
         or BuiltinOperator.Less or BuiltinOperator.LessEqual or BuiltinOperator.Equal or BuiltinOperator.NotEqual;
@@ -399,16 +473,21 @@ public static class ModelBuilder
     }
 
     /// <summary>Port of <c>BuildModel</c>: the GraphFloat32 of one delegated partition.</summary>
-    public static GraphFloat32 BuildModel(TfLiteContext context, TfLiteDelegateParams p, out Dictionary<int, Value> tensorToValue)
+    public static GraphFloat32 BuildModel(TfLiteContext context, TfLiteDelegateParams p, out Dictionary<int, Value> tensorToValue) =>
+        BuildModel(context, p, allowQuantOps: false, out tensorToValue);
+
+    public static GraphFloat32 BuildModel(TfLiteContext context, TfLiteDelegateParams p, bool allowQuantOps, out Dictionary<int, Value> tensorToValue)
     {
         var graph = new GraphFloat32();
         tensorToValue = [];
         foreach (int nodeIndex in p.NodesToReplace)
         {
             var (node, reg) = context.GetNodeAndRegistration(nodeIndex);
-            var parser = NewParser(reg.BuiltinCode) ?? throw new GpuDelegateException($"No parser for {reg.OpName}");
-            parser.Parse(node, reg, graph, new ObjectReader(context, graph, tensorToValue, node));
+            var parser = NewParser(reg.BuiltinCode, allowQuantOps) ?? throw new GpuDelegateException($"No parser for {reg.OpName}");
+            parser.Parse(node, reg, graph, new ObjectReader(context, graph, tensorToValue, node, allowQuantOps));
         }
+        // BuildFinalModel with a quant_conversion_map applies AddQuantAdjustments (model_transformations.cc).
+        if (allowQuantOps) AddQuantAdjustments(graph);
         foreach (int o in p.OutputTensors)
             if (!tensorToValue.ContainsKey(o)) throw new GpuDelegateException($"Partition output tensor {o} is not produced.");
         return graph;

@@ -474,8 +474,16 @@ Correctness work that can be validated here (pocl):
 - [ ] LSTM (upstream LSTMOperationParser: BASIC kernel as CONCAT + FULLY_CONNECTED + LSTM nodes, FULL kernel
       decomposed into FC / elementwise nodes). Needs variable (state) tensors written back across invokes
       (upstream's GetNewValueIdsForVariableInputNodes), which the delegate does not support yet
-- [ ] QUANTIZE / DEQUANTIZE of runtime tensors and the quantized-model mode (upstream `allow_quant_ops`:
-      int8 / uint8 partition tensors, QuantizeAndDequantize emulation); today only constant DEQUANTIZE is taken
+- [x] Quantized-model mode (upstream `allow_quant_ops`, on by default as TFLITE_GPU_EXPERIMENTAL_FLAGS_ENABLE_QUANT):
+      `GpuDelegateOptions.EnableQuantizedInference`. int8 / uint8 runtime tensors become float values with
+      `PopulateQuantParams` ranges; QUANTIZE and runtime DEQUANTIZE parse to QUANTIZE_AND_DEQUANTIZE (elementwise
+      task, quantize_and_dequantize.cc code); `AddQuantAdjustments` inserts it after every quantized output; int32
+      constants (quantized biases) are dequantized like CreateVectorCopyData<float>; partition inputs are dequantized
+      and outputs quantized at the host copy (port note: upstream adds float twin tensors to the TfLite graph, the
+      port converts in InferenceContext with the same arithmetic). `QuantizedGoldenModelsRunOnTheGpu`: 39 quantized
+      goldens delegate (q_e2e_mobilenet_v2 and q_e2e_attention fully), within 1-3 quantization steps of the
+      reference kernels (7 on q_e2e_mobilenet_v2, as XNNPACK). New float goldens for configurations that came up:
+      `conv2d_valid_stride2_c6to5`, `depthwise_conv2d_stride2_same_odd`, `depthwise_conv2d_mult2_c8`
 - [ ] Upstream's custom GPU ops (model_builder.cc custom parsers, e.g. Convolution2DTransposeBias,
       MaxPoolingWithArgmax2D, MaxUnpooling2D, Resampler, landmarks ops)
 - [ ] Remaining parser gaps vs upstream: STRIDED_SLICE with ellipsis / new-axis masks stays on the CPU (as upstream);
@@ -522,7 +530,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1799 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1815 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

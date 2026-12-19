@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- BenchmarkDotNet's generated code is not warning-clean under the repository's analyzers. -->
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" Version="0.15.*" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/LiteRT.Runtime/LiteRT.Runtime.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="../../tests/golden/*.tflite" LinkBase="golden" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

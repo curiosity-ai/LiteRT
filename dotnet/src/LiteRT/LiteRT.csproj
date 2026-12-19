@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>LiteRT CompiledModel API for .NET: Environment, Model, CompiledModel, TensorBuffer, Options (C# port of litert/cc).</Description>
+    <RootNamespace>LiteRT</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../LiteRT.Runtime/LiteRT.Runtime.csproj" />
+    <ProjectReference Include="../LiteRT.Gpu/LiteRT.Gpu.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LiteRT.Tests" />
+  </ItemGroup>
+</Project>

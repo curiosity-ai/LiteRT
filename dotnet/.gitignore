@@ -1,0 +1,5 @@
+bin/
+obj/
+BenchmarkDotNet.Artifacts/
+*.user
+__pycache__/

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>LiteRT.Gpu</RootNamespace>
+    <Description>GPU delegate for LiteRT on .NET (C# port of tflite/delegates/gpu, OpenCL backend).</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../LiteRT.Runtime/LiteRT.Runtime.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LiteRT" />
+    <InternalsVisibleTo Include="LiteRT.Tests" />
+  </ItemGroup>
+</Project>

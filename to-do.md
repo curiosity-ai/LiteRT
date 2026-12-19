@@ -1,0 +1,783 @@
+# LiteRT → C# (.NET 11) port — plan & backlog
+
+Conventions and layout: see [`CLAUDE.md`](CLAUDE.md). Check items off in the
+same commit that lands them; add newly discovered work where it belongs.
+
+Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
+
+---
+
+## Phase 0 — Foundations
+
+- [x] Write `CLAUDE.md` and this plan
+- [x] Install .NET 11 SDK; create `dotnet/` solution, `Directory.Build.props`
+- [x] Reference toolchain: Python venv with `tensorflow-cpu` + `ai-edge-litert`
+      (upstream runtime) for golden data
+- [x] `tools/gen_schema.py`: generate a zero-copy C# reader for every table /
+      enum / union in `schema.fbs`
+- [x] Golden-data pipeline: `tools/golden/make_golden.py` builds models with TF,
+      runs them through upstream LiteRT, writes `.tflite` + `.npz`
+- [x] `.npz`/`.npy` reader in tests; golden test runner (xUnit theory over cases)
+- [x] CI-style script `dotnet/build.sh` (install SDK if missing, build, test)
+- [x] `tools/LiteRT.BenchmarkModel`: port of `benchmark_model` (latency, arena size,
+      managed allocations per invoke, per-op-type profile)
+- [x] BenchmarkDotNet micro-benchmarks (`tools/LiteRT.Benchmarks`): float GEMM (incl. the narrow-N kernel), int8 GEMM,
+      exact int16 x int8 dot, and single-thread Invoke of golden models; runs in process (BenchmarkDotNet 0.15 does not
+      recognize .NET 11 for out-of-process jobs). Sapphire Rapids, 1 thread: float GEMM 128x1024x256 in 413 us
+      (~81 GMAC/s), int8 GEMM same shape 146 us (~230 GMAC/s)
+
+## Phase 1 — Core runtime (port of `tflite/core`)
+
+- [x] `TfLiteType` / element sizes / schema `TensorType` mapping
+- [x] `Tensor` (shape, dims_signature, type, quantization (per-tensor & per-axis),
+      allocation type: MmapRo / ArenaRw / ArenaRwPersistent / Dynamic / Custom)
+- [x] `Model` loading from file/bytes (memory-backed, buffers referenced zero-copy)
+- [x] `InterpreterBuilder`: op codes (deprecated_builtin_code handling), tensors,
+      buffers, quantization, subgraphs, signature defs
+- [x] Builtin options parsing (`flatbuffer_conversions.cc`) — for implemented ops
+- [x] `Subgraph`: AllocateTensors / Prepare / Invoke / ResizeInputTensor,
+      dynamic tensors, re-prepare on shape change
+- [x] `SimpleMemoryArena` + `ArenaPlanner` (greedy-by-size offsets, 64B alignment,
+      tensor lifetime analysis, persistent arena)
+- [x] `OpResolver` / `BuiltinOpResolver` / custom op registration
+- [x] `Interpreter` public surface (inputs/outputs, tensor access, SetNumThreads)
+- [x] `SignatureRunner`
+- [x] Resource variables (VAR_HANDLE, READ/ASSIGN_VARIABLE; shared per-interpreter `InterpreterResources`)
+- [x] Control flow subgraphs (WHILE static/dynamic incl. read-only-input elision, IF static/dynamic, CALL_ONCE)
+- [x] STABLEHLO_COMPOSITE (via the generalized IF kernel)
+- [x] `InterpreterOptions` (`Interpreter.ApplyOptions`): PreserveAllTensors, EnsureDynamicTensorsAreReleased,
+      OptimizeMemoryForLargeTensors (large intermediates dynamic: MayAllocateOpOutput / InitializeTensorReleaseMap /
+      MaybeReleaseDynamicTensors), WHILE lazy preparation; results bit-identical to the arena path
+- [x] DENSIFY (FormatConverter sparse→dense: CSR / dense levels, block maps; float / fp16 / int8)
+- [x] Sparse FULLY_CONNECTED kernels (float random / 1x4, int8 1x16; `FullyConnectedSparse.cs`, bit-exact scalar order)
+- [x] String tensors (`string_util`): `StringUtil` / `DynamicBuffer`; string paths of RESHAPE, SQUEEZE, GATHER,
+  GATHER_ND, TILE, SLICE, STRIDED_SLICE, FILL, EQUAL / NOT_EQUAL (golden `string_*`)
+- [x] External buffers / buffers beyond 2 GB: `Buffer.offset/size`; schema v3d `ExternalBuffer` / `ExternalBufferGroup`
+      (the builder records `Subgraph.ExternalTensorBufferIds` like upstream; `CompiledModel` maps each group file
+      relative to the model directory and binds the slices as kTfLiteMmapRo before allocation, as
+      RestoreExternalWeightsForCpu; slices bounds-checked). `tools/golden/externalize_weights.py`, tests
+      `ExternalWeightsAreBound`, `MissingExternalWeightFileIsReported`
+- [x] Profiler hooks: `Profiler` / `ProfileEventType` (core/api/profiler.h), `SubgraphAwareProfiler`, scoped "Invoke" /
+      "AllocateTensors" / per-operator events in `Subgraph`, `Interpreter.SetProfiler`, `ProfileBuffer` + `BufferedProfiler`
+      (profiling/), `EventSourceProfiler` ("LiteRT" EventSource); allocation-free while profiling; the benchmark tool's
+      `--enable_op_profiling` uses it
+- [x] Cancellation (`Interpreter.Cancel`)
+- [x] FlatBuffer verifier (generated `Verify` per table + `Verifier` port; `VerifyAndBuildFrom*`; the public
+      `LiteRT.Model` API always verifies; fuzz test with corrupted models)
+- [x] Zero-copy tensor binding (`SetCustomAllocationForTensor` + verification; CompiledModel binds 64-byte
+      aligned buffers, falls back to staging copies for unaligned buffers and across resizes)
+
+## Phase 2 — Kernel infrastructure (port of `tflite/kernels/internal`)
+
+- [x] `RuntimeShape`, broadcast helpers (`NdArrayDesc`, `ProcessBroadcastShapes`)
+- [x] `QuantizationUtil`: `QuantizeMultiplier`, `MultiplyByQuantizedMultiplier*`,
+      `SaturatingRoundingDoublingHighMul`, `RoundingDivideByPOT`,
+      `CalculateActivationRange*`, `PopulateConvolutionQuantizationParams`
+- [x] gemmlowp `FixedPoint` (exp_on_negative_values, logistic, tanh, one_over_one_plus_x,
+      GetReciprocal, PreprocessSoftmaxScaling) — accuracy + upstream-value tests
+- [x] LUT helpers for int8 activations (`LUTPopulate<int8/uint8>`)
+- [x] int16 LUT (`LUTPopulateInt16<double>`, `LUTLookup`) for int16 softmax
+- [x] CPU backend context: persistent spin-then-block worker pool (pthreadpool-like),
+      deterministic task partitioning
+- [x] Float GEMM: packed weights, AVX-512 8x32 micro-kernel (masked edges), Vector<T>
+      6x16 fallback, cache-aware tile order, multithreaded
+- [x] Vectorized erf / tanh (`VectorMath`)
+- [x] Int8 GEMM (int8×int8→int32) with AVX-512 VNNI 8×16 micro-kernel + portable fallback;
+      accumulators equal the reference kernel's (bit-exact)
+- [x] AVX-512 `MultiplyByQuantizedMultiplier` (bit-exact with scalar double rounding)
+- [x] AVX2-VNNI (256-bit), AVX2 (vpmaddwd) and 128-bit (SSE2 / AdvSimd pairwise-widening) int8 GEMM tiles;
+      `SimdTierTests` checks every tile against the scalar one. Float SIMD paths use
+      `MultiplyAddEstimate` (no software-emulated FMA on SSE-only CPUs) and Vector256 loops are
+      guarded by `IsHardwareAccelerated` with Vector128 fallbacks. Suite passes on AVX-512, AVX2
+      (`DOTNET_EnableAVX512=0`) and SSE (`DOTNET_EnableAVX2=0`) tiers. 1-thread min latency (ms),
+      AVX-512 / AVX2 / SSE: mobilenet_v2 5.7/14.1/29.2, transformer 8.9/10.5/38.3,
+      efficientnet_b0 3.5/5.9/12.5, mobilenet_v2_int8 4.2/16.8/77.1
+- [ ] uint8 / int16×int8 GEMM; AdvSimd SDOT (`Dp`) int8 tile (needs ARM hardware to validate)
+- [ ] Faster SSE-tier int8 (pmaddubsw-style tile) — SSE tier is a compatibility fallback only
+- [x] Hybrid (float activations × int8 weights) GEMM (`HybridEpilogue` on `GemmInt8`) + quantize helpers
+- [x] Float16 / BFloat16 conversion helpers (`HalfUtil`: RNE float <-> half / bfloat16, Eigen's NaN handling)
+- [x] Int4 / Int2 packing helpers (`PackedInt`)
+
+## Phase 3 — Builtin kernels (CPU)
+
+Each op: [reference] [optimized] [golden test] [quantized]. Order is by
+model coverage (MobileNet/ResNet/Transformers/LLM first).
+
+### 3a. Float32 core set
+- [x] ADD, SUB, MUL, DIV (with broadcast + fused activation)
+- [x] RELU, RELU6, RELU_N1_TO_1, RELU_0_TO_1, LOGISTIC, TANH, HARD_SWISH, LEAKY_RELU, ELU, GELU, PRELU
+- [x] FULLY_CONNECTED (float, keep_num_dims)
+- [x] CONV_2D (float; im2col + GEMM; padding/stride/dilation)
+- [x] DEPTHWISE_CONV_2D (float)
+- [x] AVERAGE_POOL_2D, MAX_POOL_2D
+- [x] RESHAPE, SQUEEZE, EXPAND_DIMS
+- [x] SOFTMAX (float), LOG_SOFTMAX
+- [x] CONCATENATION
+- [x] MEAN, SUM, REDUCE_MAX, REDUCE_MIN, REDUCE_PROD
+- [x] PAD, PADV2
+- [x] TRANSPOSE
+- [x] BATCH_MATMUL (float)
+- [x] Unary math: ABS, NEG, EXP, LOG, SQRT, RSQRT, SQUARE, SIN, COS, FLOOR, CEIL, ROUND, SIGN
+- [x] MAXIMUM, MINIMUM, SQUARED_DIFFERENCE, POW, FLOOR_DIV, FLOOR_MOD
+- [x] STRIDED_SLICE, SLICE, GATHER
+- [x] SHAPE, CAST, FILL, RANGE, ZEROS_LIKE
+- [x] EQUAL, NOT_EQUAL, LESS, LESS_EQUAL, GREATER, GREATER_EQUAL, LOGICAL_AND/OR/NOT, SELECT, SELECT_V2
+- [x] SPLIT, SPLIT_V, PACK, UNPACK, TILE
+- [x] RESIZE_BILINEAR, RESIZE_NEAREST_NEIGHBOR
+- [x] ARG_MAX, ARG_MIN
+- [x] L2_NORMALIZATION
+- [x] BROADCAST_TO
+- [x] TRANSPOSE_CONV (float, int8 per-channel; int16 to do)
+- [x] SPACE_TO_DEPTH, DEPTH_TO_SPACE, SPACE_TO_BATCH_ND, BATCH_TO_SPACE_ND
+- [x] GATHER_ND, SCATTER_ND, ONE_HOT, CUMSUM, TOPK_V2, WHERE, REVERSE_V2
+- [x] DYNAMIC_UPDATE_SLICE, EMBEDDING_LOOKUP (no golden: the converter emits GATHER; hybrid to do), ADD_N, BROADCAST_ARGS
+- [x] L2_POOL_2D, LOG, RANK, MIRROR_PAD, REDUCE_ANY/ALL
+- [x] LOCAL_RESPONSE_NORMALIZATION, ATAN2
+- [x] MATRIX_DIAG, MATRIX_SET_DIAG, REVERSE_SEQUENCE
+- [x] CONV_3D (3D im2col + packed GEMM), CONV_3D_TRANSPOSE (reference scatter)
+- [x] SEGMENT_SUM, UNSORTED_SEGMENT_*, BUCKETIZE
+- [x] UNIQUE, SPARSE_TO_DENSE
+- [x] NON_MAX_SUPPRESSION_V4/V5 (libstdc++ heap order for tied scores)
+- [x] DETECTION_POSTPROCESS (custom "TFLite_Detection_PostProcess": FlexBuffers options reader, float / uint8 inputs,
+      fast NMS with libstdc++ partial_sort tie order, regular NMS; goldens with tied scores)
+- [x] Remaining custom ops of the builtin resolver: AudioSpectrogram, Mfcc, NumericVerify, aeq.hadamard_rotation
+      (golden `audio_custom_ops`; the spectrogram uses a radix-2 double FFT in place of Ooura's rdft)
+- [x] Perception custom ops (`PerceptionOps.AddPerceptionOps`, tflite/kernels/perception): MaxPoolWithArgmax,
+      MaxUnpooling2D, DenseImageWarp. `PerceptionOpsTests` runs upstream's unit-test data on hand-built models in
+      `tests/golden/perception` (the ai-edge-litert wheel does not register these ops)
+- [x] MediaPipe custom ops on the CPU (`MediaPipeOps`, registered by BuiltinOpResolver): Convolution2DTransposeBias,
+      MaxPoolingWithArgmax2D, MaxUnpooling2D with XNNPACK's semantics and checks (port note: upstream runs them only
+      through the XNNPACK delegate, which the port does not have). Goldens `mp_*` are recorded with OpResolverType.AUTO
+      (XNNPACK); `MediaPipeOpsTests` compares the argmax indices bit for bit
+- [x] RANDOM_UNIFORM, RANDOM_STANDARD_NORMAL, MULTINOMIAL (Philox4x32-10 port; bit-exact streams across invokes)
+- [x] RFFT2D, COMPLEX_ABS, REAL, IMAG
+- [x] BITCAST, BITWISE_XOR, RIGHT_SHIFT
+- [x] DILATE, REDUCE_WINDOW (goldens from hand-built models: `tools/golden/hand_model.py`)
+- [x] FAKE_QUANT (NudgeQuantizationRange / FakeQuantizeArray)
+
+### 3b. Quantized (int8 / uint8 / int16) — bit-exact
+- [x] QUANTIZE (float→int8/uint8/int16, requantize), DEQUANTIZE (int8/uint8/int16/fp16)
+- [x] per-channel QUANTIZE (float→int8/uint8/int16) & DEQUANTIZE
+- [x] int4 / uint4 / int2 DEQUANTIZE (per-tensor, per-channel) and N-D blockwise DEQUANTIZE (BlockwiseQuantizationV2:
+      block_shape, broadcast extents, int / float zero points, fp16 / bf16 scales); constant inputs dequantized once
+- [x] ADD/SUB/MUL int8, uint8 (broadcast; vectorized same-shape int8 path)
+- [x] ADD/SUB/MUL int16 (general scale with left_shift 15; POT fixed-point path incl. broadcast SUB)
+- [x] FULLY_CONNECTED int8 (per-tensor and per-channel)
+- [x] FULLY_CONNECTED int16x8 (reference float-scale rounding, int32/int64 accumulators)
+- [x] int8 *per-channel* FULLY_CONNECTED: reference float-scale requantization (`FloatScaleEpilogue`), golden with biases
+- [x] FULLY_CONNECTED uint8 (uint8 / int16 output) on the VNNI GEMM (raw uint8 × (w − 128) + row-sum correction)
+- [x] FULLY_CONNECTED int4 / int2 weights: EvalHybridDense4Bit (constant int4, float input), EvalBlockwise4Bit
+      (fp16 block scales), N-D blockwise filters (EvalBlockwiseFilter: int2..int16 weights, SRQ int8 → int8 / f32 / f16
+      and DRQ f32 / f16, sym / asym), int8 / hybrid FC on unpacked int4 / int2; goldens `*fc_int4*`, `*blockwise*`
+- [x] int8 per-tensor FULLY_CONNECTED now rescales in double like FullyConnectedInt8 (kReference); the fixed-point
+      multiplier (= upstream optimized kernel) differed on exact ties
+- [x] FULLY_CONNECTED non-constant int8 / uint8 weights and biases (repacked each Eval), shuffled 4x16 uint8→int16 weights
+- [x] int4 / int2 tensors in the other kernels: CONV_2D / DEPTHWISE_CONV_2D (constant int4 filters unpacked, int8 and
+      hybrid), EMBEDDING_LOOKUP (hybrid int8 / uint8 / int4 / int2 tables, per-row scales, f16 output, BlockwiseQuantization
+      and N-D blockwise tables), GATHER / SLICE / TRANSPOSE / CONCATENATION / DYNAMIC_UPDATE_SLICE (`PackedDispatch`:
+      int8 kernel on unpacked values), CAST (int4 / uint4 / int2 <-> other types), QUANTIZE float -> int4 / uint4,
+      BATCH_MATMUL with an N-D blockwise rhs (EvalInt8BlockwiseRhs); goldens `q_int4_data_ops`, `q_conv_int4`,
+      `embedding_lookup_quant`, `q_batch_matmul_blockwise`
+- [x] BATCH_MATMUL int8 -> float32 / float16 / int32 (EvalInt8Float / EvalInt8Int32), int16 x int8, hybrid float x int8
+      (EvalHybrid: per-tensor / per-channel, sym / asym); golden `q_batch_matmul_mixed`
+- [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
+- [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses paired taps + vpdpwssd
+- [x] CONV_2D / DEPTHWISE_CONV_2D uint8 (VNNI GEMM with row-sum correction; paired depthwise, reference for multiplier > 1)
+- [x] vectorized int16x8 conv/FC/depthwise: exact `SubByteDot.DotI16I8` (vpmaddwd, int32 lane blocks widened to int64;
+      int32-accumulator variants truncate the exact sum), contiguous kx·C runs in CONV_2D, 8-channel depthwise for any
+      depth multiplier; int16 ADD / SUB / MUL rows on AVX2 (`QuantArith.Int16Row`); vectorized float -> int16 / uint8
+      QUANTIZE and int8 / uint8 / int16 DEQUANTIZE. `Int16x8KernelsMatchReference` (full-range random inputs vs the
+      reference loops), `AffineQuantizeVecMatchesScalar`, `DequantizeVecMatchesScalar`
+- [x] AVERAGE/MAX_POOL int8/uint8
+- [x] pooling int16
+- [x] SOFTMAX int8/uint8 (reference gemmlowp path; LUT fallback for tiny scales), LOGISTIC/TANH int8/uint8 (LUT)
+- [x] int16 softmax / logistic / tanh
+- [x] Quantized RELU / RELU6 / RELU_N1_TO_1 / RELU_0_TO_1 (uint8/int8/int16), HARD_SWISH, LEAKY_RELU, PRELU,
+      ELU and GELU (int8 LUTs); goldens for all but ELU (the converter keeps ELU in float)
+- [x] CONCATENATION (equal params, as upstream int8), RESHAPE/TRANSPOSE/PAD (type-agnostic), MEAN int8/uint8/int16
+- [x] quantized SUM (int8/uint8/int16) and REDUCE_PROD (int8/int16, per-step rescaling)
+- [x] uint8 concat with rescaling (ConcatenationWithScaling); int8 equal-params and int16 zero-point checks as upstream
+- [x] BATCH_MATMUL int8/int16 (reference loops), SQUARED_DIFFERENCE int8, RSQRT int8
+      (GetInvSqrtQuantizedMultiplierExp); int8 attention block golden (LayerNorm + MHA + GELU MLP) is bit-exact
+- [x] int16 RSQRT / LOG LUTs (float LUTPopulate<int16_t>), int8 / int16 LOG / SQRT / ABS; golden `q_unary_quant`
+- [x] Vectorize int8 BATCH_MATMUL (VNNI GEMM): int8 x int8 -> int8 / int32 / float32 / float16 through `GemmInt8`
+      with zero-point corrections (bit-exact; rhs packed once when constant); `Int8BatchMatMulGemmMatchesReference`
+- [x] Golden-model latency sweep vs upstream builtin (1 thread, every model in `tests/golden`) found and fixed:
+      hybrid LSTM / RNN matrix-vector product was scalar (now 4-row AVX2 / VNNI `SubByteDot.DotI8Biased*`; 106 -> 17 us),
+      hybrid depthwise with depth multiplier > 1 (register-blocked, 364 -> ~110 us), float FULLY_CONNECTED repacking
+      runtime weights every invoke (small batches now use a direct matrix-vector product; fp16-weight CNN 14 -> 3 us),
+      float depthwise multiplier > 1 (AVX2 gather path; 9 -> 3.7 us). Remaining slower-than-builtin cases are
+      tiny models dominated by per-op overhead, AudioSpectrogram (complex FFT where upstream uses a real FFT),
+      uint8 depthwise with multiplier > 1 (row-accumulated scalar, 35 -> 16 us; `UInt8DepthwiseMatchesReference`), and small-channel int16 conv (scalar dots of < 16 values).
+- [x] float TRANSPOSE_CONV and CONV_3D_TRANSPOSE as optimized_ops::TransposeConvV2 / Conv3DTranspose (HWOI-packed
+      GEMM + col2im instead of the reference scatter), CONV_3D im2col copies whole in-bounds filter rows, float GEMM
+      narrow-N kernel (N <= 8: 16 x 8 Vector256 tile instead of a mostly empty 8 x 32 one; `FloatGemmNarrowMatchesWideAndNaive`).
+      Conv3D + Conv3DTranspose model (8x16x16x16): 7.0 -> 1.64 ms at T=1 (builtin 2.0, XNNPACK 2.6), 1.23 ms at T=4;
+      transpose-conv decoder (32x32x64 -> 128x128x16): 2.2 ms vs 4.0 builtin / 2.6 XNNPACK at T=1
+- [x] int8 TRANSPOSE_CONV as TransposeConvV2: HWOI int8 GEMM (`GemmInt8`, exact int32 tap sums) + integer col2im
+      (bit-exact with the reference scatter; `Int8TransposeConvGemmMatchesReference`), 12 -> 5 us on the golden case
+- [x] Real uint8 model: upstream's `mobilenet_v1_1.0_224_quant.tflite` is bit-exact with BUILTIN_REF;
+      6.6 ms vs 11.7 (builtin) / 11.9 (XNNPACK) at T=1, 1.7 ms vs 12.0 / 2.9 at T=4
+- [x] int8 / uint8 SOFTMAX: reference fixed-point exp tabulated per input difference in Prepare (bit-exact,
+      16x faster: 4-layer int8 transformer 37 ms -> 7.9 ms at T=1)
+- [x] Hybrid FULLY_CONNECTED (EvalHybridDense, sym/asym inputs, per-channel), CONV_2D (EvalHybrid +
+      EvalHybridPerChannel) and DEPTHWISE_CONV_2D (EvalHybridPerChannel) on the VNNI int8 GEMM; fp16 weights golden
+- [x] Grouped hybrid CONV_2D (reference HybridConvPerChannel)
+- [x] Hybrid BATCH_MATMUL, EMBEDDING_LOOKUP, int4 hybrid weights (FC / CONV_2D)
+- [x] Sparse hybrid weights (1x16 ledger kernel; port requires int8 1x16 blocks, which is all upstream reads correctly)
+
+### 3c. Recurrent & misc
+- [x] UNIDIRECTIONAL_SEQUENCE_LSTM float (port of lstm_eval EvalFloat: CIFG, peephole, layer norm, projection,
+      diagonal recurrent; goldens cover the plain Keras LSTM; Keras 3 LSTMs lower to WHILE and are covered too)
+- [x] LSTM tests for CIFG / peephole / layer-norm / projection / clipping variants (hand-built models)
+- [x] LSTM (non-sequence, FULL kernel), BIDIRECTIONAL_SEQUENCE_LSTM (float; merge / aux / non-stacking modes)
+- [x] Hybrid LSTM (LstmStepHybrid: per-step BatchQuantizeFloats, row sums, peephole / layer norm / projection)
+- [x] Hybrid BIDIRECTIONAL_SEQUENCE_LSTM (EvalHybrid both directions, aux inputs, reversed time, merged outputs);
+      golden `hybrid_bidirectional_lstm`
+- [x] Full-integer LSTM 8x8 -> 16 (UNIDIRECTIONAL_SEQUENCE_LSTM and LSTM; layer norm, CIFG, peephole, projection, clips);
+      gemmlowp FixedPoint<int16> logistic / tanh port (`FixedPoint16`, exhaustively equal to gemmlowp); golden `q_lstm_int8`
+- [x] LSTM BASIC kernel (float LstmCell, uint8 / int16 LstmCell<4>); golden `lstm_basic`
+- [x] 8x8 -> 8 integer LSTM (LSTM op with 12 intermediates; float layer norm / activations bit-exact; upstream's
+  out-of-range `intermediate_scale_a[11]` read reproduced as `intermediate_scale_b[3]`)
+- [x] RNN, UNIDIRECTIONAL/BIDIRECTIONAL_SEQUENCE_RNN (incl. aux / non-stacking modes), SVDF (float); hybrid RNN, sequence RNN and SVDF
+- [x] Hybrid BIDIRECTIONAL_SEQUENCE_RNN (incl. upstream's repeated time-major loop), integer (int8) SVDF (EvalIntegerSVDF);
+      goldens `hybrid_bidirectional_rnn`, `q_svdf_int8` (upstream segfaults on time-major symmetric hybrid bidi RNN)
+- [x] HASHTABLE / _FIND / _IMPORT / _SIZE (static hashtable resource), HASHTABLE_LOOKUP, LSH_PROJECTION (farmhash
+  Fingerprint64 port), SKIP_GRAM, EMBEDDING_LOOKUP_SPARSE
+- [x] StableHLO ops (ADD, MULTIPLY, MAXIMUM, MINIMUM, AND, SHIFT_LEFT, PAD, GATHER, SCATTER, REDUCE_WINDOW, RNG_BIT_GENERATOR, CASE, COMPOSITE). Goldens: `stablehlo_*`. REDUCE_WINDOW/SCATTER follow the reference index-walking kernels (not vectorized).
+- [x] Float16 / BFloat16 kernels (`HalfOps.cs`): TANH, LOGISTIC (Eigen scalar_logistic_op rounding), SOFTMAX, GELU,
+      ADD, MUL, MAXIMUM / MINIMUM, ATAN2, SIN, COS, FLOOR, ROUND, NEG, comparisons, SUM (float accumulator),
+      QUANTIZE from f16, CAST to / from both formats (via float, RNE); data-movement ops (CONCATENATION, GATHER,
+      GATHER_ND, PAD / PADV2, REVERSE_V2, UNPACK) run the int16 kernels on the raw bits; int8 FULLY_CONNECTED with
+      float32 / float16 output. Goldens `half_ops`, `bf16_ops` (within one 16-bit ulp: upstream's Eigen packet
+      exp / tanh can differ from libm by a float ulp), `q_fc_int8_float`
+
+## Phase 4 — LiteRT API & end-to-end CPU validation
+
+- [x] `Environment`, `Model`, `Signature`, `CompiledModel` (CPU accelerator),
+      `TensorBuffer` (host memory), `Options` / `CpuOptions` (num threads)
+- [x] `TensorBufferRequirements` (Create / CreateWithAlignment / Join), all `TensorBufferType` values,
+      `CompiledModel.Get{Input,Output}BufferRequirements` (host memory, tensor size, 64-byte alignment), `Event`
+      (managed host events, pollable sync-fence fds), buffer events, `RunAsync` (CPU: waits on input events, runs
+      synchronously, reports output events)
+- [x] Signature-based run by index, key, and name-keyed maps
+- [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /
+      Run / Destroy over host-memory views of the tensors); upstream's `litert_custom_op_test` models in `tests/testdata`
+- [x] End-to-end golden models: small CNN, MLP, attention block (float / int8); MobileNetV2-style int8 network
+      (`q_e2e_mobilenet_v2`: inverted residuals, ReLU6, residual adds, pooling, softmax; bit-exact); decoder LLM block
+      (`e2e_decoder` / `hybrid_e2e_decoder`: token + position embeddings, causal multi-head attention, GELU MLP, LM head);
+      LSTM sequence model (`e2e_lstm` / `hybrid_e2e_lstm`: embedding, stacked fused LSTMs, softmax). Full-size Keras
+      applications (float / dynamic-range / int8) and upstream's uint8 MobileNetV1 are checked via
+      `LITERT_EXTRA_GOLDEN_DIR` (too large to commit)
+- [~] Performance pass vs. upstream (see table below): float path done, quantized
+      path to do; multi-thread scaling on small ops still behind XNNPACK
+- [x] Memory pass: `ArenaParityTests` compares the port's arena with the size upstream commits
+      (`tools/golden/arena_sizes.py`, LD_PRELOAD malloc shim; `tests/golden/arena_sizes.json`) for 238 golden models:
+      never larger; equal for float models (incl. the Keras apps: ConvNeXt, DenseNet, EfficientNet, MobileNetV3,
+      NASNet, ResNet50); smaller by < 64 B of tail alignment, or by kernel scratch that upstream keeps in arena
+      temporaries (im2col, hybrid quantization) and the port keeps in OpData. Found and fixed: half-type wrappers
+      dropping `InplaceOperator` (EfficientNet arena +42%), bidirectional LSTM backward scratch padding
+- [x] Zero managed allocations per `Invoke` (`AllocationTests` over every golden model; Keras apps checked
+      too): struct-based `CpuBackendContext.ExecuteRanges` instead of closures, cached slice geometry,
+      stack-allocated shape scratch, `EnsureMsg` interpolation handler, `ResizeTensorLike`. Exceptions:
+      ops whose output shape depends on values (WHERE, segment ops, …) and control flow, which, like
+      upstream, re-plans subgraph memory on every invoke
+- [x] NuGet packaging: `LiteRT`, `LiteRT.Runtime`, `LiteRT.Schema` packages (Apache-2.0, README, symbol packages;
+      `dotnet pack -c Release dotnet/LiteRT.slnx`), `IsAotCompatible`; checked by restoring the packages into a fresh
+      console app and publishing it with NativeAOT (no trim / AOT warnings, ~4 MB binary, runs a golden model). Publish
+      with `-p:IlcInstructionSet=native` (or an explicit ISA list): the AOT default is baseline x64, which disables the
+      AVX2 / AVX-512 kernels. `dotnet/README.md` usage examples are compiled and run by `ReadmeExamplesRun`
+
+## Phase 5 — GPU (after CPU is complete)
+
+CPU status: complete. Every builtin and custom op of the builtin resolver is ported and validated against upstream
+(bit-exact for quantized kernels); the port beats upstream's builtin kernels on all benchmarked models. Open CPU
+items: the gap to XNNPACK on int8 / dynamic-range models (see "CPU: closing the XNNPACK gap" below), an AdvSimd
+SDOT int8 tile (needs ARM hardware to validate) and a faster SSE-only int8 tile.
+
+CPU: closing the XNNPACK gap (in progress)
+- [x] Hybrid CONV_2D im2col copies whole in-image filter rows (was one copy per tap: the 7x7x3 stem conv of
+      h_resnet50 went from 272 to 101 us) and 1x1 stride-1 convs without K padding read the quantized image directly
+- [x] Benchmarks interleave upstream and port runs (`bench_il.sh` in the scratch tools): back-to-back runs of the
+      same binary on this machine vary by up to 40%
+- [x] AMX int8 GEMM (`Kernels/Internal/Optimized/AmxInt8.cs`). The benchmark machine (Xeon, Sapphire Rapids) has
+      AMX-INT8 and upstream's XNNPACK runs AMX kernels on it (`qs8-qc8w-gemm-16x64c4-avx512amx`,
+      `qd8-f32-qc8w-gemm-16x64c4-avx512amx`); .NET 11 has no AMX intrinsics, so a native micro-kernel
+      (`tools/amx/amx_gemm.s`, 32x32 block: 2 A x 2 B tiles, TDPBUSD; bytes emitted by `tools/amx/gen_amx.py`) is
+      mapped executable and called through a function pointer on Linux x64 after arch_prctl(ARCH_REQ_XCOMP_PERM)
+      (`LITERT_DISABLE_AMX=1` turns it off). Weights pack with K padded to 64 and an even panel count (the panel
+      layout is AMX's B layout); C tiles land in the epilogues' acc layout, so outputs stay bit-exact. Tests:
+      `AmxTests` (scalar == AMX on M / N / K tails, threaded), `Int8GemmTilesAgree` with the Amx tile, all
+      quantized goldens. Interleaved T=1 vs XNNPACK: h_densenet121 1.82 vs 1.24 ms (was 2.1), h_resnet50 1.99 vs
+      1.78 (was 2.5), q_resnet50 2.02 vs 1.66, q_densenet121 1.19 vs 1.09, transformer_int8 7.2 vs 9.8
+- [x] Hybrid input quantization (BatchQuantizeFloats): one fused min / max pass and a vector
+      round-half-away-from-zero via trunc(x + copysign(0.49999997, x)) (exact; `HybridQuantizeTests` checks .5 ties):
+      65k floats 31 -> 12 us. Interleaved T=1 vs XNNPACK: h_resnet50 1.69 vs 1.89 ms, h_densenet121 1.36 vs 1.21,
+      h_efficientnet_b0 2.22 vs 1.92, h_mobilenet_v3_small 0.58 vs 0.41
+- [x] Hybrid DEPTHWISE_CONV_2D: input pairs (x[ix], x[ix + dw]) built once per image on a zero-padded row (no
+      per-output permutes, no edge path), 4 outputs per pass with independent accumulators, channel group outermost
+      (L1-resident rows). h_efficientnet_b0 depthwise total 856 -> ~360 us
+- [x] Float LOGISTIC (512-bit): vscalefps for pldexp_fast (exact in the unmasked domain), reciprocal estimate + Newton
+      step for e / (1 + e), raw vminps; 221k elements 120 -> 75 us
+- [x] AMX kernel: several panel pairs per call (one tile configuration), K <= 64 as one partial K block (no padding
+      to 64: a 1x1 conv with 16 input channels no longer does 4x the work)
+- [x] Float GEMM narrow path for 8 < N <= 16 on 512-bit (the 32-wide panels wasted half of every FMA)
+- [x] Multithreaded cache locality: the worker pool assigns tasks statically (participant w runs tasks
+      [w·n/P, (w+1)·n/P), then steals unclaimed ones) and the float GEMM sweeps row-block-major when threaded, so an
+      op's output rows stay in the L2 of the core that consumes them next (the expand 1x1 conv used to write column
+      slices of every row, and the following depthwise read them from other cores). MobileNetV2 T=4 in-order 3.0 ->
+      2.26 ms; interleaved T=4 vs XNNPACK: mobilenet_v2 2.49 vs 1.98 (was 3.37 vs 2.13), f_resnet50 3.38 vs 3.32,
+      f_densenet121 2.98 vs 2.84, transformer 3.76 vs 3.01
+- [x] Grouped hybrid CONV_2D with one input / output channel per group (ConvNeXt's 7x7 depthwise layers) runs on
+      the vectorized hybrid depthwise kernel (filter transposed once; the reference's (acc · pcs) · sf float order,
+      bit-identical: `HybridGroupedConvDepthwiseMatchesReference`) instead of the serial reference loop; the hybrid
+      depthwise kernel splits channel blocks across threads. h_convnext_tiny T=1 18.6 -> 2.9 ms (XNNPACK 37.3)
+- [x] CONCATENATION splits outer rows across threads (same static row assignment as the surrounding ops; golden
+      `concat_channels_large`); float elementwise / broadcast threading threshold lowered 64K -> 16K elements
+      (DenseNet's per-channel BN MUL on 16x16x192 ran single-threaded). f_densenet121 T=4 ~1.0-1.1x XNNPACK
+      (within this host's noise; in-order the MULs still cost ~3x their isolated time from cross-core reads)
+- [x] Float GEMM narrow paths (N <= 16): row pointers + `la` / `2·la` offsets so every broadcast is one addressing
+      mode (indexing by i · lda made the JIT recompute 16 offsets per k: ~35 extra integer µops per 16 FMAs);
+      vmaskmovps stores for N < 8. 1024x16x32 87 -> ~120-160 GFLOP/s; MobileNetV2's 112x112 32->16 conv 196 -> 116 us
+- [x] Float 3x3 depthwise: rows touching the top / bottom padding run the fast row kernel against a shared zero row
+      (`DepthwiseConvKernel.ZeroRow`) instead of the generic loop; edge and remainder outputs use one FMA chain per
+      filter row. MobileNetV2 depthwise total 1062 -> 928 us; interleaved: mobilenet_v2 T=1 1.06x (was 1.10x),
+      f_densenet121 T=4 0.96x
+- [x] Float GEMM tail panel: on AVX-512 the last panel is packed 16 wide when at most 16 columns remain
+      (`PackedMatrix.TailWidth`, 8 x 16 `Kernel8x16`), and N <= 8 packs 8 wide (XNNPACK's AVX-512 f32 GEMMs use
+      16-wide panels); an N = 40 layer computed 64 columns. `ForceWide` now applies at pack time. Interleaved:
+      mobilenet_v2 T=1 0.99x, f_efficientnet_b0 0.96x, transformer 1.04x / T=4 1.10x
+- [x] Worker pool: per-participant task ranges on separate cache lines (own range first, then stealing) instead of
+      a shared claim-flag array; fork-join with 16 no-op tasks ~3.5 -> ~2.9 us (4 tasks ~1.9 us). No measurable
+      end-to-end change on this host
+- [x] int8 paired depthwise: remainder outputs (outW % 4) run 3 or 2 at a time, or as two chains (even / odd filter
+      rows) for a single one, instead of one dependent vpdpwssd chain each (integer sums: still bit-exact). Small
+      images: 3x3x1152 5x5 24.3 -> 13.6 us, 6x6x672 5x5 31.9 -> 27.4 us (best of 3)
+- [x] int8 fp32 MUL: when no scaled product can overflow the int32 conversion (65025 · |scale| < 2^30), the float
+      clamp becomes saturating packs + an int16 saturating output-offset add + an int8 clamp (same integers: the bounds
+      are integers). 48x48x96 swish MUL 21.2 -> 19.0 us. `Int8MulFp32VectorMatchesScalar` checks both forms bit-exact
+      against `Requantize.Fp32Scalar`
+- [x] XNNPACK's qs8 fp32 AVX-512 epilogue (`Requantize.StoreFp32x4`): float min only, saturating packs, zero point as
+      saturating int16, one int8 max, four 16-lane accumulators per pack; used by the int8 GEMM output stage (full
+      16-column tiles) and the paired int8 depthwise (four outputs). Same integers as the float clamp. q_efficientnet_b0
+      convs 317 -> 260 us (48x48 16->96 expand 48 -> 31 us); interleaved q_efficientnet_b0 T=1 1.19x -> 1.14x,
+      mobilenet_v2_int8 T=1 0.92x
+- [x] int8 paired depthwise: eight outputs per step (eight vpdpwssd chains; four were latency-bound on 3x3 layers):
+      56x56x144 3x3 274 -> ~193 us, 112x112x32 254 -> ~171-235 us (noisy). Processing channel-block groups outermost (to
+      keep the ring in L1) made no consistent difference and was dropped
+- Spot check after the int8 epilogue / depthwise changes (interleaved, best of 3; this host currently swings 1.05-1.44 ms
+  on q_efficientnet_b0 for the same binary): T=1 transformer 1.01x, mobilenet_v2_int8 0.90x, f_mobilenet_v3_small 1.15x,
+  q_efficientnet_b0 1.06-1.14x; T=4 f_densenet121 1.00x, f_efficientnet_b0 1.01x, q_efficientnet_b0 1.11x,
+  h_mobilenet_v3_small 1.12x, mobilenet_v2_int8 1.17x (faster than XNNPACK at T=1, so its T=4 gap is scaling: isolated
+  T=4 layers sum to 0.97 ms, in order 1.31 ms)
+- [x] Float stem conv (DirectSmallC) with at most 16 channels left: eight pixels x 16 channels per step instead of
+      32-channel blocks half on padding (224x224x3 -> 16: 175 -> 98 us, XNNPACK 114). Float depthwise RowAny: pixels
+      without a full four-pixel interior run go one at a time across four 16-channel blocks (independent FMA chains)
+      instead of one latency-bound chain per block (6x6x240 5x5 dominated MobileNetV3's depthwise). Interleaved:
+      f_mobilenet_v3_small T=1 1.16x -> 0.90x, T=4 0.80x; f_efficientnet_b0 T=1 1.00x, T=4 0.93x; h_mobilenet_v3_small
+      T=1 0.92x, T=4 1.07x. Goldens `conv2d_stem_c3to16`, `conv2d_stem_c3to13`; small-map cases in
+      FloatDepthwiseMatchesReference
+- [x] int8 MUL(x, LOGISTIC(x)) / MUL(x, TANH(x)) as one 256-entry table (`Subgraph.FuseInt8Luts`, port of XNNPACK's
+      `rewrite_subgraph_for_unary_lut`, ynnpack/subgraph/fusion_lut.h): found with single-layer int8 models timed against
+      XNNPACK (`qlayers`): every depthwise / conv layer of q_efficientnet_b0 was already 0.6-0.86x XNNPACK, but the
+      swish pair (LOGISTIC + MUL) was 23 vs 4 us. The table is the MUL kernel run on all 256 x with the activation's own
+      table, so outputs are the same bytes (`LutFusionTests`: every q_ golden fused vs unfused, both requantization
+      modes). Interleaved q_efficientnet_b0: T=1 1.14x -> 0.99x, T=4 1.16x -> 0.93x
+- [x] Worker pool join without shared counters: each worker publishes the generation it finished in its own padded
+      slot and the generation flag has its own cache line (idle workers polled it on the line every finishing worker
+      decremented); the caller polls with single pauses instead of SpinWait.SpinOnce (which escalates to
+      Thread.Yield / Sleep(0)). Empty 4-thread fork-join 1.9-2.7 -> ~1.6 us; mobilenet_v2_int8 T=4 1.29x -> 1.10x
+- [x] Float reductions over the innermost axes (layer-norm MEAN) split rows across threads (they ran on the caller
+      and pulled the rows the previous row-split op left in the other cores' caches: 1.2 us at T=1, 3.4-7.7 us at
+      T=4); TRANSPOSE whose output's second-innermost axis is the input's contiguous one (attention K^T, [B,T,H,D] ->
+      [B,H,D,T]) as a blocked batched 2-D transpose instead of a strided gather (17 -> 13 us at T=4; T=1 24 -> 17 us).
+      `TransposeTests` checks every rank-3 / rank-4 permutation. transformer T=4 1.11x -> 0.99x
+- Full interleaved rerun after these changes (best of 3, ratio C# / XNNPACK; rechecked outliers in parentheses):
+  T=1: every model at or below 1.05x (f_efficientnet_b0 1.00x, transformer 1.05x, mobilenet_v2 1.03x; the rest
+  0.05-0.98x). T=4: 18 of 23 within 5% before the reduction / transpose change; transformer then 0.99x. Still behind
+  at T=4: mobilenet_v2_int8 1.10-1.29x (the port's own time swings 1.20-1.46 ms run to run here, XNNPACK 1.08-1.12),
+  h_mobilenet_v3_small 1.08-1.12x, mobilenet_v2 1.07-1.09x, h_nasnet_mobile 1.04-1.07x. Isolated T=4 layers of
+  mobilenet_v2_int8 sum to 0.94 ms (below XNNPACK's whole model); the rest is running them in sequence (data moving
+  between cores) and fork-join. Two tasks per thread for the channel-split int8 depthwise (to rebalance under VM
+  scheduling noise) was slower and dropped
+- [x] int8 paired depthwise: channel split only when the map has fewer rows than threads (the pointwise convs around
+      it split rows; a channel split made each core read most of its input from the others): T=4 q_mobilenet_v1_u8
+      ~1.70 -> ~1.49 ms (0.52x XNNPACK), mobilenet_v2_int8 ~4% (1.16x, still behind), q_efficientnet_b0 /
+      q_mobilenet_v3_small unchanged
+- [x] Hybrid depthwise: the int16 / pair passes over the input and the taps split by rows across threads (both
+      passes ran on the caller and the taps split channel blocks, so every core read rows the others wrote).
+      Interleaved T=4: h_nasnet_mobile 1.04-1.07x -> 0.88x, h_efficientnet_b0 0.97x -> 0.83x; h_mobilenet_v3_small
+      still 1.10x. HybridDepthwiseVectorMatchesReference also checks 4 threads == 1 thread bit for bit
+- [x] Hybrid conv / depthwise input quantization (one QuantizeRow over the whole image, on the caller) split across
+      threads for inputs of 64K+ values: per-chunk min / max, then each chunk quantized with the whole range
+      (`HybridQuantizeThreadTests`: same bytes, scale and zero point). A/B at T=4: h_resnet50 ~1.14 -> ~1.03 ms;
+      h_densenet121 / h_mobilenet_v3_small within noise (a 16K threshold slowed h_mobilenet_v3_small)
+- Investigated, not adopted: int8 depthwise on small maps (6x6x672, 3x3x1152 with 5x5 filters): pixel-major across
+  eight channel blocks (more vpdpwssd chains), channel-block groups outermost to keep the ring in L1, both no faster
+  (~1 ns per vpdpwssd either way); these layers are already faster than XNNPACK's
+- Investigated, not adopted: splitting threaded GEMMs by weight panels when W > A + C (f_densenet121 T=4 slightly
+  worse), pinning workers to CPUs (inconclusive within noise). Measured: at T=4, MobileNetV2's layers cost ~1.9x their
+  isolated time in sequence (isolated sum 1.33 ms, in order 2.5 ms) and DenseNet121's convs 2.3x, from activations /
+  weights moving between cores and from L3; f_mobilenet_v3_small T=1 nodes ~2x (cold weights)
+- Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
+  f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
+  mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7
+- [x] Default int8 requantization switched to XNNPACK's fp32 scheme (decision: match upstream's default CPU path
+      rather than the builtin kernels). `Requantize.StageFp32` / `Fp32Scalar`: `cvt_rne(clamp((float)(acc + bias) ·
+      scale, min − zp, max − zp)) + zp` with scale = s_in · s_w[c] / s_out computed in float, as XNNPACK does; used
+      by the int8 GEMM output stage (CONV_2D incl. AMX, FULLY_CONNECTED per-tensor and per-channel) and every int8
+      DEPTHWISE_CONV_2D path (paired, RowsVec, RowsVec256, generic, scalar). Exact mode
+      (`InterpreterOptions.ExactRequantization`, `LITERT_EXACT_REQUANTIZATION=1`) keeps the bit-exact
+      fixed-point stage. Golden tests: `MatchesUpstream*` run in exact mode (bit-exact, as before);
+      `FastRequantizationMatchesUpstream` runs the default mode against the builtin outputs (one step per op) and
+      against `output_xnnpack_*` (new, recorded by `tools/golden/add_xnnpack_outputs.py` with OpResolverType.AUTO):
+      every case whose quantized ops are only conv / depthwise / FC (incl. q_e2e_mobilenet_v2, where XNNPACK and
+      the builtin kernels differ by 7 steps) now matches XNNPACK exactly. `GemmFp32StageMatchesFormula` checks the
+      stage on every tile and tier, with .5 ties. mobilenet_v2_int8 T=1 4.2 -> 3.0 ms (XNNPACK 2.75)
+- [x] int8 MUL: XNNPACK's `qs8-vmul` minmax-fp32 scheme by default (`QuantArithParams.Fp32`, scale =
+      (s1 · s2) / s_out in float; products formed with vpmullw / vpmulhw like XNNPACK's mul16 kernels, 32 per step;
+      channel-broadcast rows in one loop). New golden `q_mul_swish_se` (EfficientNet's swish and squeeze-excite MULs,
+      int8 output) matches XNNPACK exactly. q_efficientnet_b0 T=1 1.93 -> 1.23 ms (XNNPACK 1.05): MUL 648 -> ~200 us
+- [x] int8 ADD / SUB: XNNPACK's `qs8-vadd` integer scheme by default (port of `xnn_init_qs8_add_minmax_scalar_params`:
+      21-bit multipliers from the float scale ratios, zero points folded into a rounding bias, one arithmetic shift;
+      SUB negates the second scale like XNNPACK's subtract; ratios XNNPACK rejects keep the builtin path). New
+      golden `q_add_sub_residual` (residual, ReLU-fused, channel-broadcast ADD and SUB, int8 output) matches XNNPACK
+      exactly. On random inputs XNNPACK's and the builtin ADD agree (16k of 16k elements), so the gain is speed:
+      mobilenet_v2_int8 ADD 113 -> 34 us
+- [x] int8 paired depthwise: tasks split the 16-channel blocks instead of the output rows when that gives the
+      shorter critical path (few rows: 14x14 / 7x7 layers, where row tasks were uneven and each rebuilt ring - 1
+      input rows). mobilenet_v2_int8 T=4 depthwise node sum 616 -> 511 us
+- [x] Float BATCH_MATMUL with many small matrices (attention heads): whole batches per task, each with its own
+      packed RHS and a single-threaded GEMM (was: serial RHS pack + a tiny fork-join GEMM per batch, slower at T=4
+      than T=1). New golden `batch_matmul_adj_x` (adj_x, 6 batches). transformer T=4 BATCH_MATMUL 644 -> 188 us
+- [x] TRANSPOSE threaded over output rows (row-copy and strided paths); `TransposeThreadedMatchesIndexing` checks
+      every rank-4 permutation. transformer T=4 TRANSPOSE 173 -> 64 us; transformer T=4 vs XNNPACK 4.11 vs 2.82 ms ->
+      3.03 vs 2.81 ms
+- [x] AMX GEMM: LDTILECFG once per GEMM call and thread (and when the block row count changes), one TILERELEASE
+      at the end (`amx_release` entry in `tools/amx/amx_gemm.s`), instead of both around every 32-row block; block
+      epilogues run one block behind the AMX calls. Single 1x1 layers T=1: 56x56 144 -> 24 97 -> 61 us, 56x56
+      24 -> 144 130 -> 112 us (XNNPACK 38 / 79)
+- [x] AMX kernel called through `delegate* unmanaged[SuppressGCTransition]` (the kernel never blocks or calls back):
+      the managed / native transition per 32-row block cost about as much as the block's TDPBUSDs. GEMM T=1:
+      3136x24x144 52 -> 35 us, 3136x144x24 157 -> 92 us, 12544x96x16 306 -> 173 us; mobilenet_v2_int8 vs XNNPACK
+      1.10x / 1.26x -> 1.02x / 1.07x
+- [x] Hybrid CONV_2D (non-1x1) builds its im2col rows inside the GEMM tasks (QuantConv.Im2ColA on the quantized image,
+      no flip) instead of serially before the GEMM. h_resnet50 T=4 per node: 7x7 stem 67 -> 29 us, 3x3 64->64
+      22 -> 13 us; vs XNNPACK T=4: h_resnet50 1.20x -> 0.94x, h_nasnet_mobile 1.21x -> 1.05x
+- [ ] AMX GEMM on small N / low K: still ~1.5x XNNPACK on those layers (and 2.5x at T=4); the kernel reloads A tiles
+      for every panel pair and K pads to 64; the epilogue costs ~8 cycles per 16 outputs (XNNPACK packs 4 vectors
+      with vpackssdw / vpacksswb)
+- [x] Float 3x3 depthwise rows: interior outputs four at a time with independent FMA chains starting from the bias
+      (one chain of 9 FMAs was latency-bound), stride 1 / 2 loading each input pixel once per filter row (6 / 9 loads
+      per row of 4 outputs instead of 12), clamp with vmaxps / vminps operand order that keeps std::max / std::min
+      NaN semantics. New `FloatDepthwiseMatchesReference` (no randomized test covered float depthwise before). Single
+      layers T=1 vs XNNPACK: 112x112x32 186 -> 141 us (129), 56x56x144 200 -> 149 us (134), 112x112x96 s2 251 -> 242
+      us (184; reads a 4.8 MB input)
+- [x] Float GEMM: panel-major tile order only when the packed weights are large (> 256 KB); small-K / small-N layers
+      now sweep row-major, writing C sequentially (was: 128-byte column slices of every row, three passes over a
+      4.8 MB output). Clamp with vmaxps / vminps (std:: semantics). 12544 x 96 x 16 GEMM 522 -> 330 us; single
+      112x112 16 -> 96 1x1 conv 420 -> 234 us (XNNPACK 255-344); mobilenet_v2 T=1 vs XNNPACK 1.13x -> 1.01x
+- [x] Float CONV_2D with <= 4 input channels (image stems): direct kernel (`DirectSmallC` in Conv.cs), four output
+      pixels x 32 channels per step from weights repacked [tap, oc], no im2col buffer; `DirectSmallChannelConvMatchesReference`
+      checks it. 224x224x3 -> 32 3x3 s2 T=1: 309 -> 175 us (XNNPACK 169)
+- [x] Float depthwise rows of any filter size (and the partial top / bottom rows of 3x3): `RowAny`, interior outputs four
+      at a time with independent FMA chains (was one latency-bound chain per output in the generic loop). 28x28x240
+      5x5 T=1: ~400 -> 146 us (XNNPACK 145); f_efficientnet_b0 T=1 1.15x -> 1.06x
+- [ ] XNNPACK arithmetic for the other int8 ops (MEAN, AVERAGE_POOL, LEAKY_RELU,
+      TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
+      XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)
+- [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
+
+Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue
+(`ml_drift_delegate/`). Its open-source predecessor `tflite/delegates/gpu` is here in full, with the same
+architecture (GraphFloat32 model builder, transformations, kernel-generating tasks, OpenCL runtime), so the port
+follows `tflite/delegates/gpu` with the OpenCL backend (`cl/`). OpenCL is reached by P/Invoke to the system
+`libOpenCL` (no extra dependency). Kernels are validated in CI-less containers with pocl (portable OpenCL on the
+CPU: `apt-get install pocl-opencl-icd`); GPU tests skip when no OpenCL device is present. Performance work needs
+a real GPU and is out of reach in this container.
+
+- [x] Delegate API in the runtime (prerequisite; `InterpreterBuilder.Build` fails when a delegate fails, like upstream): `TfLiteDelegate` (Prepare, buffer-handle copy / free, flags),
+      `TfLiteDelegateParams`, `Interpreter.ModifyGraphWithDelegate` / `RemoveAllDelegates`, `InterpreterBuilder.AddDelegate`,
+      `Subgraph.ReplaceNodeSubsetsWithDelegateKernels`, undo / redo (resize of an immutable delegated graph),
+      `PreviewDelegatePartitioning`, delegate-only context functions, stale tensor copy-back
+      (`EnsureTensorDataIsReadable`), `GraphPartitioning.PartitionGraphIntoIndependentNodeSubsets` (port of
+      graph_info.cc). Tests: `GraphPartitionTests` (graph_info_test.cc cases), `DelegateTests` (CPU test delegate
+      with and without buffer handles on `delegate_chain`)
+- [x] OpenCL bindings + wrappers (`src/LiteRT.Gpu/Cl`, port of `delegates/gpu/cl`): `LibraryImport` bindings to the
+      system ICD loader (Linux / Android / Windows / macOS names), `ClDevice` (CreateDefaultGPUDevice; non-GPU
+      devices only when allowed), `ClContext`, `ClCommandQueue` (Dispatch with work-group counts, read / write),
+      `ClBuffer`, `ClProgram` (build log in errors), `ClKernel` (indexed / auto argument binding), `GpuEnvironment`.
+      Tests `GpuClTests` (pocl)
+- [~] GPU graph (`LiteRT.Gpu/Common`): BHWC + ExtractTensorShape, GraphFloat32 / Value / Node, ObjectReader (constants
+      read as float from f32 / f16 / int8 / uint8, sparse constants densified with sparsity::FormatConverter;
+      blockwise / int4 / int2 constants rejected), model builder with upstream's parsers for the elementwise set
+      (ABS ... TANH, ADD / SUB / MUL / DIV / MAXIMUM / MINIMUM / POW / SQUARED_DIFFERENCE incl. broadcast, scalar and
+      per-channel constants, MUL(A, A) -> SQUARE, ADD(A, A) -> MUL 2, fused activations as following nodes), RELU /
+      RELU6 / RELU_N1_TO_1 / RELU_0_TO_1 / LEAKY_RELU, HARD_SWISH, GELU, and the core ops (`CoreParsers.cs`):
+      CONV_2D, DEPTHWISE_CONV_2D (any multiplier), FULLY_CONNECTED (constant weights), AVERAGE / MAX_POOL_2D,
+      SOFTMAX, CONCATENATION (any axis), RESHAPE, TRANSPOSE, PAD / PADV2, MEAN / SUM / REDUCE_PROD / MAX / MIN,
+      RESIZE_BILINEAR / NEAREST_NEIGHBOR (align_corners, half_pixel_centers), BATCH_MATMUL (rank 3 / 4);
+      IsNodeSupported (float32 runtime tensors, rank <= 4).
+      Also (`MoreParsers.cs`): SLICE, STRIDED_SLICE (no ellipsis / new-axis masks, like upstream; geometry from
+      the CPU kernel), SPLIT / SPLIT_V / UNPACK (port note: one SLICE node per output), PACK, TILE, MIRROR_PAD,
+      SPACE_TO_DEPTH / DEPTH_TO_SPACE, CUMSUM, GATHER (constant indices), ADD_N, PRELU, TRANSPOSE_CONV, grouped
+      CONV_2D, CEIL / FLOOR_DIV / FLOOR_MOD, DEQUANTIZE of constants (outputs become constant values so fp16 /
+      int8 weights feed conv / FC directly: GetOpsToReplace's quant_conversion_map), lower-rank broadcast
+      operands (RESHAPE inserted before the node).
+      Comparisons (EQUAL ... LESS_EQUAL), LOGICAL_AND, CAST, SELECT / SELECT_V2, ONE_HOT, GATHER with runtime
+      indices, with GetOpsToReplace's per-op allowed tensor types (float32 / float16 everywhere, bool / int32 only
+      where upstream allows them); bool / int32 / float16 partition inputs and outputs are converted on the host
+      (port note: the device keeps them as floats, exact for integers up to 2^24; the type check covers every
+      non-constant tensor, not just arena ones, so string tensors never reach the GPU).
+      To do: QUANTIZE (fake quant), LSTM, upstream's custom GPU ops
+- [x] Tensor layout: BUFFER storage of FLT4 channel slices, index ((s*H + y)*W + x)*B + b (upstream's BUFFER order);
+      host-side BHWC <-> slice conversion (`InferenceContext.ToDevice` / `FromDevice`). Port note: kernels store
+      zero in the padding lanes of the last slice, so reductions over slices stay exact
+- [~] Tasks (`LiteRT.Gpu/Tasks`): `GpuOperation` (complete OpenCL C program + ordered kernel arguments + grid),
+      elementwise (upstream's GetOneInputCode / GetTwoInputCode / relu.cc expressions, broadcast of either operand),
+      `CoreOps.cs` (one direct kernel per core op: conv / depthwise / FC with weights packed in upstream's 4x4
+      slice groups, pooling, softmax, channel-remapping concat / reshape / transpose / pad, reduce, resize,
+      matmul), operation selector. Upstream's alternative generators (ConvBuffer1x1, Winograd, ConcatZ, ...) and
+      tuning come with the performance pass
+- [~] `InferenceContext` (device buffers per value, intermediates shared, constants uploaded once, programs cached by
+      source, arguments bound at build time, host conversion of partition inputs / outputs) and `GpuDelegate`
+      (GetOpsToReplace: supported nodes -> PreviewDelegatePartitioning -> largest MaxDelegatedPartitions partitions;
+      a delegate kernel per partition). To do: OpenCL `TensorBuffer` type (zero-copy device buffers), fp16
+      storage / arithmetic (`GpuOptions.Precision` is accepted, every setting computes in fp32), GPU-side layout
+      conversion
+- [x] Device memory sharing (`Common/MemoryManagement.cs`, port of `memory_management`: NAIVE, EQUALITY,
+      GREEDY_IN_ORDER, GREEDY_BY_BREADTH, GREEDY_BY_SIZE (objects and aligned offsets), GREEDY_BEST): intermediate
+      values share buffers by usage interval with GREEDY_BEST, as `cl/inference_context.cc` does for buffers;
+      constants and partition inputs / outputs keep their own. Tests: `GpuMemoryManagementTests` (ports of
+      memory_management_test.cc cases, identical assignments), `IntermediateBuffersAreShared`
+- [x] `CompiledModel` GPU accelerator: `HardwareAccelerator.Gpu` applies the GPU delegate (CPU kernels run the rest);
+      `Gpu | Cpu` falls back to the CPU without a GPU or when the static-shape delegate refuses the graph, `Gpu`
+      alone throws; `Options.Gpu` (port of `GpuOptions`: Precision, BufferStorageType (Texture2D rejected),
+      AllowNonGpuDevices port extension); `Environment.SupportedAccelerators` reports Gpu when an OpenCL GPU exists;
+      `CompiledModel.IsGpuAccelerated`. Tests: `GpuAcceleratorRunMatchesUpstream` (e2e cnn / mlp / attention /
+      decoder), `GpuOnlyWithoutDeviceOrSupportFails`
+- [~] Golden validation on pocl: `GpuDelegateTests` (delegate_chain fully delegated; every float golden model with
+      delegated nodes matches upstream's outputs within 2e-4 relative, 2e-3 with float16 runtime tensors, which the CPU rounds between ops:
+      112 of 186 have nodes on the GPU (e2e_decoder 88 of 91 nodes),
+      e2e_cnn / e2e_mlp / e2e_attention / fp16_weights_cnn included; hybrid models are excluded, the GPU runs their
+      weights dequantized). Real networks (`ExtraFloatModelsMatchUpstreamWhereDelegated`, LITERT_EXTRA_GOLDEN_DIR):
+      float ResNet50, DenseNet121, NASNet-Mobile and MobileNetV3-Small run fully on the GPU and match. ConvNeXt-Tiny
+      and EfficientNet-B0 are refused like upstream: their SHAPE -> STRIDED_SLICE -> PACK -> RESHAPE chains leave a
+      dynamic tensor (pack.cc does not constant-fold), and the delegate only supports static shapes
+
+### Remaining GPU work
+
+Correctness work that can be validated here (pocl):
+- [x] LSTM, full kernel (lstm_parser.cc `ParseLSTMAttributes`: gates as FULLY_CONNECTED + elementwise nodes, CIFG,
+      peephole, layer norm via a new MEAN_STDDEV_NORMALIZATION task, projection, cell / projection clipping) with
+      variable state written back after every run (`IVariableInputParser` = GetNewValueIdsForVariableInputNodes,
+      `CopyVariableTensorOutputs` / AddUpdate -> `GraphFloat32.VariableUpdates`). Batch 1 only, like upstream. Golden
+      `lstm_batch1` (3 stateful invokes) + `LstmRunsOnTheGpuWithState`; GPU golden runs now honour `invokes`
+- [x] BASIC-kernel LSTM (ParseBasic: CONCAT + FULLY_CONNECTED + the tasks/lstm.cc cell, split into
+      `LstmCellState` / `LstmCellActivation`). Port note: like the CPU kernel, the port writes activation / state back
+      into the prev_activation / prev_state inputs after each run (upstream's GPU delegate does not, and so diverges
+      from the CPU kernel from the second invoke); `lstm_basic` (3 invokes) matches upstream
+- [x] LSTM with int8 weights (upstream FULLY_CONNECTED_INT8, scale · (q − zp) in float; the port dequantizes the
+      per-tensor weights once with the same float arithmetic and runs the float FC task). Golden `lstm_hybrid_batch1`
+      (3 stateful invokes) runs on the GPU within 3e-2 of the CPU's hybrid kernel (which quantizes inputs on the fly)
+- [x] Quantized-model mode (upstream `allow_quant_ops`, on by default as TFLITE_GPU_EXPERIMENTAL_FLAGS_ENABLE_QUANT):
+      `GpuDelegateOptions.EnableQuantizedInference`. int8 / uint8 runtime tensors become float values with
+      `PopulateQuantParams` ranges; QUANTIZE and runtime DEQUANTIZE parse to QUANTIZE_AND_DEQUANTIZE (elementwise
+      task, quantize_and_dequantize.cc code); `AddQuantAdjustments` inserts it after every quantized output; int32
+      constants (quantized biases) are dequantized like CreateVectorCopyData<float>; partition inputs are dequantized
+      and outputs quantized at the host copy (port note: upstream adds float twin tensors to the TfLite graph, the
+      port converts in InferenceContext with the same arithmetic). `QuantizedGoldenModelsRunOnTheGpu`: 39 quantized
+      goldens delegate (q_e2e_mobilenet_v2 and q_e2e_attention fully), within 1-3 quantization steps of the
+      reference kernels (7 on q_e2e_mobilenet_v2, as XNNPACK). New float goldens for configurations that came up:
+      `conv2d_valid_stride2_c6to5`, `depthwise_conv2d_stride2_same_odd`, `depthwise_conv2d_mult2_c8`
+- [x] Upstream's custom GPU ops (model_builder.cc kTfLiteBuiltinCustom parsers, `Common/CustomParsers.cs`):
+      Convolution2DTransposeBias, MaxPoolingWithArgmax2D (pooling with an INT32 index output, `Value.Int32Data`:
+      written as int bits into the float32-declared tensor), MaxUnpooling2D, Resampler (new tasks
+      `MaxUnpoolingOperation`, `ResamplerOperation`). `NewCustomOperationParser` is upstream's default (none): the
+      landmarks ops live in MediaPipe, not in this repository. Tests `GpuCustomOpsTests`: XNNPACK goldens `mp_*`;
+      upstream's GPU numbers argmax windows row-major, XNNPACK column-major (each pairs with its own unpooling, both
+      kept); a Convolution2DTransposeBias whose GPU SAME padding disagrees with the model's output shape stays on the
+      CPU (port note: upstream would compute shifted results); Resampler checked against a bilinear reference
+- [x] BATCH_MATMUL of a runtime tensor and a constant 2-D matrix becomes a 1x1 CONVOLUTION_2D (upstream's
+      BatchedMatMulOperationParser; the port also honours adj_y, which upstream ignores there). Golden
+      `batch_matmul_const_rhs` (hand-built: the converter lowers this to FULLY_CONNECTED)
+- [x] Parser gaps checked against upstream: STRIDED_SLICE with ellipsis / new-axis masks, GATHER with batch_dims or
+      non-1-D indices and SELECT (v1) with a lower-rank condition are not delegated by upstream either
+      (gpu_compatibility.cc), so they stay on the CPU in the port too
+- [x] BATCH_MATMUL of two rank-2 runtime operands (`MatMulAttributes.Rank2`: rows on the batch axis, adj_x / adj_y
+      honoured). Golden `batch_matmul_rank2` (hand-built) runs fully on the GPU. Port note: upstream lowers BATCHED_MATMUL
+      to a convolution with runtime weights; the port keeps its direct matmul task
+- [x] Graph transformations (numerically neutral ones of ApplyGeneralTransformations): remove_identity_reshape and
+      merge_padding_with_convolution / _depthwise_convolution (zero PAD on H / W folded into the convolution's
+      padding). Golden `pad_then_valid_conv` + `ZeroPaddingMergesIntoConvolutions` (2 GPU operations remain)
+- [x] remove_degenerate_upsampling, remove_single_input_add / _concat, remove_identity_strided_slice and
+      make_padding_from_concat (`GraphTransformations`). Golden `gpu_noop_transforms` + `NoopRemovalAndPaddingFromConcat`
+      (same-size RESIZE dropped, two zero CONCATs become PADs)
+- [x] merge_convolution_with_mul / _add, merge_add_with_convolution, merge_mul_with_convolution (fuse_mul_to_conv.cc,
+      fuse_add_to_conv.cc) for CONVOLUTION_2D, DEPTHWISE_CONVOLUTION and FULLY_CONNECTED, in upstream's order and
+      conditions (ADD before a convolution only when it reads no out-of-image element). Port notes: not for
+      CONVOLUTION_TRANSPOSED; MUL before a grouped convolution is skipped (upstream indexes the multiplier by the
+      per-group channel). Hand-built golden `gpu_conv_fusions` + `ConvolutionsAbsorbMulAndAdd` (11 nodes -> 5 GPU ops)
+- [ ] merge_padding_with_pooling: not applied. Upstream's GPU pooling skips out-of-image taps, so merging an explicit
+      zero PAD changes results against TfLite's PAD + pooling (average pooling, or max pooling of negative values);
+      the port keeps the PAD (results match the CPU)
+- [x] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc): the host copies flat
+      BHWC floats into a device buffer and `bhwc_to_slices` / `slices_to_bhwc` kernels reorder them
+      (`InferenceContext.ConverterSource`); non-float32 tensors are still widened / quantized on the host
+- [x] OpenCL `TensorBuffer` for `CompiledModel`: `TensorBuffer.CreateManaged(env, OpenClBuffer, type)` allocates in the
+      `Environment`'s OpenCL context, which the GPU accelerator now shares. float32 tensors that only the GPU partition
+      reads, or that it produces, are bound through GPU-delegate buffer handles (`GpuDelegate.RegisterBuffer`,
+      `Interpreter.SetBufferHandle`; the converter kernels read / write the device buffer, outputs stay stale on the
+      CPU); other tensors are copied. Requirements list HostMemory first, then OpenClBuffer.
+      `OpenClBuffersRunOnTheDevice`, `OpenClBufferReadWrite`. Port note: upstream binds external buffers via
+      cl/api.h InferenceRunner objects; Lock / map of OpenCL buffers is not implemented (Read / Write)
+- [x] `max_delegated_partitions` > 1: golden `two_gpu_regions` (two GPU regions split by REVERSE_V2);
+      `SeveralPartitionsAreDelegated` checks 1 -> the larger region only, 2 -> two delegate kernels, outputs match
+
+Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed):
+- [ ] fp16 storage and arithmetic (`GpuOptions.Precision` Fp16 / Default; today every setting computes in fp32)
+- [ ] Performance pass: upstream's specialized generators (ConvBuffer1x1, Winograd 4x4-to-6x6, ConvPowerVR
+      block sizes, ConcatZ / ConcatXY, depthwise 3x3), work-group tuning, texture storage (Texture2D)
+- [ ] Benchmarks against upstream's GPU delegate on the same device
+
+## Phase 6 — Beyond the core
+
+- [ ] NPU / vendor dispatch API (likely out of scope; evaluate)
+- [ ] Tensor API (`tensor/`) graph-building port (optional)
+- [ ] Model metadata / signature tooling
+
+---
+
+## Validation status
+
+- Golden suite (`dotnet/tests/golden`, generated by `tools/golden/make_golden.py`):
+  204 cases covering every implemented op (float, int8, 16x8, hybrid, fp16 weights, control flow,
+  resource variables, LSTM) plus small end-to-end models (CNN, MLP, attention; float and int8),
+  run at 1 and 4 threads. All pass. Integer/bool outputs are compared bit-exactly.
+- Extra (uncommitted) goldens via `LITERT_EXTRA_GOLDEN_DIR`: Keras applications with random
+  weights (MobileNetV3Small, EfficientNetB0, ResNet50, DenseNet121, NASNetMobile, ConvNeXtTiny)
+  in float, dynamic-range and int8 form. All float and int8 variants pass (int8 bit-exact);
+  hybrid MobileNetV3 / EfficientNet / ConvNeXt pass; hybrid ResNet50 / DenseNet121 / NASNet differ
+  by up to ~3% because (a) of the rounding-tie difference below and (b) ULP-level float differences
+  from earlier float layers flip individual input quantizations in later hybrid layers.
+- Ported upstream unit tests: `simple_memory_arena_test`, `quantization_util_test`
+  (QuantizeMultiplier*, MultiplyByQuantizedMultiplier*, CalculateInputRadius).
+- `CompiledModel` API tests (run, resize, error paths).
+- Quantized golden cases (prefix `q_`, 14 cases incl. an int8 CNN): outputs are compared
+  **bit-exactly** against upstream's reference kernels (`BUILTIN_REF`) and within ±1 LSB of
+  upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
+- Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
+  value-dependent-shape ops and control flow.
+- `dotnet test` → 1826 passing (AVX-512, AVX2 and SSE tiers).
+
+## Performance status (CPU)
+
+Best-of-N latency in ms, interleaved: three rounds alternating upstream and the port, the minimum of each over all
+rounds (`bench_il.sh`; back-to-back runs of one binary vary by up to 40% on this host). Both sides warm up for at
+least 0.5 s and time at least 1 s of runs (benchmark_model's `warmup_min_secs` / `min_secs`; the port's tool used to
+run a fixed 100 warm-up invocations, too few for tiered JIT on sub-millisecond models, which overstated their time).
+Intel Xeon Sapphire Rapids, 4 cores, AVX-512 VNNI + AMX-INT8; `tools/LiteRT.BenchmarkModel` vs. `ai-edge-litert` 2.5
+with `OpResolverType.AUTO` (XNNPACK, upstream's default CPU path, which uses AMX kernels on this CPU). Default
+(XNNPACK-style) int8 requantization. `mobilenet_v2*` and `transformer*` are generated benchmark models; the rest are
+Keras applications with random weights in float (`f_`), dynamic-range (`h_`) and full-int8 (`q_`) form.
+
+| Model | XNNPACK T=1 | C# T=1 | XNNPACK T=4 | C# T=4 |
+|---|---|---|---|---|
+| mobilenet_v2 | 4.93 | **5.07** | 2.00 | **1.79** |
+| mobilenet_v2_int8 | 2.71 | **2.60** | 1.21 | **1.40** |
+| transformer | 5.79 | **6.50** | 2.60 | **2.54** |
+| transformer_int8 | 9.74 | **3.91** | 10.31 | **3.80** |
+| q_mobilenet_v1_u8 | 8.91 | **4.79** | 2.78 | **1.83** |
+| f_convnext_tiny | 24.96 | **14.89** | 5.50 | **4.08** |
+| f_densenet121 | 4.33 | **4.17** | 2.38 | **2.90** |
+| f_efficientnet_b0 | 2.20 | **2.24** | 1.37 | **1.55** |
+| f_mobilenet_v3_small | 0.32 | **0.35** | 0.37 | **0.35** |
+| f_nasnet_mobile | 31.09 | **16.30** | 11.95 | **8.27** |
+| f_resnet50 | 13.81 | **8.47** | 2.93 | **3.08** |
+| h_convnext_tiny | 37.07 | **2.86** | 9.98 | **2.40** |
+| h_densenet121 | 1.16 | **1.22** | 1.68 | **1.51** |
+| h_efficientnet_b0 | 1.90 | **1.72** | 1.83 | **1.74** |
+| h_mobilenet_v3_small | 0.30 | **0.29** | 0.31 | **0.36** |
+| h_nasnet_mobile | 19.81 | **14.72** | 12.24 | **12.87** |
+| h_resnet50 | 1.73 | **1.49** | 1.08 | **1.11** |
+| q_convnext_tiny | 39.47 | **2.22** | 12.39 | **1.65** |
+| q_densenet121 | 1.01 | **0.96** | 1.25 | **0.84** |
+| q_efficientnet_b0 | 0.92 | **1.09** | 0.81 | **0.91** |
+| q_mobilenet_v3_small | 0.71 | **0.24** | 1.01 | **0.23** |
+| q_nasnet_mobile | 68.48 | **9.33** | 33.30 | **8.05** |
+| q_resnet50 | 1.57 | **1.27** | 0.81 | **0.73** |
+
+Against upstream's builtin kernels (`BUILTIN_WITHOUT_DEFAULT_DELEGATES`, the kernels being ported) the port is faster
+on all 23 models at 1 and 4 threads. Against XNNPACK it is faster or within 5% on 20 of 23 models at T=1 and 18 of 23
+at T=4 (readings on this shared 4-core host vary by 10-15% between runs: transformer T=1 read 1.04x and f_densenet121
+T=4 0.96x in the previous round). Remaining gaps:
+- q_efficientnet_b0 (1.19x / 1.12x): int8 depthwise (16 layers, many at 6x6 / 3x3 with 5x5 filters) and swish MULs.
+- f_densenet121 T=4 (1.0-1.2x), f_efficientnet_b0 T=4 (1.13x), mobilenet_v2_int8 T=4 (1.16x), h_mobilenet_v3_small
+  T=4 (1.14x): layers cost ~2x their isolated time in sequence at T=4 (data moving between cores / from L3).
+- transformer T=1 (1.04-1.12x), f_mobilenet_v3_small T=1 (1.10x, 0.35 vs 0.32 ms).
+
+Recent int8 work: requantization folded into one 64-bit rounding shift (`Requantize.Params`), masked partial-panel
+epilogue, 8x32 VNNI tile, A rows (flip / im2col) built inside the GEMM tiles, paired-tap int8 depthwise
+(`QuantDepthwisePaired.cs`), threaded int8 elementwise, PAD row merging, and a worker pool that spins on a 2 ms
+budget (blocking after a few microseconds cost ~50 us per parallel kernel that followed a serial one).
+
+int8 depthwise paired rows are now built in one pass (int8 -> int16 + offset -> pair interleave, no int16 stage
+buffer): mobilenet_v2_int8 depthwise total ~1.8 -> ~1.6 ms. Measured there: requantization ~25% of the depthwise
+time, row building ~20%, the multiply loop the rest (not latency-bound: 8 accumulators instead of 4 changed nothing).
+
+Next perf items: low-K / small-N int8 1x1 GEMM (K padding on the AMX path, epilogue cost, 4-thread split); float
+transformer thread scaling. Benchmarks need warm-up (tiered JIT): the tool now warms up for 0.5 s and times at least
+1 s of runs, like upstream's benchmark_model.
+
+## Known deviations from upstream
+
+(record every intentional deviation here)
+
+- Quantized BASIC LstmCell: upstream's GEMM goes through ruy on x86, which requantizes with
+  SaturatingRoundingDoublingHighMul + a round-half-up right shift (gemmlowp / TFLite's RoundingDivideByPOT rounds
+  ties away from zero); the port reproduces ruy's rounding there so outputs match.
+- Hybrid batch-major LSTM with merged outputs: upstream offsets the per-batch states by the output width
+  (`output_batch_leading_dim`, 2 · n_output when merged) and so reads / writes past the state tensors (undefined,
+  arena-dependent results); the port offsets them by n_output. Goldens avoid that configuration.
+- int4 GATHER: upstream copies `inner_size / 2` bytes (DCHECKs an even inner size; an odd one copies nothing);
+  the port moves the unpacked values, which agrees whenever upstream's result is defined.
+- QUANTIZE to int4 / uint4 reproduces x86 `static_cast<int32_t>` of NaN / out-of-range values (INT_MIN).
+- Blockwise FULLY_CONNECTED / BATCH_MATMUL read the (constant) block parameters once and keep scratch in OpData;
+  upstream re-reads and re-allocates them on every invocation.
+- String paths of the element-moving kernels (GATHER, GATHER_ND, TILE, SLICE, STRIDED_SLICE) run the numeric int32
+  kernel on an index map and then gather the strings in output order (upstream walks the indices with a
+  `DynamicBuffer` per kernel); string EQUAL / NOT_EQUAL intern strings to int32 ids. Same outputs, shared validation.
+- DETECTION_POSTPROCESS regular NMS runs single-threaded (upstream splits classes across threads and merges
+  the per-thread top lists with a total order, so the result is the same).
+- Hashtable resources live in their own map (`InterpreterResources.Hashtables`) instead of sharing the typed
+  `ResourceMap` with resource variables; ids from VAR_HANDLE and HASHTABLE options therefore cannot collide.
+
+- Optimized kernels are written against .NET SIMD rather than ported from
+  ruy/Eigen/XNNPACK; results equal reference within tolerance (float) and
+  bit-exact (integer).
+- XNNPACK delegate is not ported; the port's built-in optimized kernels play
+  its role.
+- Kernel errors are thrown as `TfLiteException` and converted to `TfLiteStatus` at the
+  op boundary (upstream returns statuses through `TF_LITE_ENSURE*`).
+- The op resolver registers each implemented op for versions 1..16; kernels validate
+  types/options themselves.
+- Read-only tensors are never copied for alignment (model bytes are 64-byte aligned
+  or memory-mapped); kernels use unaligned-safe loads.
+- DIV int32 rejects zero denominators (upstream: undefined behaviour).
+- Float transcendental ops use .NET/SIMD implementations (`Vector.Exp`, minimax erf,
+  `TensorPrimitives`) instead of Eigen; results stay within the golden tolerance.
+- The LiteRT C# API throws `LiteRtException` instead of returning `Expected<T>`;
+  `CompiledModel.Run` binds 64-byte aligned buffers zero-copy and copies the others.
+- RFFT2D uses a radix-2 double-precision FFT instead of Ooura's `rdft2d` (third_party/fft2d, not in this
+  repository); both compute in double and cast to float.
+- Unseeded random ops (seed = seed2 = 0) draw their seeds from .NET's `Random` rather than `std::mt19937_64`.
+- UNIQUE uses a hash map instead of `std::map` (only lookups are needed; identical results).
+- Hybrid input quantization follows the repository source, `TfLiteRound(offset + v * inv)`
+  (PortableAsymmetricQuantizeFloats). The ai-edge-litert 2.5 wheel used to record goldens behaves
+  like `TfLiteRound(v * inv) + offset`; the two differ only when `offset + v * inv` rounds to an exact
+  .5 in float. (Switching the formula made hybrid ResNet50 / DenseNet121 match the wheel exactly.)
+
+## CI
+
+- [x] Upstream GitHub Actions workflows disabled (renamed to `*.yml.disabled`); CI will move to Azure DevOps
+- [ ] Azure DevOps pipeline: install the .NET 11 SDK, `dotnet/build.sh` (build + tests on the SIMD tiers)

@@ -1,0 +1,296 @@
+// Every int8 GEMM micro-tile the CPU supports must produce exactly the integers of the scalar tile.
+using LiteRT.Runtime;
+using LiteRT.Runtime.Kernels;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
+using Xunit;
+
+namespace LiteRT.Tests;
+
+public class SimdTierTests
+{
+    public static TheoryData<string, string> Cases()
+    {
+        var d = new TheoryData<string, string>();
+        string[] models = ["q_conv2d", "q_conv2d_1x1", "q_conv2d_stride2_valid", "q_conv_groups_dw", "q_e2e_cnn", "q_e2e_attention",
+            "q_fc_per_channel_bias", "q_fc_nonconst_weights", "hybrid_fc", "hybrid_conv", "hybrid_lstm_seq", "q_conv_int4", "q_batch_matmul_int8", "q_batch_matmul_mixed"];
+        foreach (var kind in Enum.GetNames<GemmInt8.TileKind>())
+            if (kind != nameof(GemmInt8.TileKind.Auto))
+                foreach (var m in models)
+                    if (File.Exists(Path.Combine(GoldenTests.GoldenDir, m + ".tflite"))) d.Add(kind, m);
+        return d;
+    }
+
+    private static byte[][] Run(string name, int threads = 1, int seed = -1)
+    {
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, name + ".tflite"));
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).SetNumThreads(threads).Build();
+        Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+        var io = Npz.Load(Path.Combine(GoldenTests.GoldenDir, name + ".npz"));
+        var rng = new Random(seed);
+        for (int i = 0; i < it.Inputs.Count; i++)
+            if (seed >= 0) rng.NextBytes(it.InputTensor(i).AsBytes());
+            else if (io.TryGetValue($"input_{i}", out var arr) && it.InputTensor(i).Bytes == arr.Data.LongLength)
+                arr.Data.CopyTo(it.InputTensor(i).AsBytes());
+        Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+        var outs = new byte[it.Outputs.Count][];
+        for (int o = 0; o < outs.Length; o++) outs[o] = it.OutputTensor(o).AsBytes().ToArray();
+        return outs;
+    }
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void Int8GemmTilesAgree(string tile, string model)
+    {
+        var kind = Enum.Parse<GemmInt8.TileKind>(tile);
+        if (!GemmInt8.IsTileSupported(kind)) return; // not on this CPU
+        byte[][] expected, got;
+        try
+        {
+            GemmInt8.ForcedTile = GemmInt8.TileKind.Scalar;
+            expected = Run(model);
+            GemmInt8.ForcedTile = kind;
+            got = Run(model);
+        }
+        finally { GemmInt8.ForcedTile = GemmInt8.TileKind.Auto; }
+        for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+    }
+
+    /// <summary>int8 BATCH_MATMUL on the GEMM path must equal the reference loop bit for bit (random int8 inputs).</summary>
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(4, 2)]
+    [InlineData(2, 3)]
+    public void Int8BatchMatMulGemmMatchesReference(int threads, int seed)
+    {
+        byte[][] expected, got;
+        try
+        {
+            Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = true;
+            expected = Run("q_batch_matmul_int8", threads, seed);
+        }
+        finally { Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = false; }
+        got = Run("q_batch_matmul_int8", threads, seed);
+        for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+    }
+
+    /// <summary>int16 x int8 CONV_2D / DEPTHWISE / FULLY_CONNECTED: SIMD dot products equal the reference loops
+    /// bit for bit on full-range random int16 inputs (int32 and int64 accumulator variants).</summary>
+    [Theory]
+    [InlineData("q_i16_conv")]
+    [InlineData("q_i16_fc")]
+    [InlineData("q_i16_depthwise")]
+    [InlineData("q_i16_arith")]
+    [InlineData("q_i16_sum_prod")]
+    public void Int16x8KernelsMatchReference(string model)
+    {
+        if (!File.Exists(Path.Combine(GoldenTests.GoldenDir, model + ".tflite"))) return;
+        for (int seed = 1; seed <= 3; seed++)
+        {
+            byte[][] expected;
+            try
+            {
+                Runtime.Kernels.Ops.Int16Kernels.ForceReference = true;
+                Runtime.Kernels.Ops.QuantArith.ForceGeneric16 = true;
+                expected = Run(model, 1, seed);
+            }
+            finally
+            {
+                Runtime.Kernels.Ops.Int16Kernels.ForceReference = false;
+                Runtime.Kernels.Ops.QuantArith.ForceGeneric16 = false;
+            }
+            var got = Run(model, 1, seed);
+            for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+        }
+    }
+
+    /// <summary>int8 TRANSPOSE_CONV on the GEMM + col2im path equals the reference scatter bit for bit.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Int8TransposeConvGemmMatchesReference(int seed)
+    {
+        if (!File.Exists(Path.Combine(GoldenTests.GoldenDir, "q_transpose_conv.tflite"))) return;
+        byte[][] expected;
+        try
+        {
+            Runtime.Kernels.Ops.TransposeConvKernel.ForceReference = true;
+            expected = Run("q_transpose_conv", 1, seed);
+        }
+        finally { Runtime.Kernels.Ops.TransposeConvKernel.ForceReference = false; }
+        var got = Run("q_transpose_conv", 4, seed);
+        for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+    }
+
+    /// <summary>uint8 DEPTHWISE_CONV_2D (depth multiplier 2) equals the reference loop bit for bit.</summary>
+    [Fact]
+    public void UInt8DepthwiseMatchesReference()
+    {
+        if (!File.Exists(Path.Combine(GoldenTests.GoldenDir, "q_uint8_ops.tflite"))) return;
+        for (int seed = 1; seed <= 3; seed++)
+        {
+            byte[][] expected;
+            try
+            {
+                Runtime.Kernels.Ops.QuantDepthwise.ForceReference = true;
+                expected = Run("q_uint8_ops", 1, seed);
+            }
+            finally { Runtime.Kernels.Ops.QuantDepthwise.ForceReference = false; }
+            var got = Run("q_uint8_ops", 1, seed);
+            for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+        }
+    }
+}
+
+public class AmxTests
+{
+    /// <summary>On Linux x64 CPUs with AMX-INT8, the AMX GEMM kernel must be active (else XNNPACK parity is lost).</summary>
+    [Fact]
+    public void AmxIsUsedWhereAvailable()
+    {
+        bool cpuHasAmx = OperatingSystem.IsLinux() && File.Exists("/proc/cpuinfo") &&
+                         File.ReadAllText("/proc/cpuinfo").Contains(" amx_int8") &&
+                         System.Environment.GetEnvironmentVariable("LITERT_DISABLE_AMX") != "1";
+        Assert.Equal(cpuHasAmx, GemmInt8.IsTileSupported(GemmInt8.TileKind.Amx));
+    }
+
+    /// <summary>AMX accumulators equal the scalar tile's on random shapes (M, N, K tails; threads).</summary>
+    [Theory]
+    [InlineData(1, 1, 1, 1)]
+    [InlineData(5, 17, 70, 1)]
+    [InlineData(31, 33, 64, 1)]
+    [InlineData(32, 32, 128, 1)]
+    [InlineData(47, 100, 300, 1)]
+    [InlineData(200, 96, 1152, 4)]
+    [InlineData(40, 300, 40, 1)]
+    [InlineData(70, 520, 200, 4)]
+    [InlineData(17, 16, 16, 1)]
+    public unsafe void AmxGemmMatchesScalar(int m, int n, int k, int threads)
+    {
+        if (!GemmInt8.IsTileSupported(GemmInt8.TileKind.Amx)) return;
+        var rng = new Random(m * 1000 + n * 10 + k);
+        var w = new sbyte[n * k];
+        for (int i = 0; i < w.Length; i++) w[i] = (sbyte)rng.Next(-128, 128);
+        using var packed = new PackedInt8Matrix();
+        fixed (sbyte* wp = w) packed.Pack(wp, n, k, k);
+        var a = new byte[m * packed.Kp];
+        for (int r = 0; r < m; r++) for (int c = 0; c < k; c++) a[r * packed.Kp + c] = (byte)rng.Next(0, 256);
+        var bias = new int[n];
+        var mult = new int[n];
+        var shift = new int[n];
+        for (int i = 0; i < n; i++) { bias[i] = rng.Next(-5000, 5000); mult[i] = 1 << 30; shift[i] = -10; }
+        byte[] Run(GemmInt8.TileKind kind)
+        {
+            var c = new sbyte[m * n];
+            using var ctx = new CpuBackendContext { MaxNumThreads = threads };
+            GemmInt8.ForcedTile = kind;
+            try
+            {
+                fixed (byte* ap = a) fixed (sbyte* cp = c) fixed (int* bp = bias) fixed (int* mp = mult) fixed (int* sp = shift)
+                {
+                    var stage = new Int8OutputStage { EffectiveBias = bp, Multiplier = mp, Shift = sp, OutputOffset = 3, ActMin = -128, ActMax = 127 };
+                    GemmInt8.Run(m, n, ap, packed.Kp, packed, in stage, cp, n, ctx);
+                }
+            }
+            finally { GemmInt8.ForcedTile = GemmInt8.TileKind.Auto; }
+            return (byte[])(Array)c;
+        }
+        Assert.Equal(Run(GemmInt8.TileKind.Scalar), Run(GemmInt8.TileKind.Amx));
+    }
+}
+
+public class Fp32RequantizationTests
+{
+    /// <summary>
+    /// GemmInt8's fp32 output stage (every tile and SIMD tier) equals XNNPACK's formula evaluated directly:
+    /// clamp(round_half_even((float)(Σ + bias) · scale) + zp), including exact .5 ties and saturation.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1, 1, 1)]
+    [InlineData(7, 5, 3, 1)]
+    [InlineData(33, 40, 70, 1)]
+    [InlineData(64, 17, 300, 4)]
+    [InlineData(100, 64, 16, 2)]
+    public unsafe void GemmFp32StageMatchesFormula(int m, int n, int k, int threads)
+    {
+        var rng = new Random(m * 100 + n * 7 + k);
+        var w = new sbyte[n * k];
+        for (int i = 0; i < w.Length; i++) w[i] = (sbyte)rng.Next(-128, 128);
+        using var packed = new PackedInt8Matrix();
+        fixed (sbyte* wp = w) packed.Pack(wp, n, k, k);
+        var x = new sbyte[m * k];
+        for (int i = 0; i < x.Length; i++) x[i] = (sbyte)rng.Next(-128, 128);
+        var a = new byte[m * packed.Kp];
+        for (int r = 0; r < m; r++) for (int c = 0; c < k; c++) a[r * packed.Kp + c] = (byte)(x[r * k + c] ^ 0x80);
+        var bias = new int[n];
+        var effBias = new int[n];
+        var scale = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            bias[i] = rng.Next(-5000, 5000);
+            effBias[i] = bias[i] - 128 * packed.RowSums[i];
+            // Powers of two produce exact .5 ties; tiny and large scales exercise rounding and saturation.
+            scale[i] = (i % 4) switch { 0 => 0.5f, 1 => 0.25f, 2 => (float)(rng.NextDouble() * 1e-3), _ => (float)(rng.NextDouble() * 0.05) };
+        }
+        const int zp = -7, actMin = -100, actMax = 120;
+        var want = new sbyte[m * n];
+        for (int r = 0; r < m; r++)
+            for (int j = 0; j < n; j++)
+            {
+                int acc = bias[j];
+                for (int c = 0; c < k; c++) acc += x[r * k + c] * w[j * k + c];
+                float f = MathF.Round((float)acc * scale[j], MidpointRounding.ToEven);
+                want[r * n + j] = (sbyte)Math.Clamp((long)f + zp, actMin, actMax);
+            }
+        foreach (var tile in new[] { GemmInt8.TileKind.Auto, GemmInt8.TileKind.Scalar })
+        {
+            var c = new sbyte[m * n];
+            using var ctx = new CpuBackendContext { MaxNumThreads = threads };
+            GemmInt8.ForcedTile = tile;
+            try
+            {
+                fixed (byte* ap = a) fixed (sbyte* cp = c) fixed (int* bp = effBias) fixed (float* sp = scale)
+                {
+                    var stage = new Int8OutputStage { EffectiveBias = bp, Scale = sp, OutputOffset = zp, ActMin = actMin, ActMax = actMax };
+                    GemmInt8.Run(m, n, ap, packed.Kp, packed, in stage, cp, n, ctx);
+                }
+            }
+            finally { GemmInt8.ForcedTile = GemmInt8.TileKind.Auto; }
+            Assert.Equal(want, c);
+        }
+    }
+}
+
+public class HybridQuantizeTests
+{
+    /// <summary>BatchQuantizeFloats vector path == scalar TfLiteRound formula, incl. exact .5 ties.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void QuantizeRowMatchesScalar(bool asymmetric)
+    {
+        var rng = new Random(asymmetric ? 7 : 3);
+        int n = 4099;
+        var v = new float[n];
+        for (int i = 0; i < n; i++) v[i] = (float)(rng.NextDouble() * 20 - 10);
+        v[5] = 12.7f; v[6] = -12.7f; // range ends
+        var q = new byte[n + 13];
+        fixed (float* vp = v) fixed (byte* qp = q)
+        {
+            Runtime.Kernels.Ops.HybridUtil.QuantizeRow(vp, n, qp, n + 13, asymmetric, out float sf, out int off);
+            float inv = 1.0f / sf;
+            if (!asymmetric) inv = 127 / MathF.Max(MathF.Abs(v.Min()), MathF.Abs(v.Max()));
+            // Values landing exactly on .5 after scaling.
+            for (int i = 100; i < 140; i++) v[i] = ((i - 120) + 0.5f) / inv;
+            Runtime.Kernels.Ops.HybridUtil.QuantizeRow(vp, n, qp, n + 13, asymmetric, out sf, out off);
+            inv = asymmetric ? 1.0f / sf : 127 / MathF.Max(MathF.Abs(v.Min()), MathF.Abs(v.Max()));
+            int lo = asymmetric ? -128 : -127, hi = 127;
+            for (int i = 0; i < n; i++)
+            {
+                int expect = Math.Clamp((int)MathF.Round(off + v[i] * inv, MidpointRounding.AwayFromZero), lo, hi) + 128;
+                Assert.True(expect == q[i], $"{i}: {v[i]} -> {q[i]} vs {expect}");
+            }
+            for (int i = n; i < n + 13; i++) Assert.Equal(0, q[i]);
+        }
+    }
+}

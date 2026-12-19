@@ -20,6 +20,9 @@ public static unsafe class FullyConnectedKernel
         public int ActMin, ActMax;
         public FullyConnected4Bit.Data? Op4Bit;
         public BlockwiseFullyConnected.Data? Blockwise;
+        public SparseFullyConnected.Data? Sparse;
+        public bool Shuffled;
+        public int OutputMultiplier, OutputShift;
         // int2 / int4 filters outside the 4-bit kernels are unpacked to int8 (upstream unpacks per Eval).
         public TfLiteTensor? Unpacked;
         public sbyte* UnpackedData;
@@ -32,6 +35,7 @@ public static unsafe class FullyConnectedKernel
             Hybrid?.Dispose();
             Op4Bit?.Dispose();
             Blockwise?.Dispose();
+            Sparse?.Dispose();
             if (UnpackedData != null) NativeMemory.AlignedFree(UnpackedData);
             UnpackedData = null;
             UnpackedCapacity = 0;
@@ -51,7 +55,8 @@ public static unsafe class FullyConnectedKernel
         var p = (TfLiteFullyConnectedParams)node.BuiltinData!;
         var data = (OpData)node.UserData!;
         Ensure(node.Inputs.Length == 2 || node.Inputs.Length == 3);
-        EnsureEq(node.Outputs.Length, 1);
+        // Shuffled formats need a workspace to store the shuffled input activations.
+        EnsureEq(node.Outputs.Length, p.WeightsFormat == TfLiteFullyConnectedWeightsFormat.Default ? 1 : 2);
         var input = GetInput(context, node, 0);
         var filter = GetInput(context, node, 1);
         var bias = node.Inputs.Length == 3 ? GetOptionalInputTensor(context, node, 2) : null;
@@ -60,6 +65,8 @@ public static unsafe class FullyConnectedKernel
         long inputSize = input.NumElements;
         data.Op4Bit = null;
         data.Blockwise = null;
+        data.Sparse?.Dispose();
+        data.Sparse = null;
         if (filter.Quantization.Type == TfLiteQuantizationType.BlockwiseQuantizationV2)
         {
             data.Blockwise = new BlockwiseFullyConnected.Data();
@@ -99,6 +106,29 @@ public static unsafe class FullyConnectedKernel
         int numUnits = filter.Dims[0];
         if (bias != null) EnsureEq(bias.NumElements, (long)filter.Dims[0]);
 
+        data.Shuffled = false;
+        if (p.WeightsFormat == TfLiteFullyConnectedWeightsFormat.Shuffled4x16Int8 &&
+            filter.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int4 or TfLiteType.Int2 or TfLiteType.Int16)
+        {
+            EnsureTypesEq(input.Type, TfLiteType.UInt8);
+            EnsureTypesEq(filter.Type, TfLiteType.UInt8);
+            EnsureTypesEq(output.Type, TfLiteType.Int16);
+            if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Int32);
+            QuantizationUtil.QuantizeMultiplier(GetQuantizedConvolutionMultiplier(input, filter, bias, output),
+                out data.OutputMultiplier, out data.OutputShift);
+            CalculateActivationRangeQuantized(p.Activation, output, out data.ActMin, out data.ActMax);
+            data.Shuffled = true;
+            return context.ResizeTensor(output, OutputShape(p, input, filter, batchSize));
+        }
+        if (filter.Sparsity != null)
+        {
+            if (input.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16 && output.Type is TfLiteType.Float32 or TfLiteType.Float16)
+                throw new TfLiteException("FullyConnected with int8 input and float output does not support sparse filters.");
+            EnsureMsg(!PackedInt.IsPacked(filter.Type), "Sparse int4 / int2 FULLY_CONNECTED filters are not supported.");
+            data.Sparse = new SparseFullyConnected.Data();
+            SparseFullyConnected.Prepare(context, p, input, filter, bias, output, numUnits, data.Sparse);
+            return context.ResizeTensor(output, OutputShape(p, input, filter, batchSize));
+        }
         bool use4Bit = isHybrid && FullyConnected4Bit.Applies(input, filter, batchSize, numUnits);
         if (filter.Quantization.Type == TfLiteQuantizationType.BlockwiseQuantization)
         {
@@ -238,6 +268,19 @@ public static unsafe class FullyConnectedKernel
             BlockwiseFullyConnected.Eval(context, p, input, filter, bias, output, data.Blockwise);
             return TfLiteStatus.Ok;
         }
+        if (data.Shuffled)
+        {
+            var workspace = GetOutput(context, node, 1);
+            EnsureMsg(workspace.Type == TfLiteType.UInt8, "Unexpected data type");
+            ShuffledFullyConnected.Eval(context, input, filter, bias, output, workspace, data.OutputMultiplier, data.OutputShift,
+                data.ActMin, data.ActMax);
+            return TfLiteStatus.Ok;
+        }
+        if (data.Sparse != null)
+        {
+            SparseFullyConnected.Eval(context, p, input, filter, bias, output, data.Sparse);
+            return TfLiteStatus.Ok;
+        }
         if (data.Op4Bit != null)
         {
             FullyConnected4Bit.Eval(context, p, input, filter, bias, output, data.Op4Bit);
@@ -264,7 +307,7 @@ public static unsafe class FullyConnectedKernel
         }
         if (input.Type != TfLiteType.Float32)
         {
-            QuantFullyConnected.Eval(context, input, filter, output, data.Quant!);
+            QuantFullyConnected.Eval(context, input, filter, bias, output, data.Quant!);
             return TfLiteStatus.Ok;
         }
         int k = filter.Dims[1];
@@ -276,5 +319,89 @@ public static unsafe class FullyConnectedKernel
         Gemm.Run(m, n, k, (float*)input.Data, k, data.Packed, (float*)output.Data, n,
             bias != null ? (float*)bias.Data : null, min, max, context.CpuBackendContext);
         return TfLiteStatus.Ok;
+    }
+}
+
+/// <summary>
+/// Port of reference_ops::ShuffledFullyConnected / optimized_ops::ShuffledFullyConnected (non-NEON worker):
+/// uint8 input, uint8 weights pre-shuffled in 4x16 blocks with their sign bit flipped, int16 output.
+/// Only 1 or 4 batches are supported (as upstream). Rows are split across threads like the optimized kernel.
+/// </summary>
+internal static unsafe class ShuffledFullyConnected
+{
+    public static void Eval(TfLiteContext c, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
+        TfLiteTensor workspace, int multiplier, int shift, int actMin, int actMax)
+    {
+        int outputDepth = output.Dims[^1];
+        int batches = (int)(output.NumElements / Math.Max(1, outputDepth));
+        EnsureEq(filter.Dims[^2], outputDepth);
+        int accumDepth = filter.Dims[^1];
+        EnsureMsg(accumDepth % 16 == 0 && outputDepth % 4 == 0, "Shuffled FULLY_CONNECTED needs depths that are multiples of 16 and 4.");
+        // Port note: upstream DCHECKs (and otherwise skips the op) for batch counts other than 1 and 4.
+        EnsureMsg(batches is 1 or 4, "Shuffled FULLY_CONNECTED supports 1 or 4 batches only.");
+        Ensure(workspace.Bytes >= (long)batches * accumDepth);
+        byte* src = input.Data, ws = workspace.Data;
+        if (batches == 1)
+            for (int i = 0; i < accumDepth; i++) ws[i] = (byte)(src[i] ^ 0x80);
+        else
+        {
+            byte* w = ws;
+            for (int cc = 0; cc < accumDepth; cc += 16)
+                for (int b = 0; b < 4; b++)
+                    for (int j = 0; j < 16; j++) *w++ = (byte)(src[b * accumDepth + cc + j] ^ 0x80);
+        }
+        var t = new Task
+        {
+            Input = (sbyte*)ws, Weights = (sbyte*)filter.Data, Bias = bias != null ? (int*)bias.Data : null,
+            Output = (short*)output.Data, Batches = batches, OutputDepth = outputDepth, AccumDepth = accumDepth,
+            Multiplier = multiplier, Shift = shift, ActMin = actMin, ActMax = actMax,
+        };
+        int blocks = outputDepth / 4;
+        int threads = Math.Max(1, Math.Min(c.CpuBackendContext.EffectiveNumThreads, (int)Math.Min(blocks,
+            (long)blocks * 4 * accumDepth * batches / 65536 + 1)));
+        c.CpuBackendContext.ExecuteRanges(threads, blocks, ref t);
+    }
+
+    private struct Task : IRangeTask
+    {
+        public sbyte* Input, Weights;
+        public int* Bias;
+        public short* Output;
+        public int Batches, OutputDepth, AccumDepth, Multiplier, Shift, ActMin, ActMax;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+        public readonly void Run(long start, long end)
+        {
+            int* acc = stackalloc int[16];
+            for (long blk = start; blk < end; blk++)
+            {
+                int c0 = (int)blk * 4;
+                sbyte* w = Weights + (long)c0 * AccumDepth;
+                sbyte* x = Input;
+                for (int i = 0; i < 16; i++) acc[i] = 0;
+                for (int d = 0; d < AccumDepth; d += 16)
+                {
+                    for (int i = 0; i < 4; i++)
+                        for (int b = 0; b < Batches; b++)
+                        {
+                            int s = 0;
+                            sbyte* xb = x + 16 * b;
+                            sbyte* wi = w + 16 * i;
+                            for (int j = 0; j < 16; j++) s += wi[j] * xb[j];
+                            acc[i * 4 + b] += s;
+                        }
+                    w += 64;
+                    x += 16 * Batches;
+                }
+                for (int i = 0; i < 4; i++)
+                    for (int b = 0; b < Batches; b++)
+                    {
+                        int a = acc[i * 4 + b] + (Bias != null ? Bias[c0 + i] : 0);
+                        a = QuantizationUtil.MultiplyByQuantizedMultiplier(a, Multiplier, Shift);
+                        a = Math.Min(Math.Max(a, ActMin), ActMax);
+                        Output[b * OutputDepth + c0 + i] = (short)a;
+                    }
+            }
+        }
     }
 }

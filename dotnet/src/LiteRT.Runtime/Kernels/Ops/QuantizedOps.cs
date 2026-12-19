@@ -906,12 +906,15 @@ internal sealed unsafe class QuantGemmData : IDisposable
     /// <summary>Packs uint8 weights as (w − 128) int8.</summary>
     public void PackUInt8(byte* w, int n, int k, int ldw)
     {
-        var tmp = new sbyte[(long)n * k];
+        sbyte* tmp = (sbyte*)WeightScratch.Ensure((long)n * k);
         for (int r = 0; r < n; r++)
             for (int i = 0; i < k; i++) tmp[(long)r * k + i] = (sbyte)(w[(long)r * ldw + i] ^ 0x80);
-        fixed (sbyte* t = tmp) Packed.Pack(t, n, k, k);
+        Packed.Pack(tmp, n, k, k);
     }
     public readonly NativeScratch Scratch = new();
+    public readonly NativeScratch WeightScratch = new();
+    /// <summary>The filter or the bias is not constant: weights are packed and biases folded in every Eval.</summary>
+    public bool NonConstantFilter, NonConstantBias;
 
     public Int8OutputStage Stage(int* eb, int* m, int* s, int* ls, int* rs) => new()
     {
@@ -923,6 +926,7 @@ internal sealed unsafe class QuantGemmData : IDisposable
     {
         Packed.Dispose();
         Scratch.Dispose();
+        WeightScratch.Dispose();
     }
 
     /// <summary>Computes multipliers and effective biases. Weights must already be packed.</summary>
@@ -935,6 +939,13 @@ internal sealed unsafe class QuantGemmData : IDisposable
         RightShift = new int[n];
         Requantize.SplitShifts(shifts, LeftShift, RightShift);
         EffectiveBias = new int[n];
+        OutputOffset = output.Params.ZeroPoint;
+        if (Packed.N == n) ComputeEffectiveBias(input, filter, bias, n);
+    }
+
+    /// <summary>Folds the bias and the zero-point corrections (which need the packed row sums) into EffectiveBias.</summary>
+    public void ComputeEffectiveBias(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, int n)
+    {
         int inputOffset = -input.Params.ZeroPoint;
         int* b = bias != null ? (int*)bias.Data : null;
         if (UInt8)
@@ -951,7 +962,6 @@ internal sealed unsafe class QuantGemmData : IDisposable
             for (int i = 0; i < n; i++)
                 EffectiveBias[i] = unchecked((b != null ? b[i] : 0) + (inputOffset - 128) * Packed.RowSums[i]);
         }
-        OutputOffset = output.Params.ZeroPoint;
     }
 }
 
@@ -969,7 +979,8 @@ internal static unsafe class QuantFullyConnected
         EnsureEq((int)input.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
         EnsureEq((int)filter.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
         if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Int32);
-        EnsureMsg(IsConstantTensor(filter), "Non-constant int8 FULLY_CONNECTED weights are not supported yet by the C# port.");
+        data.NonConstantFilter = !IsConstantTensor(filter);
+        data.NonConstantBias = bias != null && !IsConstantTensor(bias);
         var affine = filter.Quantization.Affine!;
         int units = filter.Dims[0];
         var mult = new int[units];
@@ -1001,19 +1012,31 @@ internal static unsafe class QuantFullyConnected
             }
         }
         CalculateActivationRangeQuantized(p.Activation, output, out data.ActMin, out data.ActMax);
-        if (data.PackedSource != (nint)filter.Data || data.UInt8 != u8)
+        data.UInt8 = u8;
+        if (data.NonConstantFilter) data.PackedSource = 0;
+        else if (data.PackedSource != (nint)filter.Data || data.Packed.N != units || data.Packed.K != filter.Dims[1])
         {
-            data.UInt8 = u8;
-            if (u8) data.PackUInt8(filter.Data, units, filter.Dims[1], filter.Dims[1]);
-            else data.Packed.Pack((sbyte*)filter.Data, units, filter.Dims[1], filter.Dims[1]);
-            data.PackedSource = (nint)filter.Data;
+            PackFilter(filter, data);
         }
         data.SetupOutputStage(input, filter, bias, output, units, mult, shift);
     }
 
-    public static void Eval(TfLiteContext c, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor output, QuantGemmData data)
+    private static void PackFilter(TfLiteTensor filter, QuantGemmData data)
+    {
+        int units = filter.Dims[0], k = filter.Dims[1];
+        if (data.UInt8) data.PackUInt8(filter.Data, units, k, k);
+        else data.Packed.Pack((sbyte*)filter.Data, units, k, k);
+        data.PackedSource = (nint)filter.Data;
+    }
+
+    public static void Eval(TfLiteContext c, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
+        QuantGemmData data)
     {
         int k = filter.Dims[1], units = filter.Dims[0];
+        // Port note: upstream's gemm reads non-constant weights in place (lhs_cacheable = false); the
+        // port repacks them, and refolds the biases, on every Eval.
+        if (data.NonConstantFilter) PackFilter(filter, data);
+        if (data.NonConstantFilter || data.NonConstantBias) data.ComputeEffectiveBias(input, filter, bias, units);
         int batches = (int)(input.NumElements / k);
         int kp = data.Packed.Kp;
         if (data.UInt8)

@@ -105,6 +105,45 @@ class HandModel:
             self.tensors[t].quantization = quant
         return t
 
+    def sparse_const(self, name, dense, block=1, dtype=None, quant=None):
+        """Constant 2-D weights stored in the CSR form the sparse FULLY_CONNECTED kernels read: rows dense,
+        column blocks of `block` (1 = random sparse) CSR, keeping the blocks that hold a non-zero."""
+        dense = np.asarray(dense, dtype=dtype)
+        n, k = dense.shape
+        assert k % block == 0
+        blocks = dense.reshape(n, k // block, block)
+        segments, indices, values = [0], [], []
+        for r in range(n):
+            for c in range(k // block):
+                if np.any(blocks[r, c] != 0):
+                    indices.append(c)
+                    values.append(blocks[r, c])
+            segments.append(len(indices))
+        data = np.concatenate(values) if values else np.zeros(0, dense.dtype)
+        t = self._tensor(name, dense.shape, dense.dtype, data=data.astype(dense.dtype), quant=quant)
+
+        def vec(v):
+            iv = fb.Int32VectorT()
+            iv.values = list(v)
+            return iv
+        sp = fb.SparsityParametersT()
+        d0 = fb.DimensionMetadataT()
+        d0.format, d0.denseSize = fb.DimensionType.DENSE, n
+        d1 = fb.DimensionMetadataT()
+        d1.format, d1.denseSize = fb.DimensionType.SPARSE_CSR, k // block
+        d1.arraySegmentsType, d1.arraySegments = fb.SparseIndexVector.Int32Vector, vec(segments)
+        d1.arrayIndicesType, d1.arrayIndices = fb.SparseIndexVector.Int32Vector, vec(indices)
+        sp.dimMetadata = [d0, d1]
+        sp.traversalOrder = [0, 1]
+        if block > 1:
+            d2 = fb.DimensionMetadataT()
+            d2.format, d2.denseSize = fb.DimensionType.DENSE, block
+            sp.dimMetadata.append(d2)
+            sp.traversalOrder = [0, 1, 2]
+            sp.blockMap = [1]
+        self.tensors[t].sparsity = sp
+        return t
+
     @staticmethod
     def blockwise(scales, zero_points=-1, block_size=0, block_shape=None):
         """QuantizationParametersT with BlockwiseQuantization details (block_shape -> the N-D form)."""

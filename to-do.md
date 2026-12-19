@@ -44,7 +44,7 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] STABLEHLO_COMPOSITE (via the generalized IF kernel)
 - [ ] WHILE lazy preparation (`ShouldOptimizeMemoryForLargeTensors`)
 - [x] DENSIFY (FormatConverter sparse→dense: CSR / dense levels, block maps; float / fp16 / int8)
-- [ ] Sparse FULLY_CONNECTED kernels (int8 / float sparse weights without DENSIFY)
+- [x] Sparse FULLY_CONNECTED kernels (float random / 1x4, int8 1x16; `FullyConnectedSparse.cs`, bit-exact scalar order)
 - [x] String tensors (`string_util`): `StringUtil` / `DynamicBuffer`; string paths of RESHAPE, SQUEEZE, GATHER,
   GATHER_ND, TILE, SLICE, STRIDED_SLICE, FILL, EQUAL / NOT_EQUAL (golden `string_*`)
 - [~] External buffers / buffers beyond 2 GB (`Buffer.offset/size` handled; `external_buffer` not)
@@ -144,7 +144,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       and DRQ f32 / f16, sym / asym), int8 / hybrid FC on unpacked int4 / int2; goldens `*fc_int4*`, `*blockwise*`
 - [x] int8 per-tensor FULLY_CONNECTED now rescales in double like FullyConnectedInt8 (kReference); the fixed-point
       multiplier (= upstream optimized kernel) differed on exact ties
-- [ ] FULLY_CONNECTED non-constant int8 weights, shuffled 4x16 weights
+- [x] FULLY_CONNECTED non-constant int8 / uint8 weights and biases (repacked each Eval), shuffled 4x16 uint8→int16 weights
 - [x] int4 / int2 tensors in the other kernels: CONV_2D / DEPTHWISE_CONV_2D (constant int4 filters unpacked, int8 and
       hybrid), EMBEDDING_LOOKUP (hybrid int8 / uint8 / int4 / int2 tables, per-row scales, f16 output, BlockwiseQuantization
       and N-D blockwise tables), GATHER / SLICE / TRANSPOSE / CONCATENATION / DYNAMIC_UPDATE_SLICE (`PackedDispatch`:
@@ -173,7 +173,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       EvalHybridPerChannel) and DEPTHWISE_CONV_2D (EvalHybridPerChannel) on the VNNI int8 GEMM; fp16 weights golden
 - [x] Grouped hybrid CONV_2D (reference HybridConvPerChannel)
 - [x] Hybrid BATCH_MATMUL, EMBEDDING_LOOKUP, int4 hybrid weights (FC / CONV_2D)
-- [ ] Sparse hybrid weights
+- [x] Sparse hybrid weights (1x16 ledger kernel; port requires int8 1x16 blocks, which is all upstream reads correctly)
 
 ### 3c. Recurrent & misc
 - [x] UNIDIRECTIONAL_SEQUENCE_LSTM float (port of lstm_eval EvalFloat: CIFG, peephole, layer norm, projection,
@@ -258,7 +258,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1001 passing.
+- `dotnet test` → 1021 passing.
 
 ## Performance status (CPU)
 

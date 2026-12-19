@@ -2144,6 +2144,112 @@ def _():
 
 
 
+def _sparse_mask(n, k, block, density):
+    keep = RNG.uniform(size=(n, k // block)) < density
+    keep[1, :] = False  # an all-zero row
+    return np.repeat(keep, block, axis=1)
+
+
+@case("sparse_fc_float")
+def _():
+    # FULLY_CONNECTED with sparse float weights: random sparse (CSR) and 1x4 block sparse.
+    m = hand_model()
+    x = m.input("x", [5, 32], np.float32)
+    w0 = m.sparse_const("w0", randn(12, 32) * _sparse_mask(12, 32, 1, 0.3), 1, np.float32)
+    b0 = m.const("b0", randn(12), np.float32)
+    o0 = m.tensor("o0", [5, 12], np.float32)
+    m.op("FULLY_CONNECTED", [x, w0, b0], [o0], "FullyConnectedOptions", _fc_opts("RELU"))
+    w1 = m.sparse_const("w1", randn(10, 32) * _sparse_mask(10, 32, 4, 0.4), 4, np.float32)
+    o1 = m.tensor("o1", [5, 10], np.float32)
+    m.op("FULLY_CONNECTED", [x, w1, -1], [o1], "FullyConnectedOptions", _fc_opts())
+    m.output(o0, o1)
+    return m.build(), [randn(5, 32)]
+
+
+@case("sparse_fc_int8")
+def _():
+    # int8 FULLY_CONNECTED with 1x16 block sparse weights, per-tensor and per-channel.
+    m = hand_model()
+    x = m.input("x", [3, 64], np.int8, quant=(0.05, 3))
+    outs = []
+    for i, per_channel in enumerate([False, True]):
+        units = 8
+        q = (RNG.random(units) * 0.01 + 0.004, [0] * units, 0) if per_channel else (0.008, 0)
+        w = RNG.integers(-127, 128, (units, 64)) * _sparse_mask(units, 64, 16, 0.5)
+        wt = m.sparse_const(f"w{i}", w, 16, np.int8, quant=q)
+        bs = (0.05 * np.asarray(q[0])).astype(np.float32)
+        b = m.const(f"b{i}", RNG.integers(-2000, 2000, units).astype(np.int32),
+                    quant=(bs, [0] * units, 0) if per_channel else (float(bs), 0))
+        o = m.tensor(f"o{i}", [3, units], np.int8, quant=(0.1, -4))
+        m.op("FULLY_CONNECTED", [x, wt, b], [o], "FullyConnectedOptions", _fc_opts("RELU" if per_channel else None))
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [RNG.integers(-128, 128, (3, 64)).astype(np.int8)]
+
+
+@case("sparse_fc_hybrid")
+def _():
+    # Hybrid FULLY_CONNECTED (float input) with 1x16 block sparse int8 weights.
+    m = hand_model()
+    x = m.input("x", [4, 48], np.float32)
+    outs = []
+    for i, (per_channel, asym) in enumerate([(False, False), (True, False), (False, True), (True, True)]):
+        units = 6
+        q = (RNG.random(units) * 0.01 + 0.004, [0] * units, 0) if per_channel else (0.008, 0)
+        w = RNG.integers(-127, 128, (units, 48)) * _sparse_mask(units, 48, 16, 0.6)
+        wt = m.sparse_const(f"w{i}", w, 16, np.int8, quant=q)
+        b = m.const(f"b{i}", randn(units), np.float32)
+        o = m.tensor(f"o{i}", [4, units], np.float32)
+        m.op("FULLY_CONNECTED", [x, wt, b], [o], "FullyConnectedOptions", _fc_opts("RELU" if i == 3 else None, asym=asym))
+        outs.append(o)
+    m.output(*outs)
+    xv = randn(4, 48)
+    xv[2] = 0
+    return m.build(), [xv]
+
+
+@case("q_fc_shuffled")
+def _():
+    # uint8 FULLY_CONNECTED with SHUFFLED4x16INT8 weights and int16 output (1 and 4 batches).
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    outs, ins = [], []
+    for i, batches in enumerate([1, 4]):
+        x = m.input(f"x{i}", [batches, 32], np.uint8, quant=(0.04, 128))
+        w = RNG.integers(0, 256, (8, 32)).astype(np.uint8)
+        sh = w.reshape(2, 4, 2, 16).transpose(0, 2, 1, 3).reshape(-1) ^ 0x80
+        wt = m.const(f"w{i}", sh.reshape(8, 32).astype(np.uint8), quant=(0.01, 128))
+        b = m.const(f"b{i}", RNG.integers(-3000, 3000, 8).astype(np.int32), quant=(0.0004, 0))
+        o = m.tensor(f"o{i}", [batches, 8], np.int16, quant=(1 / 4096, 0))
+        ws = m.tensor(f"ws{i}", [batches, 32], np.uint8)
+        opt = _fc_opts()
+        opt.weightsFormat = fb.FullyConnectedOptionsWeightsFormat.SHUFFLED4x16INT8
+        m.op("FULLY_CONNECTED", [x, wt, b], [o, ws], "FullyConnectedOptions", opt)
+        outs.append(o)
+        ins.append(RNG.integers(0, 256, (batches, 32)).astype(np.uint8))
+    m.output(*outs)
+    return m.build(), ins
+
+
+@case("q_fc_nonconst_weights")
+def _():
+    # int8 / uint8 FULLY_CONNECTED whose weights and bias are graph inputs (not constant).
+    m = hand_model()
+    x = m.input("x", [3, 20], np.int8, quant=(0.05, 2))
+    w = m.input("w", [6, 20], np.int8, quant=(0.02, 0))
+    b = m.input("b", [6], np.int32, quant=(0.001, 0))
+    o = m.tensor("o", [3, 6], np.int8, quant=(0.15, -3))
+    m.op("FULLY_CONNECTED", [x, w, b], [o], "FullyConnectedOptions", _fc_opts("RELU"))
+    xu = m.input("xu", [2, 20], np.uint8, quant=(0.05, 120))
+    wu = m.input("wu", [5, 20], np.uint8, quant=(0.02, 131))
+    ou = m.tensor("ou", [2, 5], np.uint8, quant=(0.2, 125))
+    m.op("FULLY_CONNECTED", [xu, wu, -1], [ou], "FullyConnectedOptions", _fc_opts())
+    m.output(o, ou)
+    return m.build(), [RNG.integers(-128, 128, (3, 20)).astype(np.int8), RNG.integers(-127, 128, (6, 20)).astype(np.int8),
+                       RNG.integers(-500, 500, 6).astype(np.int32), RNG.integers(0, 256, (2, 20)).astype(np.uint8),
+                       RNG.integers(0, 256, (5, 20)).astype(np.uint8)]
+
+
 @case("q_int4_data_ops")
 def _():
     # Non-constant int4 / uint4 tensors (QUANTIZE outputs) through the element-moving kernels and CAST.

@@ -115,7 +115,14 @@ public static unsafe class Gemm
             return;
         }
         int tasks = (int)Math.Min(totalTiles, threads * 4L);
-        ctx!.Execute(tasks, t => RunTiles(in args, totalTiles * t / tasks, totalTiles * (t + 1) / tasks));
+        var task = new TilesTask { A = args };
+        ctx!.ExecuteRanges(tasks, totalTiles, ref task);
+    }
+
+    private struct TilesTask : IRangeTask
+    {
+        public Args A;
+        public void Run(long start, long end) => RunTiles(in A, start, end);
     }
 
     private struct Args

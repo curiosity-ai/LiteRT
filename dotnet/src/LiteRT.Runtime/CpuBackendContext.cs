@@ -2,7 +2,15 @@
 // Port note: ruy/gemmlowp/pthreadpool thread pools are replaced by WorkerPool, a persistent
 // spin-then-block fork-join pool. Task partitioning is deterministic in *what* each task
 // computes, so results never depend on which thread ran a task.
+using System.Runtime.CompilerServices;
+
 namespace LiteRT.Runtime;
+
+/// <summary>Work split into contiguous ranges of [0, total): task t runs [total*t/n, total*(t+1)/n).</summary>
+public interface IRangeTask
+{
+    void Run(long start, long end);
+}
 
 public sealed class CpuBackendContext : IDisposable
 {
@@ -30,15 +38,36 @@ public sealed class CpuBackendContext : IDisposable
     /// <see cref="EffectiveNumThreads"/> threads (the calling thread participates).</summary>
     public void Execute(int taskCount, Action<int> task)
     {
-        if (taskCount <= 0) return;
+        var t = new ActionTask { Task = task };
+        ExecuteRanges(taskCount, taskCount, ref t);
+    }
+
+    private struct ActionTask : IRangeTask
+    {
+        public Action<int> Task;
+        public void Run(long start, long end) { for (long i = start; i < end; i++) Task((int)i); }
+    }
+
+    /// <summary>
+    /// Allocation-free fork-join: splits [0, <paramref name="total"/>) into <paramref name="taskCount"/>
+    /// deterministic ranges and runs <paramref name="body"/> on each. The body lives on the caller's stack,
+    /// which stays alive because the call blocks until every task has finished.
+    /// </summary>
+    public unsafe void ExecuteRanges<T>(int taskCount, long total, ref T body) where T : struct, IRangeTask
+    {
+        if (taskCount <= 0 || total <= 0) return;
         if (taskCount == 1 || EffectiveNumThreads == 1)
         {
-            for (int i = 0; i < taskCount; i++) task(i);
+            if (taskCount == 1) { body.Run(0, total); return; }
+            for (int i = 0; i < taskCount; i++) body.Run(total * i / taskCount, total * (i + 1) / taskCount);
             return;
         }
         _pool ??= new WorkerPool(EffectiveNumThreads);
-        _pool.Run(taskCount, task);
+        _pool.Run(taskCount, total, &Trampoline<T>, Unsafe.AsPointer(ref body));
     }
+
+    private static unsafe void Trampoline<T>(void* state, long start, long end) where T : struct, IRangeTask
+        => Unsafe.AsRef<T>(state).Run(start, end);
 
     public void Dispose()
     {
@@ -52,14 +81,16 @@ public sealed class CpuBackendContext : IDisposable
 /// waiting for a new job generation before blocking, giving microsecond dispatch latency for
 /// back-to-back kernel launches (like pthreadpool / ruy).
 /// </summary>
-internal sealed class WorkerPool : IDisposable
+internal sealed unsafe class WorkerPool : IDisposable
 {
     private const int SpinIterations = 4000;
     private readonly Thread[] _threads;
     private readonly SemaphoreSlim _wake = new(0);
     private volatile int _generation;
     private volatile bool _shutdown;
-    private Action<int>? _task;
+    private delegate*<void*, long, long, void> _fn;
+    private void* _state;
+    private long _total;
     private int _taskCount;
     private int _next;
     private int _pending;
@@ -80,11 +111,13 @@ internal sealed class WorkerPool : IDisposable
 
     public int Size { get; }
 
-    public void Run(int taskCount, Action<int> task)
+    public void Run(int taskCount, long total, delegate*<void*, long, long, void> fn, void* state)
     {
         lock (_runLock)
         {
-            _task = task;
+            _fn = fn;
+            _state = state;
+            _total = total;
             _taskCount = taskCount;
             _next = -1;
             _error = null;
@@ -95,19 +128,22 @@ internal sealed class WorkerPool : IDisposable
             Work();
             var sw = new SpinWait();
             while (Volatile.Read(ref _pending) > 0) sw.SpinOnce(-1);
-            _task = null;
+            _fn = null;
+            _state = null;
             if (_error is { } e) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(e);
         }
     }
 
     private void Work()
     {
-        var task = _task!;
+        var fn = _fn;
+        void* state = _state;
+        long total = _total;
         int count = _taskCount;
         try
         {
             int i;
-            while ((i = Interlocked.Increment(ref _next)) < count) task(i);
+            while ((i = Interlocked.Increment(ref _next)) < count) fn(state, total * i / count, total * (i + 1) / count);
         }
         catch (Exception e)
         {

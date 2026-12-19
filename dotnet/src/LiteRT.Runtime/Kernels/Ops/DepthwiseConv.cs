@@ -145,7 +145,14 @@ public static unsafe class DepthwiseConvKernel
             return;
         }
         int tasks = Math.Min(threads * 2, totalRows);
-        ctx.Execute(tasks, t => Rows(in a, (int)((long)totalRows * t / tasks), (int)((long)totalRows * (t + 1) / tasks)));
+        var task = new RowsTask { A = a };
+        ctx.ExecuteRanges(tasks, totalRows, ref task);
+    }
+
+    private struct RowsTask : IRangeTask
+    {
+        public DwArgs A;
+        public void Run(long start, long end) => Rows(in A, (int)start, (int)end);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

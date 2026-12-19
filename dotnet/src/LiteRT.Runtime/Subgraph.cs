@@ -489,6 +489,19 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         return ResizeTensorImpl(tensor, newSize);
     }
 
+    /// <summary>
+    /// <see cref="ResizeTensor"/> to a copy of <paramref name="dims"/>, without allocating when the
+    /// tensor already has that shape and size (the steady state of control-flow and dynamic kernels).
+    /// </summary>
+    public TfLiteStatus ResizeTensorLike(TfLiteTensor tensor, ReadOnlySpan<int> dims)
+    {
+        if (tensor.Data != null && tensor.Dims.AsSpan().SequenceEqual(dims) &&
+            (tensor.Type is TfLiteType.String or TfLiteType.Resource or TfLiteType.Variant ||
+             BytesRequired(tensor.Type, dims) == tensor.Bytes))
+            return TfLiteStatus.Ok;
+        return ResizeTensor(tensor, dims.ToArray());
+    }
+
     /// <summary>Port of <c>ResizeTensorImpl</c>.</summary>
     internal TfLiteStatus ResizeTensorImpl(TfLiteTensor tensor, int[] newSize)
     {

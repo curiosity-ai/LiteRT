@@ -66,15 +66,23 @@ if (profile)
     var plan = interpreter.ExecutionPlan;
     var sg = interpreter.PrimarySubgraph;
     var perOp = new Dictionary<string, double>();
+    var allocOp = new Dictionary<string, long>();
     // Re-run node by node is not possible through the public API; approximate per-op cost by timing kernels.
     foreach (int ni in plan)
     {
         var (node, reg) = sg.NodeAndRegistration(ni);
         var sw = Stopwatch.StartNew();
+        long a0 = GC.GetAllocatedBytesForCurrentThread();
+        for (int r = 0; r < 10; r++) reg.Invoke!(sg.Context, node);
+        long a1 = GC.GetAllocatedBytesForCurrentThread();
         for (int r = 0; r < 10; r++) reg.Invoke!(sg.Context, node);
         perOp[reg.OpName] = perOp.GetValueOrDefault(reg.OpName) + sw.Elapsed.TotalMilliseconds * 100;
+        long nodeAlloc = (GC.GetAllocatedBytesForCurrentThread() - a1) / 10;
+        allocOp[reg.OpName] = allocOp.GetValueOrDefault(reg.OpName) + nodeAlloc;
+        if (nodeAlloc > 0 && Environment.GetEnvironmentVariable("LITERT_ALLOC_NODES") == "1")
+            Console.WriteLine($"  node {ni} {reg.OpName}: {nodeAlloc} B/invoke  in={string.Join(",", node.Inputs.ToArray().Select(i => i < 0 ? "-" : $"{sg.Tensor(i).Type}[{string.Join("x", sg.Tensor(i).Dims)}]"))}");
     }
     Console.WriteLine("Per-op-type time (us, avg per invoke):");
-    foreach (var kv in perOp.OrderByDescending(k => k.Value)) Console.WriteLine($"  {kv.Key,-24} {kv.Value,10:F1}");
+    foreach (var kv in perOp.OrderByDescending(k => k.Value)) Console.WriteLine($"  {kv.Key,-24} {kv.Value,10:F1}   alloc/invoke (calling thread): {allocOp[kv.Key]} B");
 }
 return 0;

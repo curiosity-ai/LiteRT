@@ -2,6 +2,8 @@
 // Ports of EvalHybridDense (tflite/kernels/fully_connected.cc) and the tensor_utils helpers it uses
 // (BatchQuantizeFloats / SymmetricQuantizeFloats / AsymmetricQuantizeFloats in
 // tflite/kernels/internal/reference/portable_tensor_utils.cc).
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Runtime.InteropServices;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -51,13 +53,9 @@ internal static unsafe class HybridUtil
     /// </summary>
     public static void QuantizeRow(float* values, int size, byte* dst, int kp, bool asymmetric, out float scalingFactor, out int offset)
     {
-        float mn = values[0], mx = values[0];
-        for (int i = 1; i < size; i++)
-        {
-            float v = values[i];
-            if (v < mn) mn = v;
-            if (v > mx) mx = v;
-        }
+        var span = new ReadOnlySpan<float>(values, size);
+        float mn = System.Numerics.Tensors.TensorPrimitives.Min(span);
+        float mx = System.Numerics.Tensors.TensorPrimitives.Max(span);
         if (!asymmetric)
         {
             // PortableSymmetricQuantizeFloats
@@ -73,7 +71,8 @@ internal static unsafe class HybridUtil
             {
                 scalingFactor = range / kScale;
                 float inv = kScale / range;
-                for (int i = 0; i < size; i++)
+                int i0 = QuantizeVec(values, size, dst, inv, 0, -kScale, kScale);
+                for (int i = i0; i < size; i++)
                     dst[i] = (byte)(Math.Clamp(Round(values[i] * inv), -kScale, kScale) + 128);
             }
         }
@@ -103,11 +102,41 @@ internal static unsafe class HybridUtil
                 // Port note: this follows the repository source, TfLiteRound(offset + v * inv). The
                 // ai-edge-litert 2.5 wheel used for goldens behaves like TfLiteRound(v * inv) + offset,
                 // which differs only when offset + v * inv rounds to an exact .5 (see to-do.md).
-                for (int i = 0; i < size; i++)
+                int i0 = QuantizeVec(values, size, dst, inv, offset, kMin, kMax);
+                for (int i = i0; i < size; i++)
                     dst[i] = (byte)(Math.Clamp(Round(offset + values[i] * inv), kMin, kMax) + 128);
             }
         }
         for (int i = size; i < kp; i++) dst[i] = 0;
+    }
+
+    /// <summary>
+    /// Vector form of <c>clamp(TfLiteRound(offset + v * inv)) + 128</c> (offset 0 gives the symmetric
+    /// formula round(v * inv): adding 0f is exact). Rounding half away from zero is computed exactly as
+    /// trunc(x) ± 1 when |x − trunc(x)| ≥ 0.5. Returns the number of elements processed.
+    /// </summary>
+    private static int QuantizeVec(float* values, int size, byte* dst, float inv, int offset, int qmin, int qmax)
+    {
+        if (!Avx512F.IsSupported) return 0;
+        var vinv = Vector512.Create(inv);
+        var voff = Vector512.Create((float)offset);
+        var half = Vector512.Create(0.5f);
+        var one = Vector512.Create(1.0f);
+        var lo = Vector512.Create(qmin);
+        var hi = Vector512.Create(qmax);
+        var bias = Vector512.Create(128);
+        int i = 0;
+        for (; i <= size - 16; i += 16)
+        {
+            var x = voff + Vector512.Load(values + i) * vinv;
+            var t = Vector512.Truncate(x);
+            var frac = Vector512.Abs(x - t);
+            var step = Vector512.ConditionalSelect(Vector512.LessThan(x, Vector512<float>.Zero), -one, one);
+            var r = Vector512.ConditionalSelect(Vector512.GreaterThanOrEqual(frac, half), t + step, t);
+            var q = Vector512.Min(Vector512.Max(Vector512.ConvertToInt32(r), lo), hi) + bias;
+            Avx512F.ConvertToVector128Byte(q.AsUInt32()).Store(dst + i);
+        }
+        return i;
     }
 
     /// <summary>Per-channel scales when the filter is per-channel quantized along dim 0, else null.</summary>
@@ -393,6 +422,65 @@ internal static unsafe class HybridDepthwise
         public int[] Input32 = [];  // (q − zp) expanded to output channels [H*W, outC]
         public byte[] Quantized = [];
         public int[] Acc = [];
+        /// <summary>Filter as int32 with zero high halves (vpmaddwd operand), [fh*fw, outC].</summary>
+        public int[] Filter16 = [];
+        public nint Filter16Source;
+        public int OutCp;
+        public float[] PcsP = [], BiasP = [];
+    }
+
+    /// <summary>
+    /// Vectorized depth-multiplier-1 path: 16 channels per register, vpmaddwd on (q − zp) (fits int16) and
+    /// the filter; integer sums identical to the reference, float epilogue in the optimized kernel's order.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static void EvalVec(TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, byte* q, int zp, float sf, float[] pcs, float* bias,
+        float* outB, Data d, int inH, int inW, int c, int fh, int fw, int outH, int outW, float actMin, float actMax)
+    {
+        var off = Vector512.Create(-128 - zp);
+        var vsf = Vector512.Create(sf);
+        var vmin = Vector512.Create(actMin);
+        var vmax = Vector512.Create(actMax);
+        int cp = d.OutCp;
+        fixed (int* f16 = d.Filter16)
+        fixed (float* ps = pcs)
+        fixed (float* bp = d.BiasP)
+        {
+            for (int oy = 0; oy < outH; oy++)
+            {
+                int iy0 = oy * p.StrideHeight - pad.Height;
+                for (int ox = 0; ox < outW; ox++)
+                {
+                    int ix0 = ox * p.StrideWidth - pad.Width;
+                    float* o = outB + ((long)oy * outW + ox) * c;
+                    for (int c0 = 0; c0 < c; c0 += 16)
+                    {
+                        int cl = Math.Min(16, c - c0);
+                        var acc = Vector512<int>.Zero;
+                        for (int ky = 0; ky < fh; ky++)
+                        {
+                            int iy = iy0 + ky * p.DilationHeightFactor;
+                            if ((uint)iy >= (uint)inH) continue;
+                            byte* row = q + (long)iy * inW * c + c0;
+                            int* frow = f16 + (long)ky * fw * cp + c0;
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int ix = ix0 + kx * p.DilationWidthFactor;
+                                if ((uint)ix >= (uint)inW) continue;
+                                byte* ip = row + (long)ix * c;
+                                Vector128<byte> raw = cl == 16 ? Vector128.Load(ip) : QuantDepthwise.LoadPartial((sbyte*)ip, cl).AsByte();
+                                var iv = Avx512F.ConvertToVector512Int32(raw) + off;
+                                acc += Avx512BW.MultiplyAddAdjacent(iv.AsInt16(), Vector512.Load(frow + (long)kx * cp).AsInt16());
+                            }
+                        }
+                        var v = Vector512.ConvertToSingle(acc) * vsf * Vector512.Load(ps + c0) + Vector512.Load(bp + c0);
+                        v = Vector512.Min(Vector512.Max(v, vmin), vmax);
+                        if (cl == 16) v.Store(o + c0);
+                        else Buffer.MemoryCopy(&v, o + c0, cl * 4, cl * 4);
+                    }
+                }
+            }
+        }
     }
 
     public static void Prepare(TfLiteTensor filter)
@@ -415,6 +503,15 @@ internal static unsafe class HybridDepthwise
             int taps = fh * fw;
             if (d.Filter32.Length != taps * outC) d.Filter32 = new int[taps * outC];
             for (int i = 0; i < taps * outC; i++) d.Filter32[i] = ((sbyte*)filter.Data)[i];
+            int outCp = (outC + 15) & ~15;
+            d.OutCp = outCp;
+            d.Filter16 = new int[taps * outCp];
+            for (int t = 0; t < taps; t++)
+                for (int ch = 0; ch < outC; ch++)
+                    d.Filter16[t * outCp + ch] = (ushort)(short)((sbyte*)filter.Data)[(long)t * outC + ch];
+            d.PcsP = new float[outCp];
+            pcs.CopyTo(d.PcsP, 0);
+            d.BiasP = new float[outCp];
             d.FilterSource = (nint)filter.Data;
         }
         int imageSize = inH * inW * inC;
@@ -434,6 +531,14 @@ internal static unsafe class HybridDepthwise
             {
                 float* src = (float*)input.Data + (long)b * imageSize;
                 HybridUtil.QuantizeRow(src, imageSize, qp, imageSize, asymmetric: true, out float sf, out int zp);
+                if (depthMultiplier == 1 && System.Runtime.Intrinsics.X86.Avx512BW.IsSupported)
+                {
+                    Array.Clear(d.BiasP);
+                    if (biasP != null) new ReadOnlySpan<float>(biasP, outC).CopyTo(d.BiasP);
+                    EvalVec(p, pad, qp, zp, sf, d.PcsP, null, (float*)output.Data + (long)b * outH * outW * outC, d, inH, inW, outC, fh, fw,
+                        outH, outW, actMin, actMax);
+                    continue;
+                }
                 for (int px = 0; px < inH * inW; px++)
                     for (int oc = 0; oc < outC; oc++)
                         in32[(long)px * outC + oc] = qp[(long)px * inC + oc / depthMultiplier] - 128 - zp;
@@ -467,8 +572,8 @@ internal static unsafe class HybridDepthwise
                         float* o = outB + ((long)oy * outW + ox) * outC;
                         for (int oc = 0; oc < outC; oc++)
                         {
-                            float v = accp[oc];
-                            v *= pcs[oc] * sf;
+                            // optimized_integer_ops::DepthwiseConvHybridPerChannel: acc * input_scale * per_channel_scale.
+                            float v = accp[oc] * sf * pcs[oc];
                             if (biasP != null) v += biasP[oc];
                             o[oc] = ActivationFunctionWithMinMax(v, actMin, actMax);
                         }

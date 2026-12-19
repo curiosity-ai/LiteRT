@@ -1,5 +1,6 @@
 // Port of tflite/kernels/activations.cc (float32 paths) and gelu.cc, elu, leaky_relu,
 // hard_swish reference/optimized float implementations.
+using System.Runtime.CompilerServices;
 using System.Numerics;
 using System.Numerics.Tensors;
 using LiteRT.Runtime.Kernels.Internal;
@@ -405,31 +406,42 @@ public static class ActivationsKernel
         },
     };
 
+    private unsafe struct SoftmaxRowsTask : IRangeTask
+    {
+        public float beta;
+        public int depth;
+        public float* ip, op;
+        public void Run(long start__, long end__) => Body((int)start__, (int)end__);
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private readonly void Body(int start, int end)
+        {
+            for (int b = start; b < end; b++)
+            {
+                var src = new ReadOnlySpan<float>(ip + (long)b * depth, depth);
+                var dst = new Span<float>(op + (long)b * depth, depth);
+                float max = TensorPrimitives.Max(src);
+                // dst = exp((src - max) * beta)
+                TensorPrimitives.Subtract(src, max, dst);
+                if (beta != 1f) TensorPrimitives.Multiply(dst, beta, dst);
+                TensorPrimitives.Exp(dst, dst);
+                float sum = TensorPrimitives.Sum(dst);
+                TensorPrimitives.Divide(dst, sum, dst);
+            }
+        }
+    }
+
     /// <summary>Port of optimized_ops::SoftmaxImpl (float): exp((x - max) * beta) / sum.</summary>
     internal static unsafe void SoftmaxFloat(ReadOnlySpan<float> input, Span<float> output, int outer, int depth, float beta, CpuBackendContext ctx)
     {
         fixed (float* pi = input) fixed (float* po = output)
         {
             float* ip = pi, op = po;
-            void Rows(int start, int end)
-            {
-                for (int b = start; b < end; b++)
-                {
-                    var src = new ReadOnlySpan<float>(ip + (long)b * depth, depth);
-                    var dst = new Span<float>(op + (long)b * depth, depth);
-                    float max = TensorPrimitives.Max(src);
-                    // dst = exp((src - max) * beta)
-                    TensorPrimitives.Subtract(src, max, dst);
-                    if (beta != 1f) TensorPrimitives.Multiply(dst, beta, dst);
-                    TensorPrimitives.Exp(dst, dst);
-                    float sum = TensorPrimitives.Sum(dst);
-                    TensorPrimitives.Divide(dst, sum, dst);
-                }
-            }
             const int minBatchPerThread = 8;
             int threads = Math.Min(Math.Max(outer / minBatchPerThread, 1), ctx.EffectiveNumThreads);
-            if (threads <= 1 || (long)outer * depth < 4096) Rows(0, outer);
-            else ctx.Execute(threads, t => Rows((int)((long)outer * t / threads), (int)((long)outer * (t + 1) / threads)));
+            var task = new SoftmaxRowsTask { beta = beta, depth = depth, ip = ip, op = op };
+            if (threads <= 1 || (long)outer * depth < 4096) task.Run(0, outer);
+            else ctx.ExecuteRanges(threads, outer, ref task);
         }
     }
 

@@ -21,6 +21,15 @@ public static unsafe class KernelUtil
         if (!condition) Fail(message);
     }
 
+    /// <summary>Interpolated overload: the message is only formatted when the check fails, so a passing
+    /// check on the Invoke path allocates nothing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void EnsureMsg([DoesNotReturnIf(false)] bool condition,
+        [InterpolatedStringHandlerArgument(nameof(condition))] ref EnsureMessageHandler message)
+    {
+        if (!condition) Fail(message.ToStringAndClear());
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void EnsureEq<T>(T a, T b,
         [CallerArgumentExpression(nameof(a))] string? ea = null,
@@ -288,4 +297,24 @@ public static unsafe class KernelUtil
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long ActivationFunctionWithMinMax(long x, long min, long max) => Math.Min(Math.Max(x, min), max);
+}
+
+/// <summary>Formats an <see cref="KernelUtil.EnsureMsg(bool, ref EnsureMessageHandler)"/> message only when its condition is false.</summary>
+[InterpolatedStringHandler]
+public ref struct EnsureMessageHandler
+{
+    private DefaultInterpolatedStringHandler _inner;
+    private readonly bool _active;
+
+    public EnsureMessageHandler(int literalLength, int formattedCount, bool condition, out bool shouldAppend)
+    {
+        _active = !condition;
+        _inner = _active ? new DefaultInterpolatedStringHandler(literalLength, formattedCount) : default;
+        shouldAppend = _active;
+    }
+
+    public void AppendLiteral(string value) => _inner.AppendLiteral(value);
+    public void AppendFormatted<T>(T value) => _inner.AppendFormatted(value);
+    public void AppendFormatted<T>(T value, string? format) => _inner.AppendFormatted(value, format);
+    public string ToStringAndClear() => _active ? _inner.ToStringAndClear() : string.Empty;
 }

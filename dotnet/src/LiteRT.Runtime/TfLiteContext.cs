@@ -19,6 +19,7 @@ public sealed class TfLiteContext
 
     /// <summary><c>context->ResizeTensor</c>. Takes ownership of <paramref name="newSize"/>.</summary>
     public TfLiteStatus ResizeTensor(TfLiteTensor tensor, int[] newSize) => _subgraph.ResizeTensor(tensor, newSize);
+    public TfLiteStatus ResizeTensorLike(TfLiteTensor tensor, ReadOnlySpan<int> dims) => _subgraph.ResizeTensorLike(tensor, dims);
 
     /// <summary><c>context->AddTensors</c>.</summary>
     public TfLiteStatus AddTensors(int tensorsToAdd, out int firstNewTensorIndex) =>

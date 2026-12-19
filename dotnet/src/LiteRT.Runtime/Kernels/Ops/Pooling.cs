@@ -59,16 +59,17 @@ public static unsafe class PoolingKernel
         return TfLiteStatus.Ok;
     }
 
-    private static void PoolFloat(PoolType type, TfLiteTensor input, TfLiteTensor output, TfLitePoolParams p,
-        TfLitePaddingValues pad, float actMin, float actMax, CpuBackendContext ctx)
+    private struct PoolRowsTask : IRangeTask
     {
-        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], depth = input.Dims[3];
-        int outH = output.Dims[1], outW = output.Dims[2];
-        float* inData = (float*)input.Data;
-        float* oData = (float*)output.Data;
-        int sh = p.StrideHeight, sw = p.StrideWidth, fhh = p.FilterHeight, fww = p.FilterWidth;
+        public float actMax, actMin;
+        public int depth, fhh, fww, inH, inW, outH, outW, sh, sw;
+        public float* inData, oData;
+        public TfLitePaddingValues pad;
+        public PoolType type;
+        public void Run(long start__, long end__) => Body((int)start__, (int)end__);
 
-        void Rows(int start, int end)
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private readonly void Body(int start, int end)
         {
             int vl = Vector<float>.Count;
             var lo = new Vector<float>(actMin);
@@ -138,12 +139,24 @@ public static unsafe class PoolingKernel
                 }
             }
         }
+    }
+
+    private static void PoolFloat(PoolType type, TfLiteTensor input, TfLiteTensor output, TfLitePoolParams p,
+        TfLitePaddingValues pad, float actMin, float actMax, CpuBackendContext ctx)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], depth = input.Dims[3];
+        int outH = output.Dims[1], outW = output.Dims[2];
+        float* inData = (float*)input.Data;
+        float* oData = (float*)output.Data;
+        int sh = p.StrideHeight, sw = p.StrideWidth, fhh = p.FilterHeight, fww = p.FilterWidth;
+
 
         int totalRows = batches * outH;
         long work = (long)totalRows * outW * depth * fhh * fww;
         int threads = ctx.EffectiveNumThreads;
-        if (threads <= 1 || work < 1 << 16 || totalRows < 2) { Rows(0, totalRows); return; }
+        var task = new PoolRowsTask { actMax = actMax, actMin = actMin, depth = depth, fhh = fhh, fww = fww, inData = inData, inH = inH, inW = inW, oData = oData, outH = outH, outW = outW, pad = pad, sh = sh, sw = sw, type = type };
+        if (threads <= 1 || work < 1 << 16 || totalRows < 2) { task.Run(0, totalRows); return; }
         int tasks = Math.Min(threads, totalRows);
-        ctx.Execute(tasks, t => Rows(totalRows * t / tasks, totalRows * (t + 1) / tasks));
+        ctx.ExecuteRanges(tasks, totalRows, ref task);
     }
 }

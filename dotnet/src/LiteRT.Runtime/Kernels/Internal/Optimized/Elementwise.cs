@@ -75,17 +75,20 @@ public static unsafe class Elementwise
             if (ctx != null && n >= ParallelThreshold && ctx.EffectiveNumThreads > 1)
             {
                 int tasks = Math.Min(ctx.EffectiveNumThreads, n / (ParallelThreshold / 4));
-                ctx.Execute(tasks, t =>
-                {
-                    int s = (int)((long)n * t / tasks), e = (int)((long)n * (t + 1) / tasks);
-                    UnaryRange<T, TOp>(i + s, o + s, e - s);
-                });
+                var task = new UnaryTask<T, TOp> { I = i, O = o };
+                ctx.ExecuteRanges(tasks, n, ref task);
             }
             else
             {
                 UnaryRange<T, TOp>(i, o, n);
             }
         }
+    }
+
+    private struct UnaryTask<T, TOp> : IRangeTask where T : unmanaged where TOp : IUnaryOp<T>
+    {
+        public T* I, O;
+        public readonly void Run(long s, long e) => UnaryRange<T, TOp>(I + s, O + s, (int)(e - s));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -145,48 +148,20 @@ public static unsafe class Elementwise
             BroadcastStrides(shape2, outShape, st2);
             outShape.CopyTo(ext);
             int cr = Collapse(ext, st1, st2);
-            var cExt = ext[..cr].ToArray();
-            var cSt1 = st1[..cr].ToArray();
-            var cSt2 = st2[..cr].ToArray();
-            int inner = cExt[cr - 1];
-            int innerS1 = (int)cSt1[cr - 1], innerS2 = (int)cSt2[cr - 1];
-            long outer = total / inner;
-
-            void RunOuter(long start, long end)
-            {
-                Span<int> idx = stackalloc int[cr];
-                // decompose start
-                long rem = start;
-                for (int d = cr - 2; d >= 0; d--)
-                {
-                    idx[d] = (int)(rem % cExt[d]);
-                    rem /= cExt[d];
-                }
-                for (long ob = start; ob < end; ob++)
-                {
-                    long off1 = 0, off2 = 0;
-                    for (int d = 0; d < cr - 1; d++)
-                    {
-                        off1 += idx[d] * cSt1[d];
-                        off2 += idx[d] * cSt2[d];
-                    }
-                    RunInner<T, TOp>(a + off1, innerS1, b + off2, innerS2, o + ob * inner, inner, clamp);
-                    for (int d = cr - 2; d >= 0; d--)
-                    {
-                        if (++idx[d] < cExt[d]) break;
-                        idx[d] = 0;
-                    }
-                }
-            }
+            if (cr > MaxRank) throw new NotSupportedException($"Broadcast rank {cr} exceeds {MaxRank}.");
+            var task = new OuterTask<T, TOp> { A = a, B = b, O = o, Rank = cr, Clamp = clamp };
+            for (int d = 0; d < cr; d++) { task.Ext[d] = ext[d]; task.St1[d] = st1[d]; task.St2[d] = st2[d]; }
+            task.Inner = ext[cr - 1];
+            long outer = total / task.Inner;
 
             if (ctx != null && total >= ParallelThreshold && ctx.EffectiveNumThreads > 1 && outer > 1)
             {
                 int tasks = (int)Math.Min(outer, ctx.EffectiveNumThreads);
-                ctx.Execute(tasks, t => RunOuter(outer * t / tasks, outer * (t + 1) / tasks));
+                ctx.ExecuteRanges(tasks, outer, ref task);
             }
             else
             {
-                RunOuter(0, outer);
+                task.Run(0, outer);
             }
         }
     }
@@ -240,17 +215,65 @@ public static unsafe class Elementwise
         return w + 1;
     }
 
+    [InlineArray(MaxRank)] private struct RankInts { private int _e; }
+    [InlineArray(MaxRank)] private struct RankLongs { private long _e; }
+    private const int MaxRank = 16;
+
+    private struct FlatTask<T, TOp> : IRangeTask where T : unmanaged, INumber<T> where TOp : IBinaryOp<T>
+    {
+        public T* A, B, O;
+        public int Sa, Sb;
+        public Clamp<T> Clamp;
+        public readonly void Run(long s, long e) => RunInner<T, TOp>(A + s * Sa, Sa, B + s * Sb, Sb, O + s, (int)(e - s), Clamp);
+    }
+
+    /// <summary>General broadcast over collapsed dims; row `ob` of the output covers the innermost dim.</summary>
+    private struct OuterTask<T, TOp> : IRangeTask where T : unmanaged, INumber<T> where TOp : IBinaryOp<T>
+    {
+        public T* A, B, O;
+        public int Rank, Inner;
+        public RankInts Ext;
+        public RankLongs St1, St2;
+        public Clamp<T> Clamp;
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        public void Run(long start, long end)
+        {
+            int cr = Rank, inner = Inner;
+            int innerS1 = (int)St1[cr - 1], innerS2 = (int)St2[cr - 1];
+            RankInts idx = default;
+            long rem = start;
+            for (int d = cr - 2; d >= 0; d--)
+            {
+                idx[d] = (int)(rem % Ext[d]);
+                rem /= Ext[d];
+            }
+            for (long ob = start; ob < end; ob++)
+            {
+                long off1 = 0, off2 = 0;
+                for (int d = 0; d < cr - 1; d++)
+                {
+                    off1 += idx[d] * St1[d];
+                    off2 += idx[d] * St2[d];
+                }
+                RunInner<T, TOp>(A + off1, innerS1, B + off2, innerS2, O + ob * inner, inner, Clamp);
+                for (int d = cr - 2; d >= 0; d--)
+                {
+                    if (++idx[d] < Ext[d]) break;
+                    idx[d] = 0;
+                }
+            }
+        }
+    }
+
     private static void RunFlat<T, TOp>(T* a, int sa, T* b, int sb, T* o, int n, Clamp<T> clamp, CpuBackendContext? ctx)
         where T : unmanaged, INumber<T> where TOp : IBinaryOp<T>
     {
         if (ctx != null && n >= ParallelThreshold && ctx.EffectiveNumThreads > 1)
         {
             int tasks = Math.Min(ctx.EffectiveNumThreads, n / (ParallelThreshold / 4));
-            ctx.Execute(tasks, t =>
-            {
-                int s = (int)((long)n * t / tasks), e = (int)((long)n * (t + 1) / tasks);
-                RunInner<T, TOp>(a + (long)s * sa, sa, b + (long)s * sb, sb, o + s, e - s, clamp);
-            });
+            var task = new FlatTask<T, TOp> { A = a, B = b, O = o, Sa = sa, Sb = sb, Clamp = clamp };
+            ctx.ExecuteRanges(tasks, n, ref task);
         }
         else
         {

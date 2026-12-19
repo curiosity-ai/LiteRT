@@ -1,4 +1,5 @@
 // Port of tflite/kernels/conv.cc (float32 path: im2col + GEMM, incl. grouped convolution).
+using System.Runtime.CompilerServices;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -305,13 +306,14 @@ public static unsafe class ConvKernel
         return TfLiteStatus.Ok;
     }
 
-    /// <summary>Port of optimized_ops::Im2col / DilatedIm2col (zero padding for float).</summary>
-    internal static void Im2Col(float* input, int inH, int inW, int inC, int cStart, int cCount,
-        int fh, int fw, int strideH, int strideW, int dilH, int dilW, int padH, int padW,
-        int outH, int outW, float* col, CpuBackendContext ctx)
+    private struct Im2ColTask : IRangeTask
     {
-        int k = fh * fw * cCount;
-        void Rows(int y0, int y1)
+        public int cCount, cStart, dilH, dilW, fh, fw, inC, inH, inW, k, outW, padH, padW, strideH, strideW;
+        public float* col, input;
+        public void Run(long start__, long end__) => Body((int)start__, (int)end__);
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private readonly void Body(int y0, int y1)
         {
             for (int oy = y0; oy < y1; oy++)
             {
@@ -341,10 +343,19 @@ public static unsafe class ConvKernel
                 }
             }
         }
+    }
+
+    /// <summary>Port of optimized_ops::Im2col / DilatedIm2col (zero padding for float).</summary>
+    internal static void Im2Col(float* input, int inH, int inW, int inC, int cStart, int cCount,
+        int fh, int fw, int strideH, int strideW, int dilH, int dilW, int padH, int padW,
+        int outH, int outW, float* col, CpuBackendContext ctx)
+    {
+        int k = fh * fw * cCount;
         long work = (long)outH * outW * k;
         int threads = ctx.EffectiveNumThreads;
-        if (threads <= 1 || work < 1 << 16 || outH < 2) { Rows(0, outH); return; }
+        var task = new Im2ColTask { cCount = cCount, cStart = cStart, col = col, dilH = dilH, dilW = dilW, fh = fh, fw = fw, inC = inC, inH = inH, inW = inW, input = input, k = k, outW = outW, padH = padH, padW = padW, strideH = strideH, strideW = strideW };
+        if (threads <= 1 || work < 1 << 16 || outH < 2) { task.Run(0, outH); return; }
         int tasks = Math.Min(threads, outH);
-        ctx.Execute(tasks, t => Rows(outH * t / tasks, outH * (t + 1) / tasks));
+        ctx.ExecuteRanges(tasks, outH, ref task);
     }
 }

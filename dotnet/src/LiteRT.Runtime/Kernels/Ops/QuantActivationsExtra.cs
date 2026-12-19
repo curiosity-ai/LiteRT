@@ -209,8 +209,10 @@ internal static unsafe class QuantActivationsExtra
         var (tmin, tmax) = TypeRange(input.Type);
         int inOff = -input.Params.ZeroPoint, aOff = -alpha.Params.ZeroPoint, outOff = output.Params.ZeroPoint;
         int rank = output.Dims.Length;
-        var inS = BroadcastStridesFor(input.Dims, output.Dims);
-        var aS = BroadcastStridesFor(alpha.Dims, output.Dims);
+        Span<long> inS = stackalloc long[Math.Max(rank, 1)];
+        Span<long> aS = stackalloc long[Math.Max(rank, 1)];
+        BroadcastStridesFor(input.Dims, output.Dims, inS);
+        BroadcastStridesFor(alpha.Dims, output.Dims, aS);
         Span<int> idx = stackalloc int[Math.Max(rank, 1)];
         long n = output.NumElements;
         long ii = 0, ai = 0;
@@ -239,10 +241,9 @@ internal static unsafe class QuantActivationsExtra
     }
 
     /// <summary>Element strides of <paramref name="dims"/> aligned to <paramref name="outDims"/> (0 on broadcast axes).</summary>
-    private static long[] BroadcastStridesFor(int[] dims, int[] outDims)
+    private static void BroadcastStridesFor(int[] dims, int[] outDims, Span<long> s)
     {
         int rank = outDims.Length;
-        var s = new long[rank];
         long stride = 1;
         for (int k = rank - 1, j = dims.Length - 1; k >= 0; k--, j--)
         {
@@ -250,6 +251,5 @@ internal static unsafe class QuantActivationsExtra
             s[k] = dim == 1 ? 0 : stride;
             stride *= dim;
         }
-        return s;
     }
 }

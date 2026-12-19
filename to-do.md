@@ -169,6 +169,11 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [~] Performance pass vs. upstream (see table below): float path done, quantized
       path to do; multi-thread scaling on small ops still behind XNNPACK
 - [ ] Memory pass: arena size within 5% of upstream (`ArenaPlanner` parity)
+- [x] Zero managed allocations per `Invoke` (`AllocationTests` over every golden model; Keras apps checked
+      too): struct-based `CpuBackendContext.ExecuteRanges` instead of closures, cached slice geometry,
+      stack-allocated shape scratch, `EnsureMsg` interpolation handler, `ResizeTensorLike`. Exceptions:
+      ops whose output shape depends on values (WHERE, segment ops, …) and control flow, which, like
+      upstream, re-plans subgraph memory on every invoke
 - [ ] NuGet packaging, AOT/trimming compatibility (`IsAotCompatible`)
 
 ## Phase 5 — GPU (after CPU is complete)
@@ -213,7 +218,9 @@ Vulkan). Plan:
 - Quantized golden cases (prefix `q_`, 14 cases incl. an int8 CNN): outputs are compared
   **bit-exactly** against upstream's reference kernels (`BUILTIN_REF`) and within ±1 LSB of
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
-- `dotnet test` → 265 passing.
+- Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
+  value-dependent-shape ops and control flow.
+- `dotnet test` → 734 passing.
 
 ## Performance status (CPU, float32)
 

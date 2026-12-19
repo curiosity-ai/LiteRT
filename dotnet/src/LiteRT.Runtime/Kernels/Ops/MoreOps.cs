@@ -91,7 +91,7 @@ public static unsafe partial class TransposeConvKernel
             bool hasBias = n.Inputs.Length == 4 && n.Inputs[3] >= 0;
             var bias = hasBias ? GetInput(c, n, 3) : null;
             var output = GetOutput(c, n, 0);
-            var s = DynamicShape.EvalResize(c, output, () => OutShape(outShape));
+            var s = IsDynamicTensor(output) ? c.ResizeTensor(output, OutShape(outShape)) : TfLiteStatus.Ok;
             if (s != TfLiteStatus.Ok) return s;
             int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
             int fh = weights.Dims[1], fw = weights.Dims[2], inC = weights.Dims[3];
@@ -301,7 +301,7 @@ public static unsafe class SpaceDepthKernels
 public static unsafe class SpaceBatchKernels
 {
     // Port note: upstream supports 3-D (extended to 4-D) and 4-D inputs; same here.
-    private static int[] SpaceToBatchShape(TfLiteTensor input, int[] block, int[] pads)
+    private static int[] SpaceToBatchShape(TfLiteTensor input, ReadOnlySpan<int> block, ReadOnlySpan<int> pads)
     {
         int rank = input.Dims.Length;
         Ensure(rank == 3 || rank == 4);
@@ -320,7 +320,7 @@ public static unsafe class SpaceBatchKernels
         return shape;
     }
 
-    private static int[] BatchToSpaceShape(TfLiteTensor input, int[] block, int[] crops)
+    private static int[] BatchToSpaceShape(TfLiteTensor input, ReadOnlySpan<int> block, ReadOnlySpan<int> crops)
     {
         int rank = input.Dims.Length;
         Ensure(rank == 3 || rank == 4);
@@ -353,8 +353,9 @@ public static unsafe class SpaceBatchKernels
         {
             var input = GetInput(c, n, 0); var blockT = GetInput(c, n, 1); var padsT = GetInput(c, n, 2);
             var output = GetOutput(c, n, 0);
-            int[] block = ShapeHelpers.ReadInts(blockT), pads = ShapeHelpers.ReadInts(padsT);
-            var s = DynamicShape.EvalResize(c, output, () => SpaceToBatchShape(input, block, pads));
+            Span<int> block = ShapeHelpers.ReadInts(blockT, stackalloc int[8]);
+            Span<int> pads = ShapeHelpers.ReadInts(padsT, stackalloc int[16]);
+            var s = IsDynamicTensor(output) ? c.ResizeTensor(output, SpaceToBatchShape(input, block, pads)) : TfLiteStatus.Ok;
             if (s != TfLiteStatus.Ok) return s;
             int es = ShapeHelpers.ElementSize(input);
             bool r3 = input.Dims.Length == 3;
@@ -398,8 +399,9 @@ public static unsafe class SpaceBatchKernels
         {
             var input = GetInput(c, n, 0); var blockT = GetInput(c, n, 1); var cropsT = GetInput(c, n, 2);
             var output = GetOutput(c, n, 0);
-            int[] block = ShapeHelpers.ReadInts(blockT), crops = ShapeHelpers.ReadInts(cropsT);
-            var s = DynamicShape.EvalResize(c, output, () => BatchToSpaceShape(input, block, crops));
+            Span<int> block = ShapeHelpers.ReadInts(blockT, stackalloc int[8]);
+            Span<int> crops = ShapeHelpers.ReadInts(cropsT, stackalloc int[16]);
+            var s = IsDynamicTensor(output) ? c.ResizeTensor(output, BatchToSpaceShape(input, block, crops)) : TfLiteStatus.Ok;
             if (s != TfLiteStatus.Ok) return s;
             int es = ShapeHelpers.ElementSize(input);
             bool r3 = input.Dims.Length == 3;
@@ -493,7 +495,7 @@ public static unsafe class GatherScatterNdKernels
         {
             var idx = GetInput(c, n, 0); var upd = GetInput(c, n, 1); var shapeT = GetInput(c, n, 2);
             var output = GetOutput(c, n, 0);
-            var s = DynamicShape.EvalResize(c, output, () => ShapeHelpers.ReadInts(shapeT));
+            var s = IsDynamicTensor(output) ? c.ResizeTensor(output, ShapeHelpers.ReadInts(shapeT)) : TfLiteStatus.Ok;
             if (s != TfLiteStatus.Ok) return s;
             int k = idx.Dims[^1];
             long nIdx = idx.NumElements / Math.Max(k, 1);
@@ -566,7 +568,7 @@ public static unsafe class OneHotKernel
             var on = GetInput(c, n, 2); var off = GetInput(c, n, 3);
             var output = GetOutput(c, n, 0);
             int axisP = ((TfLiteOneHotParams)n.BuiltinData!).Axis;
-            var s = DynamicShape.EvalResize(c, output, () => Shape(indices, depth, axisP));
+            var s = IsDynamicTensor(output) ? c.ResizeTensor(output, Shape(indices, depth, axisP)) : TfLiteStatus.Ok;
             if (s != TfLiteStatus.Ok) return s;
             int es = ShapeHelpers.ElementSize(output);
             int rank = output.Dims.Length;
@@ -708,22 +710,17 @@ public static unsafe class TopKKernel
     {
         int row = input.Dims[^1];
         long rows = row == 0 ? 0 : input.NumElements / row;
-        var order = new int[row];
+        // Port note: index buffer is pooled and the comparer is a struct, so Eval does not allocate.
+        int[] orderArr = System.Buffers.ArrayPool<int>.Shared.Rent(Math.Max(row, 1));
+        var order = orderArr.AsSpan(0, row);
         T* src = (T*)input.Data; T* vo = (T*)values.Data;
         for (long r = 0; r < rows; r++)
         {
             T* rp = src + r * row;
             for (int i = 0; i < row; i++) order[i] = i;
-            // compare_fun: value descending, NaN last, ties by smaller index.
-            Array.Sort(order, (a, b) =>
-            {
-                T va = rp[a], vb = rp[b];
-                bool an = T.IsNaN(va), bn = T.IsNaN(vb);
-                if (an != bn) return an ? 1 : -1;
-                if (vb < va) return -1;
-                if (va < vb) return 1;
-                return a.CompareTo(b);
-            });
+            // compare_fun: value descending, NaN last, ties by smaller index (a total order, so the
+            // unstable sort gives the same result as upstream's stable sort).
+            order.Sort(new TopKComparer<T> { Row = rp });
             for (int i = 0; i < k; i++)
             {
                 vo[r * k + i] = rp[order[i]];
@@ -735,6 +732,22 @@ public static unsafe class TopKKernel
                     default: ((short*)indices.Data)[oi] = (short)order[i]; break;
                 }
             }
+        }
+        System.Buffers.ArrayPool<int>.Shared.Return(orderArr);
+    }
+
+    private struct TopKComparer<T> : IComparer<int> where T : unmanaged, INumber<T>
+    {
+        public T* Row;
+
+        public readonly int Compare(int a, int b)
+        {
+            T va = Row[a], vb = Row[b];
+            bool an = T.IsNaN(va), bn = T.IsNaN(vb);
+            if (an != bn) return an ? 1 : -1;
+            if (vb < va) return -1;
+            if (va < vb) return 1;
+            return a.CompareTo(b);
         }
     }
 }
@@ -814,10 +827,13 @@ public static unsafe class ReverseKernels
         {
             var input = GetInput(c, n, 0); var output = GetOutput(c, n, 0);
             int rank = input.Dims.Length;
-            var axes = ShapeHelpers.ReadInts(GetInput(c, n, 1)).Select(a => a < 0 ? a + rank : a).ToArray();
-            foreach (int a in axes) Ensure(a >= 0 && a < rank);
-            var start = new int[rank]; var count = CopyDims(input); var step = new int[rank];
-            Array.Fill(step, 1);
+            var axisT = GetInput(c, n, 1);
+            Span<int> axes = ShapeHelpers.ReadInts(axisT, stackalloc int[Math.Max((int)axisT.NumElements, 1)]);
+            for (int k = 0; k < axes.Length; k++) { if (axes[k] < 0) axes[k] += rank; Ensure(axes[k] >= 0 && axes[k] < rank); }
+            Span<int> start = stackalloc int[rank]; Span<int> step = stackalloc int[rank];
+            Span<int> count = stackalloc int[rank];
+            input.Dims.CopyTo(count);
+            start.Clear(); step.Fill(1);
             foreach (int a in axes) { start[a] = input.Dims[a] - 1; step[a] = -1; }
             SliceKernel.StridedCopy(input, output, start, count, step);
             return TfLiteStatus.Ok;
@@ -838,14 +854,17 @@ public static unsafe class ReverseKernels
         {
             var p = (TfLiteReverseSequenceParams)n.BuiltinData!;
             var input = GetInput(c, n, 0); var output = GetOutput(c, n, 0);
-            int[] lens = ShapeHelpers.ReadInts(GetInput(c, n, 1));
+            var lensT = GetInput(c, n, 1);
+            Span<int> lens = lensT.NumElements <= 256 ? stackalloc int[256] : new int[lensT.NumElements];
+            lens = ShapeHelpers.ReadInts(lensT, lens);
             int rank = input.Dims.Length;
             int seqDim = p.SeqDim < 0 ? p.SeqDim + rank : p.SeqDim;
             int batchDim = p.BatchDim < 0 ? p.BatchDim + rank : p.BatchDim;
             Ensure(seqDim != batchDim && seqDim < rank && batchDim < rank);
             EnsureEq(lens.Length, input.Dims[batchDim]);
             int es = ShapeHelpers.ElementSize(input);
-            long[] strides = ShapeHelpers.Strides(input.Dims);
+            Span<long> strides = stackalloc long[rank];
+            ShapeHelpers.Strides(input.Dims, strides);
             long total = input.NumElements;
             Span<int> idx = stackalloc int[rank];
             for (long i = 0; i < total; i++)
@@ -889,14 +908,16 @@ public static unsafe class UpdateLookupKernels
         Invoke = (c, n) =>
         {
             var operand = GetInput(c, n, 0); var update = GetInput(c, n, 1); var output = GetOutput(c, n, 0);
-            int[] starts = ShapeHelpers.ReadInts(GetInput(c, n, 2));
+            var startsT = GetInput(c, n, 2);
+            Span<int> starts = ShapeHelpers.ReadInts(startsT, stackalloc int[Math.Max((int)startsT.NumElements, 1)]);
             int rank = operand.Dims.Length;
             // Start indices are clamped to [0, operand_dim - update_dim] (XLA semantics).
             for (int i = 0; i < rank; i++) starts[i] = Math.Clamp(starts[i], 0, operand.Dims[i] - update.Dims[i]);
             ShapeHelpers.CopyIfDifferent(operand, output);
             if (update.NumElements == 0) return TfLiteStatus.Ok;
             int es = ShapeHelpers.ElementSize(operand);
-            long[] st = ShapeHelpers.Strides(operand.Dims);
+            Span<long> st = stackalloc long[Math.Max(rank, 1)];
+            ShapeHelpers.Strides(operand.Dims, st);
             int last = rank - 1;
             long inner = rank == 0 ? 1 : update.Dims[last];
             long rows = update.NumElements / inner;
@@ -1037,7 +1058,8 @@ public static unsafe class LrnAtan2Kernels
             long cols = input.NumElements / depth;
             float* src = (float*)input.Data; float* dst = (float*)output.Data;
             int range = p.Radius, dr = range * 2;
-            var padded = new float[depth + dr];
+            Span<float> padded = depth + dr <= 1024 ? stackalloc float[depth + dr] : new float[depth + dr];
+            padded.Clear();
             for (long r = 0; r < cols; r++)
             {
                 float* x = src + r * depth; float* y = dst + r * depth;

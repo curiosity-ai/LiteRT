@@ -455,6 +455,8 @@ qkeras("q_conv_groups_dw", seq((1, 9, 9, 8), L.Conv2D(16, 3, padding="same", gro
 qkeras("q_pool_wide", seq((1, 9, 9, 80), L.AveragePooling2D(3, 2, padding="same"), L.MaxPooling2D(2, padding="same")),
        (1, 9, 9, 80))
 qkeras("q_mean_spatial", seq((2, 5, 7, 40), L.GlobalAveragePooling2D()), (2, 5, 7, 40))
+qkeras("q_depthwise_odd_channels", seq((1, 11, 11, 11), L.DepthwiseConv2D(5, strides=2, padding="same"), L.Conv2D(22, 1),
+                                         L.DepthwiseConv2D(3, padding="same", activation="relu")), (1, 11, 11, 11), random_weights=True)
 qkeras("q_relu_family", lambda: _relu_family_model(), (2, 3, 4, 8))
 qkeras("q_hard_swish", seq((3, 40), L.Activation("hard_swish")), (3, 40))
 qkeras("q_leaky_relu", seq((3, 40), L.LeakyReLU(negative_slope=0.2)), (3, 40))
@@ -847,6 +849,14 @@ def _():
                              tf.keras.layers.DepthwiseConv2D(3, depth_multiplier=32, padding="same", activation="relu6"),
                              tf.keras.layers.Conv2D(36, 1)])
     return convert_keras_drq(m), [randn(2, 9, 9, 32)]
+
+
+@case("hybrid_depthwise_odd_channels")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((12, 12, 37), batch_size=1),
+                             tf.keras.layers.DepthwiseConv2D(5, strides=2, padding="same", activation="relu"),
+                             tf.keras.layers.DepthwiseConv2D(7, padding="same")])
+    return convert_keras_drq(m), [randn(1, 12, 12, 37)]
 
 
 @case("fp16_weights_cnn")

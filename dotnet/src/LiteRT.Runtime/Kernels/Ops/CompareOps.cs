@@ -5,10 +5,37 @@ using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
 
+internal interface IBroadcastBody2 { void Invoke(long i, long i1, long i2); }
+internal interface IBroadcastBody3 { void Invoke(long i, long i1, long i2, long i3); }
+
 internal static unsafe class BroadcastIter
 {
-    /// <summary>Calls <paramref name="body"/>(outIndex, offsets...) for every output element.</summary>
+    private struct ActionBody2 : IBroadcastBody2
+    {
+        public Action<long, long, long> A;
+        public readonly void Invoke(long i, long i1, long i2) => A(i, i1, i2);
+    }
+
+    private struct ActionBody3 : IBroadcastBody3
+    {
+        public Action<long, long, long, long> A;
+        public readonly void Invoke(long i, long i1, long i2, long i3) => A(i, i1, i2, i3);
+    }
+
     public static void ForEach2(int[] outDims, int[] d1, int[] d2, Action<long, long, long> body)
+    {
+        var b = new ActionBody2 { A = body };
+        ForEach2(outDims, d1, d2, ref b);
+    }
+
+    public static void ForEach3(int[] outDims, int[] d1, int[] d2, int[] d3, Action<long, long, long, long> body)
+    {
+        var b = new ActionBody3 { A = body };
+        ForEach3(outDims, d1, d2, d3, ref b);
+    }
+
+    /// <summary>Calls <paramref name="body"/>(outIndex, offsets...) for every output element.</summary>
+    public static void ForEach2<TBody>(int[] outDims, int[] d1, int[] d2, ref TBody body) where TBody : struct, IBroadcastBody2
     {
         int rank = outDims.Length;
         long total = 1;
@@ -21,7 +48,7 @@ internal static unsafe class BroadcastIter
         long o1 = 0, o2 = 0;
         for (long i = 0; i < total; i++)
         {
-            body(i, o1, o2);
+            body.Invoke(i, o1, o2);
             for (int d = rank - 1; d >= 0; d--)
             {
                 o1 += s1[d]; o2 += s2[d];
@@ -32,7 +59,7 @@ internal static unsafe class BroadcastIter
         }
     }
 
-    public static void ForEach3(int[] outDims, int[] d1, int[] d2, int[] d3, Action<long, long, long, long> body)
+    public static void ForEach3<TBody>(int[] outDims, int[] d1, int[] d2, int[] d3, ref TBody body) where TBody : struct, IBroadcastBody3
     {
         int rank = outDims.Length;
         long total = 1;
@@ -47,7 +74,7 @@ internal static unsafe class BroadcastIter
         long o1 = 0, o2 = 0, o3 = 0;
         for (long i = 0; i < total; i++)
         {
-            body(i, o1, o2, o3);
+            body.Invoke(i, o1, o2, o3);
             for (int d = rank - 1; d >= 0; d--)
             {
                 o1 += s1[d]; o2 += s2[d]; o3 += s3[d];
@@ -104,11 +131,20 @@ public static unsafe class ComparisonKernel
 
     private static void Run<T>(TfLiteTensor a, TfLiteTensor b, TfLiteTensor o, Cmp cmp) where T : unmanaged, INumber<T>
     {
-        T* pa = (T*)a.Data; T* pb = (T*)b.Data; byte* po = o.Data;
-        BroadcastIter.ForEach2(o.Dims, a.Dims, b.Dims, (i, i1, i2) =>
+        var body = new CmpBody<T> { Pa = (T*)a.Data, Pb = (T*)b.Data, Po = o.Data, Op = cmp };
+        BroadcastIter.ForEach2(o.Dims, a.Dims, b.Dims, ref body);
+    }
+
+    private struct CmpBody<T> : IBroadcastBody2 where T : unmanaged, INumber<T>
+    {
+        public T* Pa, Pb;
+        public byte* Po;
+        public Cmp Op;
+
+        public readonly void Invoke(long i, long i1, long i2)
         {
-            T x = pa[i1], y = pb[i2];
-            bool r = cmp switch
+            T x = Pa[i1], y = Pb[i2];
+            bool r = Op switch
             {
                 Cmp.Equal => x == y,
                 Cmp.NotEqual => x != y,
@@ -117,8 +153,8 @@ public static unsafe class ComparisonKernel
                 Cmp.Greater => x > y,
                 _ => x >= y,
             };
-            po[i] = r ? (byte)1 : (byte)0;
-        });
+            Po[i] = r ? (byte)1 : (byte)0;
+        }
     }
 }
 
@@ -142,15 +178,23 @@ public static unsafe class LogicalKernel
             var b = GetInput(c, n, 1);
             var o = GetOutput(c, n, 0);
             if (a.Type != TfLiteType.Bool) return UnsupportedType(a.Type, isAnd ? "LOGICAL_AND" : "LOGICAL_OR");
-            byte* pa = a.Data; byte* pb = b.Data; byte* po = o.Data;
-            BroadcastIter.ForEach2(o.Dims, a.Dims, b.Dims, (i, i1, i2) =>
-            {
-                bool x = pa[i1] != 0, y = pb[i2] != 0;
-                po[i] = (isAnd ? x && y : x || y) ? (byte)1 : (byte)0;
-            });
+            var body = new LogicalBody { Pa = a.Data, Pb = b.Data, Po = o.Data, IsAnd = isAnd };
+            BroadcastIter.ForEach2(o.Dims, a.Dims, b.Dims, ref body);
             return TfLiteStatus.Ok;
         },
     };
+
+    private struct LogicalBody : IBroadcastBody2
+    {
+        public byte* Pa, Pb, Po;
+        public bool IsAnd;
+
+        public readonly void Invoke(long i, long i1, long i2)
+        {
+            bool x = Pa[i1] != 0, y = Pb[i2] != 0;
+            Po[i] = (IsAnd ? x && y : x || y) ? (byte)1 : (byte)0;
+        }
+    }
 }
 
 /// <summary>Port of tflite/kernels/select.cc (SELECT and SELECT_V2).</summary>
@@ -223,13 +267,22 @@ public static unsafe class SelectKernel
             int[] cd = data.Kind == Kind.SameShape ? o.Dims : cond.Dims;
             int[] xd = data.Kind == Kind.SameShape ? o.Dims : x.Dims;
             int[] yd = data.Kind == Kind.SameShape ? o.Dims : y.Dims;
-            byte* px = x.Data, py = y.Data, po = o.Data;
-            BroadcastIter.ForEach3(o.Dims, cd, xd, yd, (i, ic, ix, iy) =>
-            {
-                byte* src = pc[ic] != 0 ? px + ix * es : py + iy * es;
-                Buffer.MemoryCopy(src, po + i * es, es, es);
-            });
+            var body = new SelectBody { Pc = pc, Px = x.Data, Py = y.Data, Po = o.Data, Es = es };
+            BroadcastIter.ForEach3(o.Dims, cd, xd, yd, ref body);
             return TfLiteStatus.Ok;
         },
     };
+
+    private struct SelectBody : IBroadcastBody3
+    {
+        public byte* Pc, Px, Py, Po;
+        public int Es;
+
+        public readonly void Invoke(long i, long ic, long ix, long iy)
+        {
+            int es = Es;
+            byte* src = Pc[ic] != 0 ? Px + ix * es : Py + iy * es;
+            Buffer.MemoryCopy(src, Po + i * es, es, es);
+        }
+    }
 }

@@ -12,6 +12,7 @@ public static unsafe class ReduceKernel
     private sealed class ReduceOpData : NoopOpData
     {
         public int MeanMultiplier, MeanShift;
+        public readonly List<int> Axes = new();
     }
 
     public static TfLiteRegistration Register(ReduceType type) => new()
@@ -22,12 +23,16 @@ public static unsafe class ReduceKernel
     };
 
     /// <summary>Port of ResolveAxis: normalises negatives, removes duplicates (first wins).</summary>
-    internal static List<int> ResolveAxis(TfLiteTensor axis, int rank)
+    internal static List<int> ResolveAxis(TfLiteTensor axis, int rank) => ResolveAxis(axis, rank, new List<int>());
+
+    /// <summary>Allocation-free variant: fills (and returns) <paramref name="resolved"/>.</summary>
+    internal static List<int> ResolveAxis(TfLiteTensor axis, int rank, List<int> resolved)
     {
-        var raw = ShapeHelpers.ReadInts(axis);
-        var resolved = new List<int>();
-        foreach (int a in raw)
+        resolved.Clear();
+        long count = axis.NumElements;
+        for (long k = 0; k < count; k++)
         {
+            int a = axis.Type == TfLiteType.Int64 ? (int)((long*)axis.Data)[k] : ((int*)axis.Data)[k];
             int cur = a < 0 ? a + rank : a;
             EnsureMsg(cur >= 0 && cur < rank || (rank == 0 && (cur == 0 || cur == -1)), $"Invalid axis {a} for rank {rank}");
             if (rank == 0) continue;
@@ -96,7 +101,7 @@ public static unsafe class ReduceKernel
             var s = c.ResizeTensor(output, OutputShape(input, axis, p.KeepDims));
             if (s != TfLiteStatus.Ok) return s;
         }
-        var resolved = ResolveAxis(axis, input.Dims.Length);
+        var resolved = ResolveAxis(axis, input.Dims.Length, ((ReduceOpData)n.UserData!).Axes);
         if (type == ReduceType.Mean && input.Quantization.Type != TfLiteQuantizationType.NoQuantization &&
             input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
         {
@@ -135,15 +140,28 @@ public static unsafe class ReduceKernel
     private static void Reduce<T, TAcc>(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type)
         where T : unmanaged, INumber<T>, IMinMaxValue<T> where TAcc : unmanaged, INumber<TAcc>
     {
-        int rank = input.Dims.Length;
+        if (typeof(T) == typeof(float) && TryReduceContiguousFloat(input, output, axes, type)) return;
+        ReduceGeneric<T, TAcc>(input, output, axes, type);
+    }
+
+    // Port note: split from Reduce so the closures below are only allocated on the generic path.
+    private static void ReduceGeneric<T, TAcc>(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type)
+        where T : unmanaged, INumber<T>, IMinMaxValue<T> where TAcc : unmanaged, INumber<TAcc>
+    {
         long outCount = output.NumElements;
         T* inp = (T*)input.Data;
         T* outp = (T*)output.Data;
-        if (typeof(T) == typeof(float) && TryReduceContiguousFloat(input, output, axes, type)) return;
         if (type == ReduceType.Mean || type == ReduceType.Sum)
         {
-            var acc = new TAcc[outCount];
-            ReduceLoop(input, axes, (i, o) => acc[o] += TAcc.CreateTruncating(inp[i]));
+            // Port note: pooled accumulator so the generic path does not allocate per invoke.
+            var accArr = System.Buffers.ArrayPool<TAcc>.Shared.Rent((int)Math.Max(outCount, 1));
+            TAcc[] acc = accArr;
+            accArr.AsSpan(0, (int)outCount).Clear();
+            fixed (TAcc* pacc = accArr)
+            {
+                var sumBody = new SumBody<T, TAcc> { In = inp, Acc = pacc };
+                ReduceLoop(input, axes, ref sumBody);
+            }
             if (type == ReduceType.Sum)
             {
                 for (long o = 0; o < outCount; o++) outp[o] = T.CreateTruncating(acc[o]);
@@ -159,6 +177,7 @@ public static unsafe class ReduceKernel
                     else outp[o] = T.CreateTruncating(acc[o] / TAcc.CreateTruncating(num));
                 }
             }
+            System.Buffers.ArrayPool<TAcc>.Shared.Return(accArr);
             return;
         }
         T init = type switch
@@ -171,9 +190,9 @@ public static unsafe class ReduceKernel
         for (long o = 0; o < outCount; o++) outp[o] = init;
         switch (type)
         {
-            case ReduceType.Max: ReduceLoop(input, axes, (i, o) => { T v = inp[i]; if (v > outp[o]) outp[o] = v; }); break;
-            case ReduceType.Min: ReduceLoop(input, axes, (i, o) => { T v = inp[i]; if (v < outp[o]) outp[o] = v; }); break;
-            case ReduceType.Prod: ReduceLoop(input, axes, (i, o) => outp[o] *= inp[i]); break;
+            case ReduceType.Max: { var b = new MinMaxProdBody<T> { In = inp, Out = outp, Kind = 0 }; ReduceLoop(input, axes, ref b); break; }
+            case ReduceType.Min: { var b = new MinMaxProdBody<T> { In = inp, Out = outp, Kind = 1 }; ReduceLoop(input, axes, ref b); break; }
+            case ReduceType.Prod: { var b = new MinMaxProdBody<T> { In = inp, Out = outp, Kind = 2 }; ReduceLoop(input, axes, ref b); break; }
             default: Fail($"{type} is not supported for {input.Type.GetName()}"); break;
         }
     }
@@ -238,28 +257,64 @@ public static unsafe class ReduceKernel
         if (type == ReduceType.Any)
         {
             for (long o = 0; o < outCount; o++) outp[o] = 0;
-            ReduceLoop(input, axes, (i, o) => { if (inp[i] != 0) outp[o] = 1; });
+            var b = new BoolBody { In = inp, Out = outp, Any = true };
+            ReduceLoop(input, axes, ref b);
         }
         else if (type == ReduceType.All)
         {
             for (long o = 0; o < outCount; o++) outp[o] = 1;
-            ReduceLoop(input, axes, (i, o) => { if (inp[i] == 0) outp[o] = 0; });
+            var b = new BoolBody { In = inp, Out = outp, Any = false };
+            ReduceLoop(input, axes, ref b);
         }
         else Fail($"{type} is not supported for bool");
     }
 
-    private static void ReduceLoop(TfLiteTensor input, List<int> axes, Action<long, long> body)
+    private interface IReduceBody { void Invoke(long i, long o); }
+
+    private struct SumBody<T, TAcc> : IReduceBody where T : unmanaged, INumber<T> where TAcc : unmanaged, INumber<TAcc>
+    {
+        public T* In;
+        public TAcc* Acc;
+        public readonly void Invoke(long i, long o) => Acc[o] += TAcc.CreateTruncating(In[i]);
+    }
+
+    private struct BoolBody : IReduceBody
+    {
+        public byte* In, Out;
+        public bool Any;
+        public readonly void Invoke(long i, long o)
+        {
+            if (Any) { if (In[i] != 0) Out[o] = 1; }
+            else if (In[i] == 0) Out[o] = 0;
+        }
+    }
+
+    private struct MinMaxProdBody<T> : IReduceBody where T : unmanaged, INumber<T>
+    {
+        public T* In, Out;
+        public int Kind; // 0 max, 1 min, 2 prod
+
+        public readonly void Invoke(long i, long o)
+        {
+            T v = In[i];
+            if (Kind == 0) { if (v > Out[o]) Out[o] = v; }
+            else if (Kind == 1) { if (v < Out[o]) Out[o] = v; }
+            else Out[o] *= v;
+        }
+    }
+
+    private static void ReduceLoop<TBody>(TfLiteTensor input, List<int> axes, ref TBody body) where TBody : struct, IReduceBody
     {
         int rank = input.Dims.Length;
         long total = input.NumElements;
-        if (rank == 0) { if (total > 0) body(0, 0); return; }
+        if (rank == 0) { if (total > 0) body.Invoke(0, 0); return; }
         Span<long> st = stackalloc long[rank];
         OutputIndexStrides(input, axes, st);
         Span<int> idx = stackalloc int[rank];
         long outIdx = 0;
         for (long i = 0; i < total; i++)
         {
-            body(i, outIdx);
+            body.Invoke(i, outIdx);
             for (int d = rank - 1; d >= 0; d--)
             {
                 outIdx += st[d];

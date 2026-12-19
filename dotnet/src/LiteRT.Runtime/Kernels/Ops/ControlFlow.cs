@@ -22,7 +22,7 @@ internal static unsafe class ControlFlowCommon
             var s = src.Tensor(srcIdx[i]);
             var d = dst.Tensor(dstIdx[i]);
             if (resizeSubgraphInputs) dst.ResizeInputTensor(dstIdx[i], s.Dims);
-            else EnsureOk(c.ResizeTensor(d, (int[])s.Dims.Clone()));
+            else EnsureOk(c.ResizeTensorLike(d, s.Dims));
             d.Type = s.Type;
         }
     }
@@ -104,7 +104,19 @@ internal static unsafe class ControlFlowCommon
 // ------------------------------------------------------------------- IF
 public static unsafe class IfKernel
 {
-    private sealed class OpData { public int Then, Else; public bool SubgraphHasDynamicOutputTensors; }
+    private sealed class OpData
+    {
+        public int Then, Else;
+        public bool SubgraphHasDynamicOutputTensors;
+        public int[]? NodeInputs; // node inputs minus the condition, cached so Eval does not slice per invoke
+
+        public int[] Inputs(TfLiteNode n)
+        {
+            if (NodeInputs == null || NodeInputs.Length != n.Inputs.Length - 1 || !n.Inputs.AsSpan(1).SequenceEqual(NodeInputs))
+                NodeInputs = n.Inputs[1..];
+            return NodeInputs;
+        }
+    }
 
     public static TfLiteRegistration Register() => new()
     {
@@ -165,7 +177,7 @@ public static unsafe class IfKernel
             if (n.Outputs[i] == TfLiteConstants.OptionalTensor) continue;
             var output = GetOutput(c, n, i);
             if (d.SubgraphHasDynamicOutputTensors) SetTensorToDynamic(output);
-            else ControlFlowCommon.EnsureOk(c.ResizeTensor(output, (int[])thenSg.Tensor(thenSg.Outputs[i]).Dims.Clone()));
+            else ControlFlowCommon.EnsureOk(c.ResizeTensorLike(output, thenSg.Tensor(thenSg.Outputs[i]).Dims));
         }
         return TfLiteStatus.Ok;
     }
@@ -185,7 +197,7 @@ public static unsafe class IfKernel
     {
         var self = c.Subgraph;
         ControlFlowCommon.EnsureOk(active.AllocateTensors());
-        var nodeInputs = n.Inputs[1..];
+        var nodeInputs = ((OpData)n.UserData!).Inputs(n);
         ControlFlowCommon.DeepOrShallowCopyTensorsShapeTypeData(self, nodeInputs, active, active.Inputs);
         ControlFlowCommon.EnsureOk(active.Invoke());
         ControlFlowCommon.DeepCopyTensorsShapeTypeData(c, active, active.Outputs, self, n.Outputs, true);
@@ -207,7 +219,7 @@ public static unsafe class IfKernel
             var so = active.Tensor(oi);
             if (!ControlFlowCommon.IsResourceOrVariant(so) && !IsConstantTensor(so)) so.AllocationType = TfLiteAllocationType.Custom;
         }
-        var nodeInputs = n.Inputs[1..];
+        var nodeInputs = ((OpData)n.UserData!).Inputs(n);
         ControlFlowCommon.DeepOrShallowCopyTensorsShapeTypeData(self, nodeInputs, active, active.Inputs);
         ControlFlowCommon.CopyTensorsShapeAndType(c, active, active.Outputs, self, n.Outputs, false);
         for (int i = 0; i < numOutputs; i++)
@@ -332,7 +344,7 @@ public static unsafe class WhileKernel
             if (n.Outputs[i] == TfLiteConstants.OptionalTensor) continue;
             var output = GetOutput(c, n, i);
             if (d.BodyHasDynamicOutputTensors) SetTensorToDynamic(output);
-            else ControlFlowCommon.EnsureOk(c.ResizeTensor(output, (int[])body.Tensor(body.Outputs[i]).Dims.Clone()));
+            else ControlFlowCommon.EnsureOk(c.ResizeTensorLike(output, body.Tensor(body.Outputs[i]).Dims));
         }
         d.SubgraphsPrepared = true;
         return TfLiteStatus.Ok;
@@ -505,7 +517,7 @@ public static unsafe class ResourceVariableKernels
             var vt = variable!.Tensor;
             var output = GetOutput(c, n, 0);
             EnsureTypesEq(vt.Type, output.Type);
-            if (IsDynamicTensor(output)) ControlFlowCommon.EnsureOk(c.ResizeTensor(output, (int[])vt.Dims.Clone()));
+            if (IsDynamicTensor(output)) ControlFlowCommon.EnsureOk(c.ResizeTensorLike(output, vt.Dims));
             Buffer.MemoryCopy(vt.Data, output.Data, output.Bytes, output.Bytes);
             return TfLiteStatus.Ok;
         },

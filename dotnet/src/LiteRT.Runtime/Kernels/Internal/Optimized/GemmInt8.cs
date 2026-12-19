@@ -203,8 +203,15 @@ public static unsafe class GemmInt8
             return;
         }
         int tasks = (int)Math.Min(tiles, threads * 4L);
-        var e = epi;
-        ctx!.Execute(tasks, t => RunTiles(in g, in e, tiles * t / tasks, tiles * (t + 1) / tasks));
+        var task = new TilesTask<TEpi> { G = g, E = epi };
+        ctx!.ExecuteRanges(tasks, tiles, ref task);
+    }
+
+    private struct TilesTask<TEpi> : IRangeTask where TEpi : struct, IInt8Epilogue
+    {
+        public Args G;
+        public TEpi E;
+        public void Run(long start, long end) => RunTiles(in G, in E, start, end);
     }
 
     private struct Args

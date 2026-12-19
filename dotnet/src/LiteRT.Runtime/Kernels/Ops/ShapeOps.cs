@@ -42,6 +42,18 @@ internal static unsafe class ShapeHelpers
         return r;
     }
 
+    /// <summary>Allocation-free <see cref="ReadInts(TfLiteTensor)"/>: fills and returns the first NumElements of <paramref name="r"/>.</summary>
+    public static Span<int> ReadInts(TfLiteTensor t, Span<int> r)
+    {
+        int n = checked((int)t.NumElements);
+        r = r[..n];
+        if (t.Type == TfLiteType.Int32) new ReadOnlySpan<int>(t.Data, n).CopyTo(r);
+        else if (t.Type == TfLiteType.Int64) { var s = new ReadOnlySpan<long>(t.Data, n); for (int i = 0; i < n; i++) r[i] = checked((int)s[i]); }
+        else if (t.Type == TfLiteType.Int16) { var s = new ReadOnlySpan<short>(t.Data, n); for (int i = 0; i < n; i++) r[i] = s[i]; }
+        else Fail($"Expected an integer tensor but got {t.Type.GetName()}.");
+        return r;
+    }
+
     public static long ReadScalarInt(TfLiteTensor t) => t.Type switch
     {
         TfLiteType.Int32 => *(int*)t.Data,
@@ -64,6 +76,12 @@ internal static unsafe class ShapeHelpers
     }
 
     /// <summary>Row-major strides for <paramref name="dims"/>.</summary>
+    public static void Strides(ReadOnlySpan<int> dims, Span<long> s)
+    {
+        long acc = 1;
+        for (int i = dims.Length - 1; i >= 0; i--) { s[i] = acc; acc *= dims[i]; }
+    }
+
     public static long[] Strides(ReadOnlySpan<int> dims)
     {
         var s = new long[dims.Length];
@@ -97,21 +115,21 @@ public static unsafe class ReshapeKernel
         return shape != null && shape.Dims.Length == 1 && shape.Type == TfLiteType.Int32;
     }
 
-    private static int[] GetOutputShape(TfLiteContext c, TfLiteNode n)
+    private static ReadOnlySpan<int> GetOutputShape(TfLiteContext c, TfLiteNode n)
     {
         if (n.Inputs.Length == 2 && ShapeIsVector(c, n))
         {
             var shape = GetInput(c, n, 1);
-            return shape.AsReadOnlySpan<int>()[..shape.Dims[0]].ToArray();
+            return shape.AsReadOnlySpan<int>()[..shape.Dims[0]];
         }
         var p = (TfLiteReshapeParams)n.BuiltinData!;
         int numDims = p.NumDimensions;
         if (numDims == 1 && p.Shape[0] == 0) numDims = 0;
-        return p.Shape.AsSpan(0, numDims).ToArray();
+        return p.Shape.AsSpan(0, numDims);
     }
 
     /// <summary>Port of reshape_internal::ResolveOutputShape.</summary>
-    internal static void ResolveOutputShape(ReadOnlySpan<int> inputShape, int[] outputShape)
+    internal static void ResolveOutputShape(ReadOnlySpan<int> inputShape, Span<int> outputShape)
     {
         long numInput = 1, nonZeroInput = 1;
         foreach (int v in inputShape) { numInput *= v; if (v != 0) nonZeroInput *= v; }
@@ -141,10 +159,18 @@ public static unsafe class ReshapeKernel
 
     private static TfLiteStatus ResizeOutput(TfLiteContext c, TfLiteNode n)
     {
-        int[] shape = GetOutputShape(c, n);
+        var requested = GetOutputShape(c, n);
+        Span<int> shape = requested.Length <= 16 ? stackalloc int[requested.Length] : new int[requested.Length];
+        requested.CopyTo(shape);
         var input = GetInput(c, n, 0);
         ResolveOutputShape(input.Dims, shape);
-        return c.ResizeTensor(GetOutput(c, n, 0), shape);
+        var output = GetOutput(c, n, 0);
+        // Port note: skip the int[] allocation when the shape is unchanged (the common per-invoke case
+        // for runtime shape tensors); ResizeTensor would only reassign Dims here.
+        if (output.Data != null && output.Dims.AsSpan().SequenceEqual(shape) &&
+            Subgraph.BytesRequired(output.Type, shape) == output.Bytes)
+            return TfLiteStatus.Ok;
+        return c.ResizeTensor(output, shape.ToArray());
     }
 
     private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n)
@@ -923,7 +949,7 @@ public static unsafe class TileKernel
         }
         if (output.NumElements == 0) return TfLiteStatus.Ok;
         int es = ShapeHelpers.ElementSize(input);
-        int[] m = ShapeHelpers.ReadInts(multipliers);
+        Span<int> m = ShapeHelpers.ReadInts(multipliers, stackalloc int[Math.Max((int)multipliers.NumElements, 1)]);
         if (input.Dims.Length == 0)
         {
             Buffer.MemoryCopy(input.Data, output.Data, es, es);
@@ -934,7 +960,7 @@ public static unsafe class TileKernel
     }
 
     /// <summary>Port of tile.cc TileOneDimension: returns (input bytes consumed, output bytes produced).</summary>
-    private static (long, long) TileOneDimension(int[] inDims, byte* inData, int[] multipliers, byte* outData, int dimension, int es)
+    private static (long, long) TileOneDimension(int[] inDims, byte* inData, ReadOnlySpan<int> multipliers, byte* outData, int dimension, int es)
     {
         int dimSize = inDims[dimension];
         if (dimension == inDims.Length - 1)
@@ -1102,22 +1128,23 @@ public static unsafe class TransposeKernel
                 var s = ResizeOutput(c, input, permT, output);
                 if (s != TfLiteStatus.Ok) return s;
             }
-            int[] perm = ShapeHelpers.ReadInts(permT);
+            Span<int> perm = ShapeHelpers.ReadInts(permT, stackalloc int[Math.Max((int)permT.NumElements, 1)]);
             for (int i = 0; i < perm.Length; i++) if (perm[i] < 0) perm[i] += perm.Length;
             Transpose(input, output, perm, c.CpuBackendContext);
             return TfLiteStatus.Ok;
         },
     };
 
-    internal static void Transpose(TfLiteTensor input, TfLiteTensor output, int[] perm, CpuBackendContext? ctx)
+    internal static void Transpose(TfLiteTensor input, TfLiteTensor output, ReadOnlySpan<int> perm, CpuBackendContext? ctx)
     {
         int es = ShapeHelpers.ElementSize(input);
         int rank = input.Dims.Length;
         long total = output.NumElements;
         if (total == 0) return;
-        long[] inStrides = ShapeHelpers.Strides(input.Dims);
+        Span<long> inStrides = stackalloc long[rank];
+        ShapeHelpers.Strides(input.Dims, inStrides);
         // Strides of the input traversed in output order.
-        var st = new long[rank];
+        Span<long> st = stackalloc long[rank];
         for (int i = 0; i < rank; i++) st[i] = inStrides[perm[i]];
         int[] outDims = output.Dims;
         if (rank == 2 && es == 4)
@@ -1195,6 +1222,11 @@ public static unsafe class SliceKernel
     {
         begin = ShapeHelpers.ReadInts(beginT);
         size = ShapeHelpers.ReadInts(sizeT);
+        Resolve(input, begin, size);
+    }
+
+    private static void Resolve(TfLiteTensor input, Span<int> begin, Span<int> size)
+    {
         EnsureEq(begin.Length, input.Dims.Length);
         EnsureEq(size.Length, input.Dims.Length);
         for (int i = 0; i < size.Length; i++)
@@ -1233,22 +1265,26 @@ public static unsafe class SliceKernel
         {
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
-            Resolve(input, GetInput(c, n, 1), GetInput(c, n, 2), out int[] begin, out int[] size);
+            var beginT = GetInput(c, n, 1);
+            var sizeT = GetInput(c, n, 2);
+            Span<int> begin = ShapeHelpers.ReadInts(beginT, stackalloc int[Math.Max((int)beginT.NumElements, 1)]);
+            Span<int> size = ShapeHelpers.ReadInts(sizeT, stackalloc int[Math.Max((int)sizeT.NumElements, 1)]);
+            Resolve(input, begin, size);
             if (IsDynamicTensor(output))
             {
-                var s = c.ResizeTensor(output, (int[])size.Clone());
+                var s = c.ResizeTensor(output, size.ToArray());
                 if (s != TfLiteStatus.Ok) return s;
             }
-            int[] strides = new int[begin.Length];
-            Array.Fill(strides, 1);
-            StridedCopy(input, output, begin, size, strides);
+            Span<int> strides = stackalloc int[Math.Max(begin.Length, 1)];
+            strides.Fill(1);
+            StridedCopy(input, output, begin, size, strides[..begin.Length]);
             return TfLiteStatus.Ok;
         },
     };
 
     /// <summary>Copies the strided box starting at <paramref name="start"/> with <paramref name="counts"/>
     /// elements and <paramref name="steps"/> per axis, in row-major order.</summary>
-    internal static void StridedCopy(TfLiteTensor input, TfLiteTensor output, int[] start, int[] counts, int[] steps)
+    internal static void StridedCopy(TfLiteTensor input, TfLiteTensor output, ReadOnlySpan<int> start, ReadOnlySpan<int> counts, ReadOnlySpan<int> steps)
     {
         int es = ShapeHelpers.ElementSize(input);
         int rank = start.Length;
@@ -1260,7 +1296,8 @@ public static unsafe class SliceKernel
             Buffer.MemoryCopy(input.Data, output.Data, es, es);
             return;
         }
-        long[] inStrides = ShapeHelpers.Strides(input.Dims);
+        Span<long> inStrides = stackalloc long[input.Dims.Length];
+        ShapeHelpers.Strides(input.Dims, inStrides);
         int last = rank - 1;
         long inner = counts[last];
         bool contiguous = steps[last] == 1;
@@ -1279,11 +1316,17 @@ public static unsafe class SliceKernel
             }
             else
             {
-                for (long k = 0; k < inner; k++)
+                long step = steps[last];
+                byte* src = input.Data + off * es;
+                switch (es)
                 {
-                    Buffer.MemoryCopy(input.Data + (off + k * steps[last]) * es, dst, es, es);
-                    dst += es;
+                    case 1: for (long k = 0; k < inner; k++) dst[k] = src[k * step]; break;
+                    case 2: for (long k = 0; k < inner; k++) ((short*)dst)[k] = ((short*)src)[k * step]; break;
+                    case 4: for (long k = 0; k < inner; k++) ((int*)dst)[k] = ((int*)src)[k * step]; break;
+                    case 8: for (long k = 0; k < inner; k++) ((long*)dst)[k] = ((long*)src)[k * step]; break;
+                    default: for (long k = 0; k < inner; k++) Buffer.MemoryCopy(src + k * step * es, dst + k * es, es, es); break;
                 }
+                dst += inner * es;
             }
             for (int d = last - 1; d >= 0; d--)
             {
@@ -1296,6 +1339,13 @@ public static unsafe class SliceKernel
 
 public static unsafe class StridedSliceKernel
 {
+    private sealed class SsData : NoopOpData
+    {
+        public bool Cacheable;
+        public int[]? InDims, Starts, Counts, Strides, Eff;
+        public readonly TfLiteTensor View = new();
+    }
+
     private sealed class Params
     {
         public int[] Start = [], Stop = [], Strides = [];
@@ -1454,32 +1504,46 @@ public static unsafe class StridedSliceKernel
             var s = ResizeOutputTensor(c, n);
             if (s != TfLiteStatus.Ok) return s;
         }
-        var op = Build(p, input, GetInput(c, n, 1), GetInput(c, n, 2), GetInput(c, n, 3), true);
-        var eff = op.EffectiveInputShape;
-        int dims = eff.Length;
-        var starts = new int[dims];
-        var counts = new int[dims];
-        for (int axis = 0; axis < dims; axis++)
+        // Port note: with constant begin/end/strides the slice geometry only depends on the input
+        // shape, so it is cached in OpData (upstream recomputes it on the stack each Eval).
+        var data = (SsData)n.UserData!;
+        if (!data.Cacheable || data.InDims == null || !data.InDims.AsSpan().SequenceEqual(input.Dims))
         {
-            starts[axis] = StartForAxis(op, eff, axis);
-            int stop = EndForAxis(op, eff, axis, starts[axis]);
-            int stride = op.Strides[axis];
-            long cnt = stride > 0 ? ((long)stop - starts[axis] + stride - 1) / stride : ((long)starts[axis] - stop + (-stride) - 1) / -stride;
-            counts[axis] = (int)Math.Max(0, cnt);
+            var op = Build(p, input, GetInput(c, n, 1), GetInput(c, n, 2), GetInput(c, n, 3), true);
+            var eff = op.EffectiveInputShape;
+            int dims = eff.Length;
+            var starts = new int[dims];
+            var counts = new int[dims];
+            for (int axis = 0; axis < dims; axis++)
+            {
+                starts[axis] = StartForAxis(op, eff, axis);
+                int stop = EndForAxis(op, eff, axis, starts[axis]);
+                int stride = op.Strides[axis];
+                long cnt = stride > 0 ? ((long)stop - starts[axis] + stride - 1) / stride : ((long)starts[axis] - stop + (-stride) - 1) / -stride;
+                counts[axis] = (int)Math.Max(0, cnt);
+            }
+            data.Starts = starts; data.Counts = counts; data.Strides = op.Strides; data.Eff = eff;
+            data.InDims = (int[])input.Dims.Clone();
         }
         // Evaluate on a view of the input with the effective (new-axis expanded) shape.
-        var view = new TfLiteTensor { Type = input.Type, Data = input.Data, Dims = eff, Bytes = input.Bytes };
-        SliceKernel.StridedCopy(view, output, starts, counts, op.Strides);
+        var view = data.View;
+        view.Type = input.Type; view.Data = input.Data; view.Dims = data.Eff!; view.Bytes = input.Bytes;
+        view.Params = input.Params;
+        SliceKernel.StridedCopy(view, output, data.Starts!, data.Counts!, data.Strides!);
+        view.Data = null;
         return TfLiteStatus.Ok;
     }
 
     public static TfLiteRegistration Register() => new()
     {
-        Init = (c, n, b) => new NoopOpData(),
+        Init = (c, n, b) => new SsData(),
         Prepare = (c, n) =>
         {
-            var data = (NoopOpData)n.UserData!;
+            var data = (SsData)n.UserData!;
             data.Noop = false;
+            data.InDims = null;
+            data.Cacheable = IsConstantOrPersistentTensor(GetInput(c, n, 1)) && IsConstantOrPersistentTensor(GetInput(c, n, 2)) &&
+                             IsConstantOrPersistentTensor(GetInput(c, n, 3));
             EnsureEq(NumInputs(n), 4);
             EnsureEq(NumOutputs(n), 1);
             var p = (TfLiteStridedSliceParams)n.BuiltinData!;
@@ -1598,28 +1662,26 @@ public static unsafe class GatherKernel
 // ------------------------------------------------------------------- PAD / PADV2 / MIRROR_PAD
 public static unsafe class PadKernel
 {
-    private static int[,] Paddings(TfLiteTensor input, TfLiteTensor paddings)
+    /// <summary>Reads the [rank, 2] paddings tensor into <paramref name="r"/> as (before, after) pairs.</summary>
+    private static void Paddings(TfLiteTensor input, TfLiteTensor paddings, Span<int> r)
     {
         int rank = input.Dims.Length;
         EnsureEq(paddings.Dims.Length, 2);
         EnsureEq(paddings.Dims[0], rank);
         EnsureEq(paddings.Dims[1], 2);
-        int[] flat = ShapeHelpers.ReadInts(paddings);
-        var r = new int[rank, 2];
-        for (int i = 0; i < rank; i++)
+        for (int i = 0; i < 2 * rank; i++)
         {
-            r[i, 0] = flat[2 * i];
-            r[i, 1] = flat[2 * i + 1];
-            EnsureMsg(r[i, 0] >= 0 && r[i, 1] >= 0, "Pad value has to be greater than equal to 0.");
+            r[i] = paddings.Type == TfLiteType.Int64 ? checked((int)((long*)paddings.Data)[i]) : ((int*)paddings.Data)[i];
+            EnsureMsg(r[i] >= 0, "Pad value has to be greater than equal to 0.");
         }
-        return r;
     }
 
     private static TfLiteStatus ResizeOutput(TfLiteContext c, TfLiteTensor input, TfLiteTensor paddings, TfLiteTensor output)
     {
-        var pads = Paddings(input, paddings);
+        Span<int> pads = stackalloc int[2 * input.Dims.Length];
+        Paddings(input, paddings, pads);
         var shape = new int[input.Dims.Length];
-        for (int i = 0; i < shape.Length; i++) shape[i] = checked(input.Dims[i] + pads[i, 0] + pads[i, 1]);
+        for (int i = 0; i < shape.Length; i++) shape[i] = checked(input.Dims[i] + pads[2 * i] + pads[2 * i + 1]);
         return c.ResizeTensor(output, shape);
     }
 
@@ -1668,46 +1730,75 @@ public static unsafe class PadKernel
             else if (input.Type == TfLiteType.Int8) padValue[0] = (byte)(sbyte)output.Params.ZeroPoint;
             else if (input.Type == TfLiteType.UInt8) padValue[0] = (byte)output.Params.ZeroPoint;
             else if (input.Type == TfLiteType.Int16) BitConverter.TryWriteBytes(padValue, (short)output.Params.ZeroPoint);
-            var pads = Paddings(input, paddings);
+            Span<int> pads = stackalloc int[2 * input.Dims.Length];
+            Paddings(input, paddings, pads);
             PadImpl(input, output, pads, padValue[..es], es);
             return TfLiteStatus.Ok;
         },
     };
 
-    private static void PadImpl(TfLiteTensor input, TfLiteTensor output, int[,] pads, ReadOnlySpan<byte> value, int es)
+    /// <summary>
+    /// Port of optimized_ops::PadImpl: each output row (innermost dim) is written exactly once:
+    /// either all pad value, or left pad + input row + right pad.
+    /// </summary>
+    private static void PadImpl(TfLiteTensor input, TfLiteTensor output, ReadOnlySpan<int> pads, ReadOnlySpan<byte> value, int es)
     {
         int rank = output.Dims.Length;
         long total = output.NumElements;
         if (total == 0) return;
-        // Fill with pad value, then copy the input box.
         byte* dst = output.Data;
-        bool zero = true;
-        foreach (byte b in value) zero &= b == 0;
-        if (zero) new Span<byte>(dst, checked((int)output.Bytes)).Clear();
-        else
-        {
-            fixed (byte* v = value)
-                for (long i = 0; i < total; i++) Buffer.MemoryCopy(v, dst + i * es, es, es);
-        }
-        if (input.NumElements == 0) return;
-        if (rank == 0) { Buffer.MemoryCopy(input.Data, dst, es, es); return; }
-        long[] outStrides = ShapeHelpers.Strides(output.Dims);
+        if (rank == 0) { new ReadOnlySpan<byte>(input.Data, es).CopyTo(new Span<byte>(dst, es)); return; }
         int last = rank - 1;
-        long inner = input.Dims[last] * (long)es;
-        long outer = input.NumElements / input.Dims[last];
+        long outRow = output.Dims[last];
+        long outer = total / outRow;
+        int inRow = input.Dims[last];
+        int lo = pads[2 * last], hi = pads[2 * last + 1];
+        bool inputEmpty = input.NumElements == 0;
+        Span<long> inStrides = stackalloc long[rank];
+        long acc = 1;
+        for (int d = last; d >= 0; d--) { inStrides[d] = acc; acc *= input.Dims[d]; }
         Span<int> idx = stackalloc int[rank];
         byte* src = input.Data;
+        long rowBytes = outRow * es;
         for (long o = 0; o < outer; o++)
         {
-            long off = pads[last, 0];
-            for (int d = 0; d < last; d++) off += (idx[d] + pads[d, 0]) * outStrides[d];
-            Buffer.MemoryCopy(src, dst + off * es, inner, inner);
-            src += inner;
+            bool inside = !inputEmpty;
+            long inOff = 0;
+            for (int d = 0; d < last && inside; d++)
+            {
+                int iv = idx[d] - pads[2 * d];
+                if ((uint)iv >= (uint)input.Dims[d]) inside = false;
+                else inOff += iv * inStrides[d];
+            }
+            if (!inside) Fill(dst, outRow, value, es);
+            else
+            {
+                Fill(dst, lo, value, es);
+                Buffer.MemoryCopy(src + inOff * es, dst + (long)lo * es, (long)inRow * es, (long)inRow * es);
+                Fill(dst + ((long)lo + inRow) * es, hi, value, es);
+            }
+            dst += rowBytes;
             for (int d = last - 1; d >= 0; d--)
             {
-                if (++idx[d] < input.Dims[d]) break;
+                if (++idx[d] < output.Dims[d]) break;
                 idx[d] = 0;
             }
+        }
+    }
+
+    private static void Fill(byte* p, long count, ReadOnlySpan<byte> value, int es)
+    {
+        if (count <= 0) return;
+        int n = checked((int)count);
+        switch (es)
+        {
+            case 1: new Span<byte>(p, n).Fill(value[0]); break;
+            case 2: new Span<short>(p, n).Fill(System.Runtime.InteropServices.MemoryMarshal.Read<short>(value)); break;
+            case 4: new Span<int>(p, n).Fill(System.Runtime.InteropServices.MemoryMarshal.Read<int>(value)); break;
+            case 8: new Span<long>(p, n).Fill(System.Runtime.InteropServices.MemoryMarshal.Read<long>(value)); break;
+            default:
+                for (long i = 0; i < count; i++) value.CopyTo(new Span<byte>(p + i * es, es));
+                break;
         }
     }
 
@@ -1737,18 +1828,20 @@ public static unsafe class PadKernel
                 var s = ResizeOutput(c, input, paddings, output);
                 if (s != TfLiteStatus.Ok) return s;
             }
-            var pads = Paddings(input, paddings);
+            Span<int> pads = stackalloc int[2 * input.Dims.Length];
+            Paddings(input, paddings, pads);
             int offset = p.Symmetric ? 0 : 1;
             int rank = input.Dims.Length;
             int es = ShapeHelpers.ElementSize(input);
             long total = output.NumElements;
-            long[] inStrides = ShapeHelpers.Strides(input.Dims);
+            Span<long> inStrides = stackalloc long[input.Dims.Length];
+            ShapeHelpers.Strides(input.Dims, inStrides);
             Span<int> idx = stackalloc int[Math.Max(rank, 1)];
             for (long i = 0; i < total; i++)
             {
                 long inOff = 0;
                 for (int d = 0; d < rank; d++)
-                    inOff += GetInputDimension(idx[d], pads[d, 0], input.Dims[d], offset) * inStrides[d];
+                    inOff += GetInputDimension(idx[d], pads[2 * d], input.Dims[d], offset) * inStrides[d];
                 Buffer.MemoryCopy(input.Data + inOff * es, output.Data + i * es, es, es);
                 for (int d = rank - 1; d >= 0; d--)
                 {

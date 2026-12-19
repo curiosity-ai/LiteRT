@@ -7,6 +7,7 @@
 //   pooling.cc                            reference_integer_ops::AveragePool / MaxPool
 //   activations.cc                        reference_ops::Softmax (gemmlowp), LUT logistic / tanh
 //   reduce.cc                             reference_ops::QuantizedMeanOrSum
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -408,6 +409,12 @@ internal static unsafe class QuantArith
             EvalInt8Broadcast(op, p, in1, in2, output);
             return;
         }
+        EvalGeneric(op, p, in1, in2, output);
+    }
+
+    // Port note: kept out of Eval so the closure below is only allocated on this (reference) path.
+    private static void EvalGeneric(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
+    {
         int Get(TfLiteTensor t, long i) => t.Type == TfLiteType.Int8 ? ((sbyte*)t.Data)[i] : t.Data[i];
         bool isInt8 = output.Type == TfLiteType.Int8;
         byte* o = output.Data;
@@ -640,7 +647,11 @@ internal static unsafe class QuantConv
                     };
                     int threads = ctx.EffectiveNumThreads;
                     if (threads <= 1 || (long)rows * kp < 1 << 16) Im2Col(in args, 0, outH);
-                    else ctx.Execute(Math.Min(threads, outH), t => Im2Col(in args, outH * t / Math.Min(threads, outH), outH * (t + 1) / Math.Min(threads, outH)));
+                    else
+                    {
+                        var task = new Im2ColTask { A = args };
+                        ctx.ExecuteRanges(Math.Min(threads, outH), outH, ref task);
+                    }
                 }
                 fixed (int* eb = gd.EffectiveBias) fixed (int* m = gd.Multiplier) fixed (int* s = gd.Shift)
                 fixed (int* ls = gd.LeftShift) fixed (int* rs = gd.RightShift)
@@ -650,6 +661,12 @@ internal static unsafe class QuantConv
                 }
             }
         }
+    }
+
+    private struct Im2ColTask : IRangeTask
+    {
+        public Im2ColArgs A;
+        public void Run(long start, long end) => Im2Col(in A, (int)start, (int)end);
     }
 
     private struct Im2ColArgs
@@ -711,6 +728,9 @@ internal static unsafe class QuantDepthwise
         /// </summary>
         public int[]? Filter32;
         public nint FilterSource;
+        /// <summary>Channel count rounded up to 16; per-channel arrays below are zero-padded to it.</summary>
+        public int OutCp;
+        public int[] MultP = [], LsP = [], RsP = [], BiasP = [];
     }
 
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
@@ -728,20 +748,32 @@ internal static unsafe class QuantDepthwise
         data.LeftShift = new int[outC];
         data.RightShift = new int[outC];
         Requantize.SplitShifts(data.Shift, data.LeftShift, data.RightShift);
+        int outCp = (outC + 15) & ~15;
+        data.OutCp = outCp;
+        data.MultP = new int[outCp]; data.LsP = new int[outCp]; data.RsP = new int[outCp]; data.BiasP = new int[outCp];
+        data.Multiplier.CopyTo(data.MultP, 0); data.LeftShift.CopyTo(data.LsP, 0); data.RightShift.CopyTo(data.RsP, 0);
         if (IsConstantTensor(filter) && data.FilterSource != (nint)filter.Data)
         {
-            long n = filter.NumElements;
-            data.Filter32 = new int[n];
-            for (long i = 0; i < n; i++) data.Filter32[i] = (ushort)(short)((sbyte*)filter.Data)[i];
+            int taps = filter.Dims[1] * filter.Dims[2];
+            data.Filter32 = new int[taps * outCp];
+            for (int t = 0; t < taps; t++)
+                for (int c = 0; c < outC; c++)
+                    data.Filter32[t * outCp + c] = (ushort)(short)((sbyte*)filter.Data)[(long)t * outC + c];
             data.FilterSource = (nint)filter.Data;
         }
+    }
+
+    private struct RowsVecTask : IRangeTask
+    {
+        public DwArgs A;
+        public void Run(long start, long end) => RowsVec(in A, (int)start, (int)end);
     }
 
     private struct DwArgs
     {
         public sbyte* In, Out;
         public int* Filter, Bias, Mult, Ls, Rs;
-        public int InH, InW, InC, Fh, Fw, OutH, OutW, OutC, Sh, Sw, Dh, Dw, PadH, PadW, InputOffset, OutputOffset, ActMin, ActMax;
+        public int InH, InW, InC, Fh, Fw, OutH, OutW, OutC, OutCp, Sh, Sw, Dh, Dw, PadH, PadW, InputOffset, OutputOffset, ActMin, ActMax;
     }
 
     /// <summary>Vectorized depthwise (depth multiplier 1, channels % 16 == 0): int32 accumulators stay in
@@ -771,72 +803,70 @@ internal static unsafe class QuantDepthwise
                 while (kxs < fw && ix0 + a.Dw * kxs < 0) kxs++;
                 while (kxe > kxs && ix0 + a.Dw * (kxe - 1) >= inW) kxe--;
                 sbyte* dst = outp + (((long)b * outH + oy) * outW + ox) * outC;
+                int outCp = a.OutCp;
                 for (int c = 0; c < outC; c += 16)
                 {
+                    int cl = Math.Min(16, outC - c);
                     var acc = Vector512<int>.Zero;
                     for (int ky = kys; ky < kye; ky++)
                     {
                         sbyte* irow = inB + ((long)(iy0 + a.Dh * ky) * inW) * inC + c;
-                        int* frow = flt + (long)ky * fw * outC + c;
+                        int* frow = flt + (long)ky * fw * outCp + c;
                         for (int kx = kxs; kx < kxe; kx++)
                         {
-                            var iv = Avx512F.ConvertToVector512Int32(Vector128.Load(irow + (long)(ix0 + a.Dw * kx) * inC)) + off;
+                            sbyte* ip = irow + (long)(ix0 + a.Dw * kx) * inC;
+                            var iv = Avx512F.ConvertToVector512Int32(cl == 16 ? Vector128.Load(ip) : LoadPartial(ip, cl)) + off;
                             // lo16(iv)·lo16(f) + hi16(iv)·0: one vpmaddwd instead of vpmulld.
-                            acc += Avx512BW.MultiplyAddAdjacent(iv.AsInt16(), Vector512.Load(frow + (long)kx * outC).AsInt16());
+                            acc += Avx512BW.MultiplyAddAdjacent(iv.AsInt16(), Vector512.Load(frow + (long)kx * outCp).AsInt16());
                         }
                     }
-                    var bv = bs != null ? Vector512.Load(bs + c) : Vector512<int>.Zero;
+                    var bv = Vector512.Load(bs + c);
                     var v = Requantize.Stage(acc, bv, Vector512.Load(a.Mult + c), Vector512.Load(a.Ls + c), Vector512.Load(a.Rs + c), outOff, mn, mx);
-                    Requantize.StoreInt8(dst + c, v);
+                    if (cl == 16) Requantize.StoreInt8(dst + c, v);
+                    else
+                    {
+                        Vector128<sbyte> tmp = default;
+                        Requantize.StoreInt8((sbyte*)&tmp, v);
+                        StorePartial(dst + c, tmp, cl);
+                    }
                 }
             }
         }
     }
 
-    /// <summary>Port of reference_integer_ops::DepthwiseConvPerChannel (int8).</summary>
-    public static void Eval(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
-        TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int dm, Data data, CpuBackendContext ctx)
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static Vector128<sbyte> LoadPartial(sbyte* p, int n)
     {
-        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
-        int fh = filter.Dims[1], fw = filter.Dims[2];
-        int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
-        sbyte* inp = (sbyte*)input.Data;
-        sbyte* flt = (sbyte*)filter.Data;
-        int* bs = bias != null ? (int*)bias.Data : null;
-        sbyte* outp = (sbyte*)output.Data;
-        int inputOffset = -input.Params.ZeroPoint, outputOffset = output.Params.ZeroPoint;
-        int[] mult = data.Multiplier, shift = data.Shift;
-        int actMin = data.ActMin, actMax = data.ActMax;
-        fixed (int* pmF = data.Multiplier) fixed (int* plsF = data.LeftShift) fixed (int* prsF = data.RightShift)
-        {
-        int* pm = pmF, pls = plsF, prs = prsF;
-        int sh = p.StrideHeight, sw = p.StrideWidth, dh = p.DilationHeightFactor, dw = p.DilationWidthFactor;
-        int totalRows = batches * outH;
+        if (Avx512BW.VL.IsSupported) return Avx512BW.VL.MaskLoad(p, PartialMask(n), Vector128<sbyte>.Zero);
+        Vector128<sbyte> v = default;
+        Buffer.MemoryCopy(p, &v, 16, n);
+        return v;
+    }
 
-        if (dm == 1 && Requantize.IsSupported && Avx512BW.IsSupported && data.Filter32 != null && outC % 16 == 0)
-        {
-            var a = new DwArgs
-            {
-                In = inp, Bias = bs, Out = outp, InH = inH, InW = inW, InC = inC, Fh = fh, Fw = fw, OutH = outH, OutW = outW, OutC = outC,
-                Sh = sh, Sw = sw, Dh = dh, Dw = dw, PadH = pad.Height, PadW = pad.Width, InputOffset = inputOffset, OutputOffset = outputOffset,
-                ActMin = actMin, ActMax = actMax,
-            };
-            fixed (int* f32 = data.Filter32) fixed (int* qm = data.Multiplier) fixed (int* qls = data.LeftShift) fixed (int* qrs = data.RightShift)
-            {
-                a.Filter = f32; a.Mult = qm; a.Ls = qls; a.Rs = qrs;
-                int thr = ctx.EffectiveNumThreads;
-                long wk = (long)totalRows * outW * outC * fh * fw;
-                if (thr <= 1 || wk < 1 << 15 || totalRows < 2) RowsVec(in a, 0, totalRows);
-                else
-                {
-                    int tk = Math.Min(thr * 2, totalRows);
-                    ctx.Execute(tk, t => RowsVec(in a, totalRows * t / tk, totalRows * (t + 1) / tk));
-                }
-            }
-            return;
-        }
+    private static readonly Vector128<sbyte> Iota = Vector128.Create((sbyte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
 
-        void Rows(int r0, int r1)
+    /// <summary>Byte mask selecting the first <paramref name="n"/> (&lt;= 16) lanes.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static Vector128<sbyte> PartialMask(int n) => Vector128.LessThan(Iota, Vector128.Create((sbyte)n));
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static void StorePartial(sbyte* p, Vector128<sbyte> v, int n)
+    {
+        if (Avx512BW.VL.IsSupported) Avx512BW.VL.MaskStore(p, PartialMask(n), v);
+        else Buffer.MemoryCopy(&v, p, n, n);
+    }
+
+    private struct GenericDwTask : IRangeTask
+    {
+        public int actMax, actMin, dh, dm, dw, fh, fw, inC, inH, inW, inputOffset, outC, outH, outW, outputOffset, sh, sw;
+        public int* bs, pls, pm, prs;
+        public sbyte* flt, inp, outp;
+        public int[] mult, shift;
+        public TfLitePaddingValues pad;
+        public void Run(long start__, long end__) => Body((int)start__, (int)end__);
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private readonly void Body(int r0, int r1)
         {
             int* acc = stackalloc int[outC];
             for (int r = r0; r < r1; r++)
@@ -910,12 +940,62 @@ internal static unsafe class QuantDepthwise
                 }
             }
         }
+    }
+
+    /// <summary>Port of reference_integer_ops::DepthwiseConvPerChannel (int8).</summary>
+    public static void Eval(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
+        TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int dm, Data data, CpuBackendContext ctx)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int fh = filter.Dims[1], fw = filter.Dims[2];
+        int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
+        sbyte* inp = (sbyte*)input.Data;
+        sbyte* flt = (sbyte*)filter.Data;
+        int* bs = bias != null ? (int*)bias.Data : null;
+        sbyte* outp = (sbyte*)output.Data;
+        int inputOffset = -input.Params.ZeroPoint, outputOffset = output.Params.ZeroPoint;
+        int[] mult = data.Multiplier, shift = data.Shift;
+        int actMin = data.ActMin, actMax = data.ActMax;
+        fixed (int* pmF = data.Multiplier) fixed (int* plsF = data.LeftShift) fixed (int* prsF = data.RightShift)
+        {
+        int* pm = pmF, pls = plsF, prs = prsF;
+        int sh = p.StrideHeight, sw = p.StrideWidth, dh = p.DilationHeightFactor, dw = p.DilationWidthFactor;
+        int totalRows = batches * outH;
+
+        if (dm == 1 && Requantize.IsSupported && Avx512BW.IsSupported && data.Filter32 != null)
+        {
+            Array.Clear(data.BiasP);
+            if (bs != null) new ReadOnlySpan<int>(bs, outC).CopyTo(data.BiasP);
+            var a = new DwArgs
+            {
+                In = inp, Out = outp, InH = inH, InW = inW, InC = inC, Fh = fh, Fw = fw, OutH = outH, OutW = outW, OutC = outC, OutCp = data.OutCp,
+                Sh = sh, Sw = sw, Dh = dh, Dw = dw, PadH = pad.Height, PadW = pad.Width, InputOffset = inputOffset, OutputOffset = outputOffset,
+                ActMin = actMin, ActMax = actMax,
+            };
+            fixed (int* f32 = data.Filter32) fixed (int* qm = data.MultP) fixed (int* qls = data.LsP) fixed (int* qrs = data.RsP)
+            fixed (int* qb = data.BiasP)
+            {
+                a.Filter = f32; a.Mult = qm; a.Ls = qls; a.Rs = qrs; a.Bias = qb;
+                int thr = ctx.EffectiveNumThreads;
+                long wk = (long)totalRows * outW * outC * fh * fw;
+                if (thr <= 1 || wk < 1 << 15 || totalRows < 2) RowsVec(in a, 0, totalRows);
+                else
+                {
+                    int tk = Math.Min(thr * 2, totalRows);
+                    var vtask = new RowsVecTask { A = a };
+                    ctx.ExecuteRanges(tk, totalRows, ref vtask);
+                }
+            }
+            return;
+        }
+
 
         int threads = ctx.EffectiveNumThreads;
         long work = (long)totalRows * outW * outC * fh * fw;
-        if (threads <= 1 || work < 1 << 15 || totalRows < 2) { Rows(0, totalRows); return; }
+        var task = new GenericDwTask { actMax = actMax, actMin = actMin, bs = bs, dh = dh, dm = dm, dw = dw, fh = fh, flt = flt, fw = fw, inC = inC, inH = inH, inW = inW, inp = inp, inputOffset = inputOffset, mult = mult, outC = outC, outH = outH, outW = outW, outp = outp, outputOffset = outputOffset, pad = pad, pls = pls, pm = pm, prs = prs, sh = sh, shift = shift, sw = sw };
+        if (threads <= 1 || work < 1 << 15 || totalRows < 2) { task.Run(0, totalRows); return; }
         int tasks = Math.Min(threads * 2, totalRows);
-        ctx.Execute(tasks, t => Rows(totalRows * t / tasks, totalRows * (t + 1) / tasks));
+        ctx.ExecuteRanges(tasks, totalRows, ref task);
         }
     }
 }
@@ -978,8 +1058,9 @@ internal static unsafe class QuantPooling
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], depth = input.Dims[3];
         int outH = output.Dims[1], outW = output.Dims[2];
         sbyte* inp = (sbyte*)input.Data, outp = (sbyte*)output.Data;
-        int* acc = stackalloc int[64];
-        new Span<int>(acc, 64).Clear();
+        int* acc = stackalloc int[16];
+        var vmin8 = Vector128.Create((sbyte)actMin);
+        var vmax8 = Vector128.Create((sbyte)actMax);
         for (int b = 0; b < batches; b++)
             for (int oy = 0; oy < outH; oy++)
                 for (int ox = 0; ox < outW; ox++)
@@ -988,49 +1069,34 @@ internal static unsafe class QuantPooling
                     int fxs = Math.Max(0, -inX0), fxe = Math.Min(p.FilterWidth, inW - inX0);
                     int fys = Math.Max(0, -inY0), fye = Math.Min(p.FilterHeight, inH - inY0);
                     int count = (fye - fys) * (fxe - fxs);
+                    if (!isMax) Ensure(count != 0);
                     sbyte* dst = outp + (((long)b * outH + oy) * outW + ox) * depth;
-                    for (int c0 = 0; c0 < depth; c0 += 64)
+                    for (int c0 = 0; c0 < depth; c0 += 16)
                     {
-                        int cl = Math.Min(64, depth - c0);
-                                                if (isMax)
+                        int cl = Math.Min(16, depth - c0);
+                        if (isMax)
                         {
-                            if (cl < 64)
-                            {
-                                for (int c = 0; c < cl; c++)
-                                {
-                                    int mv = sbyte.MinValue;
-                                    for (int fy = fys; fy < fye; fy++)
-                                        for (int fx = fxs; fx < fxe; fx++)
-                                            mv = Math.Max(mv, inp[(((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + c0 + c]);
-                                    dst[c0 + c] = (sbyte)Math.Min(Math.Max(mv, actMin), actMax);
-                                }
-                                continue;
-                            }
-                            var m = Vector512.Create(sbyte.MinValue);
-                            for (int fy = fys; fy < fye; fy++)
-                                for (int fx = fxs; fx < fxe; fx++)
-                                    m = Vector512.Max(m, Vector512.Load(inp + (((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + c0));
-                            m = Vector512.Min(Vector512.Max(m, Vector512.Create((sbyte)actMin)), Vector512.Create((sbyte)actMax));
-                            m.Store(dst + c0);
-                        }
-                        else
-                        {
-                            Ensure(count != 0);
-                            var a0 = Vector512<int>.Zero; var a1 = a0; var a2 = a0; var a3 = a0;
+                            var m = Vector128.Create(sbyte.MinValue);
                             for (int fy = fys; fy < fye; fy++)
                                 for (int fx = fxs; fx < fxe; fx++)
                                 {
                                     sbyte* src = inp + (((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + c0;
-                                    if (cl == 64)
-                                    {
-                                        a0 += Avx512F.ConvertToVector512Int32(Vector128.Load(src));
-                                        a1 += Avx512F.ConvertToVector512Int32(Vector128.Load(src + 16));
-                                        a2 += Avx512F.ConvertToVector512Int32(Vector128.Load(src + 32));
-                                        a3 += Avx512F.ConvertToVector512Int32(Vector128.Load(src + 48));
-                                    }
-                                    else for (int c = 0; c < cl; c++) acc[c] += src[c];
+                                    m = Vector128.Max(m, cl == 16 ? Vector128.Load(src) : QuantDepthwise.LoadPartial(src, cl));
                                 }
-                            if (cl == 64) { a0.Store(acc); a1.Store(acc + 16); a2.Store(acc + 32); a3.Store(acc + 48); }
+                            m = Vector128.Min(Vector128.Max(m, vmin8), vmax8);
+                            if (cl == 16) m.Store(dst + c0);
+                            else QuantDepthwise.StorePartial(dst + c0, m, cl);
+                        }
+                        else
+                        {
+                            var a = Vector512<int>.Zero;
+                            for (int fy = fys; fy < fye; fy++)
+                                for (int fx = fxs; fx < fxe; fx++)
+                                {
+                                    sbyte* src = inp + (((long)b * inH + inY0 + fy) * inW + inX0 + fx) * depth + c0;
+                                    a += Avx512F.ConvertToVector512Int32(cl == 16 ? Vector128.Load(src) : QuantDepthwise.LoadPartial(src, cl));
+                                }
+                            a.Store(acc);
                             for (int c = 0; c < cl; c++)
                             {
                                 int v = acc[c];
@@ -1038,7 +1104,6 @@ internal static unsafe class QuantPooling
                                 v = Math.Max(v, actMin);
                                 v = Math.Min(v, actMax);
                                 dst[c0 + c] = (sbyte)v;
-                                acc[c] = 0;
                             }
                         }
                     }
@@ -1244,7 +1309,18 @@ internal static unsafe class QuantMean
     {
         int rank = input.Dims.Length;
         if (axes.Count == 0) return false;
-        var sorted = axes.Distinct().Order().ToArray();
+        // Sorted, de-duplicated axes without allocating (rank <= 8 in practice).
+        Span<int> buf = stackalloc int[Math.Max(axes.Count, 1)];
+        int nAx = 0;
+        foreach (int a0 in axes)
+        {
+            int a = a0 < 0 ? a0 + rank : a0;
+            if (buf[..nAx].Contains(a)) continue;
+            int pos = nAx++;
+            while (pos > 0 && buf[pos - 1] > a) { buf[pos] = buf[pos - 1]; pos--; }
+            buf[pos] = a;
+        }
+        Span<int> sorted = buf[..nAx];
         for (int k = 1; k < sorted.Length; k++) if (sorted[k] != sorted[k - 1] + 1) return false;
         long outer = 1, r = 1, inner = 1;
         for (int d = 0; d < sorted[0]; d++) outer *= input.Dims[d];

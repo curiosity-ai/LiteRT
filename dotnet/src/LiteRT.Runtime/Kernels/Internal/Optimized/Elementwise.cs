@@ -24,6 +24,9 @@ public interface IUnaryOp<T> where T : unmanaged
     static abstract T Invoke(T a);
     static abstract Vector<T> Invoke(Vector<T> a);
     static virtual bool IsVectorizable => true;
+    /// <summary>Ops with a 512-bit form (used first when AVX-512 is available) override this and <see cref="Invoke512"/>.</summary>
+    static virtual bool HasVector512 => false;
+    static virtual System.Runtime.Intrinsics.Vector512<T> Invoke512(System.Runtime.Intrinsics.Vector512<T> a) => throw new NotSupportedException();
 }
 
 /// <summary>Output activation clamp (identity when <see cref="Enabled"/> is false).</summary>
@@ -95,6 +98,12 @@ public static unsafe class Elementwise
     private static void UnaryRange<T, TOp>(T* i, T* o, int n) where T : unmanaged where TOp : IUnaryOp<T>
     {
         int k = 0;
+        if (TOp.HasVector512 && System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated)
+        {
+            int vl = System.Runtime.Intrinsics.Vector512<T>.Count;
+            for (; k <= n - vl; k += vl)
+                Unsafe.WriteUnaligned(o + k, TOp.Invoke512(Unsafe.ReadUnaligned<System.Runtime.Intrinsics.Vector512<T>>(i + k)));
+        }
         if (TOp.IsVectorizable && Vector.IsHardwareAccelerated)
         {
             int vl = Vector<T>.Count;

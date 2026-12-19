@@ -15,6 +15,26 @@ public class SimpleMemoryArenaTests
     /// gemmlowp/fixedpoint/fixedpoint.h.
     /// </summary>
     [Fact]
+    public void LogisticVectorPathsMatchScalar()
+    {
+        // Eigen's packet logistic (256- and 512-bit forms) vs. the scalar e / (1 + e), and vs. the exact sigmoid.
+        var rng = new Random(7);
+        int n = 4099;
+        var x = new float[n];
+        for (int i = 0; i < n; i++) x[i] = (float)(rng.NextDouble() * 60 - 30);
+        x[0] = -120f; x[1] = 20f; x[2] = 0f; x[3] = -104.5f;
+        var y = new float[n];
+        LiteRT.Runtime.Kernels.Internal.Optimized.Elementwise.Unary<float, LiteRT.Runtime.Kernels.Ops.LogisticOp>(x, y);
+        for (int i = 0; i < n; i++)
+        {
+            double exact = 1.0 / (1.0 + Math.Exp(-x[i]));
+            Assert.True(Math.Abs(y[i] - exact) <= 1e-6 * exact + 1e-30, $"x={x[i]}: {y[i]} vs {exact}");
+            float s = LiteRT.Runtime.Kernels.Ops.LogisticOp.Invoke(x[i]);
+            Assert.True(Math.Abs(y[i] - s) <= 1e-6 * Math.Abs(s) + 1e-30, $"x={x[i]}: vector {y[i]} vs scalar {s}");
+        }
+    }
+
+    [Fact]
     public void FixedPoint16MatchesGemmlowp()
     {
         long[] expected = [-2176453585733924323L, -8649286867350845273L, -3882044004065041249L, -6140791863044760250L,

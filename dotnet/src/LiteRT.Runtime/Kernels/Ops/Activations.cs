@@ -2,6 +2,7 @@
 // hard_swish reference/optimized float implementations.
 using System.Runtime.CompilerServices;
 using System.Numerics;
+using System.Runtime.Intrinsics;
 using System.Numerics.Tensors;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
@@ -39,22 +40,62 @@ public readonly struct Range0To1 : IRange { public static float Lower => 0f; pub
 
 public readonly struct LogisticOp : IUnaryOp<float>
 {
-    // reference_ops::Logistic<float> with the same cutoffs as Eigen's scalar_logistic_op.
+    // optimized_ops::Logistic<float> = Eigen scalar_logistic_op<float>. Scalar: e = exp(min(x, hi)), e / (1 + e).
+    private const float ExpHi = 16.6355324f;
+
     public static float Invoke(float val)
     {
-        const float cutoffUpper = 16.619047164916992188f;
-        const float cutoffLower = -9f;
-        if (val > cutoffUpper) return 1.0f;
-        if (val < cutoffLower) return MathF.Exp(val);
-        return 1f / (1f + MathF.Exp(-val));
+        float e = MathF.Exp(val < ExpHi ? val : ExpHi);
+        return e / (1.0f + e);
     }
-    public static Vector<float> Invoke(Vector<float> v)
+
+    /// <summary>
+    /// scalar_logistic_op&lt;float&gt;::packetOp: clamp, halve, Cephes range reduction exp(x/2) = 2^m · p(r) with a
+    /// degree-5 minimax polynomial, pldexp_fast, square, then e / (1 + e); x &lt; -104 gives 0.
+    /// </summary>
+    public static Vector<float> Invoke(Vector<float> x0)
     {
-        var upper = new Vector<float>(16.619047164916992188f);
-        var lower = new Vector<float>(-9f);
-        var mid = Vector<float>.One / (Vector<float>.One + Vector.Exp(-v));
-        var r = Vector.ConditionalSelect(Vector.LessThan(v, lower), Vector.Exp(v), mid);
-        return Vector.ConditionalSelect(Vector.GreaterThan(v, upper), Vector<float>.One, r);
+        var one = Vector<float>.One;
+        var half = new Vector<float>(0.5f);
+        var zeroMask = Vector.LessThan(x0, new Vector<float>(-104f));
+        var x = Vector.Min(x0, new Vector<float>(ExpHi)) * half;
+        var m = Vector.Floor(Vector.FusedMultiplyAdd(x, new Vector<float>(1.44269504088896341f), half));
+        var r = Vector.FusedMultiplyAdd(m, new Vector<float>(-0.693359375f), x);
+        r = Vector.FusedMultiplyAdd(m, new Vector<float>(2.12194440e-4f), r);
+        var r2 = r * r;
+        var pEven = Vector.FusedMultiplyAdd(r2, new Vector<float>(4.1898667812347412109375e-2f), new Vector<float>(0.49999141693115234375f));
+        var pOdd = Vector.FusedMultiplyAdd(r2, new Vector<float>(8.33471305668354034423828125e-3f), new Vector<float>(0.16666877269744873046875f));
+        var pLow = r + one;
+        var p = Vector.FusedMultiplyAdd(r, pOdd, pEven);
+        p = Vector.FusedMultiplyAdd(r2, p, pLow);
+        // pldexp_fast: p * 2^m with the biased exponent clamped to [0, 255].
+        var biased = Vector.Min(Vector.Max(m + new Vector<float>(127f), Vector<float>.Zero), new Vector<float>(255f));
+        var e = p * Vector.AsVectorSingle(Vector.ShiftLeft(Vector.ConvertToInt32(biased), 23));
+        e *= e;
+        return Vector.ConditionalSelect(zeroMask, Vector<float>.Zero, e / (one + e));
+    }
+
+    public static bool HasVector512 => true;
+
+    /// <summary>The same packet algorithm on 16 lanes.</summary>
+    public static Vector512<float> Invoke512(Vector512<float> x0)
+    {
+        var one = Vector512<float>.One;
+        var half = Vector512.Create(0.5f);
+        var zeroMask = Vector512.LessThan(x0, Vector512.Create(-104f));
+        var x = Vector512.Min(x0, Vector512.Create(ExpHi)) * half;
+        var m = Vector512.Floor(Vector512.FusedMultiplyAdd(x, Vector512.Create(1.44269504088896341f), half));
+        var r = Vector512.FusedMultiplyAdd(m, Vector512.Create(-0.693359375f), x);
+        r = Vector512.FusedMultiplyAdd(m, Vector512.Create(2.12194440e-4f), r);
+        var r2 = r * r;
+        var pEven = Vector512.FusedMultiplyAdd(r2, Vector512.Create(4.1898667812347412109375e-2f), Vector512.Create(0.49999141693115234375f));
+        var pOdd = Vector512.FusedMultiplyAdd(r2, Vector512.Create(8.33471305668354034423828125e-3f), Vector512.Create(0.16666877269744873046875f));
+        var p = Vector512.FusedMultiplyAdd(r, pOdd, pEven);
+        p = Vector512.FusedMultiplyAdd(r2, p, r + one);
+        var biased = Vector512.Min(Vector512.Max(m + Vector512.Create(127f), Vector512<float>.Zero), Vector512.Create(255f));
+        var e = p * Vector512.ShiftLeft(Vector512.ConvertToInt32(biased), 23).AsSingle();
+        e *= e;
+        return Vector512.ConditionalSelect(zeroMask, Vector512<float>.Zero, e / (one + e));
     }
 }
 

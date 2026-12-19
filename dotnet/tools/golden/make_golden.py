@@ -1118,16 +1118,19 @@ def _():
     m.output(*outs)
     return m.build(), [RNG.integers(-128, 128, (2, 6)).astype(np.int8)]
 
-def _lstm_inputs(m, prefix, n_in, n_cell, n_out, batch, cifg=False, peephole=False, proj=False, proj_bias=False, ln=False):
-    """The 20 (or 24 with layer norm) LSTM inputs after the input tensor (lstm_shared.h order)."""
+def _lstm_inputs(m, prefix, n_in, n_cell, n_out, batch, cifg=False, peephole=False, proj=False, proj_bias=False, ln=False,
+                 q8=False):
+    """The 20 (or 24 with layer norm) LSTM inputs after the input tensor (lstm_shared.h order). With `q8` the
+    weight matrices and peephole vectors are int8 (dynamic-range / hybrid LSTM)."""
     c = lambda name, *shape, scale=0.3: m.const(prefix + name, randn(*shape, scale=scale))
-    ins = [-1 if cifg else c("i2i", n_cell, n_in), c("i2f", n_cell, n_in), c("i2c", n_cell, n_in), c("i2o", n_cell, n_in),
-           -1 if cifg else c("r2i", n_cell, n_out), c("r2f", n_cell, n_out), c("r2c", n_cell, n_out), c("r2o", n_cell, n_out),
-           c("c2i", n_cell) if peephole and not cifg else -1, c("c2f", n_cell) if peephole else -1,
-           c("c2o", n_cell) if peephole else -1,
+    w = (lambda name, *shape, scale=0.3: _q8(m, prefix + name, *shape, scale=scale)) if q8 else c
+    ins = [-1 if cifg else w("i2i", n_cell, n_in), w("i2f", n_cell, n_in), w("i2c", n_cell, n_in), w("i2o", n_cell, n_in),
+           -1 if cifg else w("r2i", n_cell, n_out), w("r2f", n_cell, n_out), w("r2c", n_cell, n_out), w("r2o", n_cell, n_out),
+           w("c2i", n_cell) if peephole and not cifg else -1, w("c2f", n_cell) if peephole else -1,
+           w("c2o", n_cell) if peephole else -1,
            -1 if cifg else c("ib", n_cell, scale=0.1), c("fb", n_cell, scale=0.1), c("cb", n_cell, scale=0.1),
            c("ob", n_cell, scale=0.1),
-           c("pw", n_out, n_cell) if proj else -1, c("pb", n_out, scale=0.1) if proj and proj_bias else -1,
+           w("pw", n_out, n_cell) if proj else -1, c("pb", n_out, scale=0.1) if proj and proj_bias else -1,
            m.tensor(prefix + "os", [batch, n_out], np.float32, variable=True),
            m.tensor(prefix + "cs", [batch, n_cell], np.float32, variable=True)]
     if ln:
@@ -1199,6 +1202,43 @@ def _():
         o1 = m.tensor(f"fo{i}", [3, 2, 2 * fo if merge else fo], np.float32)
         res = [o1] if merge else [o1, m.tensor(f"bo{i}", [3, 2, fo], np.float32)]
         opt = fb.BidirectionalSequenceLSTMOptionsT(); opt.timeMajor = tm; opt.mergeOutputs = merge
+        opt.fusedActivationFunction = fb.ActivationFunctionType.TANH; opt.cellClip = 3.0
+        m.op("BIDIRECTIONAL_SEQUENCE_LSTM", ins, res, "BidirectionalSequenceLSTMOptions", opt)
+        outs.extend(res)
+    m.output(*outs)
+    return m.build(), [randn(3, 2, 5), randn(3, 2, 5)]
+
+@case("hybrid_bidirectional_lstm")
+def _():
+    # BIDIRECTIONAL_SEQUENCE_LSTM with int8 weights (lstm_eval::EvalHybrid in both directions).
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["hybrid_bidirectional_lstm"] = 2
+    m = hand_model()
+    x = m.input("x", [3, 2, 5], np.float32)
+    aux = m.input("aux", [3, 2, 5], np.float32)
+    outs = []
+    for i, (tm, merge, use_aux, aux_w, asym, kw) in enumerate([
+            (True, True, False, False, False, dict(peephole=True)),
+            (False, False, False, False, True, dict(cifg=True, proj=True, proj_bias=True)),
+            (True, False, True, True, True, dict()),
+            # Not batch-major + merge_outputs: upstream's batch-major hybrid loop offsets the states by the output
+            # width (2 * n_output when merged), which runs past the state tensors.
+            (False, False, True, False, False, dict(cifg=True, peephole=True))]):
+        batch = 2 if tm else 3
+        fo = 3 if kw.get("proj") else 4
+        fw = _lstm_inputs(m, f"f{i}", 5, 4, fo, batch, q8=True, **kw)
+        bw = _lstm_inputs(m, f"b{i}", 5, 4, fo, batch, q8=True, **kw)
+        states = [fw[17], fw[18], bw[17], bw[18]]
+        def aux_ws(prefix, n_cell):
+            if not aux_w:
+                return [-1] * 4
+            return [-1 if kw.get("cifg") else _q8(m, prefix + "a0", n_cell, 5, scale=0.3)] + \
+                   [_q8(m, prefix + f"a{j}", n_cell, 5, scale=0.3) for j in (1, 2, 3)]
+        ins = [x] + fw[:17] + bw[:17] + states + [aux if use_aux else -1] + aux_ws(f"fa{i}", 4) + aux_ws(f"ba{i}", 4)
+        o1 = m.tensor(f"fo{i}", [3, 2, 2 * fo if merge else fo], np.float32)
+        res = [o1] if merge else [o1, m.tensor(f"bo{i}", [3, 2, fo], np.float32)]
+        opt = fb.BidirectionalSequenceLSTMOptionsT(); opt.timeMajor = tm; opt.mergeOutputs = merge
+        opt.asymmetricQuantizeInputs = asym
         opt.fusedActivationFunction = fb.ActivationFunctionType.TANH; opt.cellClip = 3.0
         m.op("BIDIRECTIONAL_SEQUENCE_LSTM", ins, res, "BidirectionalSequenceLSTMOptions", opt)
         outs.extend(res)

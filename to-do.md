@@ -179,7 +179,9 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] LSTM tests for CIFG / peephole / layer-norm / projection / clipping variants (hand-built models)
 - [x] LSTM (non-sequence, FULL kernel), BIDIRECTIONAL_SEQUENCE_LSTM (float; merge / aux / non-stacking modes)
 - [x] Hybrid LSTM (LstmStepHybrid: per-step BatchQuantizeFloats, row sums, peephole / layer norm / projection)
-- [ ] LSTM BASIC kernel; int8x8_16 / int8x8_8 integer LSTM; hybrid bidirectional LSTM
+- [x] Hybrid BIDIRECTIONAL_SEQUENCE_LSTM (EvalHybrid both directions, aux inputs, reversed time, merged outputs);
+      golden `hybrid_bidirectional_lstm`
+- [ ] LSTM BASIC kernel; int8x8_16 / int8x8_8 integer LSTM
 - [x] RNN, UNIDIRECTIONAL/BIDIRECTIONAL_SEQUENCE_RNN (incl. aux / non-stacking modes), SVDF (float); hybrid RNN, sequence RNN and SVDF
 - [x] Hybrid BIDIRECTIONAL_SEQUENCE_RNN (incl. upstream's repeated time-major loop), integer (int8) SVDF (EvalIntegerSVDF);
       goldens `hybrid_bidirectional_rnn`, `q_svdf_int8` (upstream segfaults on time-major symmetric hybrid bidi RNN)
@@ -251,7 +253,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 985 passing.
+- `dotnet test` → 989 passing.
 
 ## Performance status (CPU)
 
@@ -305,6 +307,9 @@ im2col-free 3x3 conv. Benchmarks need warm-up (tiered JIT): the tool runs 100 wa
 
 (record every intentional deviation here)
 
+- Hybrid batch-major LSTM with merged outputs: upstream offsets the per-batch states by the output width
+  (`output_batch_leading_dim`, 2 · n_output when merged) and so reads / writes past the state tensors (undefined,
+  arena-dependent results); the port offsets them by n_output. Goldens avoid that configuration.
 - int4 GATHER: upstream copies `inner_size / 2` bytes (DCHECKs an even inner size; an odd one copies nothing);
   the port moves the unpacked values, which agrees whenever upstream's result is defined.
 - QUANTIZE to int4 / uint4 reproduces x86 `static_cast<int32_t>` of NaN / out-of-range values (INT_MIN).

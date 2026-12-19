@@ -548,7 +548,7 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         var r2oT = GetInput(c, n, LstmTensors.RecurrentToOutputWeights);
         int nCell = GetInput(c, n, LstmTensors.InputToOutputWeights).Dims[0];
         int nOutput = r2oT.Dims.Length == 1 ? r2oT.Dims[0] : r2oT.Dims[1];
-        LstmEvalHybrid.Eval(h, GetInput(c, n, LstmTensors.Input), p.Activation, p.CellClip, p.ProjClip, p.TimeMajor,
+        LstmEvalHybrid.Eval(h, GetInput(c, n, LstmTensors.Input), null, p.Activation, p.CellClip, p.ProjClip, p.TimeMajor, true, 0,
             GetInput(c, n, LstmTensors.OutputState), GetInput(c, n, LstmTensors.CellState), GetOutput(c, n, 0), nCell, nOutput);
         return TfLiteStatus.Ok;
     }
@@ -565,7 +565,43 @@ public static unsafe class BidirectionalSequenceLstmKernel
     {
         public int FwScratch = -1, BwScratch = -1;
         public readonly LstmEvalFloat.Cell Fw = new(), Bw = new();
+        public bool Hybrid;
+        public LstmEvalHybrid.Cell? HybridFw, HybridBw;
         public void Dispose() { Fw.Dispose(); Bw.Dispose(); }
+    }
+
+    /// <summary>One direction's int8 weights for lstm_eval::EvalHybrid (row sums computed once).</summary>
+    private static LstmEvalHybrid.Cell LoadHybrid(TfLiteContext c, TfLiteNode n, int bas, int auxBase, bool useAux, bool asym)
+    {
+        TfLiteTensor? Opt(int i) => GetOptionalInputTensor(c, n, bas + i);
+        var h = new LstmEvalHybrid.Cell { Asymmetric = asym };
+        var i2i = Opt(LstmTensors.InputToInputWeights);
+        h.UseCifg = i2i == null;
+        h.InputToInput = LstmEvalHybrid.Make(i2i);
+        h.InputToForget = LstmEvalHybrid.Make(GetInput(c, n, bas + LstmTensors.InputToForgetWeights));
+        h.InputToCell = LstmEvalHybrid.Make(GetInput(c, n, bas + LstmTensors.InputToCellWeights));
+        h.InputToOutput = LstmEvalHybrid.Make(GetInput(c, n, bas + LstmTensors.InputToOutputWeights));
+        h.RecurrentToInput = LstmEvalHybrid.Make(Opt(LstmTensors.RecurrentToInputWeights));
+        h.RecurrentToForget = LstmEvalHybrid.Make(GetInput(c, n, bas + LstmTensors.RecurrentToForgetWeights));
+        h.RecurrentToCell = LstmEvalHybrid.Make(GetInput(c, n, bas + LstmTensors.RecurrentToCellWeights));
+        h.RecurrentToOutput = LstmEvalHybrid.Make(GetInput(c, n, bas + LstmTensors.RecurrentToOutputWeights));
+        h.CellToInput = LstmEvalHybrid.Make(Opt(LstmTensors.CellToInputWeights));
+        h.CellToForget = LstmEvalHybrid.Make(Opt(LstmTensors.CellToForgetWeights));
+        h.CellToOutput = LstmEvalHybrid.Make(Opt(LstmTensors.CellToOutputWeights));
+        h.Projection = LstmEvalHybrid.Make(Opt(LstmTensors.ProjectionWeights));
+        if (useAux)
+        {
+            h.AuxToInput = LstmEvalHybrid.Make(GetOptionalInputTensor(c, n, auxBase));
+            h.AuxToForget = LstmEvalHybrid.Make(GetInput(c, n, auxBase + 1));
+            h.AuxToCell = LstmEvalHybrid.Make(GetInput(c, n, auxBase + 2));
+            h.AuxToOutput = LstmEvalHybrid.Make(GetInput(c, n, auxBase + 3));
+        }
+        h.InputBias = Ptr(Opt(LstmTensors.InputGateBias));
+        h.ForgetBias = Ptr(GetInput(c, n, bas + LstmTensors.ForgetGateBias));
+        h.CellBias = Ptr(GetInput(c, n, bas + LstmTensors.CellGateBias));
+        h.OutputBias = Ptr(GetInput(c, n, bas + LstmTensors.OutputGateBias));
+        h.ProjectionBias = Ptr(Opt(LstmTensors.ProjectionBias));
+        return h;
     }
 
     private static float* Ptr(TfLiteTensor? t) => t == null ? null : (float*)t.Data;
@@ -623,8 +659,10 @@ public static unsafe class BidirectionalSequenceLstmKernel
             var input = GetInput(c, n, 0);
             EnsureEq(input.Dims.Length, 3);
             var fwI2o = GetInput(c, n, FwBase + LstmTensors.InputToOutputWeights);
-            EnsureMsg(input.Type == TfLiteType.Float32 && fwI2o.Type == TfLiteType.Float32,
-                "BIDIRECTIONAL_SEQUENCE_LSTM: only the float kernel is ported to C# so far.");
+            EnsureTypesEq(input.Type, TfLiteType.Float32);
+            Ensure(fwI2o.Type is TfLiteType.Float32 or TfLiteType.Int8);
+            d.Hybrid = fwI2o.Type == TfLiteType.Int8;
+            d.HybridFw = d.HybridBw = null;
             bool tm = p.TimeMajor;
             int maxTime = tm ? input.Dims[0] : input.Dims[1], nBatch = tm ? input.Dims[1] : input.Dims[0];
             int nInput = input.Dims[2];
@@ -678,6 +716,22 @@ public static unsafe class BidirectionalSequenceLstmKernel
             bool nonStacking = !useAux && aux != null;
             var bwInput = nonStacking ? aux! : input;
             var realAux = nonStacking ? null : aux;
+            if (d.Hybrid)
+            {
+                d.HybridFw ??= LoadHybrid(c, n, FwBase, FwAux, useAux, p.AsymmetricQuantizeInputs);
+                d.HybridBw ??= LoadHybrid(c, n, BwBase, BwAux, useAux, p.AsymmetricQuantizeInputs);
+                int hfCell = GetInput(c, n, FwBase + LstmTensors.InputToOutputWeights).Dims[0];
+                int hfOut = GetInput(c, n, FwBase + LstmTensors.RecurrentToOutputWeights).Dims[1];
+                int hbCell = GetInput(c, n, BwBase + LstmTensors.InputToOutputWeights).Dims[0];
+                int hbOut = GetInput(c, n, BwBase + LstmTensors.RecurrentToOutputWeights).Dims[1];
+                var hfo = GetOutput(c, n, 0);
+                var hbo = p.MergeOutputs ? hfo : GetOutput(c, n, 1);
+                LstmEvalHybrid.Eval(d.HybridFw, input, realAux, p.Activation, p.CellClip, p.ProjClip, p.TimeMajor, true, 0,
+                    GetVariableInput(c, n, FwOutputState), GetVariableInput(c, n, FwCellState), hfo, hfCell, hfOut);
+                LstmEvalHybrid.Eval(d.HybridBw, bwInput, realAux, p.Activation, p.CellClip, p.ProjClip, p.TimeMajor, false,
+                    p.MergeOutputs ? hfOut : 0, GetVariableInput(c, n, BwOutputState), GetVariableInput(c, n, BwCellState), hbo, hbCell, hbOut);
+                return TfLiteStatus.Ok;
+            }
             var (fwCell, fwOut) = Load(c, n, d.Fw, FwBase, FwAux, useAux);
             var (bwCell, bwOut) = Load(c, n, d.Bw, BwBase, BwAux, useAux);
             var fwOutput = GetOutput(c, n, 0);
@@ -714,14 +768,15 @@ internal static unsafe class LstmEvalHybrid
         public W InputToInput, InputToForget, InputToCell, InputToOutput;
         public W RecurrentToInput, RecurrentToForget, RecurrentToCell, RecurrentToOutput;
         public W CellToInput, CellToForget, CellToOutput, Projection;
+        public W AuxToInput, AuxToForget, AuxToCell, AuxToOutput;
         public float* RecurrentToInputDiag, RecurrentToForgetDiag, RecurrentToCellDiag, RecurrentToOutputDiag;
         public float* InputLn, ForgetLn, CellLn, OutputLn;
         public float* InputBias, ForgetBias, CellBias, OutputBias, ProjectionBias;
         public bool UseCifg, Asymmetric;
         // Scratch (sized in Prepare/first Eval).
-        public byte[] QInput = [], QState = [], QScratch = [];
-        public float[] InputSf = [], StateSf = [], ScratchSf = [], Recovered = [], Gates = [];
-        public int[] InputZp = [], StateZp = [], ScratchZp = [];
+        public byte[] QInput = [], QState = [], QScratch = [], QAux = [];
+        public float[] InputSf = [], StateSf = [], ScratchSf = [], AuxSf = [], Recovered = [], Gates = [];
+        public int[] InputZp = [], StateZp = [], ScratchZp = [], AuxZp = [];
     }
 
     public static W Make(TfLiteTensor? t)
@@ -769,14 +824,16 @@ internal static unsafe class LstmEvalHybrid
         }
     }
 
-    private static void Gate(Cell c, in W inW, in W recW, float* recDiag, in W cellW, float* ln, float* bias, byte* qIn, float* inSf,
-        int* inZp, byte* qState, float* stateSf, int* stateZp, float* outputState, float* cellState, int nBatch, int nInput,
-        int nOutput, int nCell, TfLiteFusedActivation act, float* gate, bool inZero, bool stateZero)
+    private static void Gate(Cell c, in W inW, in W auxW, in W recW, float* recDiag, in W cellW, float* ln, float* bias, byte* qIn,
+        float* inSf, int* inZp, byte* qAux, float* auxSf, int* auxZp, byte* qState, float* stateSf, int* stateZp, float* outputState,
+        float* cellState, int nBatch, int nInput, int nAux, int nOutput, int nCell, TfLiteFusedActivation act, float* gate, bool inZero,
+        bool auxZero, bool stateZero)
     {
         int total = nBatch * nCell;
         if (ln != null) new Span<float>(gate, total).Clear();
         else for (int b = 0; b < nBatch; b++) new ReadOnlySpan<float>(bias, nCell).CopyTo(new Span<float>(gate + (long)b * nCell, nCell));
         if (!inZero) MatVec(inW, nCell, nInput, qIn, inSf, inZp, nBatch, gate);
+        if (!auxZero) MatVec(auxW, nCell, nAux, qAux, auxSf, auxZp, nBatch, gate);
         if (!stateZero)
         {
             if (recDiag != null)
@@ -804,33 +861,37 @@ internal static unsafe class LstmEvalHybrid
         LstmEvalFloat.ApplyActivationToVector(gate, total, act, gate);
     }
 
-    public static void Step(Cell c, float* input, TfLiteFusedActivation activation, float cellClip, float projClip, int nBatch,
-        int nCell, int nInput, int nOutput, int outputLeadingDim, float* outputState, float* cellState, float* output)
+    public static void Step(Cell c, float* input, float* auxInput, int nAux, TfLiteFusedActivation activation, float cellClip,
+        float projClip, int nBatch, int nCell, int nInput, int nOutput, int outputLeadingDim, float* outputState, float* cellState,
+        float* output)
     {
         int nb = nBatch * nCell;
-        EnsureScratch(c, nBatch, nCell, nInput, nOutput);
-        fixed (byte* qIn = c.QInput, qSt = c.QState, qSc = c.QScratch)
-        fixed (float* inSf = c.InputSf, stSf = c.StateSf, scSf = c.ScratchSf, g = c.Gates)
-        fixed (int* inZp = c.InputZp, stZp = c.StateZp, scZp = c.ScratchZp)
+        EnsureScratch(c, nBatch, nCell, nInput, nOutput, nAux);
+        fixed (byte* qIn = c.QInput, qSt = c.QState, qSc = c.QScratch, qAux = c.QAux)
+        fixed (float* inSf = c.InputSf, stSf = c.StateSf, scSf = c.ScratchSf, auxSf = c.AuxSf, g = c.Gates)
+        fixed (int* inZp = c.InputZp, stZp = c.StateZp, scZp = c.ScratchZp, auxZp = c.AuxZp)
         {
             float* ig = g, fg = g + nb, cg = g + 2 * nb, og = g + 3 * nb, s0 = g + 4 * nb;
             bool inZero = LstmEvalFloat.IsZeroVector(input, nBatch * nInput);
+            bool auxZero = auxInput == null || LstmEvalFloat.IsZeroVector(auxInput, nBatch * nAux);
             bool stZero = LstmEvalFloat.IsZeroVector(outputState, nBatch * nOutput);
             if (!inZero) Quantize(input, nBatch, nInput, qIn, inSf, inZp, c.Asymmetric);
+            if (!auxZero) Quantize(auxInput, nBatch, nAux, qAux, auxSf, auxZp, c.Asymmetric);
             if (!stZero) Quantize(outputState, nBatch, nOutput, qSt, stSf, stZp, c.Asymmetric);
             if (!c.UseCifg)
-                Gate(c, c.InputToInput, c.RecurrentToInput, c.RecurrentToInputDiag, c.CellToInput, c.InputLn, c.InputBias, qIn, inSf,
-                    inZp, qSt, stSf, stZp, outputState, cellState, nBatch, nInput, nOutput, nCell, TfLiteFusedActivation.Sigmoid, ig,
-                    inZero, stZero);
-            Gate(c, c.InputToForget, c.RecurrentToForget, c.RecurrentToForgetDiag, c.CellToForget, c.ForgetLn, c.ForgetBias, qIn, inSf,
-                inZp, qSt, stSf, stZp, outputState, cellState, nBatch, nInput, nOutput, nCell, TfLiteFusedActivation.Sigmoid, fg,
-                inZero, stZero);
-            Gate(c, c.InputToCell, c.RecurrentToCell, c.RecurrentToCellDiag, default, c.CellLn, c.CellBias, qIn, inSf, inZp, qSt,
-                stSf, stZp, outputState, cellState, nBatch, nInput, nOutput, nCell, activation, cg, inZero, stZero);
+                Gate(c, c.InputToInput, c.AuxToInput, c.RecurrentToInput, c.RecurrentToInputDiag, c.CellToInput, c.InputLn, c.InputBias,
+                    qIn, inSf, inZp, qAux, auxSf, auxZp, qSt, stSf, stZp, outputState, cellState, nBatch, nInput, nAux, nOutput, nCell,
+                    TfLiteFusedActivation.Sigmoid, ig, inZero, auxZero, stZero);
+            Gate(c, c.InputToForget, c.AuxToForget, c.RecurrentToForget, c.RecurrentToForgetDiag, c.CellToForget, c.ForgetLn,
+                c.ForgetBias, qIn, inSf, inZp, qAux, auxSf, auxZp, qSt, stSf, stZp, outputState, cellState, nBatch, nInput, nAux, nOutput,
+                nCell, TfLiteFusedActivation.Sigmoid, fg, inZero, auxZero, stZero);
+            Gate(c, c.InputToCell, c.AuxToCell, c.RecurrentToCell, c.RecurrentToCellDiag, default, c.CellLn, c.CellBias, qIn, inSf, inZp,
+                qAux, auxSf, auxZp, qSt, stSf, stZp, outputState, cellState, nBatch, nInput, nAux, nOutput, nCell, activation, cg, inZero,
+                auxZero, stZero);
             LstmEvalFloat.UpdateLstmCell(nBatch, nCell, cellState, ig, fg, cg, c.UseCifg, cellClip);
-            Gate(c, c.InputToOutput, c.RecurrentToOutput, c.RecurrentToOutputDiag, c.CellToOutput, c.OutputLn, c.OutputBias, qIn, inSf,
-                inZp, qSt, stSf, stZp, outputState, cellState, nBatch, nInput, nOutput, nCell, TfLiteFusedActivation.Sigmoid, og,
-                inZero, stZero);
+            Gate(c, c.InputToOutput, c.AuxToOutput, c.RecurrentToOutput, c.RecurrentToOutputDiag, c.CellToOutput, c.OutputLn,
+                c.OutputBias, qIn, inSf, inZp, qAux, auxSf, auxZp, qSt, stSf, stZp, outputState, cellState, nBatch, nInput, nAux, nOutput,
+                nCell, TfLiteFusedActivation.Sigmoid, og, inZero, auxZero, stZero);
             // CalculateLstmOutputHybrid
             LstmEvalFloat.ApplyActivationToVector(cellState, nb, activation, s0);
             for (int i = 0; i < nb; i++) s0[i] = og[i] * s0[i];
@@ -856,8 +917,10 @@ internal static unsafe class LstmEvalHybrid
             new ReadOnlySpan<float>(outputState + (long)b * nOutput, nOutput).CopyTo(new Span<float>(output + (long)b * outputLeadingDim, nOutput));
     }
 
-    private static void EnsureScratch(Cell c, int nBatch, int nCell, int nInput, int nOutput)
+    private static void EnsureScratch(Cell c, int nBatch, int nCell, int nInput, int nOutput, int nAux)
     {
+        if (c.QAux.Length < nBatch * nAux) c.QAux = new byte[nBatch * nAux];
+        if (c.AuxSf.Length < nBatch) { c.AuxSf = new float[nBatch]; c.AuxZp = new int[nBatch]; }
         if (c.QInput.Length < nBatch * nInput) c.QInput = new byte[nBatch * nInput];
         if (c.QState.Length < nBatch * nOutput) c.QState = new byte[nBatch * nOutput];
         if (c.QScratch.Length < nBatch * nCell) c.QScratch = new byte[nBatch * nCell];
@@ -870,9 +933,10 @@ internal static unsafe class LstmEvalHybrid
         if (c.Gates.Length < 5 * nBatch * nCell) c.Gates = new float[5 * nBatch * nCell];
     }
 
-    /// <summary>EvalHybrid: the same time / batch loops as EvalFloat.</summary>
-    public static void Eval(Cell c, TfLiteTensor input, TfLiteFusedActivation activation, float cellClip, float projClip, bool timeMajor,
-        TfLiteTensor outputStateT, TfLiteTensor cellStateT, TfLiteTensor outputT, int nCell, int nOutput)
+    /// <summary>EvalHybrid: the same time / batch loops as EvalFloat (forward or reversed time, output offset).</summary>
+    public static void Eval(Cell c, TfLiteTensor input, TfLiteTensor? auxInput, TfLiteFusedActivation activation, float cellClip,
+        float projClip, bool timeMajor, bool forwardSequence, int outputOffset, TfLiteTensor outputStateT, TfLiteTensor cellStateT,
+        TfLiteTensor outputT, int nCell, int nOutput)
     {
         int maxTime, nBatch;
         if (input.Dims.Length == 3)
@@ -882,23 +946,29 @@ internal static unsafe class LstmEvalHybrid
         }
         else { maxTime = 1; nBatch = input.Dims[0]; }
         int nInput = input.Dims[^1];
+        int nAux = auxInput != null ? auxInput.Dims[^1] : 0;
         int outLead = outputT.Dims[^1];
         float* inp = (float*)input.Data, outp = (float*)outputT.Data;
+        float* aux = auxInput != null ? (float*)auxInput.Data : null;
         float* os = (float*)outputStateT.Data, cs = (float*)cellStateT.Data;
         if (timeMajor)
         {
             for (int t = 0; t < maxTime; t++)
-                Step(c, inp + (long)t * nBatch * nInput, activation, cellClip, projClip, nBatch, nCell, nInput, nOutput, outLead, os, cs,
-                    outp + (long)t * nBatch * outLead);
+            {
+                int tr = forwardSequence ? t : maxTime - t - 1;
+                Step(c, inp + (long)tr * nBatch * nInput, aux != null ? aux + (long)tr * nBatch * nAux : null, nAux, activation, cellClip,
+                    projClip, nBatch, nCell, nInput, nOutput, outLead, os, cs, outp + (long)tr * nBatch * outLead + outputOffset);
+            }
         }
         else
         {
             for (int b = 0; b < nBatch; b++)
                 for (int t = 0; t < maxTime; t++)
                 {
-                    long off = (long)b * maxTime + t;
-                    Step(c, inp + off * nInput, activation, cellClip, projClip, 1, nCell, nInput, nOutput, outLead, os + (long)b * nOutput,
-                        cs + (long)b * nCell, outp + off * outLead);
+                    int tr = forwardSequence ? t : maxTime - t - 1;
+                    long off = (long)b * maxTime + tr;
+                    Step(c, inp + off * nInput, aux != null ? aux + off * nAux : null, nAux, activation, cellClip, projClip, 1, nCell,
+                        nInput, nOutput, outLead, os + (long)b * nOutput, cs + (long)b * nCell, outp + off * outLead + outputOffset);
                 }
         }
     }

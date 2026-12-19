@@ -307,6 +307,14 @@ CPU: closing the XNNPACK gap (in progress)
       round-half-away-from-zero via trunc(x + copysign(0.49999997, x)) (exact; `HybridQuantizeTests` checks .5 ties):
       65k floats 31 -> 12 us. Interleaved T=1 vs XNNPACK: h_resnet50 1.69 vs 1.89 ms, h_densenet121 1.36 vs 1.21,
       h_efficientnet_b0 2.22 vs 1.92, h_mobilenet_v3_small 0.58 vs 0.41
+- [x] Hybrid DEPTHWISE_CONV_2D: input pairs (x[ix], x[ix + dw]) built once per image on a zero-padded row (no
+      per-output permutes, no edge path), 4 outputs per pass with independent accumulators, channel group outermost
+      (L1-resident rows). h_efficientnet_b0 depthwise total 856 -> ~360 us
+- [x] Float LOGISTIC (512-bit): vscalefps for pldexp_fast (exact in the unmasked domain), reciprocal estimate + Newton
+      step for e / (1 + e), raw vminps; 221k elements 120 -> 75 us
+- Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
+  f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
+  mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms) and int8 depthwise (bit-exact requantization cost)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue

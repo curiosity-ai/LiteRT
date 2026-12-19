@@ -499,6 +499,8 @@ internal static unsafe class HybridDepthwise
         public int[] FilterPairs = [];
         /// <summary>(q − 128 − zp) as int16, channels padded to OutCp (+32 slack), [H, W, outCp].</summary>
         public short[] Input16 = [];
+        /// <summary>Input pairs along x: int32 lane = (ushort)x[iy, ix] | x[iy, ix + dw] &lt;&lt; 16 (0 past the edge), [H, W, outCp].</summary>
+        public int[] InputPairs = [];
     }
 
     /// <summary>Tests: run the scalar reference path instead of the vectorized one (per thread).</summary>
@@ -542,70 +544,94 @@ internal static unsafe class HybridDepthwise
                 for (; ch < c; ch++) dst[ch] = (short)(src[ch] + o16);
                 for (; ch < cp; ch++) dst[ch] = 0;
             }
-            for (int oy = 0; oy < outH; oy++)
+            // Pairs (x[ix], x[ix + dw]) built once per image over a row zero-padded left and right, so every output
+            // column reads in-bounds pairs (a zero (q − zp) contributes nothing, as the reference skips the tap).
+            int dw = p.DilationWidthFactor, sw = p.StrideWidth, padL = pad.Width;
+            int wp = Math.Max(inW + padL, (outW - 1) * sw + (fw - 1) * dw + 1 + (pairs * 2 - fw) * dw);
+            long pairsNeed = (long)inH * wp * cp + 16;
+            if (d.InputPairs.Length < pairsNeed) d.InputPairs = new int[pairsNeed];
+            fixed (int* inPairs = d.InputPairs)
             {
-                int iy0 = oy * p.StrideHeight - pad.Height;
-                for (int ox = 0; ox < outW; ox++)
-                {
-                    int ix0 = ox * p.StrideWidth - pad.Width;
-                    float* o = outB + ((long)oy * outW + ox) * c;
-                    if (ix0 >= 0 && ix0 + (fw - 1) * p.DilationWidthFactor < inW)
+                for (int iy = 0; iy < inH; iy++)
+                    for (int xp = 0; xp < wp; xp++)
                     {
-                        // Interior column: taps paired along x, 32 MACs per vpmaddwd (same integer sums).
-                        for (int c0 = 0; c0 < c; c0 += 16)
+                        int ia = xp - padL, ib = ia + dw;
+                        bool va = (uint)ia < (uint)inW, vb = (uint)ib < (uint)inW;
+                        int* dst = inPairs + ((long)iy * wp + xp) * cp;
+                        short* a0 = in16 + ((long)iy * inW + ia) * cp;
+                        short* a1 = in16 + ((long)iy * inW + ib) * cp;
+                        for (int ch = 0; ch < cp; ch += 16)
                         {
-                            int cl = Math.Min(16, c - c0);
+                            var x0 = va ? Vector256.Load(a0 + ch).ToVector512Unsafe() : Vector512<short>.Zero;
+                            var x1 = vb ? Vector256.Load(a1 + ch).ToVector512Unsafe() : Vector512<short>.Zero;
+                            Avx512BW.PermuteVar32x16x2(x0, InterleaveIdx, x1).AsInt32().Store(dst + ch);
+                        }
+                    }
+                long step = (long)sw * cp;
+                // Channel group outermost: one group's input rows (fh x wp x 64 bytes) stay in L1 across output rows.
+                for (int c0 = 0; c0 < c; c0 += 16)
+                {
+                    int cl = Math.Min(16, c - c0);
+                    var vps = Vector512.Load(ps + c0);
+                    var vb = Vector512.Load(bp + c0);
+                    for (int oy = 0; oy < outH; oy++)
+                    {
+                        int iy0 = oy * p.StrideHeight - pad.Height;
+                        int ox = 0;
+                        for (; ox + 4 <= outW; ox += 4)
+                        {
+                            Vector512<int> a0 = default, a1 = default, a2 = default, a3 = default;
+                            for (int ky = 0; ky < fh; ky++)
+                            {
+                                int iy = iy0 + ky * p.DilationHeightFactor;
+                                if ((uint)iy >= (uint)inH) continue;
+                                int* row = inPairs + ((long)iy * wp + ox * sw) * cp + c0;
+                                int* fp = fpairs + (long)ky * pairs * cp + c0;
+                                for (int pi = 0; pi < pairs; pi++)
+                                {
+                                    var f = Vector512.Load(fp + (long)pi * cp).AsInt16();
+                                    int* r = row + 2L * pi * dxw;
+                                    a0 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r).AsInt16(), f);
+                                    a1 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r + step).AsInt16(), f);
+                                    a2 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r + 2 * step).AsInt16(), f);
+                                    a3 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r + 3 * step).AsInt16(), f);
+                                }
+                            }
+                            float* o = outB + ((long)oy * outW + ox) * c + c0;
+                            StoreHybrid(o, a0, vsf, vps, vb, vmin, vmax, cl);
+                            StoreHybrid(o + c, a1, vsf, vps, vb, vmin, vmax, cl);
+                            StoreHybrid(o + 2 * c, a2, vsf, vps, vb, vmin, vmax, cl);
+                            StoreHybrid(o + 3 * c, a3, vsf, vps, vb, vmin, vmax, cl);
+                        }
+                        for (; ox < outW; ox++)
+                        {
                             var acc = Vector512<int>.Zero;
                             for (int ky = 0; ky < fh; ky++)
                             {
                                 int iy = iy0 + ky * p.DilationHeightFactor;
                                 if ((uint)iy >= (uint)inH) continue;
-                                short* row = in16 + ((long)iy * inW + ix0) * cp + c0;
+                                int* row = inPairs + ((long)iy * wp + ox * sw) * cp + c0;
                                 int* fp = fpairs + (long)ky * pairs * cp + c0;
                                 for (int pi = 0; pi < pairs; pi++)
-                                {
-                                    int kx0 = 2 * pi, kx1 = Math.Min(kx0 + 1, fw - 1);
-                                    var a = Vector256.Load(row + (long)kx0 * dxw).ToVector512Unsafe();
-                                    var bv = Vector256.Load(row + (long)kx1 * dxw).ToVector512Unsafe();
-                                    var ab = Avx512BW.PermuteVar32x16x2(a, InterleaveIdx, bv);
-                                    acc += Avx512BW.MultiplyAddAdjacent(ab, Vector512.Load(fp + (long)pi * cp).AsInt16());
-                                }
+                                    acc += Avx512BW.MultiplyAddAdjacent(Vector512.Load(row + 2L * pi * dxw).AsInt16(), Vector512.Load(fp + (long)pi * cp).AsInt16());
                             }
-                            var v = Vector512.ConvertToSingle(acc) * vsf * Vector512.Load(ps + c0) + Vector512.Load(bp + c0);
-                            v = Vector512.Min(Vector512.Max(v, vmin), vmax);
-                            if (cl == 16) v.Store(o + c0);
-                            else Avx512F.MaskStore(o + c0, DepthwiseConvKernel.PartialMask(cl), v);
+                            StoreHybrid(outB + ((long)oy * outW + ox) * c + c0, acc, vsf, vps, vb, vmin, vmax, cl);
                         }
-                        continue;
-                    }
-                    for (int c0 = 0; c0 < c; c0 += 16)
-                    {
-                        int cl = Math.Min(16, c - c0);
-                        var acc = Vector512<int>.Zero;
-                        for (int ky = 0; ky < fh; ky++)
-                        {
-                            int iy = iy0 + ky * p.DilationHeightFactor;
-                            if ((uint)iy >= (uint)inH) continue;
-                            byte* row = q + (long)iy * inW * c + c0;
-                            int* frow = f16 + (long)ky * fw * cp + c0;
-                            for (int kx = 0; kx < fw; kx++)
-                            {
-                                int ix = ix0 + kx * p.DilationWidthFactor;
-                                if ((uint)ix >= (uint)inW) continue;
-                                byte* ip = row + (long)ix * c;
-                                Vector128<byte> raw = cl == 16 ? Vector128.Load(ip) : QuantDepthwise.LoadPartial((sbyte*)ip, cl).AsByte();
-                                var iv = Avx512F.ConvertToVector512Int32(raw) + off;
-                                acc += Avx512BW.MultiplyAddAdjacent(iv.AsInt16(), Vector512.Load(frow + (long)kx * cp).AsInt16());
-                            }
-                        }
-                        var v = Vector512.ConvertToSingle(acc) * vsf * Vector512.Load(ps + c0) + Vector512.Load(bp + c0);
-                        v = Vector512.Min(Vector512.Max(v, vmin), vmax);
-                        if (cl == 16) v.Store(o + c0);
-                        else Buffer.MemoryCopy(&v, o + c0, cl * 4, cl * 4);
                     }
                 }
             }
         }
+    }
+
+    /// <summary>(acc · input_scale) · per_channel_scale + bias, clamped (the optimized kernel's float order).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreHybrid(float* o, Vector512<int> acc, Vector512<float> sf, Vector512<float> pcs, Vector512<float> bias,
+        Vector512<float> vmin, Vector512<float> vmax, int cl)
+    {
+        var v = Vector512.ConvertToSingle(acc) * sf * pcs + bias;
+        v = Vector512.Min(Vector512.Max(v, vmin), vmax);
+        if (cl == 16) v.Store(o);
+        else Avx512F.MaskStore(o, DepthwiseConvKernel.PartialMask(cl), v);
     }
 
     /// <summary>

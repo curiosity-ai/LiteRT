@@ -83,7 +83,7 @@ public readonly struct LogisticOp : IUnaryOp<float>
         var one = Vector512<float>.One;
         var half = Vector512.Create(0.5f);
         var zeroMask = Vector512.LessThan(x0, Vector512.Create(-104f));
-        var x = Vector512.Min(x0, Vector512.Create(ExpHi)) * half;
+        var x = System.Runtime.Intrinsics.X86.Avx512F.Min(x0, Vector512.Create(ExpHi)) * half;
         var m = Vector512.Floor(Vector512.FusedMultiplyAdd(x, Vector512.Create(1.44269504088896341f), half));
         var r = Vector512.FusedMultiplyAdd(m, Vector512.Create(-0.693359375f), x);
         r = Vector512.FusedMultiplyAdd(m, Vector512.Create(2.12194440e-4f), r);
@@ -92,10 +92,16 @@ public readonly struct LogisticOp : IUnaryOp<float>
         var pOdd = Vector512.FusedMultiplyAdd(r2, Vector512.Create(8.33471305668354034423828125e-3f), Vector512.Create(0.16666877269744873046875f));
         var p = Vector512.FusedMultiplyAdd(r, pOdd, pEven);
         p = Vector512.FusedMultiplyAdd(r2, p, r + one);
-        var biased = Vector512.Min(Vector512.Max(m + Vector512.Create(127f), Vector512<float>.Zero), Vector512.Create(255f));
-        var e = p * Vector512.ShiftLeft(Vector512.ConvertToInt32(biased), 23).AsSingle();
+        // pldexp_fast(p, m) = p * 2^m with the biased exponent clamped to [0, 255]. For unmasked lanes (x >= -104)
+        // m + 127 lies in [52, 135], so the clamp never applies and vscalefps gives the same exact product.
+        var e = System.Runtime.Intrinsics.X86.Avx512F.Scale(p, m);
         e *= e;
-        return Vector512.ConditionalSelect(zeroMask, Vector512<float>.Zero, e / (one + e));
+        // Port note: e / (1 + e) as reciprocal estimate + one Newton step (relative error ~2^-28, within one float
+        // ulp of the division): vdivps was the throughput limit of the whole op. d >= 1 is always finite here.
+        var d = one + e;
+        var y = System.Runtime.Intrinsics.X86.Avx512F.Reciprocal14(d);
+        y = Vector512.FusedMultiplyAdd(Vector512.FusedMultiplyAdd(-d, y, one), y, y);
+        return Vector512.ConditionalSelect(zeroMask, Vector512<float>.Zero, e * y);
     }
 }
 

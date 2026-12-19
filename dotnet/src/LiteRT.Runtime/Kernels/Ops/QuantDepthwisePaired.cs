@@ -302,23 +302,82 @@ internal static unsafe partial class QuantDepthwise
                         StoreMasked(o + 3 * c, Req(acc3, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
                     }
                 }
-                for (; ox < outW; ox++)
+                // Remainder: two or three outputs together, or one output as two chains (even / odd filter rows), so
+                // small images (3 x 3, 6 x 6) are not bound by one dependent chain of vpdpwssd. Integer sums: the
+                // grouping does not change the result.
+                int rem = outW - ox;
+                if (rem == 3)
                 {
-                    Vector512<int> acc = default;
+                    Vector512<int> acc0 = default, acc1 = default, acc2 = default;
                     long xo = ox * pxStride + c0;
                     for (int ky = 0; ky < fh; ky++)
                     {
                         int* rp = rows[ky] + xo;
                         int* fp = fb + (long)ky * pairs * cp;
-                        for (int pi = 0; pi < pairs; pi++)
+                        for (int pi = 0; pi < pairs; pi++, rp += pairStep, fp += cp)
                         {
-                            acc = Dot2(acc, Vector512.Load(rp), Vector512.Load(fp));
-                            rp += pairStep;
-                            fp += cp;
+                            var fv = Vector512.Load(fp);
+                            acc0 = Dot2(acc0, Vector512.Load(rp), fv);
+                            acc1 = Dot2(acc1, Vector512.Load(rp + pxStride), fv);
+                            acc2 = Dot2(acc2, Vector512.Load(rp + 2 * pxStride), fv);
                         }
                     }
                     sbyte* o = orow + (long)ox * c + c0;
-                    var v = Req(acc, bias, in q, fast, sc, flo, fhi, outOff, mn, mx);
+                    if (!partial)
+                    {
+                        StoreQ(o, Req(acc0, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + c, Req(acc1, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + 2 * c, Req(acc2, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                    }
+                    else
+                    {
+                        StoreMasked(o, Req(acc0, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
+                        StoreMasked(o + c, Req(acc1, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
+                        StoreMasked(o + 2 * c, Req(acc2, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
+                    }
+                }
+                else if (rem == 2)
+                {
+                    Vector512<int> acc0 = default, acc1 = default;
+                    long xo = ox * pxStride + c0;
+                    for (int ky = 0; ky < fh; ky++)
+                    {
+                        int* rp = rows[ky] + xo;
+                        int* fp = fb + (long)ky * pairs * cp;
+                        for (int pi = 0; pi < pairs; pi++, rp += pairStep, fp += cp)
+                        {
+                            var fv = Vector512.Load(fp);
+                            acc0 = Dot2(acc0, Vector512.Load(rp), fv);
+                            acc1 = Dot2(acc1, Vector512.Load(rp + pxStride), fv);
+                        }
+                    }
+                    sbyte* o = orow + (long)ox * c + c0;
+                    if (!partial)
+                    {
+                        StoreQ(o, Req(acc0, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + c, Req(acc1, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                    }
+                    else
+                    {
+                        StoreMasked(o, Req(acc0, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
+                        StoreMasked(o + c, Req(acc1, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
+                    }
+                }
+                else if (rem == 1)
+                {
+                    Vector512<int> accE = default, accO = default;
+                    long xo = ox * pxStride + c0;
+                    for (int ky = 0; ky < fh; ky++)
+                    {
+                        int* rp = rows[ky] + xo;
+                        int* fp = fb + (long)ky * pairs * cp;
+                        if ((ky & 1) == 0)
+                            for (int pi = 0; pi < pairs; pi++, rp += pairStep, fp += cp) accE = Dot2(accE, Vector512.Load(rp), Vector512.Load(fp));
+                        else
+                            for (int pi = 0; pi < pairs; pi++, rp += pairStep, fp += cp) accO = Dot2(accO, Vector512.Load(rp), Vector512.Load(fp));
+                    }
+                    sbyte* o = orow + (long)ox * c + c0;
+                    var v = Req(accE + accO, bias, in q, fast, sc, flo, fhi, outOff, mn, mx);
                     if (!partial) StoreQ(o, v);
                     else StoreMasked(o, v, tailMask);
                 }

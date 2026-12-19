@@ -343,6 +343,9 @@ CPU: closing the XNNPACK gap (in progress)
 - [x] Worker pool: per-participant task ranges on separate cache lines (own range first, then stealing) instead of
       a shared claim-flag array; fork-join with 16 no-op tasks ~3.5 -> ~2.9 us (4 tasks ~1.9 us). No measurable
       end-to-end change on this host
+- [x] int8 paired depthwise: remainder outputs (outW % 4) run 3 or 2 at a time, or as two chains (even / odd filter
+      rows) for a single one, instead of one dependent vpdpwssd chain each (integer sums: still bit-exact). Small
+      images: 3x3x1152 5x5 24.3 -> 13.6 us, 6x6x672 5x5 31.9 -> 27.4 us (best of 3)
 - Investigated, not adopted: splitting threaded GEMMs by weight panels when W > A + C (f_densenet121 T=4 slightly
   worse), pinning workers to CPUs (inconclusive within noise). Measured: at T=4, MobileNetV2's layers cost ~1.9x their
   isolated time in sequence (isolated sum 1.33 ms, in order 2.5 ms) and DenseNet121's convs 2.3x, from activations /

@@ -376,6 +376,9 @@ CPU: closing the XNNPACK gap (in progress)
       now sweep row-major, writing C sequentially (was: 128-byte column slices of every row, three passes over a
       4.8 MB output). Clamp with vmaxps / vminps (std:: semantics). 12544 x 96 x 16 GEMM 522 -> 330 us; single
       112x112 16 -> 96 1x1 conv 420 -> 234 us (XNNPACK 255-344); mobilenet_v2 T=1 vs XNNPACK 1.13x -> 1.01x
+- [x] Float CONV_2D with <= 4 input channels (image stems): direct kernel (`DirectSmallC` in Conv.cs), four output
+      pixels x 32 channels per step from weights repacked [tap, oc], no im2col buffer; `DirectSmallChannelConvMatchesReference`
+      checks it. 224x224x3 -> 32 3x3 s2 T=1: 309 -> 175 us (XNNPACK 169)
 - [ ] XNNPACK arithmetic for the other int8 ops (MEAN, AVERAGE_POOL, LEAKY_RELU,
       TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
       XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)
@@ -512,7 +515,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1790 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1795 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

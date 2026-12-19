@@ -1,5 +1,7 @@
 // Port of tflite/kernels/conv.cc (float32 path: im2col + GEMM, incl. grouped convolution).
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -27,6 +29,9 @@ public static unsafe class ConvKernel
         public TfLiteDepthwiseConvParams? DwParams;
         public QuantDepthwise.Data? DwQuant;
         public int DwMultiplier;
+        /// <summary>Float convolution with few input channels (<see cref="DirectSmallC"/>): weights [taps, OutC32].</summary>
+        public float[]? DirectW, DirectBias;
+        public nint DirectSource;
         public void Dispose()
         {
             this.FreeDwFilter();
@@ -185,7 +190,20 @@ public static unsafe class ConvKernel
         bool oneByOne = filterWidth == 1 && filterHeight == 1 && p.StrideWidth == 1 && p.StrideHeight == 1 &&
                         p.DilationWidthFactor == 1 && p.DilationHeightFactor == 1 && data.Groups == 1;
         data.NeedIm2Col = !oneByOne;
-        if (data.NeedIm2Col)
+        bool direct = false;
+        if (data.NeedIm2Col && DirectSmallC.Applies(input, filter, p, data.Groups) && IsConstantTensor(filter) &&
+            (bias == null || IsConstantTensor(bias)))
+        {
+            if (data.DirectSource != (nint)filter.Data || data.DirectW == null)
+            {
+                DirectSmallC.Pack(filter, bias, out data.DirectW, out data.DirectBias);
+                data.DirectSource = (nint)filter.Data;
+            }
+            direct = true;
+            data.NeedIm2Col = false;
+            node.Temporaries = [];
+        }
+        else if (data.NeedIm2Col)
         {
             if (data.Im2ColId < 0) context.AddTensors(1, out data.Im2ColId);
             node.Temporaries = [data.Im2ColId];
@@ -201,6 +219,7 @@ public static unsafe class ConvKernel
         {
             node.Temporaries = [];
         }
+        if (!direct) { data.DirectW = null; data.DirectSource = 0; }
 
         // Pack the filter per group.
         int cg = channelsOut / data.Groups;
@@ -281,6 +300,11 @@ public static unsafe class ConvKernel
         float* biasData = bias != null ? (float*)bias.Data : null;
         var ctx = context.CpuBackendContext;
 
+        if (data.DirectW != null)
+        {
+            DirectSmallC.Eval(input, output, p, filter.Dims[1], filter.Dims[2], data.Padding, data.DirectW, data.DirectBias!, min, max, ctx);
+            return TfLiteStatus.Ok;
+        }
         if (!data.NeedIm2Col)
         {
             int m = batches * outH * outW;
@@ -406,5 +430,164 @@ public static unsafe class ConvKernel
         if (threads <= 1 || work < 1 << 16 || outH < 2) { task.Run(0, outH); return; }
         int tasks = Math.Min(threads, outH);
         ctx.ExecuteRanges(tasks, outH, ref task);
+    }
+}
+
+/// <summary>
+/// Float CONV_2D with few input channels (the 3-channel stem convolution of image models), computed directly:
+/// four output pixels x 32 output channels per step, one broadcast input value per filter tap.
+/// </summary>
+/// <remarks>
+/// Port note: upstream's builtin float conv runs im2col + GEMM for these layers (XNNPACK has a dedicated HWC
+/// kernel). With K = fh·fw·C ≤ 36 the im2col buffer costs about as much as the GEMM itself, so this path skips it.
+/// The products are the same; the accumulation order differs (within the float tolerance).
+/// </remarks>
+internal static unsafe class DirectSmallC
+{
+    public static bool Applies(TfLiteTensor input, TfLiteTensor filter, TfLiteConvParams p, int groups) =>
+        Avx512F.IsSupported && groups == 1 && input.Dims[3] <= 4 && p.DilationHeightFactor == 1 && p.DilationWidthFactor == 1 &&
+        filter.Dims[1] * filter.Dims[2] * filter.Dims[3] <= 64 && input.Type == TfLiteType.Float32;
+
+    public static void Pack(TfLiteTensor filter, TfLiteTensor? bias, out float[] packedW, out float[] packedBias)
+    {
+        int outC = filter.Dims[0], taps = filter.Dims[1] * filter.Dims[2] * filter.Dims[3];
+        int outCp = (outC + 31) & ~31;
+        var w = new float[taps * outCp];
+        float* f = (float*)filter.Data;
+        // OHWI -> [tap = (ky, kx, ic)][oc]
+        for (int oc = 0; oc < outC; oc++)
+            for (int t = 0; t < taps; t++) w[t * outCp + oc] = f[(long)oc * taps + t];
+        var bv = new float[outCp];
+        if (bias != null) new ReadOnlySpan<float>((float*)bias.Data, outC).CopyTo(bv);
+        packedW = w;
+        packedBias = bv;
+    }
+
+    private struct Args
+    {
+        public float* In, W, Bias, Out;
+        public int InH, InW, InC, Fh, Fw, OutH, OutW, OutC, OutCp, Sh, Sw, PadH, PadW;
+        public float Lo, Hi;
+    }
+
+    private struct RowsTask : IRangeTask
+    {
+        public Args A;
+        public void Run(long start, long end) => Rows(in A, (int)start, (int)end);
+    }
+
+    public static void Eval(TfLiteTensor input, TfLiteTensor output, TfLiteConvParams p, int fh, int fw, TfLitePaddingValues pad,
+        float[] packedW, float[] packedBias, float lo, float hi, CpuBackendContext ctx)
+    {
+        fixed (float* w = packedW) fixed (float* bv = packedBias)
+        {
+            var a = new Args
+            {
+                In = (float*)input.Data, W = w, Bias = bv, Out = (float*)output.Data,
+                InH = input.Dims[1], InW = input.Dims[2], InC = input.Dims[3], Fh = fh, Fw = fw,
+                OutH = output.Dims[1], OutW = output.Dims[2], OutC = output.Dims[3], OutCp = packedBias.Length,
+                Sh = p.StrideHeight, Sw = p.StrideWidth, PadH = pad.Height, PadW = pad.Width, Lo = lo, Hi = hi,
+            };
+            int taps = packedW.Length / a.OutCp;
+            int totalRows = input.Dims[0] * a.OutH;
+            int threads = ctx.EffectiveNumThreads;
+            long work = (long)totalRows * a.OutW * a.OutCp * taps;
+            if (threads <= 1 || work < 1 << 16 || totalRows < 2) Rows(in a, 0, totalRows);
+            else
+            {
+                var task = new RowsTask { A = a };
+                ctx.ExecuteRanges(Math.Min(threads, totalRows), totalRows, ref task);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Rows(in Args a, int r0, int r1)
+    {
+        int inH = a.InH, inW = a.InW, inC = a.InC, fh = a.Fh, fw = a.Fw, outH = a.OutH, outW = a.OutW, outC = a.OutC, outCp = a.OutCp;
+        int sh = a.Sh, sw = a.Sw, padH = a.PadH, padW = a.PadW;
+        var lo = Vector512.Create(a.Lo);
+        var hi = Vector512.Create(a.Hi);
+        long px = (long)sw * inC;
+        for (int r = r0; r < r1; r++)
+        {
+            int b = r / outH, oy = r % outH;
+            int iy0 = oy * sh - padH;
+            int kys = 0, kye = fh;
+            while (kys < fh && iy0 + kys < 0) kys++;
+            while (kye > kys && iy0 + kye - 1 >= inH) kye--;
+            float* inB = a.In + (long)b * inH * inW * inC;
+            float* orow = a.Out + (long)r * outW * outC;
+            // Outputs whose taps are all inside the image horizontally: ox in [oxa, oxb).
+            int oxa = Math.Min(outW, (padW + sw - 1) / sw);
+            int lastX = inW - fw + padW;
+            int oxb = lastX < 0 ? oxa : Math.Max(oxa, Math.Min(outW, lastX / sw + 1));
+            for (int cb = 0; cb < outCp; cb += 32)
+            {
+                var b0 = Vector512.Load(a.Bias + cb);
+                var b1 = Vector512.Load(a.Bias + cb + 16);
+                int ox = 0;
+                for (; ox < outW; ox++)
+                {
+                    if (ox == oxa)
+                    {
+                        for (; ox + 4 <= oxb; ox += 4)
+                        {
+                            Vector512<float> c00 = b0, c01 = b1, c10 = b0, c11 = b1, c20 = b0, c21 = b1, c30 = b0, c31 = b1;
+                            for (int ky = kys; ky < kye; ky++)
+                            {
+                                float* xr = inB + ((long)(iy0 + ky) * inW + ox * sw - padW) * inC;
+                                float* wr = a.W + (long)ky * fw * inC * outCp + cb;
+                                for (int t = 0; t < fw * inC; t++)
+                                {
+                                    var w0 = Vector512.Load(wr + (long)t * outCp);
+                                    var w1 = Vector512.Load(wr + (long)t * outCp + 16);
+                                    // Tap t = kx·inC + ic reads x at (ix0 + kx)·inC + ic = xr[t] for the first pixel.
+                                    var x0 = Vector512.Create(xr[t]); c00 = Vector512.FusedMultiplyAdd(x0, w0, c00); c01 = Vector512.FusedMultiplyAdd(x0, w1, c01);
+                                    var x1 = Vector512.Create(xr[t + px]); c10 = Vector512.FusedMultiplyAdd(x1, w0, c10); c11 = Vector512.FusedMultiplyAdd(x1, w1, c11);
+                                    var x2 = Vector512.Create(xr[t + 2 * px]); c20 = Vector512.FusedMultiplyAdd(x2, w0, c20); c21 = Vector512.FusedMultiplyAdd(x2, w1, c21);
+                                    var x3 = Vector512.Create(xr[t + 3 * px]); c30 = Vector512.FusedMultiplyAdd(x3, w0, c30); c31 = Vector512.FusedMultiplyAdd(x3, w1, c31);
+                                }
+                            }
+                            Store(orow + (long)ox * outC + cb, outC - cb, c00, c01, lo, hi);
+                            Store(orow + (long)(ox + 1) * outC + cb, outC - cb, c10, c11, lo, hi);
+                            Store(orow + (long)(ox + 2) * outC + cb, outC - cb, c20, c21, lo, hi);
+                            Store(orow + (long)(ox + 3) * outC + cb, outC - cb, c30, c31, lo, hi);
+                        }
+                        if (ox >= outW) break;
+                    }
+                    // One output pixel, taps outside the image skipped.
+                    Vector512<float> s0 = b0, s1 = b1;
+                    int ix0 = ox * sw - padW;
+                    for (int ky = kys; ky < kye; ky++)
+                        for (int kx = 0; kx < fw; kx++)
+                        {
+                            int ix = ix0 + kx;
+                            if ((uint)ix >= (uint)inW) continue;
+                            float* xp = inB + ((long)(iy0 + ky) * inW + ix) * inC;
+                            float* wp = a.W + (long)((ky * fw + kx) * inC) * outCp + cb;
+                            for (int ic = 0; ic < inC; ic++)
+                            {
+                                var xv = Vector512.Create(xp[ic]);
+                                s0 = Vector512.FusedMultiplyAdd(xv, Vector512.Load(wp + (long)ic * outCp), s0);
+                                s1 = Vector512.FusedMultiplyAdd(xv, Vector512.Load(wp + (long)ic * outCp + 16), s1);
+                            }
+                        }
+                    Store(orow + (long)ox * outC + cb, outC - cb, s0, s1, lo, hi);
+                }
+            }
+        }
+    }
+
+    /// <summary>Stores min(max(v, lo), hi) (std:: semantics) for the first <paramref name="n"/> (≥ 1) of 32 channels.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Store(float* dst, int n, Vector512<float> v0, Vector512<float> v1, Vector512<float> lo, Vector512<float> hi)
+    {
+        v0 = Avx512F.Min(hi, Avx512F.Max(lo, v0));
+        v1 = Avx512F.Min(hi, Avx512F.Max(lo, v1));
+        if (n >= 32) { v0.Store(dst); v1.Store(dst + 16); return; }
+        var idx = Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        Avx512F.MaskStore(dst, Vector512.LessThan(idx, Vector512.Create(n)).AsSingle(), v0);
+        if (n > 16) Avx512F.MaskStore(dst + 16, Vector512.LessThan(idx, Vector512.Create(n - 16)).AsSingle(), v1);
     }
 }

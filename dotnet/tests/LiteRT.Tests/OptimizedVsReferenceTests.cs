@@ -280,6 +280,54 @@ public unsafe class OptimizedVsReferenceTests
         foreach (var t in new[] { input, filter, bias, output }) NativeMemory.AlignedFree(t.Data);
     }
 
+    /// <summary>Direct float CONV_2D for few input channels (stem convolutions) against reference_ops::Conv.</summary>
+    [Theory]
+    [InlineData(29, 31, 3, 32, 3, 2, TfLitePadding.Same)]
+    [InlineData(20, 17, 3, 16, 3, 1, TfLitePadding.Valid)]
+    [InlineData(23, 23, 1, 40, 5, 2, TfLitePadding.Same)]
+    [InlineData(15, 26, 4, 64, 3, 2, TfLitePadding.Valid)]
+    [InlineData(11, 9, 2, 8, 2, 1, TfLitePadding.Same)]
+    public void DirectSmallChannelConvMatchesReference(int h, int w, int c, int oc, int k, int stride, TfLitePadding padding)
+    {
+        var rng = new Random(h + w * 10 + c * 100 + oc);
+        var input = NewTensor(TfLiteType.Float32, [1, h, w, c], 4);
+        var filter = NewTensor(TfLiteType.Float32, [oc, k, k, c], 4);
+        var bias = NewTensor(TfLiteType.Float32, [oc], 4);
+        float* x = (float*)input.Data, f = (float*)filter.Data, b = (float*)bias.Data;
+        for (int i = 0; i < h * w * c; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+        for (int i = 0; i < oc * k * k * c; i++) f[i] = (float)(rng.NextDouble() * 2 - 1);
+        for (int i = 0; i < oc; i++) b[i] = (float)(rng.NextDouble() - 0.5);
+        var p = new TfLiteConvParams { Padding = padding, StrideHeight = stride, StrideWidth = stride, DilationHeightFactor = 1, DilationWidthFactor = 1 };
+        Assert.True(DirectSmallC.Applies(input, filter, p, 1) || !System.Runtime.Intrinsics.X86.Avx512F.IsSupported);
+        if (!System.Runtime.Intrinsics.X86.Avx512F.IsSupported) return;
+        var pad = PaddingUtil.ComputePaddingHeightWidth(stride, stride, 1, 1, h, w, k, k, padding, out int oh, out int ow);
+        var output = NewTensor(TfLiteType.Float32, [1, oh, ow, oc], 4);
+        DirectSmallC.Pack(filter, bias, out var pw, out var pb);
+        foreach (int threads in new[] { 1, 4 })
+        {
+            using var ctx = new CpuBackendContext { MaxNumThreads = threads };
+            DirectSmallC.Eval(input, output, p, k, k, pad, pw, pb, -1f, 1.5f, ctx);
+            float* o = (float*)output.Data;
+            for (int oy = 0; oy < oh; oy++)
+                for (int ox = 0; ox < ow; ox++)
+                    for (int ch = 0; ch < oc; ch++)
+                    {
+                        float sum = 0;
+                        for (int ky = 0; ky < k; ky++)
+                            for (int kx = 0; kx < k; kx++)
+                            {
+                                int iy = oy * stride - pad.Height + ky, ix = ox * stride - pad.Width + kx;
+                                if ((uint)iy >= (uint)h || (uint)ix >= (uint)w) continue;
+                                for (int ic = 0; ic < c; ic++) sum += x[(iy * w + ix) * c + ic] * f[((ch * k + ky) * k + kx) * c + ic];
+                            }
+                        float want = Math.Min(Math.Max(sum + b[ch], -1f), 1.5f);
+                        float got = o[(oy * ow + ox) * oc + ch];
+                        Assert.True(MathF.Abs(want - got) <= 1e-5f * MathF.Max(1, MathF.Abs(want)), $"T{threads} ({oy},{ox},{ch}): {got} vs {want}");
+                    }
+        }
+        foreach (var t in new[] { input, filter, bias, output }) NativeMemory.AlignedFree(t.Data);
+    }
+
     /// <summary>Threaded TRANSPOSE (rows split across tasks) equals a direct index computation, for every
     /// rank-4 permutation and element sizes 1 and 4.</summary>
     [Theory]

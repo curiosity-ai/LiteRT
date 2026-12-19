@@ -1,0 +1,169 @@
+// Port of tflite/delegates/gpu/cl/inference_context.{h,cc} (simplified): one device buffer per graph value,
+// programs compiled once per distinct source, arguments bound at build time, host <-> device conversion of the
+// partition's inputs / outputs.
+// Port note: upstream converts layouts on the GPU (converter kernels in cl/api.cc) and shares buffers between
+// values with non-overlapping lifetimes (memory_management); the port converts on the host and does not share yet.
+using LiteRT.Gpu.Common;
+using LiteRT.Gpu.Tasks;
+using LiteRT.Runtime;
+
+namespace LiteRT.Gpu.Cl;
+
+public sealed unsafe class InferenceContext : IDisposable
+{
+    private readonly GpuEnvironment _env;
+    private readonly GraphFloat32 _graph;
+    private readonly Dictionary<Value, ClBuffer> _buffers = [];
+    private readonly List<ClBuffer> _constBuffers = [];
+    private readonly List<(GpuOperation Op, ClKernel Kernel)> _ops = [];
+    private readonly Dictionary<string, ClProgram> _programs = [];
+    private readonly List<(Value Value, int TensorIndex, float[] Staging)> _inputs = [], _outputs = [];
+
+    public InferenceContext(GpuEnvironment env, GraphFloat32 graph, IReadOnlyDictionary<int, Value> tensorToValue, int[] outputTensors)
+    {
+        _env = env;
+        _graph = graph;
+        try
+        {
+            foreach (var v in graph.Values)
+            {
+                if (v.Consumers.Count == 0 && v.Producer == null) continue;
+                var s = v.Shape;
+                long floats = (long)s.Slices * s.H * s.W * s.B * 4;
+                if (v.ConstData != null)
+                {
+                    var dev = ToDevice(v.ConstData, s);
+                    _buffers[v] = ClBuffer.Create<float>(env.Context, dev, readOnly: true);
+                }
+                else _buffers[v] = new ClBuffer(env.Context, floats * 4);
+            }
+            foreach (var v in graph.Inputs)
+                if (v.TensorIndex >= 0 && v.Consumers.Count > 0)
+                    _inputs.Add((v, v.TensorIndex, new float[(long)v.Shape.Slices * v.Shape.H * v.Shape.W * v.Shape.B * 4]));
+            foreach (int t in outputTensors)
+            {
+                var v = tensorToValue[t];
+                _outputs.Add((v, t, new float[(long)v.Shape.Slices * v.Shape.H * v.Shape.W * v.Shape.B * 4]));
+            }
+            foreach (var node in graph.Nodes)
+            {
+                var op = OperationSelector.FromNode(node);
+                if (!_programs.TryGetValue(op.Code, out var program))
+                {
+                    program = new ClProgram(env.Context, op.Code);
+                    _programs[op.Code] = program;
+                }
+                var kernel = new ClKernel(program, "main_function", env.Device);
+                Bind(op, kernel);
+                _ops.Add((op, kernel));
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public IReadOnlyList<GpuOperation> Operations => _ops.Select(o => o.Op).ToList();
+
+    private void Bind(GpuOperation op, ClKernel kernel)
+    {
+        kernel.ResetBindingCounter();
+        foreach (var a in op.Args)
+        {
+            switch (a)
+            {
+                case TensorArg t: kernel.SetMemoryAuto(_buffers[t.Value].Handle); break;
+                case ConstBufferArg c:
+                {
+                    var b = ClBuffer.Create<float>(_env.Context, c.Data, readOnly: true);
+                    _constBuffers.Add(b);
+                    kernel.SetMemoryAuto(b.Handle);
+                    break;
+                }
+                case IntArg i: kernel.SetBytesAuto(i.V); break;
+                case FloatArg f: kernel.SetBytesAuto(f.V); break;
+                case Int4Arg i4:
+                {
+                    var v = new Int4(i4.X, i4.Y, i4.Z, i4.W);
+                    kernel.SetBytesAuto(v);
+                    break;
+                }
+                default: throw new GpuDelegateException($"Unknown kernel argument {a}.");
+            }
+        }
+    }
+
+    private struct Int4(int x, int y, int z, int w)
+    {
+        public int X = x, Y = y, Z = z, W = w;
+    }
+
+    /// <summary>Uploads the partition inputs, runs every operation, downloads the outputs into the TfLite tensors.</summary>
+    public void Run(TfLiteContext context)
+    {
+        foreach (var (v, ti, staging) in _inputs)
+        {
+            var t = context.GetTensor(ti);
+            ToDevice(t.AsSpan<float>(), v.Shape, staging);
+            _buffers[v].Write<float>(_env.Queue, staging);
+        }
+        foreach (var (op, kernel) in _ops)
+        {
+            var g = op.Grid;
+            var wg = op.WorkGroup;
+            _env.Queue.Dispatch(kernel, ((g.X + wg.X - 1) / wg.X, (g.Y + wg.Y - 1) / wg.Y, (g.Z + wg.Z - 1) / wg.Z), wg);
+        }
+        foreach (var (v, ti, staging) in _outputs)
+        {
+            _buffers[v].Read<float>(_env.Queue, staging);
+            FromDevice(staging, v.Shape, context.GetTensor(ti).AsSpan<float>());
+        }
+    }
+
+    /// <summary>BHWC (host) -> slices (device): element (b, y, x, c) goes to float ((s*H + y)*W + x)*B + b)*4 + c%4.</summary>
+    public static float[] ToDevice(ReadOnlySpan<float> src, BHWC s)
+    {
+        var dst = new float[(long)s.Slices * s.H * s.W * s.B * 4];
+        ToDevice(src, s, dst);
+        return dst;
+    }
+
+    public static void ToDevice(ReadOnlySpan<float> src, BHWC s, Span<float> dst)
+    {
+        dst.Clear();
+        for (int b = 0; b < s.B; b++)
+            for (int y = 0; y < s.H; y++)
+                for (int x = 0; x < s.W; x++)
+                {
+                    int hostBase = ((b * s.H + y) * s.W + x) * s.C;
+                    for (int c = 0; c < s.C; c++)
+                        dst[((((c >> 2) * s.H + y) * s.W + x) * s.B + b) * 4 + (c & 3)] = src[hostBase + c];
+                }
+    }
+
+    public static void FromDevice(ReadOnlySpan<float> src, BHWC s, Span<float> dst)
+    {
+        for (int b = 0; b < s.B; b++)
+            for (int y = 0; y < s.H; y++)
+                for (int x = 0; x < s.W; x++)
+                {
+                    int hostBase = ((b * s.H + y) * s.W + x) * s.C;
+                    for (int c = 0; c < s.C; c++)
+                        dst[hostBase + c] = src[((((c >> 2) * s.H + y) * s.W + x) * s.B + b) * 4 + (c & 3)];
+                }
+    }
+
+    public void Dispose()
+    {
+        foreach (var (_, k) in _ops) k.Dispose();
+        _ops.Clear();
+        foreach (var p in _programs.Values) p.Dispose();
+        _programs.Clear();
+        foreach (var b in _buffers.Values) b.Dispose();
+        _buffers.Clear();
+        foreach (var b in _constBuffers) b.Dispose();
+        _constBuffers.Clear();
+    }
+}

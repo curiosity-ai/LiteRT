@@ -1,0 +1,361 @@
+// Port of tflite/delegates/gpu/common/model_builder.cc (TFLiteOperationParser implementations, ObjectReader,
+// BuildModel, GetOpsToReplace) for the operations the port's tasks implement.
+using LiteRT.Runtime;
+using LiteRT.Schema.Tflite;
+
+namespace LiteRT.Gpu.Common;
+
+/// <summary>Port of <c>ObjectReader</c>: maps TfLite tensors of the partition to graph values.</summary>
+public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 graph, Dictionary<int, Value> tensorToValue, TfLiteNode node)
+{
+    public TfLiteContext Context => context;
+    public TfLiteNode TfLiteNode => node;
+    public int NumInputs => node.Inputs.Length;
+    public TfLiteTensor GetInputTensor(int i) => context.GetTensor(node.Inputs[i]);
+    public TfLiteTensor GetOutputTensor(int i) => context.GetTensor(node.Outputs[i]);
+    public bool IsConstant(int i) => node.Inputs[i] >= 0 && GetInputTensor(i).AllocationType == TfLiteAllocationType.MmapRo;
+
+    /// <summary>The value of tensor <paramref name="tensorIndex"/>, created as a graph input on first use.</summary>
+    public Value ValueFor(int tensorIndex)
+    {
+        if (tensorToValue.TryGetValue(tensorIndex, out var v)) return v;
+        var t = context.GetTensor(tensorIndex);
+        v = graph.NewValue(BHWC.FromTensor(t), tensorIndex);
+        if (t.AllocationType == TfLiteAllocationType.MmapRo) v.ConstData = ReadFloats(t);
+        tensorToValue[tensorIndex] = v;
+        return v;
+    }
+
+    public void AddInput(Node n, int inputIndex) => GraphFloat32.AddConsumer(n, ValueFor(node.Inputs[inputIndex]));
+
+    public void AddOutputs(Node n)
+    {
+        foreach (int o in node.Outputs) AddOutput(n, o);
+    }
+
+    public void AddOutput(Node n, int tensorIndex)
+    {
+        var t = context.GetTensor(tensorIndex);
+        if (tensorToValue.TryGetValue(tensorIndex, out var existing))
+        {
+            if (existing.Producer != null) throw new GpuDelegateException($"Tensor {tensorIndex} has two producers.");
+            GraphFloat32.SetProducer(n, existing);
+            return;
+        }
+        var v = graph.NewValue(BHWC.FromTensor(t), tensorIndex);
+        tensorToValue[tensorIndex] = v;
+        GraphFloat32.SetProducer(n, v);
+    }
+
+    /// <summary>Port of <c>VerifyInputsConstsOutputs</c>.</summary>
+    public bool HasInputsConstsOutputs(int runtimeInputs, int constInputs, int outputs)
+    {
+        int runtime = 0, consts = 0;
+        for (int i = 0; i < node.Inputs.Length; i++)
+        {
+            if (node.Inputs[i] < 0) continue;
+            if (IsConstant(i)) consts++; else runtime++;
+        }
+        return runtime == runtimeInputs && consts == constInputs && node.Outputs.Length == outputs;
+    }
+
+    /// <summary>Constant tensor data as float (float32 / float16 / bfloat16 read directly, int8 / uint8 dequantized).</summary>
+    public static float[] ReadFloats(TfLiteTensor t)
+    {
+        long n = t.NumElements;
+        var r = new float[n];
+        switch (t.Type)
+        {
+            case TfLiteType.Float32: new ReadOnlySpan<float>(t.Data, (int)n).CopyTo(r); break;
+            case TfLiteType.Float16: for (long i = 0; i < n; i++) r[i] = (float)((Half*)t.Data)[i]; break;
+            case TfLiteType.Int32: for (long i = 0; i < n; i++) r[i] = ((int*)t.Data)[i]; break;
+            case TfLiteType.Int8:
+            case TfLiteType.UInt8:
+            {
+                var a = t.Quantization.Affine;
+                int ch = a != null && a.Scale.Length > 1 ? a.QuantizedDimension : -1;
+                long inner = 1;
+                if (ch >= 0) for (int d = ch + 1; d < t.Dims.Length; d++) inner *= t.Dims[d];
+                for (long i = 0; i < n; i++)
+                {
+                    int q = t.Type == TfLiteType.Int8 ? ((sbyte*)t.Data)[i] : t.Data[i];
+                    int c = ch >= 0 ? (int)(i / inner % a!.Scale.Length) : 0;
+                    float scale = ch >= 0 ? a!.Scale[c] : t.Params.Scale;
+                    int zp = ch >= 0 ? (a!.ZeroPoint.Length > c ? a.ZeroPoint[c] : 0) : t.Params.ZeroPoint;
+                    r[i] = scale * (q - zp);
+                }
+                break;
+            }
+            default: throw new GpuDelegateException($"Unsupported constant tensor type {t.Type}.");
+        }
+        return r;
+    }
+}
+
+/// <summary>Port of <c>TFLiteOperationParser</c>: IsSupported throws <see cref="GpuDelegateException"/> when not.</summary>
+public interface IOperationParser
+{
+    void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration registration);
+    void Parse(TfLiteNode node, TfLiteRegistration registration, GraphFloat32 graph, ObjectReader reader);
+}
+
+public static class ModelBuilder
+{
+    internal static void CheckMaxSupportedOpVersion(TfLiteRegistration r, int max)
+    {
+        if (r.Version > max) throw new GpuDelegateException($"Max version supported: {max}. Requested version {r.Version}.");
+    }
+
+    internal static void CheckTensorIsAvailable(TfLiteContext c, TfLiteNode n, int idx)
+    {
+        if (idx >= n.Inputs.Length || n.Inputs[idx] < 0) throw new GpuDelegateException($"Requested index goes beyond array size: {idx}.");
+    }
+
+    /// <summary>Port of <c>MaybeFuseActivation</c>: a fused activation becomes a following node (in place on the output).</summary>
+    internal static void MaybeFuseActivation(TfLiteFusedActivation act, GraphFloat32 graph, Node node)
+    {
+        if (act == TfLiteFusedActivation.None) return;
+        Node? a = act switch
+        {
+            TfLiteFusedActivation.Relu => graph.NewNode(OperationType.Relu, new ReLUAttributes { Clip = 0 }),
+            TfLiteFusedActivation.Relu6 => graph.NewNode(OperationType.Relu, new ReLUAttributes { Clip = 6 }),
+            TfLiteFusedActivation.ReluN1To1 => graph.NewNode(OperationType.Relu, new ReLUAttributes { Clip = 1, ActivationMin = -1 }),
+            TfLiteFusedActivation.Tanh => graph.NewNode(OperationType.Tanh),
+            TfLiteFusedActivation.Sigmoid => graph.NewNode(OperationType.Sigmoid),
+            _ => throw new GpuDelegateException($"Unsupported fused activation {act}."),
+        };
+        // Insert between node and its output: node -> tmp -> activation -> original output value.
+        var output = node.Outputs[0];
+        var tmp = graph.NewValue(output.Shape);
+        node.Outputs[0] = tmp;
+        tmp.Producer = node;
+        output.Producer = null;
+        GraphFloat32.AddConsumer(a, tmp);
+        GraphFloat32.SetProducer(a, output);
+    }
+
+    private static readonly Dictionary<BuiltinOperator, Func<IOperationParser>> Parsers = new()
+    {
+        [BuiltinOperator.Abs] = () => new ElementwiseOperationParser(OperationType.Abs),
+        [BuiltinOperator.Add] = () => new ElementwiseOperationParser(OperationType.Add),
+        [BuiltinOperator.Cos] = () => new ElementwiseOperationParser(OperationType.Cos),
+        [BuiltinOperator.Div] = () => new ElementwiseOperationParser(OperationType.Div),
+        [BuiltinOperator.Elu] = () => new ElementwiseOperationParser(OperationType.Elu),
+        [BuiltinOperator.Exp] = () => new ElementwiseOperationParser(OperationType.Exp),
+        [BuiltinOperator.Floor] = () => new ElementwiseOperationParser(OperationType.Floor),
+        [BuiltinOperator.Gelu] = () => new ElementwiseOperationParser(OperationType.Gelu),
+        [BuiltinOperator.Log] = () => new ElementwiseOperationParser(OperationType.Log),
+        [BuiltinOperator.Logistic] = () => new ElementwiseOperationParser(OperationType.Sigmoid),
+        [BuiltinOperator.Maximum] = () => new ElementwiseOperationParser(OperationType.Maximum),
+        [BuiltinOperator.Minimum] = () => new ElementwiseOperationParser(OperationType.Minimum),
+        [BuiltinOperator.Mul] = () => new ElementwiseOperationParser(OperationType.Mul),
+        [BuiltinOperator.Neg] = () => new ElementwiseOperationParser(OperationType.Neg),
+        [BuiltinOperator.Pow] = () => new ElementwiseOperationParser(OperationType.Pow),
+        [BuiltinOperator.Rsqrt] = () => new ElementwiseOperationParser(OperationType.Rsqrt),
+        [BuiltinOperator.Sign] = () => new ElementwiseOperationParser(OperationType.Sign),
+        [BuiltinOperator.Sin] = () => new ElementwiseOperationParser(OperationType.Sin),
+        [BuiltinOperator.Sqrt] = () => new ElementwiseOperationParser(OperationType.Sqrt),
+        [BuiltinOperator.Square] = () => new ElementwiseOperationParser(OperationType.Square),
+        [BuiltinOperator.SquaredDifference] = () => new ElementwiseOperationParser(OperationType.SquaredDiff),
+        [BuiltinOperator.Sub] = () => new ElementwiseOperationParser(OperationType.Sub),
+        [BuiltinOperator.Tanh] = () => new ElementwiseOperationParser(OperationType.Tanh),
+        [BuiltinOperator.HardSwish] = () => new HardSwishOperationParser(),
+        [BuiltinOperator.Relu] = () => new ReLUOperationParser(0, 0),
+        [BuiltinOperator.ReluN1To1] = () => new ReLUOperationParser(-1, 1),
+        [BuiltinOperator.Relu6] = () => new ReLUOperationParser(0, 6),
+        [BuiltinOperator.Relu0To1] = () => new ReLUOperationParser(0, 1),
+        [BuiltinOperator.LeakyRelu] = () => new ReLUOperationParser(0, 0),
+    };
+
+    /// <summary>Registers an additional parser (the port's tasks for further ops plug in here).</summary>
+    public static void Register(BuiltinOperator op, Func<IOperationParser> factory) => Parsers[op] = factory;
+
+    internal static IOperationParser? NewParser(BuiltinOperator op) => Parsers.TryGetValue(op, out var f) ? f() : null;
+
+    /// <summary>
+    /// Port of <c>IsSupported</c> checks in GetOpsToReplace: a parser exists, accepts the node, and every runtime
+    /// tensor it touches is float32 (constants may be float32 / float16 / quantized weights).
+    /// </summary>
+    public static bool IsNodeSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg, out string? reason)
+    {
+        reason = null;
+        var parser = NewParser(reg.BuiltinCode);
+        if (parser == null)
+        {
+            reason = $"Operation is not supported: {reg.OpName}";
+            return false;
+        }
+        foreach (int i in node.Inputs)
+        {
+            if (i < 0) continue;
+            var t = context.GetTensor(i);
+            if (t.AllocationType != TfLiteAllocationType.MmapRo && t.Type != TfLiteType.Float32)
+            {
+                reason = $"OP is supported, but tensor type isn't matched: {t.Type}";
+                return false;
+            }
+        }
+        foreach (int o in node.Outputs)
+        {
+            if (context.GetTensor(o).Type != TfLiteType.Float32)
+            {
+                reason = "Output tensor is not float32.";
+                return false;
+            }
+        }
+        try
+        {
+            parser.IsSupported(context, node, reg);
+            return true;
+        }
+        catch (GpuDelegateException e)
+        {
+            reason = e.Message;
+            return false;
+        }
+    }
+
+    /// <summary>Port of <c>BuildModel</c>: the GraphFloat32 of one delegated partition.</summary>
+    public static GraphFloat32 BuildModel(TfLiteContext context, TfLiteDelegateParams p, out Dictionary<int, Value> tensorToValue)
+    {
+        var graph = new GraphFloat32();
+        tensorToValue = [];
+        foreach (int nodeIndex in p.NodesToReplace)
+        {
+            var (node, reg) = context.GetNodeAndRegistration(nodeIndex);
+            var parser = NewParser(reg.BuiltinCode) ?? throw new GpuDelegateException($"No parser for {reg.OpName}");
+            parser.Parse(node, reg, graph, new ObjectReader(context, graph, tensorToValue, node));
+        }
+        foreach (int o in p.OutputTensors)
+            if (!tensorToValue.ContainsKey(o)) throw new GpuDelegateException($"Partition output tensor {o} is not produced.");
+        return graph;
+    }
+}
+
+/// <summary>Port of <c>ElementwiseOperationParser</c>.</summary>
+internal sealed class ElementwiseOperationParser(OperationType type) : IOperationParser
+{
+    private bool IsOneArgument => type is OperationType.Abs or OperationType.Copy or OperationType.Cos or OperationType.Elu
+        or OperationType.Exp or OperationType.Floor or OperationType.Gelu or OperationType.Log or OperationType.Neg
+        or OperationType.Rsqrt or OperationType.Sigmoid or OperationType.Sign or OperationType.Sin or OperationType.Sqrt
+        or OperationType.Square or OperationType.Tanh;
+
+    public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg)
+    {
+        ModelBuilder.CheckMaxSupportedOpVersion(reg, type == OperationType.Mul ? 3 : 2);
+        if (!IsOneArgument)
+        {
+            if (node.Inputs.Length != 2) throw new GpuDelegateException("Applies only two input tensors");
+            var a = context.GetTensor(node.Inputs[0]);
+            var b = context.GetTensor(node.Inputs[1]);
+            if (a.AllocationType == TfLiteAllocationType.MmapRo && b.AllocationType == TfLiteAllocationType.MmapRo)
+                throw new GpuDelegateException("Both inputs are constant.");
+            var oshape = BHWC.FromTensor(context.GetTensor(node.Outputs[0]));
+            foreach (var t in new[] { a, b })
+            {
+                if (t.Dims.Length > 4) throw new GpuDelegateException("Rank > 4 is not supported.");
+                var s = BHWC.FromTensor(t);
+                if (t.NumElements == 1) continue;
+                if (!Bcast(s.B, oshape.B) || !Bcast(s.H, oshape.H) || !Bcast(s.W, oshape.W) || !Bcast(s.C, oshape.C))
+                    throw new GpuDelegateException($"Unsupported broadcast {s} -> {oshape}.");
+            }
+        }
+        if (Activation(node) == TfLiteFusedActivation.SignBit) throw new GpuDelegateException("Unsupported fused activation.");
+    }
+
+    private static bool Bcast(int d, int o) => d == o || d == 1;
+
+    private static TfLiteFusedActivation Activation(TfLiteNode node) => node.BuiltinData switch
+    {
+        TfLiteAddParams p => p.Activation,
+        TfLiteSubParams p => p.Activation,
+        TfLiteMulParams p => p.Activation,
+        TfLiteDivParams p => p.Activation,
+        _ => TfLiteFusedActivation.None,
+    };
+
+    public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader)
+    {
+        var node = graph.NewNode(type);
+        if (IsOneArgument)
+        {
+            if (type == OperationType.Gelu && tfNode.BuiltinData is TfLiteGeluParams { Approximate: true })
+                node.Attributes = "approximate";
+            reader.AddInput(node, 0);
+        }
+        else if (reader.HasInputsConstsOutputs(2, 0, 1))
+        {
+            if (tfNode.Inputs[0] == tfNode.Inputs[1])
+            {
+                // Same input twice: MUL(A, A) -> SQUARE(A), ADD(A, A) -> MUL(A, 2) like upstream.
+                if (type == OperationType.Mul) node.Type = OperationType.Square;
+                else if (type == OperationType.Add) { node.Type = OperationType.Mul; node.Attributes = new ElementwiseAttributes { Scalar = 2f }; }
+                else throw new GpuDelegateException("No support of few identical inputs in the same operation.");
+                reader.AddInput(node, 0);
+            }
+            else
+            {
+                reader.AddInput(node, 0);
+                reader.AddInput(node, 1);
+            }
+        }
+        else
+        {
+            // One runtime input and one constant: scalar / per-channel constants become attributes, others a constant value.
+            int constIdx = reader.IsConstant(0) ? 0 : 1;
+            int runtimeIdx = 1 - constIdx;
+            var ct = reader.GetInputTensor(constIdx);
+            var outShape = BHWC.FromTensor(reader.GetOutputTensor(0));
+            var data = ObjectReader.ReadFloats(ct);
+            var attr = new ElementwiseAttributes { RuntimeTensorIsSecond = constIdx == 0 };
+            if (ct.NumElements == 1) attr.Scalar = data[0];
+            else if (ct.NumElements == outShape.C && ct.Dims[^1] == outShape.C) attr.Linear = data;
+            else attr = null;
+            if (attr != null)
+            {
+                node.Attributes = attr;
+                reader.AddInput(node, runtimeIdx);
+            }
+            else
+            {
+                reader.AddInput(node, 0);
+                reader.AddInput(node, 1);
+            }
+        }
+        reader.AddOutputs(node);
+        ModelBuilder.MaybeFuseActivation(Activation(tfNode), graph, node);
+    }
+}
+
+/// <summary>Port of <c>ReLUOperationParser</c> (also LEAKY_RELU through its alpha).</summary>
+internal sealed class ReLUOperationParser(int activationMin, int activationMax) : IOperationParser
+{
+    public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg) =>
+        ModelBuilder.CheckMaxSupportedOpVersion(reg, 2);
+
+    public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader)
+    {
+        var node = graph.NewNode(OperationType.Relu, new ReLUAttributes
+        {
+            Alpha = tfNode.BuiltinData is TfLiteLeakyReluParams l ? l.Alpha : 0,
+            ActivationMin = activationMin,
+            Clip = activationMax,
+        });
+        reader.AddInput(node, 0);
+        reader.AddOutputs(node);
+    }
+}
+
+/// <summary>Port of <c>HardSwishOperationParser</c>.</summary>
+internal sealed class HardSwishOperationParser : IOperationParser
+{
+    public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg) =>
+        ModelBuilder.CheckMaxSupportedOpVersion(reg, 1);
+
+    public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader)
+    {
+        var node = graph.NewNode(OperationType.HardSwish);
+        reader.AddInput(node, 0);
+        reader.AddOutputs(node);
+    }
+}

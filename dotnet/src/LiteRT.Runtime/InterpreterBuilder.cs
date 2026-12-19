@@ -323,10 +323,8 @@ public sealed unsafe class InterpreterBuilder
                 var ds = interpreter.ModifyGraphWithDelegate(d);
                 if (ds != TfLiteStatus.Ok)
                 {
-                    // A delegate error leaves the interpreter usable on CPU (upstream returns kTfLiteDelegateError
-                    // from the builder but keeps the interpreter).
-                    if (ds == TfLiteStatus.DelegateError) continue;
-                    throw new TfLiteException($"Failed to apply delegate ({ds}).", ds);
+                    _errorReporter.Report("Failed to apply delegates.");
+                    throw new TfLiteException($"Failed to apply delegates ({ds}).", ds);
                 }
             }
         }

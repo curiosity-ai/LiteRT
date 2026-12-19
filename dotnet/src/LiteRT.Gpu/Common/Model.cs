@@ -1,0 +1,120 @@
+// Ports of tflite/delegates/gpu/common/{shape.h (BHWC), model.h (GraphFloat32, Value, Node), operations.h
+// (OperationType and attribute structs)}.
+using LiteRT.Runtime;
+
+namespace LiteRT.Gpu.Common;
+
+/// <summary>Port of <c>BHWC</c>.</summary>
+public readonly record struct BHWC(int B, int H, int W, int C)
+{
+    /// <summary>Number of 4-channel slices (<c>DivideRoundUp(c, 4)</c>).</summary>
+    public int Slices => (C + 3) / 4;
+    public long DimensionsProduct => (long)B * H * W * C;
+    public override string ToString() => $"{B}x{H}x{W}x{C}";
+
+    /// <summary>Port of <c>ExtractTensorShape</c>: 1-D = B, 2-D = BC, 3-D = BWC, 4-D = BHWC.</summary>
+    public static BHWC FromTensor(TfLiteTensor t) => t.Dims.Length switch
+    {
+        0 => new BHWC(1, 1, 1, 1),
+        1 => new BHWC(t.Dims[0], 1, 1, 1),
+        2 => new BHWC(t.Dims[0], 1, 1, t.Dims[1]),
+        3 => new BHWC(t.Dims[0], 1, t.Dims[1], t.Dims[2]),
+        4 => new BHWC(t.Dims[0], t.Dims[1], t.Dims[2], t.Dims[3]),
+        _ => throw new GpuDelegateException($"Tensor \"{t.Name}\" has bad input dims size: {t.Dims.Length}."),
+    };
+}
+
+/// <summary>Unsupported model / node for the GPU delegate (upstream returns absl::UnimplementedError etc.).</summary>
+public sealed class GpuDelegateException(string message) : Exception(message);
+
+/// <summary>Port of <c>OperationType</c> (subset implemented by the port's tasks; names as upstream).</summary>
+public enum OperationType
+{
+    Unknown = 0,
+    Abs, Add, BatchedMatMul, Concat, Convolution2D, Copy, Cos, DepthwiseConvolution, Div, Elu, Exp, Floor, FullyConnected,
+    Gelu, HardSwish, Log, Maximum, Mean, Minimum, Mul, Neg, Pad, Pooling2D, Pow, Prelu, Relu, Reshape, Resize, Rsqrt,
+    Sigmoid, Sign, Sin, Softmax, Sqrt, Square, SquaredDiff, Sub, Tanh, Transpose,
+}
+
+/// <summary>Port of <c>Value</c>: a tensor of the graph (runtime or constant).</summary>
+public sealed class Value
+{
+    public int Id { get; init; }
+    public BHWC Shape { get; set; }
+    /// <summary>Index of the TfLite tensor (<c>TensorRef::ref</c>), -1 for values created by transformations.</summary>
+    public int TensorIndex { get; init; } = -1;
+    /// <summary>Data of a constant value, in BHWC order (port: upstream embeds constants in attributes).</summary>
+    public float[]? ConstData { get; set; }
+    public Node? Producer { get; set; }
+    public List<Node> Consumers { get; } = [];
+}
+
+/// <summary>Port of <c>Node</c> + <c>Operation</c>.</summary>
+public sealed class Node
+{
+    public int Id { get; init; }
+    public OperationType Type { get; set; }
+    public object? Attributes { get; set; }
+    public List<Value> Inputs { get; } = [];
+    public List<Value> Outputs { get; } = [];
+    public override string ToString() => $"{Type}#{Id}";
+}
+
+/// <summary>Port of <c>GraphFloat32</c> (nodes in insertion = topological order).</summary>
+public sealed class GraphFloat32
+{
+    private readonly List<Node> _nodes = [];
+    private readonly List<Value> _values = [];
+    public IReadOnlyList<Node> Nodes => _nodes;
+    public IReadOnlyList<Value> Values => _values;
+
+    public Node NewNode(OperationType type, object? attributes = null)
+    {
+        var n = new Node { Id = _nodes.Count, Type = type, Attributes = attributes };
+        _nodes.Add(n);
+        return n;
+    }
+
+    public Value NewValue(BHWC shape, int tensorIndex = -1)
+    {
+        var v = new Value { Id = _values.Count, Shape = shape, TensorIndex = tensorIndex };
+        _values.Add(v);
+        return v;
+    }
+
+    public static void AddConsumer(Node node, Value v)
+    {
+        node.Inputs.Add(v);
+        v.Consumers.Add(node);
+    }
+
+    public static void SetProducer(Node node, Value v)
+    {
+        if (v.Producer != null) throw new GpuDelegateException($"Value {v.Id} already has a producer.");
+        node.Outputs.Add(v);
+        v.Producer = node;
+    }
+
+    /// <summary>Graph inputs: runtime values without a producer.</summary>
+    public IEnumerable<Value> Inputs => _values.Where(v => v.Producer == null && v.ConstData == null);
+}
+
+// ---- attributes (operations.h) ----
+
+/// <summary>Port of <c>ElementwiseAttributes</c>: optional scalar or per-channel (linear) second operand.</summary>
+public sealed class ElementwiseAttributes
+{
+    public float? Scalar;
+    public float[]? Linear;
+    /// <summary>The constant is the first operand (e.g. SUB(c, x)); upstream <c>runtime_tensor_is_second</c>.</summary>
+    public bool RuntimeTensorIsSecond;
+}
+
+/// <summary>Port of <c>ReLUAttributes</c>: max(alpha·x, x) for x &lt; 0 when alpha ≠ 0, clipped at Clip (0 = none).</summary>
+public sealed class ReLUAttributes
+{
+    public float Alpha;
+    public float Clip;
+    /// <summary>Lower bound (upstream <c>activation_min</c>; −1 for RELU_N1_TO_1).</summary>
+    public float ActivationMin;
+}

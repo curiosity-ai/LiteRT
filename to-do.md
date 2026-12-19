@@ -296,7 +296,7 @@ follows `tflite/delegates/gpu` with the OpenCL backend (`cl/`). OpenCL is reache
 CPU: `apt-get install pocl-opencl-icd`); GPU tests skip when no OpenCL device is present. Performance work needs
 a real GPU and is out of reach in this container.
 
-- [x] Delegate API in the runtime (prerequisite): `TfLiteDelegate` (Prepare, buffer-handle copy / free, flags),
+- [x] Delegate API in the runtime (prerequisite; `InterpreterBuilder.Build` fails when a delegate fails, like upstream): `TfLiteDelegate` (Prepare, buffer-handle copy / free, flags),
       `TfLiteDelegateParams`, `Interpreter.ModifyGraphWithDelegate` / `RemoveAllDelegates`, `InterpreterBuilder.AddDelegate`,
       `Subgraph.ReplaceNodeSubsetsWithDelegateKernels`, undo / redo (resize of an immutable delegated graph),
       `PreviewDelegatePartitioning`, delegate-only context functions, stale tensor copy-back
@@ -308,13 +308,24 @@ a real GPU and is out of reach in this container.
       devices only when allowed), `ClContext`, `ClCommandQueue` (Dispatch with work-group counts, read / write),
       `ClBuffer`, `ClProgram` (build log in errors), `ClKernel` (indexed / auto argument binding), `GpuEnvironment`.
       Tests `GpuClTests` (pocl)
-- [ ] GPU graph: GraphFloat32 + model builder (operation parsers) + supported-op check (port of `common/model_builder`)
-- [ ] Tensor layout (BHWC, 4-channel slices) and host <-> device conversion (port of `common/convert`)
-- [ ] Tasks (OpenCL C generated per op): elementwise / activations, CONV_2D, DEPTHWISE_CONV_2D, FULLY_CONNECTED,
-      pooling, softmax, concat, reshape, mean, pad, resize, transpose, then the transformer set
-- [ ] InferenceContext (tensor allocation, kernel compilation, execution order) and the GPU delegate (options:
-      precision fp32 / fp16, inference priority), `CompiledModel` GPU accelerator, OpenCL `TensorBuffer` type
-- [ ] Golden validation against the CPU path (float tolerances) on pocl
+- [~] GPU graph (`LiteRT.Gpu/Common`): BHWC + ExtractTensorShape, GraphFloat32 / Value / Node, ObjectReader (constants
+      read as float from f32 / f16 / int8 / uint8), model builder with upstream's parsers for the elementwise set
+      (ABS ... TANH, ADD / SUB / MUL / DIV / MAXIMUM / MINIMUM / POW / SQUARED_DIFFERENCE incl. broadcast, scalar and
+      per-channel constants, MUL(A, A) -> SQUARE, ADD(A, A) -> MUL 2, fused activations as following nodes), RELU /
+      RELU6 / RELU_N1_TO_1 / RELU_0_TO_1 / LEAKY_RELU, HARD_SWISH, GELU; IsNodeSupported (float32 runtime tensors).
+      To do: CONV_2D, DEPTHWISE_CONV_2D, FULLY_CONNECTED, pooling, SOFTMAX, CONCATENATION, RESHAPE, MEAN, PAD,
+      RESIZE_*, TRANSPOSE, BATCH_MATMUL, ...
+- [x] Tensor layout: BUFFER storage of FLT4 channel slices, index ((s*H + y)*W + x)*B + b (upstream's BUFFER order);
+      host-side BHWC <-> slice conversion (`InferenceContext.ToDevice` / `FromDevice`)
+- [~] Tasks (`LiteRT.Gpu/Tasks`): `GpuOperation` (complete OpenCL C program + ordered kernel arguments + grid),
+      elementwise (upstream's GetOneInputCode / GetTwoInputCode / relu.cc expressions, broadcast of either operand),
+      operation selector. Others: see the graph item
+- [~] `InferenceContext` (one device buffer per value, constants uploaded once, programs cached by source, arguments
+      bound at build time, host conversion of partition inputs / outputs; no memory sharing yet) and `GpuDelegate`
+      (GetOpsToReplace: supported nodes -> PreviewDelegatePartitioning -> largest MaxDelegatedPartitions partitions;
+      a delegate kernel per partition). To do: `CompiledModel` GPU accelerator, OpenCL `TensorBuffer` type, fp16
+- [~] Golden validation on pocl: `GpuDelegateTests` (delegate_chain fully delegated; every float golden model with
+      delegated nodes matches upstream's outputs within 2e-4 relative: 49 of 188 so far)
 - [ ] Performance pass (needs a GPU)
 
 ## Phase 6 — Beyond the core
@@ -345,7 +356,7 @@ a real GPU and is out of reach in this container.
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1453 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1456 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

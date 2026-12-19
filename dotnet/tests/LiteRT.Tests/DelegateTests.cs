@@ -312,9 +312,13 @@ public unsafe class DelegateTests
     [Fact]
     public void FailingDelegateLeavesTheGraphOnCpu()
     {
-        var (it, model) = Build(new TestDelegate(failPrepare: true));
+        // The builder fails like upstream's; applied to a built interpreter, the error restores the CPU graph.
+        using var m = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "delegate_chain.tflite"));
+        Assert.Throws<TfLiteException>(() => new InterpreterBuilder(m, new BuiltinOpResolver()).AddDelegate(new TestDelegate(failPrepare: true)).Build());
+        var (it, model) = Build(null);
         using var _ = model;
         using var __ = it;
+        Assert.Equal(TfLiteStatus.DelegateError, it.ModifyGraphWithDelegate(new TestDelegate(failPrepare: true)));
         Assert.Equal(7, it.PrimarySubgraph.ExecutionPlan.Count);
         Assert.False(it.PrimarySubgraph.HasDelegates);
         RunAndCheck(it);

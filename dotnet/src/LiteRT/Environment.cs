@@ -8,8 +8,18 @@ public sealed class Environment : IDisposable
 
     public static Environment Create() => new();
 
-    /// <summary>Accelerators available in this build (CPU only until the GPU phase lands).</summary>
-    public HardwareAccelerator SupportedAccelerators => HardwareAccelerator.Cpu;
+    private HardwareAccelerator? _supported;
+
+    /// <summary>Accelerators available: CPU, and GPU when an OpenCL GPU device is present.</summary>
+    public HardwareAccelerator SupportedAccelerators => _supported ??= DetectAccelerators();
+
+    private static HardwareAccelerator DetectAccelerators()
+    {
+        var a = HardwareAccelerator.Cpu;
+        using var gpu = LiteRT.Gpu.Cl.GpuEnvironment.TryCreate();
+        if (gpu != null) a |= HardwareAccelerator.Gpu;
+        return a;
+    }
 
     public void Dispose() { }
 }

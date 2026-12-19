@@ -1,4 +1,4 @@
-// Port of litert/cc/litert_compiled_model.h / litert/runtime/compiled_model.cc (CPU path).
+// Port of litert/cc/litert_compiled_model.h / litert/runtime/compiled_model.cc (CPU path, GPU accelerator).
 // Host buffers that are 64-byte aligned and large enough are bound zero-copy as custom tensor
 // allocations (like upstream's SetCustomAllocationForTensor path); other buffers are copied
 // through a model-owned staging allocation.
@@ -20,11 +20,17 @@ public sealed unsafe class CompiledModel : IDisposable
     private readonly Dictionary<(Subgraph, int), (nint Ptr, long Capacity)> _staging = [];
     private readonly ExternalWeightLoader? _externalWeights;
 
+    private readonly LiteRT.Gpu.GpuDelegate? _gpu;
+
     private CompiledModel(Model model, Options options)
     {
         _model = model;
-        if ((options.HardwareAccelerators & HardwareAccelerator.Cpu) == 0 && options.HardwareAccelerators != HardwareAccelerator.None)
-            throw new LiteRtException(LiteRtStatus.ErrorUnsupported, $"Accelerator {options.HardwareAccelerators} is not available yet; only CPU is supported.");
+        var acc = options.HardwareAccelerators;
+        if ((acc & ~(HardwareAccelerator.Cpu | HardwareAccelerator.Gpu)) != 0)
+            throw new LiteRtException(LiteRtStatus.ErrorUnsupported, $"Accelerator {acc} is not available; the port supports CPU and GPU.");
+        bool wantGpu = (acc & HardwareAccelerator.Gpu) != 0, cpuFallback = (acc & HardwareAccelerator.Cpu) != 0 || acc == HardwareAccelerator.None;
+        if (wantGpu && options.Gpu.BufferStorageType == GpuOptions.StorageType.Texture2D)
+            throw new LiteRtException(LiteRtStatus.ErrorUnsupported, "GPU texture storage is not implemented; use buffers.");
         try
         {
             var resolver = new BuiltinOpResolver();
@@ -44,6 +50,7 @@ public sealed unsafe class CompiledModel : IDisposable
                 _interpreter.Dispose();
                 throw;
             }
+            if (wantGpu) _gpu = ApplyGpu(options.Gpu, cpuFallback);
         }
         catch (TfLiteException e)
         {
@@ -58,6 +65,36 @@ public sealed unsafe class CompiledModel : IDisposable
         }
         AllocateIfNeeded();
     }
+
+    /// <summary>
+    /// The GPU accelerator: the GPU delegate takes the supported partition, the CPU kernels run the rest (as the
+    /// interpreter-based upstream runtime does). Without a usable GPU, or for graphs the static-shape delegate
+    /// refuses, the model stays on the CPU when CPU is also requested and fails otherwise.
+    /// </summary>
+    private LiteRT.Gpu.GpuDelegate? ApplyGpu(GpuOptions o, bool cpuFallback)
+    {
+        var gpu = new LiteRT.Gpu.GpuDelegate(new LiteRT.Gpu.GpuDelegateOptions { AllowNonGpuDevices = o.AllowNonGpuDevices });
+        string? failure = null;
+        if (LiteRT.Gpu.Cl.GpuEnvironment.TryCreate(o.AllowNonGpuDevices) is { } probe) probe.Dispose();
+        else failure = "No OpenCL GPU device is available.";
+        if (failure == null)
+        {
+            var s = _interpreter.ModifyGraphWithDelegate(gpu);
+            if (s != TfLiteStatus.Ok) failure = $"The GPU delegate was not applied ({s}).{Details()}";
+            else if (gpu.DelegatedNodes.Count == 0) failure = "No operation of the model is supported by the GPU accelerator.";
+        }
+        _errors.Clear();
+        if (failure == null) return gpu;
+        gpu.Dispose();
+        if (cpuFallback) return null;
+        _interpreter.Dispose();
+        _externalWeights?.Dispose();
+        throw new LiteRtException(LiteRtStatus.ErrorUnsupported, failure);
+    }
+
+    /// <summary>Whether the GPU accelerator runs part of the model, and how many of its nodes.</summary>
+    public bool IsGpuAccelerated => _gpu != null;
+    public int GpuDelegatedNodeCount => _gpu?.DelegatedNodes.Count ?? 0;
 
     /// <summary>Port of <c>CompiledModel::Create</c>.</summary>
     public static CompiledModel Create(Environment env, Model model, Options? options = null) =>
@@ -309,6 +346,7 @@ public sealed unsafe class CompiledModel : IDisposable
     public void Dispose()
     {
         _interpreter.Dispose();
+        _gpu?.Dispose();
         _externalWeights?.Dispose();
         foreach (var p in _staging.Values) if (p.Ptr != 0) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)p.Ptr);
         _staging.Clear();

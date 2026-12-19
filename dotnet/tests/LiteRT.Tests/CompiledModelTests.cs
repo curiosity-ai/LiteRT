@@ -13,12 +13,46 @@ public class CompiledModelTests
     [InlineData("e2e_mlp")]
     [InlineData("e2e_attention")]
     [InlineData("concat")]
-    public void RunMatchesUpstream(string name)
+    public void RunMatchesUpstream(string name) => RunAndCompare(name, null);
+
+    /// <summary>The GPU accelerator (OpenCL; pocl's CPU device in containers) through the CompiledModel API.</summary>
+    [Theory]
+    [InlineData("e2e_cnn")]
+    [InlineData("e2e_mlp")]
+    [InlineData("e2e_attention")]
+    [InlineData("e2e_decoder")]
+    public void GpuAcceleratorRunMatchesUpstream(string name)
+    {
+        if (GpuClTests.Env() is not { } probe) return;
+        probe.Dispose();
+        var o = Options.Create();
+        o.HardwareAccelerators = HardwareAccelerator.Gpu | HardwareAccelerator.Cpu;
+        o.Gpu.AllowNonGpuDevices = true;
+        RunAndCompare(name, o, gpu: true);
+    }
+
+    [Fact]
+    public void GpuOnlyWithoutDeviceOrSupportFails()
+    {
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("string_compare.tflite"));
+        var o = Options.Create();
+        o.HardwareAccelerators = HardwareAccelerator.Gpu;
+        o.Gpu.AllowNonGpuDevices = true;
+        // No device, or no supported operation (string tensors): GPU-only fails; with CPU it falls back.
+        Assert.Throws<LiteRtException>(() => CompiledModel.Create(env, model, o));
+        o.HardwareAccelerators |= HardwareAccelerator.Cpu;
+        using var compiled = CompiledModel.Create(env, model, o);
+        Assert.False(compiled.IsGpuAccelerated);
+    }
+
+    private static void RunAndCompare(string name, Options? options, bool gpu = false)
     {
         var io = Npz.Load(Golden(name + ".npz"));
         using var env = Environment.Create();
         using var model = Model.CreateFromFile(Golden(name + ".tflite"));
-        using var compiled = CompiledModel.Create(env, model, HardwareAccelerator.Cpu);
+        using var compiled = options == null ? CompiledModel.Create(env, model, HardwareAccelerator.Cpu) : CompiledModel.Create(env, model, options);
+        Assert.Equal(gpu, compiled.IsGpuAccelerated);
         Assert.True(model.NumSignatures >= 1);
 
         var inputs = compiled.CreateInputBuffers();
@@ -39,7 +73,8 @@ public class CompiledModelTests
             var expected = io[$"output_{subgraphOutput}"].AsFloat();
             var actual = outputs[o].ToArray<float>();
             Assert.Equal(expected.Length, actual.Length);
-            for (int k = 0; k < expected.Length; k++) Assert.True(Math.Abs(expected[k] - actual[k]) < 1e-4, $"{name}[{k}]: {expected[k]} vs {actual[k]}");
+            for (int k = 0; k < expected.Length; k++)
+                Assert.True(Math.Abs(expected[k] - actual[k]) < (gpu ? 2e-4 * Math.Max(1, Math.Abs(expected[k])) : 1e-4), $"{name}[{k}]: {expected[k]} vs {actual[k]}");
         }
         Assert.True(compiled.LastInferenceDurationNanoseconds > 0);
         foreach (var b in inputs.Concat(outputs)) b.Dispose();
@@ -77,11 +112,12 @@ public class CompiledModelTests
     }
 
     [Fact]
-    public void RejectsNonCpuAccelerator()
+    public void RejectsUnavailableAccelerator()
     {
         using var env = Environment.Create();
         using var model = Model.CreateFromFile(Golden("relu.tflite"));
-        Assert.Throws<LiteRtException>(() => CompiledModel.Create(env, model, HardwareAccelerator.Gpu));
+        Assert.Throws<LiteRtException>(() => CompiledModel.Create(env, model, HardwareAccelerator.Npu));
+        Assert.True((env.SupportedAccelerators & HardwareAccelerator.Cpu) != 0);
     }
 
     private static unsafe byte* Ptr(TensorBuffer b) { fixed (byte* p = b.AsBytes()) return p; }

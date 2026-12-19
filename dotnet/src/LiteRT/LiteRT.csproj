@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../LiteRT.Runtime/LiteRT.Runtime.csproj" />
+    <ProjectReference Include="../LiteRT.Gpu/LiteRT.Gpu.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="LiteRT.Tests" />

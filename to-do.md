@@ -342,7 +342,15 @@ a real GPU and is out of reach in this container.
 - [~] `InferenceContext` (one device buffer per value, constants uploaded once, programs cached by source, arguments
       bound at build time, host conversion of partition inputs / outputs; no memory sharing yet) and `GpuDelegate`
       (GetOpsToReplace: supported nodes -> PreviewDelegatePartitioning -> largest MaxDelegatedPartitions partitions;
-      a delegate kernel per partition). To do: `CompiledModel` GPU accelerator, OpenCL `TensorBuffer` type, fp16
+      a delegate kernel per partition). To do: OpenCL `TensorBuffer` type (zero-copy device buffers), fp16
+      storage / arithmetic (`GpuOptions.Precision` is accepted, every setting computes in fp32), memory sharing
+      between values, GPU-side layout conversion
+- [x] `CompiledModel` GPU accelerator: `HardwareAccelerator.Gpu` applies the GPU delegate (CPU kernels run the rest);
+      `Gpu | Cpu` falls back to the CPU without a GPU or when the static-shape delegate refuses the graph, `Gpu`
+      alone throws; `Options.Gpu` (port of `GpuOptions`: Precision, BufferStorageType (Texture2D rejected),
+      AllowNonGpuDevices port extension); `Environment.SupportedAccelerators` reports Gpu when an OpenCL GPU exists;
+      `CompiledModel.IsGpuAccelerated`. Tests: `GpuAcceleratorRunMatchesUpstream` (e2e cnn / mlp / attention /
+      decoder), `GpuOnlyWithoutDeviceOrSupportFails`
 - [~] Golden validation on pocl: `GpuDelegateTests` (delegate_chain fully delegated; every float golden model with
       delegated nodes matches upstream's outputs within 2e-4 relative, 2e-3 with float16 runtime tensors, which the CPU rounds between ops:
       112 of 186 have nodes on the GPU (e2e_decoder 88 of 91 nodes),
@@ -381,7 +389,7 @@ a real GPU and is out of reach in this container.
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1457 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1462 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

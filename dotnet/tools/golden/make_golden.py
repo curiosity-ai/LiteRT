@@ -242,6 +242,8 @@ conv_case("conv2d_groups_dw", (1, 9, 9, 6), 12, 3, strides=2, groups=6, act="rel
 conv_case("conv2d_groups_dw_7x7", (2, 10, 10, 8), 8, 7, groups=8)
 conv_case("conv2d_5x5_same_stride2", (1, 15, 13, 6), 7, 5, strides=2)
 conv_case("conv2d_valid_stride2_c6to5", (1, 9, 9, 6), 5, 3, strides=2, padding="valid")
+conv_case("conv2d_stem_c3to16", (1, 40, 37, 3), 16, 3, strides=2, act="relu6")
+conv_case("conv2d_stem_c3to13", (2, 21, 30, 3), 13, 3, strides=2)
 
 
 @case("pad_then_valid_conv")

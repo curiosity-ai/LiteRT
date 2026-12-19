@@ -463,47 +463,82 @@ public static unsafe class DepthwiseConvKernel
         int oxa = Math.Min(outW, (padW + sw - 1) / sw);
         int lastX = inW - 1 - span + padW;
         int oxb = lastX < 0 ? oxa : Math.Max(oxa, Math.Min(outW, lastX / sw + 1));
-        for (; c <= outC - 16; c += 16)
+        // Outputs [oxa, oxq) go four at a time per 16-channel block; the others (edges, leftovers) one pixel at a time
+        // across up to four channel blocks, so their FMA chains stay independent (a single chain is latency-bound,
+        // which dominates small maps such as 6x6 with a 5x5 filter).
+        int oxq = oxa + (Math.Max(0, oxb - oxa) & ~3);
+        int cEnd = outC & ~15;
+        for (; c < cEnd; c += 16)
         {
             var bias = bData != null ? Vector512.Load(bData + c) : Vector512<float>.Zero;
             float* inC0 = inB + c;
-            for (int ox = 0; ox < outW; ox++)
+            for (int ox = oxa; ox < oxq; ox += 4)
             {
-                if (ox == oxa)
-                {
-                    for (; ox + 4 <= oxb; ox += 4)
-                    {
-                        var a0 = bias; var a1 = bias; var a2 = bias; var a3 = bias;
-                        long o = (long)(ox * sw - padW) * inC;
-                        for (int ky = kyStart; ky < kyEnd; ky++)
-                        {
-                            float* xr = inC0 + (long)(iy0 + dh * ky) * rowStride + o;
-                            float* fr = fData + (long)ky * fw * outC + c;
-                            for (int kx = 0; kx < fw; kx++)
-                                Tap(xr + kx * dx, px, Vector512.Load(fr + (long)kx * outC), ref a0, ref a1, ref a2, ref a3);
-                        }
-                        float* d = dstRow + (long)ox * outC + c;
-                        Clamp(a0, lo, hi).Store(d);
-                        Clamp(a1, lo, hi).Store(d + outC);
-                        Clamp(a2, lo, hi).Store(d + 2 * outC);
-                        Clamp(a3, lo, hi).Store(d + 3 * outC);
-                    }
-                    if (ox >= outW) break;
-                }
-                int ix0 = ox * sw - padW;
-                var acc = bias;
+                var a0 = bias; var a1 = bias; var a2 = bias; var a3 = bias;
+                long o = (long)(ox * sw - padW) * inC;
                 for (int ky = kyStart; ky < kyEnd; ky++)
                 {
-                    float* xr = inC0 + (long)(iy0 + dh * ky) * rowStride;
+                    float* xr = inC0 + (long)(iy0 + dh * ky) * rowStride + o;
                     float* fr = fData + (long)ky * fw * outC + c;
                     for (int kx = 0; kx < fw; kx++)
+                        Tap(xr + kx * dx, px, Vector512.Load(fr + (long)kx * outC), ref a0, ref a1, ref a2, ref a3);
+                }
+                float* d = dstRow + (long)ox * outC + c;
+                Clamp(a0, lo, hi).Store(d);
+                Clamp(a1, lo, hi).Store(d + outC);
+                Clamp(a2, lo, hi).Store(d + 2 * outC);
+                Clamp(a3, lo, hi).Store(d + 3 * outC);
+            }
+        }
+        for (int ox = 0; ox < outW; ox++)
+        {
+            if (ox == oxa && oxq > oxa) ox = oxq;
+            if (ox >= outW) break;
+            int ix0 = ox * sw - padW;
+            int kxs = 0, kxe = fw;
+            while (kxs < fw && ix0 + dw * kxs < 0) kxs++;
+            while (kxe > kxs && ix0 + dw * (kxe - 1) >= inW) kxe--;
+            float* dst = dstRow + (long)ox * outC;
+            int cc = 0;
+            for (; cc + 64 <= cEnd; cc += 64)
+            {
+                Vector512<float> s0, s1, s2, s3;
+                if (bData != null)
+                {
+                    s0 = Vector512.Load(bData + cc); s1 = Vector512.Load(bData + cc + 16);
+                    s2 = Vector512.Load(bData + cc + 32); s3 = Vector512.Load(bData + cc + 48);
+                }
+                else s0 = s1 = s2 = s3 = Vector512<float>.Zero;
+                for (int ky = kyStart; ky < kyEnd; ky++)
+                {
+                    float* xr = inB + (long)(iy0 + dh * ky) * rowStride + cc;
+                    float* fr = fData + (long)ky * fw * outC + cc;
+                    for (int kx = kxs; kx < kxe; kx++)
                     {
-                        int ix = ix0 + dw * kx;
-                        if ((uint)ix >= (uint)inW) continue;
-                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(xr + (long)ix * inC), Vector512.Load(fr + (long)kx * outC), acc);
+                        float* xp = xr + (long)(ix0 + dw * kx) * inC;
+                        float* fp = fr + (long)kx * outC;
+                        s0 = Vector512.FusedMultiplyAdd(Vector512.Load(xp), Vector512.Load(fp), s0);
+                        s1 = Vector512.FusedMultiplyAdd(Vector512.Load(xp + 16), Vector512.Load(fp + 16), s1);
+                        s2 = Vector512.FusedMultiplyAdd(Vector512.Load(xp + 32), Vector512.Load(fp + 32), s2);
+                        s3 = Vector512.FusedMultiplyAdd(Vector512.Load(xp + 48), Vector512.Load(fp + 48), s3);
                     }
                 }
-                Clamp(acc, lo, hi).Store(dstRow + (long)ox * outC + c);
+                Clamp(s0, lo, hi).Store(dst + cc);
+                Clamp(s1, lo, hi).Store(dst + cc + 16);
+                Clamp(s2, lo, hi).Store(dst + cc + 32);
+                Clamp(s3, lo, hi).Store(dst + cc + 48);
+            }
+            for (; cc < cEnd; cc += 16)
+            {
+                var acc = bData != null ? Vector512.Load(bData + cc) : Vector512<float>.Zero;
+                for (int ky = kyStart; ky < kyEnd; ky++)
+                {
+                    float* xr = inB + (long)(iy0 + dh * ky) * rowStride + cc;
+                    float* fr = fData + (long)ky * fw * outC + cc;
+                    for (int kx = kxs; kx < kxe; kx++)
+                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(xr + (long)(ix0 + dw * kx) * inC), Vector512.Load(fr + (long)kx * outC), acc);
+                }
+                Clamp(acc, lo, hi).Store(dst + cc);
             }
         }
         return c;

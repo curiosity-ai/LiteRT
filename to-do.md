@@ -370,6 +370,13 @@ CPU: closing the XNNPACK gap (in progress)
   q_efficientnet_b0 1.06-1.14x; T=4 f_densenet121 1.00x, f_efficientnet_b0 1.01x, q_efficientnet_b0 1.11x,
   h_mobilenet_v3_small 1.12x, mobilenet_v2_int8 1.17x (faster than XNNPACK at T=1, so its T=4 gap is scaling: isolated
   T=4 layers sum to 0.97 ms, in order 1.31 ms)
+- [x] Float stem conv (DirectSmallC) with at most 16 channels left: eight pixels x 16 channels per step instead of
+      32-channel blocks half on padding (224x224x3 -> 16: 175 -> 98 us, XNNPACK 114). Float depthwise RowAny: pixels
+      without a full four-pixel interior run go one at a time across four 16-channel blocks (independent FMA chains)
+      instead of one latency-bound chain per block (6x6x240 5x5 dominated MobileNetV3's depthwise). Interleaved:
+      f_mobilenet_v3_small T=1 1.16x -> 0.90x, T=4 0.80x; f_efficientnet_b0 T=1 1.00x, T=4 0.93x; h_mobilenet_v3_small
+      T=1 0.92x, T=4 1.07x. Goldens `conv2d_stem_c3to16`, `conv2d_stem_c3to13`; small-map cases in
+      FloatDepthwiseMatchesReference
 - Investigated, not adopted: splitting threaded GEMMs by weight panels when W > A + C (f_densenet121 T=4 slightly
   worse), pinning workers to CPUs (inconclusive within noise). Measured: at T=4, MobileNetV2's layers cost ~1.9x their
   isolated time in sequence (isolated sum 1.33 ms, in order 2.5 ms) and DenseNet121's convs 2.3x, from activations /

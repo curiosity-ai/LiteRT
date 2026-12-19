@@ -531,6 +531,13 @@ internal static unsafe class DirectSmallC
                 {
                     if (ox == oxa)
                     {
+                        if (outC - cb <= 16)
+                        {
+                            // At most 16 channels left: eight pixels x 16 channels per step (no FMAs on padding).
+                            for (; ox + 8 <= oxb; ox += 8)
+                                Row8x16(inB, a.W + cb, orow + (long)ox * outC + cb, iy0, ox * sw - padW, kys, kye, fw * inC,
+                                    inW, inC, outCp, outC, outC - cb, px, b0, lo, hi);
+                        }
                         for (; ox + 4 <= oxb; ox += 4)
                         {
                             Vector512<float> c00 = b0, c01 = b1, c10 = b0, c11 = b1, c20 = b0, c21 = b1, c30 = b0, c31 = b1;
@@ -577,6 +584,49 @@ internal static unsafe class DirectSmallC
                 }
             }
         }
+    }
+
+    /// <summary>Eight adjacent output pixels (all taps inside the image horizontally) x the first 16 channels of a block.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Row8x16(float* inB, float* w, float* dst, int iy0, int ix0, int kys, int kye, int rowTaps, int inW, int inC,
+        int outCp, int outC, int n, long px, Vector512<float> bias, Vector512<float> lo, Vector512<float> hi)
+    {
+        Vector512<float> c0 = bias, c1 = bias, c2 = bias, c3 = bias, c4 = bias, c5 = bias, c6 = bias, c7 = bias;
+        for (int ky = kys; ky < kye; ky++)
+        {
+            float* xr = inB + ((long)(iy0 + ky) * inW + ix0) * inC;
+            float* wr = w + (long)ky * rowTaps * outCp;
+            for (int t = 0; t < rowTaps; t++)
+            {
+                var wv = Vector512.Load(wr + (long)t * outCp);
+                float* x = xr + t;
+                c0 = Vector512.FusedMultiplyAdd(Vector512.Create(x[0]), wv, c0);
+                c1 = Vector512.FusedMultiplyAdd(Vector512.Create(x[px]), wv, c1);
+                c2 = Vector512.FusedMultiplyAdd(Vector512.Create(x[2 * px]), wv, c2);
+                c3 = Vector512.FusedMultiplyAdd(Vector512.Create(x[3 * px]), wv, c3);
+                c4 = Vector512.FusedMultiplyAdd(Vector512.Create(x[4 * px]), wv, c4);
+                c5 = Vector512.FusedMultiplyAdd(Vector512.Create(x[5 * px]), wv, c5);
+                c6 = Vector512.FusedMultiplyAdd(Vector512.Create(x[6 * px]), wv, c6);
+                c7 = Vector512.FusedMultiplyAdd(Vector512.Create(x[7 * px]), wv, c7);
+            }
+        }
+        Store16(dst, n, c0, lo, hi);
+        Store16(dst + outC, n, c1, lo, hi);
+        Store16(dst + 2L * outC, n, c2, lo, hi);
+        Store16(dst + 3L * outC, n, c3, lo, hi);
+        Store16(dst + 4L * outC, n, c4, lo, hi);
+        Store16(dst + 5L * outC, n, c5, lo, hi);
+        Store16(dst + 6L * outC, n, c6, lo, hi);
+        Store16(dst + 7L * outC, n, c7, lo, hi);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Store16(float* dst, int n, Vector512<float> v, Vector512<float> lo, Vector512<float> hi)
+    {
+        v = Avx512F.Min(hi, Avx512F.Max(lo, v));
+        if (n >= 16) { v.Store(dst); return; }
+        var idx = Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        Avx512F.MaskStore(dst, Vector512.LessThan(idx, Vector512.Create(n)).AsSingle(), v);
     }
 
     /// <summary>Stores min(max(v, lo), hi) (std:: semantics) for the first <paramref name="n"/> (≥ 1) of 32 channels.</summary>

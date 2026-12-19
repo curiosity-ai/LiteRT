@@ -242,6 +242,11 @@ public unsafe class OptimizedVsReferenceTests
     [InlineData(18, 27, 40, 2, 1, TfLitePadding.Same, 5)]
     [InlineData(14, 20, 48, 1, 2, TfLitePadding.Valid, 5)]
     [InlineData(16, 16, 24, 1, 1, TfLitePadding.Same, 7)]
+    // Small maps: every output has taps outside the image (pixel-at-a-time path over 64-channel groups).
+    [InlineData(6, 6, 240, 1, 1, TfLitePadding.Same, 5)]
+    [InlineData(3, 3, 88, 1, 1, TfLitePadding.Same, 5)]
+    [InlineData(6, 7, 152, 2, 1, TfLitePadding.Same, 5)]
+    [InlineData(5, 9, 72, 1, 1, TfLitePadding.Same, 3)]
     public void FloatDepthwiseMatchesReference(int h, int w, int c, int stride, int dilation, TfLitePadding padding, int k = 3)
     {
         int fh = k, fw = k;

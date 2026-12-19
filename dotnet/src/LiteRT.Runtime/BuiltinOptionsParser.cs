@@ -484,6 +484,46 @@ public static class BuiltinOptionsParser
                 if (!o.IsNull) p.ReduceFunction = (int)o.ReduceFunction;
                 return p;
             }
+            case BuiltinOperator.Rnn:
+            {
+                var p = new TfLiteRNNParams();
+                var o = op.BuiltinOptionsAsRNNOptions;
+                if (!o.IsNull) { p.Activation = ConvertActivation(o.FusedActivationFunction); p.AsymmetricQuantizeInputs = o.AsymmetricQuantizeInputs; }
+                return p;
+            }
+            case BuiltinOperator.UnidirectionalSequenceRnn:
+            {
+                var p = new TfLiteSequenceRNNParams();
+                var o = op.BuiltinOptionsAsSequenceRNNOptions;
+                if (!o.IsNull)
+                {
+                    p.TimeMajor = o.TimeMajor; p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.AsymmetricQuantizeInputs = o.AsymmetricQuantizeInputs;
+                }
+                return p;
+            }
+            case BuiltinOperator.BidirectionalSequenceRnn:
+            {
+                var p = new TfLiteBidirectionalSequenceRNNParams();
+                var o = op.BuiltinOptionsAsBidirectionalSequenceRNNOptions;
+                if (!o.IsNull)
+                {
+                    p.TimeMajor = o.TimeMajor; p.MergeOutputs = o.MergeOutputs; p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.AsymmetricQuantizeInputs = o.AsymmetricQuantizeInputs;
+                }
+                return p;
+            }
+            case BuiltinOperator.Svdf:
+            {
+                var p = new TfLiteSVDFParams();
+                var o = op.BuiltinOptionsAsSVDFOptions;
+                if (!o.IsNull)
+                {
+                    p.Rank = o.Rank; p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.AsymmetricQuantizeInputs = o.AsymmetricQuantizeInputs;
+                }
+                return p;
+            }
             case BuiltinOperator.RandomUniform:
             case BuiltinOperator.RandomStandardNormal:
             case BuiltinOperator.Multinomial:

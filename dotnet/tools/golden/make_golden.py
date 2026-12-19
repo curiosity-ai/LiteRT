@@ -915,6 +915,95 @@ def _():
     m.output(q1, q2, d1, d2)
     return m.build(), [randn(2, 3, 4)]
 
+def _rnn_weights(m, prefix, units, in_size):
+    return (m.const(prefix + "w", randn(units, in_size, scale=0.4)), m.const(prefix + "r", randn(units, units, scale=0.3)),
+            m.const(prefix + "b", randn(units, scale=0.2)))
+
+
+@case("rnn")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["rnn"] = 3
+    m = hand_model()
+    x = m.input("x", [2, 5], np.float32)
+    w, r, b = _rnn_weights(m, "", 4, 5)
+    h = m.tensor("h", [2, 4], np.float32, variable=True)
+    o = m.tensor("o", [2, 4], np.float32)
+    opt = fb.RNNOptionsT(); opt.fusedActivationFunction = fb.ActivationFunctionType.TANH
+    m.op("RNN", [x, w, r, b, h], [o], "RNNOptions", opt)
+    m.output(o)
+    return m.build(), [randn(2, 5)]
+
+
+@case("sequence_rnn")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["sequence_rnn"] = 2
+    m = hand_model()
+    x = m.input("x", [3, 2, 5], np.float32)
+    outs = []
+    for i, tm in enumerate([True, False]):
+        w, r, b = _rnn_weights(m, f"s{i}", 4, 5)
+        h = m.tensor(f"h{i}", [2 if tm else 3, 4], np.float32, variable=True)
+        o = m.tensor(f"o{i}", [3, 2, 4], np.float32)
+        opt = fb.SequenceRNNOptionsT(); opt.timeMajor = tm
+        opt.fusedActivationFunction = fb.ActivationFunctionType.RELU if tm else fb.ActivationFunctionType.TANH
+        m.op("UNIDIRECTIONAL_SEQUENCE_RNN", [x, w, r, b, h], [o], "SequenceRNNOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(3, 2, 5)]
+
+
+@case("bidirectional_rnn")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["bidirectional_rnn"] = 2
+    m = hand_model()
+    x = m.input("x", [4, 2, 5], np.float32)
+    aux = m.input("aux", [4, 2, 5], np.float32)
+    outs = []
+    for i, (tm, merge, use_aux, aux_w) in enumerate([(True, True, False, False), (False, False, False, False),
+                                                     (True, False, True, False), (False, True, True, True)]):
+        fw = _rnn_weights(m, f"f{i}", 3, 5)
+        bw = _rnn_weights(m, f"b{i}", 4, 5)
+        batch, time = (2, 4) if tm else (4, 2)
+        fh = m.tensor(f"fh{i}", [batch, 3], np.float32, variable=True)
+        bh = m.tensor(f"bh{i}", [batch, 4], np.float32, variable=True)
+        fa = m.const(f"fa{i}", randn(3, 5, scale=0.3)) if aux_w else -1
+        ba = m.const(f"ba{i}", randn(4, 5, scale=0.3)) if aux_w else -1
+        ins = [x, *fw, fh, *bw, bh, aux if use_aux else -1, fa, ba]
+        o1 = m.tensor(f"fo{i}", [4, 2, 7 if merge else 3], np.float32)
+        res = [o1]
+        if not merge:
+            res.append(m.tensor(f"bo{i}", [4, 2, 4], np.float32))
+        opt = fb.BidirectionalSequenceRNNOptionsT(); opt.timeMajor = tm; opt.mergeOutputs = merge
+        opt.fusedActivationFunction = fb.ActivationFunctionType.TANH
+        m.op("BIDIRECTIONAL_SEQUENCE_RNN", ins, res, "BidirectionalSequenceRNNOptions", opt)
+        outs.extend(res)
+    m.output(*outs)
+    return m.build(), [randn(4, 2, 5), randn(4, 2, 5)]
+
+@case("svdf")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["svdf"] = 4
+    m = hand_model()
+    x = m.input("x", [2, 6], np.float32)
+    outs = []
+    for i, (rank, units, memory, bias) in enumerate([(1, 4, 5, True), (2, 3, 4, False)]):
+        filters = rank * units
+        wf = m.const(f"wf{i}", randn(filters, 6, scale=0.4))
+        wt = m.const(f"wt{i}", randn(filters, memory, scale=0.4))
+        b = m.const(f"b{i}", randn(units, scale=0.2)) if bias else -1
+        st = m.tensor(f"st{i}", [2, memory * filters], np.float32, variable=True)
+        o = m.tensor(f"o{i}", [2, units], np.float32)
+        opt = fb.SVDFOptionsT(); opt.rank = rank
+        opt.fusedActivationFunction = fb.ActivationFunctionType.RELU if bias else fb.ActivationFunctionType.NONE
+        m.op("SVDF", [x, wf, wt, b, st], [o], "SVDFOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(2, 6)]
+
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")
 def _():

@@ -58,6 +58,14 @@ public static unsafe class KernelUtil
     public static int NumDimensions(TfLiteTensor t) => t.Dims.Length;
     public static int SizeOfDimension(TfLiteTensor t, int dim) => t.Dims[dim];
 
+    /// <summary>Port of GetVariableInput: an input that must be a variable (state) tensor.</summary>
+    public static TfLiteTensor GetVariableInput(TfLiteContext context, TfLiteNode node, int index)
+    {
+        var t = GetInput(context, node, index);
+        EnsureMsg(t.IsVariable, $"Input {index} must be a variable tensor.");
+        return t;
+    }
+
     public static TfLiteTensor GetInput(TfLiteContext context, TfLiteNode node, int index)
     {
         if (index < 0 || index >= node.Inputs.Length) Fail($"Input index {index} out of range.");

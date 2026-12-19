@@ -101,6 +101,10 @@ public sealed partial class BuiltinOpResolver
         add(BuiltinOperator.Conv3D, Conv3DKernel.Register());
         add(BuiltinOperator.Conv3DTranspose, Conv3DTransposeKernel.Register());
         add(BuiltinOperator.Dilate, DilateKernel.Register());
+        add(BuiltinOperator.Rnn, RnnKernel.Register());
+        add(BuiltinOperator.UnidirectionalSequenceRnn, UnidirectionalSequenceRnnKernel.Register());
+        add(BuiltinOperator.BidirectionalSequenceRnn, BidirectionalSequenceRnnKernel.Register());
+        add(BuiltinOperator.Svdf, SvdfKernel.Register());
 #pragma warning disable CS0618 // deprecated in schema.fbs, still registered upstream
         add(BuiltinOperator.ReduceWindow, ReduceWindowKernel.Register());
 #pragma warning restore CS0618

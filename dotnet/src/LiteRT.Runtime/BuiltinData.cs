@@ -120,6 +120,14 @@ public sealed class TfLiteConv3DParams
     public TfLiteFusedActivation Activation;
 }
 public sealed class TfLiteReduceWindowParams { public int ReduceFunction; }
+public sealed class TfLiteRNNParams { public TfLiteFusedActivation Activation; public bool AsymmetricQuantizeInputs; }
+public sealed class TfLiteSequenceRNNParams { public bool TimeMajor; public TfLiteFusedActivation Activation; public bool AsymmetricQuantizeInputs; }
+public sealed class TfLiteBidirectionalSequenceRNNParams
+{
+    public bool TimeMajor, MergeOutputs, AsymmetricQuantizeInputs;
+    public TfLiteFusedActivation Activation;
+}
+public sealed class TfLiteSVDFParams { public int Rank; public TfLiteFusedActivation Activation; public bool AsymmetricQuantizeInputs; }
 public sealed class TfLiteRandomParams { public long Seed, Seed2; }
 public sealed class TfLiteUniqueParams { public TfLiteType IndexOutType = TfLiteType.Int32; }
 public sealed class TfLiteIfParams { public int ThenSubgraphIndex, ElseSubgraphIndex; }

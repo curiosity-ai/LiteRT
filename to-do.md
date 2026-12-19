@@ -525,7 +525,9 @@ Correctness work that can be validated here (pocl):
       `LstmCellState` / `LstmCellActivation`). Port note: like the CPU kernel, the port writes activation / state back
       into the prev_activation / prev_state inputs after each run (upstream's GPU delegate does not, and so diverges
       from the CPU kernel from the second invoke); `lstm_basic` (3 invokes) matches upstream
-- [ ] LSTM with int8 weights (upstream FULLY_CONNECTED_INT8) stays on the CPU
+- [x] LSTM with int8 weights (upstream FULLY_CONNECTED_INT8, scale · (q − zp) in float; the port dequantizes the
+      per-tensor weights once with the same float arithmetic and runs the float FC task). Golden `lstm_hybrid_batch1`
+      (3 stateful invokes) runs on the GPU within 3e-2 of the CPU's hybrid kernel (which quantizes inputs on the fly)
 - [x] Quantized-model mode (upstream `allow_quant_ops`, on by default as TFLITE_GPU_EXPERIMENTAL_FLAGS_ENABLE_QUANT):
       `GpuDelegateOptions.EnableQuantizedInference`. int8 / uint8 runtime tensors become float values with
       `PopulateQuantParams` ranges; QUANTIZE and runtime DEQUANTIZE parse to QUANTIZE_AND_DEQUANTIZE (elementwise

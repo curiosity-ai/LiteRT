@@ -1390,6 +1390,24 @@ def _():
     return m.build(), [randn(1, 5)]
 
 
+@case("lstm_hybrid_batch1")
+def _():
+    # Batch-1 LSTM ops with int8 weights (dynamic-range / hybrid kernel on the CPU), three stateful invokes: peephole +
+    # projection, and CIFG + layer norm. The GPU delegate runs them in float (FULLY_CONNECTED_INT8 weights).
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["lstm_hybrid_batch1"] = 3
+    m = hand_model()
+    x = m.input("x", [1, 5], np.float32)
+    outs = []
+    for i, (kw, n_cell, n_out) in enumerate([(dict(peephole=True, proj=True), 8, 4), (dict(cifg=True, ln=True), 8, 8)]):
+        o = m.tensor(f"o{i}", [1, n_out], np.float32)
+        opt = fb.LSTMOptionsT(); opt.fusedActivationFunction = fb.ActivationFunctionType.TANH
+        m.op("LSTM", [x] + _lstm_inputs(m, "h%d" % i, 5, n_cell, n_out, 1, q8=True, **kw), [o], "LSTMOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(1, 5)]
+
+
 @case("lstm_variants")
 def _():
     from ai_edge_litert import schema_py_generated as fb

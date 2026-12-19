@@ -19,7 +19,7 @@ public class GpuDelegateTests(ITestOutputHelper output)
     private static int RunGolden(string name, out string details) => RunGolden(name, out details, out _);
 
     private static int RunGolden(string name, out string details, out int totalNodes, string? dir = null,
-        int maxPartitions = 1, List<BuiltinOperator>? plan = null)
+        int maxPartitions = 1, List<BuiltinOperator>? plan = null, float? tolerance = null)
     {
         dir ??= GoldenTests.GoldenDir;
         using var model = FlatBufferModel.BuildFromFile(Path.Combine(dir, name + ".tflite"));
@@ -43,7 +43,7 @@ public class GpuDelegateTests(ITestOutputHelper output)
         bool halfTensors = false;
         foreach (var t in it.PrimarySubgraph.Tensors)
             if (t is { Type: TfLiteType.Float16, AllocationType: not TfLiteAllocationType.MmapRo }) halfTensors = true;
-        float tol = halfTensors ? 2e-3f : 2e-4f;
+        float tol = tolerance ?? (halfTensors ? 2e-3f : 2e-4f);
         for (int o = 0; o < it.Outputs.Count; o++)
         {
             if (!io.TryGetValue($"output_{o}", out var exp) || exp.Kind != 'f' || exp.ElementSize != 4) continue;
@@ -123,6 +123,9 @@ public class GpuDelegateTests(ITestOutputHelper output)
         if (!HaveOpenCL()) return;
         Assert.Equal(3, RunGolden("lstm_batch1", out _, out int nodes));
         Assert.Equal(3, nodes);
+        // int8 weights (FULLY_CONNECTED_INT8 upstream): the GPU computes in float, the CPU's hybrid kernel quantizes the
+        // inputs on the fly, so outputs agree to the input quantization error only.
+        Assert.Equal(2, RunGolden("lstm_hybrid_batch1", out _, out _, tolerance: 3e-2f));
         // BASIC kernel: the float LSTM is delegated, the quantized one (int16 state) stays on the CPU.
         Assert.Equal(1, RunGolden("lstm_basic", out _, out _));
         using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "lstm_variants.tflite"));

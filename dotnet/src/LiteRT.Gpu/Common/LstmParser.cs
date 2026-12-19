@@ -15,7 +15,7 @@ internal interface IVariableInputParser
 }
 
 /// <summary>LSTMOperationParser (full kernel).</summary>
-internal sealed class LstmOperationParser : IOperationParser, IVariableInputParser
+internal sealed unsafe class LstmOperationParser : IOperationParser, IVariableInputParser
 {
     // lstm_shared.h (full kernel) tensor indices.
     private const int Input = 0, InputToInputW = 1, InputToForgetW = 2, InputToCellW = 3, InputToOutputW = 4,
@@ -59,13 +59,12 @@ internal sealed class LstmOperationParser : IOperationParser, IVariableInputPars
         if (cs.Dims.Length == 0 || cs.Dims[0] != 1) throw new GpuDelegateException("Batched execution is not supported for LSTM");
         if (!cs.IsVariable || !context.GetTensor(node.Inputs[OutputState]).IsVariable)
             throw new GpuDelegateException("LSTM state tensors must be variable tensors.");
-        // Port note: upstream reads int8 weights as FULLY_CONNECTED_INT8; the port's GPU tasks take float weights only.
         for (int i = 1; i < node.Inputs.Length; i++)
         {
             if (i is OutputState or CellState || node.Inputs[i] < 0) continue;
             var t = context.GetTensor(node.Inputs[i]);
             if (t.AllocationType != TfLiteAllocationType.MmapRo) throw new GpuDelegateException("LSTM weights must be constant.");
-            if (t.Type != TfLiteType.Float32) throw new GpuDelegateException("Only float LSTM weights are supported.");
+            if (!ObjectReader.IsReadableConstant(t)) throw new GpuDelegateException($"Unsupported LSTM weight type {t.Type}.");
         }
     }
 
@@ -158,13 +157,27 @@ internal sealed class LstmOperationParser : IOperationParser, IVariableInputPars
 
     private static Value Similar(GraphFloat32 graph, Value v) => graph.NewValue(v.Shape);
 
-    /// <summary>GetFullyConnectedNode (float weights): weights [N, K] as in TfLite.</summary>
+    /// <summary>
+    /// GetFullyConnectedNode: weights [N, K] as in TfLite. Per-tensor int8 weights are upstream's FULLY_CONNECTED_INT8,
+    /// whose kernel uses scale · (q − zero_point) computed in float. Port note: the port dequantizes them once here, with
+    /// the same float arithmetic, and runs the float FULLY_CONNECTED task.
+    /// </summary>
     private static Node FullyConnected(GraphFloat32 graph, ObjectReader reader, TfLiteNode tfNode, int weights, int bias)
     {
         var wt = reader.GetInputTensor(weights);
+        float[] w;
+        if (wt.Type == TfLiteType.Int8 && wt.Quantization.Affine is not { Scale.Length: > 1 })
+        {
+            w = new float[wt.NumElements];
+            float scale = wt.Params.Scale;
+            int zp = wt.Params.ZeroPoint;
+            var q = new ReadOnlySpan<sbyte>(wt.Data, w.Length);
+            for (int i = 0; i < w.Length; i++) w[i] = scale * (q[i] - zp);
+        }
+        else w = reader.ConstantFloats(weights);
         return graph.NewNode(OperationType.FullyConnected, new FullyConnectedAttributes
         {
-            Weights = reader.ConstantFloats(weights), N = wt.Dims[0], K = wt.Dims[1],
+            Weights = w, N = wt.Dims[0], K = wt.Dims[1],
             Bias = bias >= 0 && Has(tfNode, bias) ? reader.ConstantFloats(bias) : null,
         });
     }

@@ -383,9 +383,27 @@ public static unsafe class FullyConnectedKernel
         int k = filter.Dims[1];
         int n = filter.Dims[0];
         int m = (int)(input.NumElements / k);
+        CalculateActivationRange(p.Activation, out float min, out float max);
+        if (!data.PackedIsConstant && m <= 4 && (long)n * k < (1L << 20))
+        {
+            // Port note: runtime weights with a few input rows (e.g. weights from a DEQUANTIZE of fp16 constants)
+            // are multiplied directly instead of being repacked for the GEMM on every invoke.
+            float* w = (float*)filter.Data, x = (float*)input.Data, o = (float*)output.Data;
+            float* bp = bias != null ? (float*)bias.Data : null;
+            for (int i = 0; i < m; i++)
+            {
+                var xr = new ReadOnlySpan<float>(x + (long)i * k, k);
+                for (int j = 0; j < n; j++)
+                {
+                    float v = System.Numerics.Tensors.TensorPrimitives.Dot(new ReadOnlySpan<float>(w + (long)j * k, k), xr);
+                    if (bp != null) v += bp[j];
+                    o[(long)i * n + j] = ActivationFunctionWithMinMax(v, min, max);
+                }
+            }
+            return TfLiteStatus.Ok;
+        }
         if (!data.PackedIsConstant)
             data.Packed.PackRowMajorNK((float*)filter.Data, n, k, k);
-        CalculateActivationRange(p.Activation, out float min, out float max);
         Gemm.Run(m, n, k, (float*)input.Data, k, data.Packed, (float*)output.Data, n,
             bias != null ? (float*)bias.Data : null, min, max, context.CpuBackendContext);
         return TfLiteStatus.Ok;

@@ -272,10 +272,35 @@ public static unsafe class DepthwiseConvKernel
                 }
                 else
                 {
-                    for (int ic = 0; ic < inC; ic++)
-                        for (int m = 0; m < dm; m++)
+                    int oc0 = 0;
+                    if (Avx2.IsSupported && Fma.IsSupported)
+                    {
+                        // 8 output channels at a time; lane oc reads input channel oc / dm (gather).
+                        for (; oc0 + 8 <= outC; oc0 += 8)
                         {
-                            int oc = m + ic * dm;
+                            var idx = Vector256.Create(
+                                (oc0 + 0) / dm, (oc0 + 1) / dm, (oc0 + 2) / dm, (oc0 + 3) / dm,
+                                (oc0 + 4) / dm, (oc0 + 5) / dm, (oc0 + 6) / dm, (oc0 + 7) / dm);
+                            var acc = Vector256<float>.Zero;
+                            for (int ky = kyStart; ky < kyEnd; ky++)
+                            {
+                                float* irow = inB + (long)(iy0 + dh * ky) * inW * inC;
+                                float* frow = fData + (long)ky * fw * outC + oc0;
+                                for (int kx = kxStart; kx < kxEnd; kx++)
+                                {
+                                    var x = Avx2.GatherVector256(irow + (long)(ix0 + dw * kx) * inC, idx, 4);
+                                    acc = Fma.MultiplyAdd(x, Vector256.Load(frow + (long)kx * outC), acc);
+                                }
+                            }
+                            if (bData != null) acc += Vector256.Load(bData + oc0);
+                            acc = Vector256.ConditionalSelect(Vector256.LessThan(acc, lo256), lo256, acc);
+                            acc = Vector256.ConditionalSelect(Vector256.LessThan(hi256, acc), hi256, acc);
+                            acc.Store(dst + oc0);
+                        }
+                    }
+                    for (int oc = oc0; oc < outC; oc++)
+                    {
+                        int ic = oc / dm;
                             dst[oc] = Scalar(inB, fData, bData, ic, oc, iy0, ix0, kyStart, kyEnd, kxStart, kxEnd, inW, inC, fw, outC, dh, dw, actMin, actMax);
                         }
                 }

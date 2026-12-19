@@ -41,6 +41,90 @@ internal static unsafe class SubByteDot
         return sum;
     }
 
+    /// <summary>
+    /// Σ w[i]·(v[i] − 128) for int8 weights and (x + 128)-offset uint8 activations (the hybrid kernels' quantized
+    /// rows): exact in int32 for n &lt; 2^16.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static int DotI8Biased(sbyte* w, byte* v, int n)
+    {
+        int i = 0;
+        int sum = 0;
+        if (AvxVnni.V512.IsSupported && n >= 64)
+        {
+            // Σ w·v − 128·Σ w, both by u8 x s8 dot products.
+            var acc = Vector512<int>.Zero;
+            var ws = Vector512<int>.Zero;
+            var ones = Vector512.Create((byte)1);
+            for (; i + 64 <= n; i += 64)
+            {
+                var vw = Vector512.Load(w + i);
+                acc = AvxVnni.V512.MultiplyWideningAndAdd(acc, Vector512.Load(v + i), vw);
+                ws = AvxVnni.V512.MultiplyWideningAndAdd(ws, ones, vw);
+            }
+            sum = Vector512.Sum(acc) - 128 * Vector512.Sum(ws);
+        }
+        if (Avx2.IsSupported && n - i >= 16)
+        {
+            var acc = Vector256<int>.Zero;
+            var bias = Vector128.Create((byte)0x80);
+            for (; i + 16 <= n; i += 16)
+            {
+                var vw = Avx2.ConvertToVector256Int16(Vector128.Load(w + i));
+                var vv = Avx2.ConvertToVector256Int16((Vector128.Load(v + i) ^ bias).AsSByte());
+                acc = Avx2.Add(acc, Avx2.MultiplyAddAdjacent(vw, vv));
+            }
+            sum += Vector256.Sum(acc);
+        }
+        else if (Vector128.IsHardwareAccelerated && n - i >= 16)
+        {
+            var acc = Vector128<int>.Zero;
+            var bias = Vector128.Create((byte)0x80);
+            for (; i + 16 <= n; i += 16)
+            {
+                var (w0, w1) = Vector128.Widen(Vector128.Load(w + i));
+                var (v0, v1) = Vector128.Widen((Vector128.Load(v + i) ^ bias).AsSByte());
+                var (a0, a1) = Vector128.Widen(w0 * v0);
+                var (b0, b1) = Vector128.Widen(w1 * v1);
+                acc += a0 + a1 + b0 + b1;
+            }
+            sum += Vector128.Sum(acc);
+        }
+        for (; i < n; i++) sum += w[i] * (v[i] - 128);
+        return sum;
+    }
+
+    /// <summary><see cref="DotI8Biased"/> of four consecutive weight rows (stride <paramref name="ld"/>) with one vector.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void DotI8Biased4(sbyte* w, long ld, byte* v, int n, int* sums)
+    {
+        int i = 0;
+        int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        if (Avx2.IsSupported && n >= 16)
+        {
+            var a0 = Vector256<int>.Zero; var a1 = a0; var a2 = a0; var a3 = a0;
+            var bias = Vector128.Create((byte)0x80);
+            sbyte* w1 = w + ld, w2 = w1 + ld, w3 = w2 + ld;
+            for (; i + 16 <= n; i += 16)
+            {
+                var vv = Avx2.ConvertToVector256Int16((Vector128.Load(v + i) ^ bias).AsSByte());
+                a0 = Avx2.Add(a0, Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(Vector128.Load(w + i)), vv));
+                a1 = Avx2.Add(a1, Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(Vector128.Load(w1 + i)), vv));
+                a2 = Avx2.Add(a2, Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(Vector128.Load(w2 + i)), vv));
+                a3 = Avx2.Add(a3, Avx2.MultiplyAddAdjacent(Avx2.ConvertToVector256Int16(Vector128.Load(w3 + i)), vv));
+            }
+            var h = Avx2.HorizontalAdd(Avx2.HorizontalAdd(a0, a1), Avx2.HorizontalAdd(a2, a3));
+            var r = h.GetLower() + h.GetUpper();
+            s0 = r.GetElement(0); s1 = r.GetElement(1); s2 = r.GetElement(2); s3 = r.GetElement(3);
+        }
+        for (; i < n; i++)
+        {
+            int x = v[i] - 128;
+            s0 += w[i] * x; s1 += w[ld + i] * x; s2 += w[2 * ld + i] * x; s3 += w[3 * ld + i] * x;
+        }
+        sums[0] = s0; sums[1] = s1; sums[2] = s2; sums[3] = s3;
+    }
+
     /// <summary>Σ a[i]·b[i] for int16 rows, accumulated in int32 (caller guarantees no overflow).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static int DotI16(short* a, short* b, int n)

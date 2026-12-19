@@ -541,6 +541,65 @@ internal static unsafe class HybridDepthwise
         }
     }
 
+    /// <summary>
+    /// Any depth multiplier over the (q − zp) input expanded to output channels: integer tap sums (exact), then
+    /// optimized_integer_ops::DepthwiseConvHybridPerChannel's <c>acc · input_scale · per_channel_scale + bias</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void GenericRows(TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int* in32, int* f32, float* pcs,
+        float* biasP, float sf, float* outB, int inH, int inW, int outC, int fh, int fw, int outH, int outW, float actMin, float actMax)
+    {
+        for (int oy = 0; oy < outH; oy++)
+            for (int ox = 0; ox < outW; ox++)
+            {
+                int iy0 = oy * p.StrideHeight - pad.Height, ix0 = ox * p.StrideWidth - pad.Width;
+                float* o = outB + ((long)oy * outW + ox) * outC;
+                int ch = 0;
+                if (Vector256.IsHardwareAccelerated)
+                {
+                    var vsf = Vector256.Create(sf);
+                    var vmin = Vector256.Create(actMin);
+                    var vmax = Vector256.Create(actMax);
+                    for (; ch + 8 <= outC; ch += 8)
+                    {
+                        var acc = Vector256<int>.Zero;
+                        for (int ky = 0; ky < fh; ky++)
+                        {
+                            int iy = iy0 + ky * p.DilationHeightFactor;
+                            if ((uint)iy >= (uint)inH) continue;
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int ix = ix0 + kx * p.DilationWidthFactor;
+                                if ((uint)ix >= (uint)inW) continue;
+                                acc += Vector256.Load(f32 + (ky * fw + kx) * outC + ch) * Vector256.Load(in32 + ((long)iy * inW + ix) * outC + ch);
+                            }
+                        }
+                        var v = Vector256.ConvertToSingle(acc) * vsf * Vector256.Load(pcs + ch);
+                        if (biasP != null) v += Vector256.Load(biasP + ch);
+                        Vector256.Min(Vector256.Max(v, vmin), vmax).Store(o + ch);
+                    }
+                }
+                for (; ch < outC; ch++)
+                {
+                    int acc = 0;
+                    for (int ky = 0; ky < fh; ky++)
+                    {
+                        int iy = iy0 + ky * p.DilationHeightFactor;
+                        if ((uint)iy >= (uint)inH) continue;
+                        for (int kx = 0; kx < fw; kx++)
+                        {
+                            int ix = ix0 + kx * p.DilationWidthFactor;
+                            if ((uint)ix >= (uint)inW) continue;
+                            acc += f32[(ky * fw + kx) * outC + ch] * in32[((long)iy * inW + ix) * outC + ch];
+                        }
+                    }
+                    float v = acc * sf * pcs[ch];
+                    if (biasP != null) v += biasP[ch];
+                    o[ch] = ActivationFunctionWithMinMax(v, actMin, actMax);
+                }
+            }
+    }
+
     public static void Prepare(TfLiteTensor filter)
     {
         EnsureMsg(filter.Type == TfLiteType.Int8, $"Hybrid DEPTHWISE_CONV_2D with {filter.Type.GetName()} weights is not supported yet by the C# port.");
@@ -608,44 +667,19 @@ internal static unsafe class HybridDepthwise
                     continue;
                 }
                 for (int px = 0; px < inH * inW; px++)
-                    for (int oc = 0; oc < outC; oc++)
-                        in32[(long)px * outC + oc] = qp[(long)px * inC + oc / depthMultiplier] - 128 - zp;
-                float* outB = (float*)output.Data + (long)b * outH * outW * outC;
-                for (int oy = 0; oy < outH; oy++)
-                    for (int ox = 0; ox < outW; ox++)
+                {
+                    byte* qrow = qp + (long)px * inC;
+                    int* drow = in32 + (long)px * outC;
+                    for (int ic = 0; ic < inC; ic++)
                     {
-                        new Span<int>(accp, outC).Clear();
-                        int iy0 = oy * p.StrideHeight - pad.Height, ix0 = ox * p.StrideWidth - pad.Width;
-                        for (int ky = 0; ky < fh; ky++)
-                        {
-                            int iy = iy0 + ky * p.DilationHeightFactor;
-                            if ((uint)iy >= (uint)inH) continue;
-                            for (int kx = 0; kx < fw; kx++)
-                            {
-                                int ix = ix0 + kx * p.DilationWidthFactor;
-                                if ((uint)ix >= (uint)inW) continue;
-                                int* iv = in32 + ((long)iy * inW + ix) * outC;
-                                int* fv = f32 + (ky * fw + kx) * outC;
-                                int ch = 0;
-                                for (; ch <= outC - System.Numerics.Vector<int>.Count; ch += System.Numerics.Vector<int>.Count)
-                                {
-                                    var a = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Numerics.Vector<int>>(accp + ch);
-                                    a += System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Numerics.Vector<int>>(fv + ch) *
-                                         System.Runtime.CompilerServices.Unsafe.ReadUnaligned<System.Numerics.Vector<int>>(iv + ch);
-                                    System.Runtime.CompilerServices.Unsafe.WriteUnaligned(accp + ch, a);
-                                }
-                                for (; ch < outC; ch++) accp[ch] += fv[ch] * iv[ch];
-                            }
-                        }
-                        float* o = outB + ((long)oy * outW + ox) * outC;
-                        for (int oc = 0; oc < outC; oc++)
-                        {
-                            // optimized_integer_ops::DepthwiseConvHybridPerChannel: acc * input_scale * per_channel_scale.
-                            float v = accp[oc] * sf * pcs[oc];
-                            if (biasP != null) v += biasP[oc];
-                            o[oc] = ActivationFunctionWithMinMax(v, actMin, actMax);
-                        }
+                        int x = qrow[ic] - 128 - zp;
+                        if (depthMultiplier >= 8) new Span<int>(drow + ic * depthMultiplier, depthMultiplier).Fill(x);
+                        else for (int m = 0; m < depthMultiplier; m++) drow[ic * depthMultiplier + m] = x;
                     }
+                }
+                float* outB = (float*)output.Data + (long)b * outH * outW * outC;
+                fixed (float* pcsp = pcs)
+                    GenericRows(p, pad, in32, f32, pcsp, biasP, sf, outB, inH, inW, outC, fh, fw, outH, outW, actMin, actMax);
             }
         }
     }

@@ -184,6 +184,15 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] int16 RSQRT / LOG LUTs (float LUTPopulate<int16_t>), int8 / int16 LOG / SQRT / ABS; golden `q_unary_quant`
 - [x] Vectorize int8 BATCH_MATMUL (VNNI GEMM): int8 x int8 -> int8 / int32 / float32 / float16 through `GemmInt8`
       with zero-point corrections (bit-exact; rhs packed once when constant); `Int8BatchMatMulGemmMatchesReference`
+- [x] Golden-model latency sweep vs upstream builtin (1 thread, every model in `tests/golden`) found and fixed:
+      hybrid LSTM / RNN matrix-vector product was scalar (now 4-row AVX2 / VNNI `SubByteDot.DotI8Biased*`; 106 -> 17 us),
+      hybrid depthwise with depth multiplier > 1 (register-blocked, 364 -> ~110 us), float FULLY_CONNECTED repacking
+      runtime weights every invoke (small batches now use a direct matrix-vector product; fp16-weight CNN 14 -> 3 us),
+      float depthwise multiplier > 1 (AVX2 gather path; 9 -> 3.7 us). Remaining slower-than-builtin cases are
+      tiny models dominated by per-op overhead, AudioSpectrogram (complex FFT where upstream uses a real FFT),
+      uint8 depthwise with multiplier > 1 (scalar) and the int16 conv / FC / depthwise kernels (see 3c).
+- [x] Real uint8 model: upstream's `mobilenet_v1_1.0_224_quant.tflite` is bit-exact with BUILTIN_REF;
+      6.6 ms vs 11.7 (builtin) / 11.9 (XNNPACK) at T=1, 1.7 ms vs 12.0 / 2.9 at T=4
 - [x] int8 / uint8 SOFTMAX: reference fixed-point exp tabulated per input difference in Prepare (bit-exact,
       16x faster: 4-layer int8 transformer 37 ms -> 7.9 ms at T=1)
 - [x] Hybrid FULLY_CONNECTED (EvalHybridDense, sym/asym inputs, per-channel), CONV_2D (EvalHybrid +

@@ -1,6 +1,7 @@
 // Port of tflite/kernels/unidirectional_sequence_lstm.cc (float path) and the float parts of
 // tflite/kernels/lstm_eval.cc / lstm_shared.h.
 using System.Numerics.Tensors;
+using System.Runtime.Intrinsics.X86;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
@@ -873,15 +874,25 @@ internal static unsafe class LstmEvalHybrid
     /// <summary>MatrixBatchVectorMultiplyAccumulate (hybrid, with matrix scale).</summary>
     internal static void MatVec(in W w, int rows, int cols, byte* q, float* sf, int* zp, int nBatch, float* result)
     {
+        int* s4 = stackalloc int[4];
         for (int b = 0; b < nBatch; b++)
         {
             float scale = sf[b] * w.Scale;
             byte* v = q + (long)b * cols;
-            for (int r = 0; r < rows; r++)
+            float* res = result + (long)b * rows;
+            int r = 0;
+            if (Avx2.IsSupported && cols >= 16 && cols < 1024)
+            {
+                for (; r + 4 <= rows; r += 4)
+                {
+                    SubByteDot.DotI8Biased4(w.Data + (long)r * cols, cols, v, cols, s4);
+                    for (int j = 0; j < 4; j++) res[r + j] += (s4[j] - w.RowSums![r + j] * zp[b]) * scale;
+                }
+            }
+            for (; r < rows; r++)
             {
                 sbyte* row = w.Data + (long)r * cols;
-                int dot = 0;
-                for (int k = 0; k < cols; k++) dot += row[k] * (v[k] - 128);
+                int dot = SubByteDot.DotI8Biased(row, v, cols);
                 dot -= w.RowSums![r] * zp[b];
                 result[(long)b * rows + r] += dot * scale;
             }

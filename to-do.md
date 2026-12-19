@@ -377,6 +377,15 @@ CPU: closing the XNNPACK gap (in progress)
       f_mobilenet_v3_small T=1 1.16x -> 0.90x, T=4 0.80x; f_efficientnet_b0 T=1 1.00x, T=4 0.93x; h_mobilenet_v3_small
       T=1 0.92x, T=4 1.07x. Goldens `conv2d_stem_c3to16`, `conv2d_stem_c3to13`; small-map cases in
       FloatDepthwiseMatchesReference
+- [x] int8 MUL(x, LOGISTIC(x)) / MUL(x, TANH(x)) as one 256-entry table (`Subgraph.FuseInt8Luts`, port of XNNPACK's
+      `rewrite_subgraph_for_unary_lut`, ynnpack/subgraph/fusion_lut.h): found with single-layer int8 models timed against
+      XNNPACK (`qlayers`): every depthwise / conv layer of q_efficientnet_b0 was already 0.6-0.86x XNNPACK, but the
+      swish pair (LOGISTIC + MUL) was 23 vs 4 us. The table is the MUL kernel run on all 256 x with the activation's own
+      table, so outputs are the same bytes (`LutFusionTests`: every q_ golden fused vs unfused, both requantization
+      modes). Interleaved q_efficientnet_b0: T=1 1.14x -> 0.99x, T=4 1.16x -> 0.93x
+- Investigated, not adopted: int8 depthwise on small maps (6x6x672, 3x3x1152 with 5x5 filters): pixel-major across
+  eight channel blocks (more vpdpwssd chains), channel-block groups outermost to keep the ring in L1, both no faster
+  (~1 ns per vpdpwssd either way); these layers are already faster than XNNPACK's
 - Investigated, not adopted: splitting threaded GEMMs by weight panels when W > A + C (f_densenet121 T=4 slightly
   worse), pinning workers to CPUs (inconclusive within noise). Measured: at T=4, MobileNetV2's layers cost ~1.9x their
   isolated time in sequence (isolated sum 1.33 ms, in order 2.5 ms) and DenseNet121's convs 2.3x, from activations /

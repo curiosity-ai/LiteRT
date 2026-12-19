@@ -514,7 +514,88 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                 foreach (int i in _inputs) VerifyCustomAllocation(i);
         }
         _nextExecutionPlanIndexToPlanAllocation = lastPrepared + 1;
+        FuseInt8Luts();
         return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Tests: keep int8 MUL(x, LOGISTIC(x)) unfused.</summary>
+    [ThreadStatic] internal static bool DisableLutFusion;
+
+    /// <summary>MUL nodes replaced by a 256-entry table of their (single) int8 input, and the LOGISTIC / TANH nodes
+    /// whose only consumer they absorbed.</summary>
+    private readonly Dictionary<int, (byte[] Lut, int Input)> _fusedLuts = [];
+    private readonly HashSet<int> _absorbedNodes = [];
+
+    /// <summary>Number of MUL nodes currently run as a fused lookup table (tests).</summary>
+    internal int FusedLutCount => _fusedLuts.Count;
+
+    /// <summary>
+    /// Port of XNNPACK's subgraph rewrite <c>rewrite_subgraph_for_unary_lut</c> (ynnpack/subgraph/fusion_lut.h; the
+    /// default CPU path upstream) for its main case: an int8 MUL of x and LOGISTIC(x) or TANH(x) (swish, ...) depends on
+    /// the single int8 tensor x, so it becomes one 256-entry table lookup. The table holds what the MUL kernel itself
+    /// computes for every x and the activation's own table value, so outputs are the same bits as running both nodes.
+    /// Port note: applied when the activation output has no other reader, is not a graph output and all tensors are
+    /// not preserved; its node is then not run (profiling shows only the MUL).
+    /// </summary>
+    private void FuseInt8Luts()
+    {
+        _fusedLuts.Clear();
+        _absorbedNodes.Clear();
+        if (DisableLutFusion || PreserveAllTensors) return;
+        int prepared = Math.Min(_nextExecutionPlanIndexToPrepare, _executionPlan.Count);
+        Dictionary<int, int>? producer = null, readers = null;
+        for (int pi = 0; pi < prepared; pi++)
+        {
+            var (node, reg) = _nodes[_executionPlan[pi]];
+            if (reg.BuiltinCode != BuiltinOperator.Mul || node.Delegate != null || node.Inputs.Length != 2 || node.Outputs.Length != 1) continue;
+            var o = _tensors[node.Outputs[0]];
+            if (o.Type != TfLiteType.Int8 || node.UserData is not Kernels.Ops.BinaryOpData { Quant: { } q }) continue;
+            if (producer == null)
+            {
+                producer = [];
+                readers = [];
+                foreach (int ni in _executionPlan)
+                {
+                    var nd = _nodes[ni].node;
+                    foreach (int t in nd.Outputs) producer[t] = ni;
+                    foreach (int t in nd.Inputs) if (t >= 0) readers![t] = readers.GetValueOrDefault(t) + 1;
+                }
+                foreach (int t in _outputs) readers![t] = readers.GetValueOrDefault(t) + 1000;
+            }
+            for (int side = 0; side < 2; side++)
+            {
+                int act = node.Inputs[side], x = node.Inputs[1 - side];
+                if (act == x || !producer.TryGetValue(act, out int an) || _absorbedNodes.Contains(an)) continue;
+                var (anode, areg) = _nodes[an];
+                if (areg.BuiltinCode is not (BuiltinOperator.Logistic or BuiltinOperator.Tanh) || anode.Delegate != null ||
+                    anode.Inputs.Length != 1 || anode.Inputs[0] != x || readers!.GetValueOrDefault(act) != 1) continue;
+                var at = _tensors[act];
+                var xt = _tensors[x];
+                if (at.IsVariable || at.Type != TfLiteType.Int8 || xt.Type != TfLiteType.Int8 || xt.NumElements != o.NumElements ||
+                    at.NumElements != o.NumElements) continue;
+                if (Kernels.Ops.ActivationsKernel.Int8Lut(anode) is not { } actLut) continue;
+                _fusedLuts[_executionPlan[pi]] = (BuildMulLut(q, actLut, side), x);
+                _absorbedNodes.Add(an);
+                break;
+            }
+        }
+    }
+
+    /// <summary>The MUL kernel run on all 256 x values against act[x] (input <paramref name="actSide"/>).</summary>
+    private static byte[] BuildMulLut(Kernels.Ops.QuantArithParams q, byte[] act, int actSide)
+    {
+        var xs = new byte[256];
+        var ys = new byte[256];
+        var outs = new byte[256];
+        for (int v = 0; v < 256; v++) { xs[v] = (byte)v; ys[v] = act[v]; }
+        fixed (byte* px = xs) fixed (byte* py = ys) fixed (byte* po = outs)
+        {
+            TfLiteTensor T(byte* d) => new() { Type = TfLiteType.Int8, Dims = [256], Bytes = 256, Data = d };
+            var tx = T(px);
+            var ty = T(py);
+            Kernels.Ops.QuantArith.Eval(Kernels.Ops.QuantArith.Op.Mul, q, actSide == 1 ? tx : ty, actSide == 1 ? ty : tx, T(po));
+        }
+        return outs;
     }
 
     /// <summary>Port of <c>Subgraph::Invoke</c>.</summary>
@@ -575,6 +656,7 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                         return TfLiteStatus.Error;
                     }
                 }
+                if (_absorbedNodes.Count > 0 && _absorbedNodes.Contains(nodeIndex)) continue;
                 MayAllocateOpOutput(node);
                 if (_cancelled)
                 {
@@ -589,7 +671,12 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                     : 0;
                 try
                 {
-                    s = OpInvoke(reg, node);
+                    if (_fusedLuts.Count > 0 && _fusedLuts.TryGetValue(nodeIndex, out var fused))
+                    {
+                        Kernels.Ops.QuantActivations.ApplyLut(fused.Lut, _tensors[fused.Input], _tensors[node.Outputs[0]], _context.CpuBackendContext);
+                        s = TfLiteStatus.Ok;
+                    }
+                    else s = OpInvoke(reg, node);
                 }
                 catch (TfLiteException e)
                 {

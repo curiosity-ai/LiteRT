@@ -267,6 +267,9 @@ public static class ActivationsKernel
         },
     };
 
+    /// <summary>The 256-entry int8 / uint8 table of a prepared LUT activation node (LOGISTIC, TANH, ...), if any.</summary>
+    internal static byte[]? Int8Lut(TfLiteNode n) => n.UserData is LutData { Int16: null, Lut: { } lut } ? lut : null;
+
     public static TfLiteRegistration RegisterLogistic() =>
         MakeLut("LOGISTIC", v => 1.0f / (1.0f + MathF.Exp(-v)), (c, n) => Unary<LogisticOp>(c, n, "LOGISTIC"));
     private sealed class HardSwishOpData { public QuantActivationsExtra.HardSwishData? Quant; public byte[]? Lut; }

@@ -80,7 +80,8 @@ public static unsafe class DepthwiseConvKernel
         else if (quantized)
         {
             data.Quant ??= new QuantDepthwise.Data();
-            QuantDepthwise.Prepare(input, filter, hasBias ? GetInput(context, node, 2) : null, output, p, data.Quant);
+            QuantDepthwise.Prepare(input, filter, hasBias ? GetInput(context, node, 2) : null, output, p, data.Quant,
+                !context.CpuBackendContext.ExactRequantization);
         }
         data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
             p.DilationWidthFactor, input.Dims[1], input.Dims[2], filter.Dims[1], filter.Dims[2], p.Padding,

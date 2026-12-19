@@ -38,6 +38,7 @@ public sealed unsafe class CompiledModel : IDisposable
                 resolver.AddCustom(k.OpName, CustomOpDispatcher.Create(k), k.OpVersion, k.OpVersion);
             _interpreter = new InterpreterBuilder(model.FlatBuffer, resolver, _errors)
                 .SetNumThreads(options.Cpu.NumThreads).Build();
+            _interpreter.ApplyOptions(new InterpreterOptions { ExactRequantization = options.Cpu.ExactRequantization });
             // Constants stored in external weight files are bound before the first AllocateTensors.
             try
             {

@@ -6,6 +6,13 @@ public sealed class CpuOptions
 {
     /// <summary>Number of threads; -1 lets the runtime choose (all logical cores).</summary>
     public int NumThreads { get; set; } = -1;
+
+    /// <summary>
+    /// Port note (no upstream option): true requantizes int8 convolution / fully-connected outputs bit-exactly like
+    /// upstream's builtin kernels; false (default) uses XNNPACK's faster fp32 requantization, which upstream's
+    /// default CPU path uses (see <c>LiteRT.Runtime.InterpreterOptions.ExactRequantization</c>).
+    /// </summary>
+    public bool ExactRequantization { get; set; } = LiteRT.Runtime.CpuBackendContext.DefaultExactRequantization;
 }
 
 /// <summary>Port of <c>litert::GpuOptions</c> (the options the port's OpenCL accelerator reads).</summary>

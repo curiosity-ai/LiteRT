@@ -137,6 +137,57 @@ public static class Requantize
         return Vector512.Min(Vector512.Max(v, min), max);
     }
 
+    // ------------------------------------------------------------------ fp32 requantization (XNNPACK)
+
+    /// <summary>
+    /// XNNPACK's <c>fp32</c> requantization (the qs8 / qc8w "minmax-fp32" GEMM, IGEMM and DWCONV
+    /// micro-kernels): <c>out = cvt_rne(clamp((float)(acc + bias) · scale, min − zp, max − zp)) + zp</c>.
+    /// </summary>
+    /// <remarks>
+    /// XNNPACK clamps only the upper bound in float and the lower bound after a saturating int16 add of
+    /// the zero point; clamping both bounds in float gives the same result because the bounds are integers.
+    /// <c>vcvtps2dq</c> rounds half to even (the default MXCSR mode), like <see cref="Fp32Scalar"/>.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector512<int> StageFp32(Vector512<int> acc, Vector512<int> bias, Vector512<float> scale,
+        Vector512<float> lo, Vector512<float> hi, Vector512<int> offset)
+    {
+        var f = Vector512.ConvertToSingle(acc + bias) * scale;
+        f = Avx512F.Min(Avx512F.Max(f, lo), hi);
+        return Avx512F.ConvertToVector512Int32(f) + offset;
+    }
+
+    /// <summary>8-lane form of <see cref="StageFp32"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector256<int> StageFp32(Vector256<int> acc, Vector256<int> bias, Vector256<float> scale,
+        Vector256<float> lo, Vector256<float> hi, Vector256<int> offset)
+    {
+        var f = Vector256.ConvertToSingle(acc + bias) * scale;
+        f = Avx.Min(Avx.Max(f, lo), hi);
+        return Avx.ConvertToVector256Int32(f) + offset;
+    }
+
+    /// <summary>Scalar form of <see cref="StageFp32"/> (same float operations, round half to even).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Fp32Scalar(int acc, float scale, int outputOffset, int actMin, int actMax)
+    {
+        float f = (float)acc * scale;
+        f = MathF.Min(MathF.Max(f, actMin - outputOffset), actMax - outputOffset);
+        return (int)MathF.Round(f, MidpointRounding.ToEven) + outputOffset;
+    }
+
+    /// <summary>XNNPACK's requantization scale, computed in float: <c>input_scale · filter_scale[c] / output_scale</c>.</summary>
+    public static float Fp32Scale(float inputScale, float filterScale, float outputScale) => inputScale * filterScale / outputScale;
+
+    /// <summary><see cref="Fp32Scale"/> for channels [<paramref name="c0"/>, c0 + dst.Length) of a per-tensor
+    /// or per-channel quantized filter.</summary>
+    public static void Fp32Scales(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor output, int c0, Span<float> dst)
+    {
+        var fs = filter.Quantization.Affine?.Scale;
+        for (int i = 0; i < dst.Length; i++)
+            dst[i] = Fp32Scale(input.Params.Scale, fs != null && fs.Length > 1 ? fs[c0 + i] : filter.Params.Scale, output.Params.Scale);
+    }
+
     // ------------------------------------------------------------------ AVX2 (8 lanes)
 
     /// <summary>True when the 8-lane AVX2 form (<see cref="Apply256"/>) is available.</summary>

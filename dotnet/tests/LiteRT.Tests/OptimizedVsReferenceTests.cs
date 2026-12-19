@@ -164,6 +164,8 @@ public unsafe class OptimizedVsReferenceTests
     {
         if (!QuantDepthwise.PairedSupported) return;
         var rng = new Random(fh * 1000 + c * 7 + stride);
+        // Exact (fixed-point) and fp32 requantization: the paired kernel must match the scalar path in both modes.
+        foreach (bool fast in new[] { false, true })
         foreach (var padding in new[] { TfLitePadding.Same, TfLitePadding.Valid })
         {
             int h = 17 + stride, w = 21, batches = 2;
@@ -209,18 +211,18 @@ public unsafe class OptimizedVsReferenceTests
             var outRef = NewOut();
             using var ctx = new CpuBackendContext { MaxNumThreads = threads };
             var dv = new QuantDepthwise.Data();
-            QuantDepthwise.Prepare(input, filter, bias, outVec, p, dv);
+            QuantDepthwise.Prepare(input, filter, bias, outVec, p, dv, fast);
             Assert.NotNull(dv.Paired);
             QuantDepthwise.Eval(input, filter, bias, outVec, p, pad, 1, dv, ctx);
             QuantDepthwise.Eval(input, filter, bias, outVec, p, pad, 1, dv, ctx); // ring reuse across invokes
             var dr = new QuantDepthwise.Data();
-            QuantDepthwise.Prepare(input, filter, bias, outRef, p, dr);
+            QuantDepthwise.Prepare(input, filter, bias, outRef, p, dr, fast);
             dr.Paired = null;
             dr.Filter32 = null; // scalar-accumulator reference-order path
             QuantDepthwise.Eval(input, filter, bias, outRef, p, pad, 1, dr, ctx);
             var a = new ReadOnlySpan<sbyte>(outVec.Data, (int)outVec.Bytes);
             var b = new ReadOnlySpan<sbyte>(outRef.Data, (int)outRef.Bytes);
-            Assert.True(a.SequenceEqual(b), $"{padding}: first mismatch at {a.ToArray().Zip(b.ToArray()).TakeWhile(x => x.First == x.Second).Count()}");
+            Assert.True(a.SequenceEqual(b), $"{padding} fast={fast}: first mismatch at {a.ToArray().Zip(b.ToArray()).TakeWhile(x => x.First == x.Second).Count()}");
             foreach (var t in new[] { input, filter, bias, outVec, outRef }) NativeMemory.AlignedFree(t.Data);
         }
     }

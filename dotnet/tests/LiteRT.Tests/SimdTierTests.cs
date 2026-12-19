@@ -199,6 +199,68 @@ public class AmxTests
     }
 }
 
+public class Fp32RequantizationTests
+{
+    /// <summary>
+    /// GemmInt8's fp32 output stage (every tile and SIMD tier) equals XNNPACK's formula evaluated directly:
+    /// clamp(round_half_even((float)(Σ + bias) · scale) + zp), including exact .5 ties and saturation.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1, 1, 1)]
+    [InlineData(7, 5, 3, 1)]
+    [InlineData(33, 40, 70, 1)]
+    [InlineData(64, 17, 300, 4)]
+    [InlineData(100, 64, 16, 2)]
+    public unsafe void GemmFp32StageMatchesFormula(int m, int n, int k, int threads)
+    {
+        var rng = new Random(m * 100 + n * 7 + k);
+        var w = new sbyte[n * k];
+        for (int i = 0; i < w.Length; i++) w[i] = (sbyte)rng.Next(-128, 128);
+        using var packed = new PackedInt8Matrix();
+        fixed (sbyte* wp = w) packed.Pack(wp, n, k, k);
+        var x = new sbyte[m * k];
+        for (int i = 0; i < x.Length; i++) x[i] = (sbyte)rng.Next(-128, 128);
+        var a = new byte[m * packed.Kp];
+        for (int r = 0; r < m; r++) for (int c = 0; c < k; c++) a[r * packed.Kp + c] = (byte)(x[r * k + c] ^ 0x80);
+        var bias = new int[n];
+        var effBias = new int[n];
+        var scale = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            bias[i] = rng.Next(-5000, 5000);
+            effBias[i] = bias[i] - 128 * packed.RowSums[i];
+            // Powers of two produce exact .5 ties; tiny and large scales exercise rounding and saturation.
+            scale[i] = (i % 4) switch { 0 => 0.5f, 1 => 0.25f, 2 => (float)(rng.NextDouble() * 1e-3), _ => (float)(rng.NextDouble() * 0.05) };
+        }
+        const int zp = -7, actMin = -100, actMax = 120;
+        var want = new sbyte[m * n];
+        for (int r = 0; r < m; r++)
+            for (int j = 0; j < n; j++)
+            {
+                int acc = bias[j];
+                for (int c = 0; c < k; c++) acc += x[r * k + c] * w[j * k + c];
+                float f = MathF.Round((float)acc * scale[j], MidpointRounding.ToEven);
+                want[r * n + j] = (sbyte)Math.Clamp((long)f + zp, actMin, actMax);
+            }
+        foreach (var tile in new[] { GemmInt8.TileKind.Auto, GemmInt8.TileKind.Scalar })
+        {
+            var c = new sbyte[m * n];
+            using var ctx = new CpuBackendContext { MaxNumThreads = threads };
+            GemmInt8.ForcedTile = tile;
+            try
+            {
+                fixed (byte* ap = a) fixed (sbyte* cp = c) fixed (int* bp = effBias) fixed (float* sp = scale)
+                {
+                    var stage = new Int8OutputStage { EffectiveBias = bp, Scale = sp, OutputOffset = zp, ActMin = actMin, ActMax = actMax };
+                    GemmInt8.Run(m, n, ap, packed.Kp, packed, in stage, cp, n, ctx);
+                }
+            }
+            finally { GemmInt8.ForcedTile = GemmInt8.TileKind.Auto; }
+            Assert.Equal(want, c);
+        }
+    }
+}
+
 public class HybridQuantizeTests
 {
     /// <summary>BatchQuantizeFloats vector path == scalar TfLiteRound formula, incl. exact .5 ties.</summary>

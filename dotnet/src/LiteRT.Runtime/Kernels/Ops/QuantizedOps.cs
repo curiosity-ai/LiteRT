@@ -1119,14 +1119,38 @@ internal sealed unsafe class QuantGemmData : IDisposable
     public Int8OutputStage Stage(int* eb, int* m, int* s, int* ls, int* rs) => new()
     {
         EffectiveBias = eb, Multiplier = m, Shift = s, LeftShift = ls, RightShift = rs,
-        OutputOffset = OutputOffset, ActMin = ActMin, ActMax = ActMax,
+        OutputOffset = OutputOffset, ActMin = ActMin, ActMax = ActMax, Scale = FastScale,
     };
+
+    /// <summary>XNNPACK fp32 requantization scales (unmanaged, <see cref="FastScaleCount"/> floats), or null in
+    /// exact mode (<see cref="CpuBackendContext.ExactRequantization"/>).</summary>
+    public float* FastScale;
+    public int FastScaleCount;
+
+    /// <summary>Sets (fast) or clears <see cref="FastScale"/>: s_in·s_w[c]/s_out in float for channels
+    /// [<paramref name="c0"/>, c0 + n) of the filter's quantization.</summary>
+    public void SetFastScale(bool fast, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor output, int c0, int n)
+    {
+        FreeFastScale();
+        if (!fast) return;
+        FastScale = (float*)NativeMemory.AlignedAlloc((nuint)(n * 4 + 64), 64);
+        FastScaleCount = n;
+        Requantize.Fp32Scales(input, filter, output, c0, new Span<float>(FastScale, n));
+    }
+
+    private void FreeFastScale()
+    {
+        if (FastScale != null) NativeMemory.AlignedFree(FastScale);
+        FastScale = null;
+        FastScaleCount = 0;
+    }
     public nint PackedSource;
     public void Dispose()
     {
         Packed.Dispose();
         Scratch.Dispose();
         WeightScratch.Dispose();
+        FreeFastScale();
     }
 
     /// <summary>Computes multipliers and effective biases. Weights must already be packed.</summary>
@@ -1219,6 +1243,8 @@ internal static unsafe class QuantFullyConnected
             PackFilter(filter, data);
         }
         data.SetupOutputStage(input, filter, bias, output, units, mult, shift);
+        // Port note: the default fp32 requantization replaces the reference kernels' double-precision scaling.
+        data.SetFastScale(!u8 && !c.CpuBackendContext.ExactRequantization, input, filter, output, 0, units);
     }
 
     private static void PackFilter(TfLiteTensor filter, QuantGemmData data)
@@ -1257,7 +1283,7 @@ internal static unsafe class QuantFullyConnected
         }
         byte* a = data.Scratch.Ensure((long)batches * kp);
         GemmInt8.ToUnsignedPadded((sbyte*)input.Data, batches, k, k, a, kp);
-        if (data.FloatScale != null)
+        if (data.FloatScale != null && data.FastScale == null)
         {
             fixed (int* eb = data.EffectiveBias) fixed (double* fs = data.FloatScale)
             {
@@ -1287,7 +1313,7 @@ internal static unsafe class QuantConv
     }
 
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
-        TfLiteConvParams p, int groups, Data data)
+        TfLiteConvParams p, int groups, Data data, bool fastRequantization)
     {
         bool u8 = input.Type == TfLiteType.UInt8;
         EnsureMsg((input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8) || (u8 && filter.Type == TfLiteType.UInt8),
@@ -1322,6 +1348,7 @@ internal static unsafe class QuantConv
             gd.SetupOutputStage(input, filter, gb, output, cg, mult[(g * cg)..((g + 1) * cg)], shift[(g * cg)..((g + 1) * cg)]);
             gd.ActMin = actMin;
             gd.ActMax = actMax;
+            gd.SetFastScale(fastRequantization && !u8, input, filter, output, g * cg, cg);
         }
     }
 
@@ -1469,10 +1496,12 @@ internal static unsafe partial class QuantDepthwise
         /// <summary>uint8 operands (per-tensor): filter values enter as w + FilterOffset.</summary>
         public bool UInt8;
         public int FilterOffset;
+        /// <summary>fp32 requantization scales padded to <see cref="OutCp"/> (int8 only), null in exact mode.</summary>
+        public float[]? ScaleP;
     }
 
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
-        TfLiteDepthwiseConvParams p, Data data)
+        TfLiteDepthwiseConvParams p, Data data, bool fastRequantization)
     {
         bool u8 = input.Type == TfLiteType.UInt8;
         EnsureMsg((input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8) || (u8 && filter.Type == TfLiteType.UInt8),
@@ -1493,6 +1522,12 @@ internal static unsafe partial class QuantDepthwise
         data.OutCp = outCp;
         data.MultP = new int[outCp]; data.LsP = new int[outCp]; data.RsP = new int[outCp]; data.BiasP = new int[outCp];
         data.Multiplier.CopyTo(data.MultP, 0); data.LeftShift.CopyTo(data.LsP, 0); data.RightShift.CopyTo(data.RsP, 0);
+        data.ScaleP = null;
+        if (fastRequantization && !u8)
+        {
+            data.ScaleP = new float[outCp];
+            Requantize.Fp32Scales(input, filter, output, 0, data.ScaleP.AsSpan(0, outC));
+        }
         if (p.DepthMultiplier <= 1 && input.Dims[3] == outC && PairedSupported && IsConstantTensor(filter)) PreparePaired(filter, data);
         else data.Paired = null;
         if (u8) data.Filter32 = null; // the int8 RowsVec path does not apply
@@ -1588,6 +1623,8 @@ internal static unsafe partial class QuantDepthwise
     {
         public sbyte* In, Out;
         public int* Filter, Bias, Mult, Ls, Rs;
+        /// <summary>fp32 requantization scales (padded), null for the exact stage.</summary>
+        public float* Scale;
         public int InH, InW, InC, Fh, Fw, OutH, OutW, OutC, OutCp, Sh, Sw, Dh, Dw, PadH, PadW, InputOffset, OutputOffset, ActMin, ActMax;
     }
 
@@ -1603,6 +1640,8 @@ internal static unsafe partial class QuantDepthwise
         var outOff = Vector512.Create(a.OutputOffset);
         var mn = Vector512.Create(a.ActMin);
         var mx = Vector512.Create(a.ActMax);
+        var flo = Vector512.Create((float)(a.ActMin - a.OutputOffset));
+        var fhi = Vector512.Create((float)(a.ActMax - a.OutputOffset));
         for (int r = r0; r < r1; r++)
         {
             int b = r / outH, oy = r % outH;
@@ -1636,7 +1675,9 @@ internal static unsafe partial class QuantDepthwise
                         }
                     }
                     var bv = Vector512.Load(bs + c);
-                    var v = Requantize.Stage(acc, bv, Vector512.Load(a.Mult + c), Vector512.Load(a.Ls + c), Vector512.Load(a.Rs + c), outOff, mn, mx);
+                    var v = a.Scale != null
+                        ? Requantize.StageFp32(acc, bv, Vector512.Load(a.Scale + c), flo, fhi, outOff)
+                        : Requantize.Stage(acc, bv, Vector512.Load(a.Mult + c), Vector512.Load(a.Ls + c), Vector512.Load(a.Rs + c), outOff, mn, mx);
                     if (cl == 16) Requantize.StoreInt8(dst + c, v);
                     else
                     {
@@ -1666,6 +1707,8 @@ internal static unsafe partial class QuantDepthwise
         var outOff = Vector256.Create(a.OutputOffset);
         var mn = Vector256.Create(a.ActMin);
         var mx = Vector256.Create(a.ActMax);
+        var flo = Vector256.Create((float)(a.ActMin - a.OutputOffset));
+        var fhi = Vector256.Create((float)(a.ActMax - a.OutputOffset));
         long tail = 0;
         for (int r = r0; r < r1; r++)
         {
@@ -1701,8 +1744,10 @@ internal static unsafe partial class QuantDepthwise
                             acc += Avx2.MultiplyAddAdjacent(iv.AsInt16(), Vector256.Load(frow + (long)kx * outCp).AsInt16());
                         }
                     }
-                    var v = Requantize.Stage256(acc, Vector256.Load(bs + c), Vector256.Load(a.Mult + c), Vector256.Load(a.Ls + c),
-                        Vector256.Load(a.Rs + c), outOff, mn, mx);
+                    var v = a.Scale != null
+                        ? Requantize.StageFp32(acc, Vector256.Load(bs + c), Vector256.Load(a.Scale + c), flo, fhi, outOff)
+                        : Requantize.Stage256(acc, Vector256.Load(bs + c), Vector256.Load(a.Mult + c), Vector256.Load(a.Ls + c),
+                            Vector256.Load(a.Rs + c), outOff, mn, mx);
                     if (cl == 8) Requantize.StoreInt8x8(dst + c, v);
                     else
                     {
@@ -1740,6 +1785,7 @@ internal static unsafe partial class QuantDepthwise
     {
         public int actMax, actMin, dh, dm, dw, fh, fw, inC, inH, inW, inputOffset, outC, outH, outW, outputOffset, sh, sw;
         public int* bs, pls, pm, prs;
+        public float* scale;
         public sbyte* flt, inp, outp;
         public int[] mult, shift;
         public TfLitePaddingValues pad;
@@ -1770,6 +1816,7 @@ internal static unsafe partial class QuantDepthwise
             var pls = this.pls;
             var pm = this.pm;
             var prs = this.prs;
+            var scale = this.scale;
             var flt = this.flt;
             var inp = this.inp;
             var outp = this.outp;
@@ -1823,6 +1870,12 @@ internal static unsafe partial class QuantDepthwise
                     }
                     sbyte* dst = outp + (((long)b * outH + oy) * outW + ox) * outC;
                     int oc0 = 0;
+                    if (scale != null)
+                    {
+                        for (int oc = 0; oc < outC; oc++)
+                            dst[oc] = (sbyte)Requantize.Fp32Scalar(acc[oc] + (bs != null ? bs[oc] : 0), scale[oc], outputOffset, actMin, actMax);
+                        continue;
+                    }
                     if (Requantize.IsSupported)
                     {
                         var off = Vector512.Create(outputOffset);
@@ -1890,9 +1943,9 @@ internal static unsafe partial class QuantDepthwise
                 ActMin = actMin, ActMax = actMax,
             };
             fixed (int* f32 = data.Filter32) fixed (int* qm = data.MultP) fixed (int* qls = data.LsP) fixed (int* qrs = data.RsP)
-            fixed (int* qb = data.BiasP)
+            fixed (int* qb = data.BiasP) fixed (float* qs = data.ScaleP)
             {
-                a.Filter = f32; a.Mult = qm; a.Ls = qls; a.Rs = qrs; a.Bias = qb;
+                a.Filter = f32; a.Mult = qm; a.Ls = qls; a.Rs = qrs; a.Bias = qb; a.Scale = qs;
                 int thr = ctx.EffectiveNumThreads;
                 long wk = (long)totalRows * outW * outC * fh * fw;
                 bool single = thr <= 1 || wk < 1 << 15 || totalRows < 2;
@@ -1914,10 +1967,13 @@ internal static unsafe partial class QuantDepthwise
 
         int threads = ctx.EffectiveNumThreads;
         long work = (long)totalRows * outW * outC * fh * fw;
-        var task = new GenericDwTask { actMax = actMax, actMin = actMin, bs = bs, dh = dh, dm = dm, dw = dw, fh = fh, flt = flt, fw = fw, inC = inC, inH = inH, inW = inW, inp = inp, inputOffset = inputOffset, mult = mult, outC = outC, outH = outH, outW = outW, outp = outp, outputOffset = outputOffset, pad = pad, pls = pls, pm = pm, prs = prs, sh = sh, shift = shift, sw = sw };
+        fixed (float* scaleF = data.ScaleP)
+        {
+        var task = new GenericDwTask { scale = scaleF, actMax = actMax, actMin = actMin, bs = bs, dh = dh, dm = dm, dw = dw, fh = fh, flt = flt, fw = fw, inC = inC, inH = inH, inW = inW, inp = inp, inputOffset = inputOffset, mult = mult, outC = outC, outH = outH, outW = outW, outp = outp, outputOffset = outputOffset, pad = pad, pls = pls, pm = pm, prs = prs, sh = sh, shift = shift, sw = sw };
         if (threads <= 1 || work < 1 << 15 || totalRows < 2) { task.Run(0, totalRows); return; }
         int tasks = Math.Min(threads * 2, totalRows);
         ctx.ExecuteRanges(tasks, totalRows, ref task);
+        }
         }
     }
 }

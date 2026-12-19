@@ -89,6 +89,9 @@ public unsafe struct Int8OutputStage
     public int* RightShift;
     public int OutputOffset;
     public int ActMin, ActMax;
+    /// <summary>Per-channel fp32 requantization scales (<see cref="Requantize.StageFp32"/>); null selects the
+    /// bit-exact fixed-point stage.</summary>
+    public float* Scale;
 }
 
 /// <summary>
@@ -902,6 +905,11 @@ public static unsafe class GemmInt8
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void OutputStage(int rows, int cols, int* acc, int n0, in Int8OutputStage st, sbyte* c, int ldc)
     {
+        if (st.Scale != null)
+        {
+            OutputStageFp32(rows, cols, acc, n0, in st, c, ldc);
+            return;
+        }
         if (Requantize.IsSupported && st.LeftShift != null)
         {
             var off = Vector512.Create(st.OutputOffset);
@@ -967,6 +975,60 @@ public static unsafe class GemmInt8
                 v = Math.Max(v, st.ActMin);
                 v = Math.Min(v, st.ActMax);
                 cr[j] = (sbyte)v;
+            }
+        }
+    }
+
+    /// <summary>XNNPACK fp32 requantization of a tile (see <see cref="Requantize.StageFp32"/>); every tier rounds identically.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void OutputStageFp32(int rows, int cols, int* acc, int n0, in Int8OutputStage st, sbyte* c, int ldc)
+    {
+        int j0 = 0;
+        if (Avx512F.IsSupported && Avx512BW.VL.IsSupported)
+        {
+            var off = Vector512.Create(st.OutputOffset);
+            var lo = Vector512.Create((float)(st.ActMin - st.OutputOffset));
+            var hi = Vector512.Create((float)(st.ActMax - st.OutputOffset));
+            var m32 = ColMask(cols);
+            var bias = Avx512F.MaskLoad(st.EffectiveBias + n0, m32, Vector512<int>.Zero);
+            var scale = Avx512F.MaskLoad(st.Scale + n0, m32.AsSingle(), Vector512<float>.Zero);
+            if (cols == 16)
+            {
+                for (int r = 0; r < rows; r++)
+                    Requantize.StoreInt8(c + (long)r * ldc, Requantize.StageFp32(Vector512.Load(acc + r * 16), bias, scale, lo, hi, off));
+            }
+            else
+            {
+                var m8 = Avx512F.ConvertToVector128SByte(m32);
+                for (int r = 0; r < rows; r++)
+                    Avx512BW.VL.MaskStore(c + (long)r * ldc, m8,
+                        Avx512F.ConvertToVector128SByteWithSaturation(Requantize.StageFp32(Vector512.Load(acc + r * 16), bias, scale, lo, hi, off)));
+            }
+            return;
+        }
+        if (Avx2.IsSupported && cols >= 8)
+        {
+            var off = Vector256.Create(st.OutputOffset);
+            var lo = Vector256.Create((float)(st.ActMin - st.OutputOffset));
+            var hi = Vector256.Create((float)(st.ActMax - st.OutputOffset));
+            for (; j0 + 8 <= cols; j0 += 8)
+            {
+                int n = n0 + j0;
+                var bias = Vector256.Load(st.EffectiveBias + n);
+                var scale = Vector256.Load(st.Scale + n);
+                for (int r = 0; r < rows; r++)
+                    Requantize.StoreInt8x8(c + (long)r * ldc + j0,
+                        Requantize.StageFp32(Vector256.Load(acc + r * 16 + j0), bias, scale, lo, hi, off));
+            }
+        }
+        for (int r = 0; r < rows; r++)
+        {
+            int* ar = acc + r * 16;
+            sbyte* cr = c + (long)r * ldc;
+            for (int j = j0; j < cols; j++)
+            {
+                int n = n0 + j;
+                cr[j] = (sbyte)Requantize.Fp32Scalar(unchecked(ar[j] + st.EffectiveBias[n]), st.Scale[n], st.OutputOffset, st.ActMin, st.ActMax);
             }
         }
     }

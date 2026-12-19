@@ -328,7 +328,22 @@ CPU: closing the XNNPACK gap (in progress)
 - Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
   f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
   mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7
-- [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms) and int8 depthwise (bit-exact requantization cost)
+- [x] Default int8 requantization switched to XNNPACK's fp32 scheme (decision: match upstream's default CPU path
+      rather than the builtin kernels). `Requantize.StageFp32` / `Fp32Scalar`: `cvt_rne(clamp((float)(acc + bias) ·
+      scale, min − zp, max − zp)) + zp` with scale = s_in · s_w[c] / s_out computed in float, as XNNPACK does; used
+      by the int8 GEMM output stage (CONV_2D incl. AMX, FULLY_CONNECTED per-tensor and per-channel) and every int8
+      DEPTHWISE_CONV_2D path (paired, RowsVec, RowsVec256, generic, scalar). Exact mode
+      (`InterpreterOptions.ExactRequantization`, `LITERT_EXACT_REQUANTIZATION=1`) keeps the bit-exact
+      fixed-point stage. Golden tests: `MatchesUpstream*` run in exact mode (bit-exact, as before);
+      `FastRequantizationMatchesUpstream` runs the default mode against the builtin outputs (one step per op) and
+      against `output_xnnpack_*` (new, recorded by `tools/golden/add_xnnpack_outputs.py` with OpResolverType.AUTO):
+      every case whose quantized ops are only conv / depthwise / FC (incl. q_e2e_mobilenet_v2, where XNNPACK and
+      the builtin kernels differ by 7 steps) now matches XNNPACK exactly. `GemmFp32StageMatchesFormula` checks the
+      stage on every tile and tier, with .5 ties. mobilenet_v2_int8 T=1 4.2 -> 3.0 ms (XNNPACK 2.75)
+- [ ] XNNPACK arithmetic for the other int8 ops (ADD / MUL `qs8-vadd`/`vmul`, MEAN, AVERAGE_POOL, LEAKY_RELU,
+      TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
+      XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)
+- [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue
 (`ml_drift_delegate/`). Its open-source predecessor `tflite/delegates/gpu` is here in full, with the same
@@ -461,7 +476,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1500 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1765 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

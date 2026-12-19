@@ -32,6 +32,14 @@ public sealed class CpuBackendContext : IDisposable
         }
     }
 
+    /// <summary>Process default of <see cref="ExactRequantization"/>: true when the environment variable
+    /// <c>LITERT_EXACT_REQUANTIZATION</c> is <c>1</c>.</summary>
+    public static bool DefaultExactRequantization { get; set; } =
+        System.Environment.GetEnvironmentVariable("LITERT_EXACT_REQUANTIZATION") == "1";
+
+    /// <summary>See <see cref="InterpreterOptions.ExactRequantization"/>; read by kernels in Prepare.</summary>
+    public bool ExactRequantization { get; set; } = DefaultExactRequantization;
+
     public int EffectiveNumThreads => _maxNumThreads <= 0 ? Environment.ProcessorCount : _maxNumThreads;
 
     /// <summary>Port of <c>cpu_backend_threadpool::Execute</c>: runs tasks 0..taskCount-1 using up to

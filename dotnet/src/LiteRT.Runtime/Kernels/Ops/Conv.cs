@@ -50,7 +50,7 @@ public static unsafe class ConvKernel
     /// [outC, kh, kw, 1] to [1, kh, kw, outC]; results are identical (bit-exact for int8).
     /// </summary>
     private static bool TryPrepareAsDepthwise(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
-        TfLiteConvParams p, OpData d)
+        TfLiteConvParams p, OpData d, bool fastRequantization)
     {
         d.DwParams = null;
         if (d.Groups <= 1 || filter.Dims[3] != 1 || !IsConstantTensor(filter)) return false;
@@ -87,7 +87,7 @@ public static unsafe class ConvKernel
             output.Type = TfLiteType.Int8;
             d.DwQuant ??= new QuantDepthwise.Data();
             d.DwQuant.FilterSource = 0;
-            QuantDepthwise.Prepare(input, d.DwFilter!, bias, output, d.DwParams, d.DwQuant);
+            QuantDepthwise.Prepare(input, d.DwFilter!, bias, output, d.DwParams, d.DwQuant, fastRequantization);
         }
         else output.Type = TfLiteType.Float32;
         return true;
@@ -121,7 +121,7 @@ public static unsafe class ConvKernel
         EnsureEq(filter.Dims[0] % data.Groups, 0);
 
         var bias = hasBias ? GetInput(context, node, 2) : null;
-        if (TryPrepareAsDepthwise(input, filter, bias, output, p, data))
+        if (TryPrepareAsDepthwise(input, filter, bias, output, p, data, !context.CpuBackendContext.ExactRequantization))
         {
             data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
                 p.DilationWidthFactor, input.Dims[1], input.Dims[2], filter.Dims[1], filter.Dims[2], p.Padding, out int dh, out int dw);
@@ -162,7 +162,7 @@ public static unsafe class ConvKernel
                 return TfLiteStatus.Ok;
             }
             data.Quant ??= new QuantConv.Data();
-            QuantConv.Prepare(input, filter, bias, output, p, data.Groups, data.Quant);
+            QuantConv.Prepare(input, filter, bias, output, p, data.Groups, data.Quant, !context.CpuBackendContext.ExactRequantization);
             node.Temporaries = [];
             return TfLiteStatus.Ok;
         }

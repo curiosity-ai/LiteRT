@@ -35,6 +35,7 @@ public sealed class Interpreter : IDisposable
     {
         if (options == null) return TfLiteStatus.Ok;
         _options = options.Clone();
+        if (_options.ExactRequantization is bool exact) _cpuBackendContext.ExactRequantization = exact;
         foreach (var s in _subgraphs) s.SetOptions(_options);
         return TfLiteStatus.Ok;
     }

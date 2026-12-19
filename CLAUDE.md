@@ -10,7 +10,11 @@ lives entirely under `dotnet/`. The task backlog and phase plan are in
 
 1. **Correctness / fidelity** — numerically match upstream LiteRT on CPU.
    Float kernels: within a few ULP / `1e-5` relative of the reference runtime.
-   Quantized kernels: **bit-exact** (same fixed-point math, same rounding).
+   Quantized kernels: **bit-exact** (same fixed-point math, same rounding) in exact mode
+   (`InterpreterOptions.ExactRequantization = true`, or `LITERT_EXACT_REQUANTIZATION=1`). By default
+   int8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED requantize like XNNPACK (upstream's default CPU
+   path): `(float)acc · scale`, round half to even. That matches XNNPACK exactly and stays within one
+   quantization step per op of the builtin kernels. Other quantized kernels are bit-exact in both modes.
 2. **Performance** — comparable to upstream CPU kernels. Use `Vector128/256/512<T>`,
    `System.Numerics.Tensors.TensorPrimitives`, hardware intrinsics (AVX2/AVX-512/
    AdvSimd) and multithreading; avoid allocations on the `Invoke` hot path.
@@ -110,7 +114,9 @@ runtime, run it, and compare. Never edit golden outputs by hand.
 - Golden models must be generated with default delegates disabled
   (`BUILTIN_WITHOUT_DEFAULT_DELEGATES`) so outputs come from the kernels being ported.
 - Keep a reference implementation for every optimized kernel; tests must check
-  optimized == reference (bit-exact for integer paths).
+  optimized == reference (bit-exact for integer paths, in exact mode; fp32-requantized paths are
+  checked bit-exact against XNNPACK's formula and against `output_xnnpack_*` golden arrays, which
+  `tools/golden/add_xnnpack_outputs.py` records).
 - Tensor storage is unmanaged, 64-byte aligned arena memory (like TFLite);
   expose it as `Span<T>`. No per-invoke heap allocations in kernels — scratch
   goes in OpData (allocated in Prepare) or in arena temporaries.

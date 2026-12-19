@@ -5,7 +5,11 @@ the LiteRT `CompiledModel` API, with a GPU delegate on OpenCL) for .NET 11. It l
 with `Vector128/256/512<T>`, hardware intrinsics (AVX2, AVX-512, VNNI, AdvSimd) and multithreading.
 
 - **Numerics follow upstream.** Quantized kernels are bit-exact with upstream's reference kernels (same
-  fixed-point math and rounding). Float kernels match to within a few ULP.
+  fixed-point math and rounding), except that int8 convolution, depthwise and fully-connected layers
+  requantize by default like XNNPACK, upstream's default CPU path (faster; matches XNNPACK exactly and the
+  builtin kernels within one quantization step per op). Set `options.Cpu.ExactRequantization = true`
+  (or `LITERT_EXACT_REQUANTIZATION=1`) for bit-exact builtin-kernel results. Float kernels match to within
+  a few ULP.
 - **No managed allocations per invoke.** Tensors live in a 64-byte-aligned unmanaged arena that is planned
   like upstream's.
 - **Packages:** `LiteRT` (public API), `LiteRT.Runtime` (interpreter and kernels), `LiteRT.Gpu` (GPU

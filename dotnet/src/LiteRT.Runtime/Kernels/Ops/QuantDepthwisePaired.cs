@@ -76,6 +76,8 @@ internal static unsafe partial class QuantDepthwise
         public sbyte* In, Out;
         public int* Filter, Bias;
         public Requantize.Params* Quant;
+        /// <summary>fp32 requantization scales (padded to Cp), null for the exact stage.</summary>
+        public float* Scale;
         public int InH, InW, C, Cp, Fh, Pairs, OutH, OutW, Sh, Sw, Dh, Dw, PadH, PadW, InputOffset, OutputOffset, ActMin, ActMax;
         public int Ring, PairW, Cs, RowInts, Tasks, TotalRows;
         public bool UInt8;
@@ -130,13 +132,13 @@ internal static unsafe partial class QuantDepthwise
         }
         Array.Clear(pd.Bias);
         if (bs != null) new ReadOnlySpan<int>(bs, c).CopyTo(pd.Bias);
-        fixed (int* f = pd.Filter) fixed (int* b = pd.Bias) fixed (Requantize.Params* q = pd.Quant)
+        fixed (int* f = pd.Filter) fixed (int* b = pd.Bias) fixed (Requantize.Params* q = pd.Quant) fixed (float* scale = data.ScaleP)
         {
             var task = new PairedTask
             {
                 A = new PairedArgs
                 {
-                    In = inp, Out = outp, Filter = f, Bias = b, Quant = q, InH = inH, InW = inW, C = c, Cp = cp, Fh = fh, Pairs = pairs,
+                    In = inp, Out = outp, Filter = f, Bias = b, Quant = q, Scale = scale, InH = inH, InW = inW, C = c, Cp = cp, Fh = fh, Pairs = pairs,
                     OutH = outH, OutW = outW, Sh = sh, Sw = sw, Dh = dh, Dw = dw, PadH = pad.Height, PadW = pad.Width,
                     InputOffset = inputOffset, OutputOffset = outputOffset, ActMin = data.ActMin, ActMax = data.ActMax,
                     UInt8 = data.UInt8, Ring = ring, PairW = pairW, Cs = cs, RowInts = (int)rowInts, Tasks = tasks, TotalRows = totalRows,
@@ -210,6 +212,9 @@ internal static unsafe partial class QuantDepthwise
         var outOff = Vector512.Create(a.OutputOffset);
         var mn = Vector512.Create(a.ActMin);
         var mx = Vector512.Create(a.ActMax);
+        var flo = Vector512.Create((float)(a.ActMin - a.OutputOffset));
+        var fhi = Vector512.Create((float)(a.ActMax - a.OutputOffset));
+        bool fast = a.Scale != null;
         int blocks = cp / 16;
         int tail = c - (blocks - 1) * 16;
         var tailMask = Vector128.LessThan(Vector128.Create((sbyte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector128.Create((sbyte)tail));
@@ -236,6 +241,7 @@ internal static unsafe partial class QuantDepthwise
                 int c0 = blk * 16;
                 var bias = Vector512.Load(a.Bias + c0);
                 ref readonly var q = ref a.Quant[blk];
+                var sc = fast ? Vector512.Load(a.Scale + c0) : default;
                 int* fb = a.Filter + c0;
                 bool partial = blk == blocks - 1 && tail < 16;
                 int ox = 0;
@@ -261,17 +267,17 @@ internal static unsafe partial class QuantDepthwise
                     sbyte* o = orow + (long)ox * c + c0;
                     if (!partial)
                     {
-                        StoreQ(o, Requantize.Stage(acc0, bias, in q, outOff, mn, mx));
-                        StoreQ(o + c, Requantize.Stage(acc1, bias, in q, outOff, mn, mx));
-                        StoreQ(o + 2 * c, Requantize.Stage(acc2, bias, in q, outOff, mn, mx));
-                        StoreQ(o + 3 * c, Requantize.Stage(acc3, bias, in q, outOff, mn, mx));
+                        StoreQ(o, Req(acc0, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + c, Req(acc1, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + 2 * c, Req(acc2, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
+                        StoreQ(o + 3 * c, Req(acc3, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
                     }
                     else
                     {
-                        StoreMasked(o, Requantize.Stage(acc0, bias, in q, outOff, mn, mx), tailMask);
-                        StoreMasked(o + c, Requantize.Stage(acc1, bias, in q, outOff, mn, mx), tailMask);
-                        StoreMasked(o + 2 * c, Requantize.Stage(acc2, bias, in q, outOff, mn, mx), tailMask);
-                        StoreMasked(o + 3 * c, Requantize.Stage(acc3, bias, in q, outOff, mn, mx), tailMask);
+                        StoreMasked(o, Req(acc0, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
+                        StoreMasked(o + c, Req(acc1, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
+                        StoreMasked(o + 2 * c, Req(acc2, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
+                        StoreMasked(o + 3 * c, Req(acc3, bias, in q, fast, sc, flo, fhi, outOff, mn, mx), tailMask);
                     }
                 }
                 for (; ox < outW; ox++)
@@ -290,13 +296,19 @@ internal static unsafe partial class QuantDepthwise
                         }
                     }
                     sbyte* o = orow + (long)ox * c + c0;
-                    var v = Requantize.Stage(acc, bias, in q, outOff, mn, mx);
+                    var v = Req(acc, bias, in q, fast, sc, flo, fhi, outOff, mn, mx);
                     if (!partial) StoreQ(o, v);
                     else StoreMasked(o, v, tailMask);
                 }
             }
         }
     }
+
+    /// <summary>fp32 (<paramref name="fast"/>) or exact requantization of 16 accumulators.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<int> Req(Vector512<int> acc, Vector512<int> bias, in Requantize.Params q, bool fast, Vector512<float> scale,
+        Vector512<float> lo, Vector512<float> hi, Vector512<int> off, Vector512<int> mn, Vector512<int> mx) =>
+        fast ? Requantize.StageFp32(acc, bias, scale, lo, hi, off) : Requantize.Stage(acc, bias, in q, off, mn, mx);
 
     /// <summary>Stores 16 requantized lanes (already clamped to the int8 / uint8 range) as bytes.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

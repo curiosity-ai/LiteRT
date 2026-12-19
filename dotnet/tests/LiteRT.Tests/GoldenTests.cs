@@ -36,12 +36,22 @@ public class GoldenTests(ITestOutputHelper output)
     [MemberData(nameof(Cases))]
     public void MatchesUpstreamMultiThreaded(string name) => RunCase(name, numThreads: 4);
 
-    private unsafe void RunCase(string name, int numThreads)
+    /// <summary>
+    /// Default (fp32) requantization: integer outputs stay within a few quantization steps of upstream's
+    /// builtin kernels and, where recorded (<c>output_xnnpack_*</c>), of upstream's XNNPACK path, whose
+    /// requantization arithmetic it uses.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void FastRequantizationMatchesUpstream(string name) => RunCase(name, numThreads: 2, exact: false);
+
+    private unsafe void RunCase(string name, int numThreads, bool exact = true)
     {
         var io = Npz.Load(CasePath(name, ".npz"));
         using var model = FlatBufferModel.BuildFromFile(CasePath(name, ".tflite"));
         var reporter = new DefaultErrorReporter();
         using var interpreter = new InterpreterBuilder(model, new BuiltinOpResolver(), reporter).SetNumThreads(numThreads).Build();
+        interpreter.ApplyOptions(new InterpreterOptions { ExactRequantization = exact });
 
         int numInputs = interpreter.Inputs.Count;
         for (int i = 0; i < numInputs; i++)
@@ -77,8 +87,22 @@ public class GoldenTests(ITestOutputHelper output)
             var expected = io[$"output_{o}"];
             var actual = interpreter.OutputTensor(o);
             Assert.Equal(expected.Shape, actual.Dims);
-            Compare(name, o, expected, actual);
-            if (io.TryGetValue($"output_opt_{o}", out var optimized))
+            if (!exact && expected.Kind is 'i' or 'u' && actual.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
+            {
+                CompareWithinLsb(name, o, expected, actual, "builtin kernels", BuiltinTolerance.GetValueOrDefault(name, 1));
+                if (io.TryGetValue($"output_xnnpack_{o}", out var xnn))
+                    CompareWithinLsb(name, o, xnn, actual, "XNNPACK", XnnpackTolerance.GetValueOrDefault(name, 1));
+                continue;
+            }
+            double minTol = 0;
+            if (!exact && io.TryGetValue($"output_xnnpack_{o}", out var xnnF) && expected.Kind == 'f')
+            {
+                // Float outputs of quantized models: quantized ops that keep the builtin kernels' arithmetic
+                // round differently from XNNPACK, so allow twice XNNPACK's own deviation from the builtin kernels.
+                for (long i = 0; i < expected.Count; i++) minTol = Math.Max(minTol, 2 * Math.Abs(expected.Get(i) - xnnF.Get(i)));
+            }
+            Compare(name, o, expected, actual, minTol);
+            if (exact && io.TryGetValue($"output_opt_{o}", out var optimized))
                 CompareWithinOneLsb(name, o, optimized, actual);
         }
     }
@@ -100,9 +124,40 @@ public class GoldenTests(ITestOutputHelper output)
         Assert.True(maxDiff <= 1, $"{name} output {index}: differs from upstream optimized kernels by {maxDiff} > 1 LSB");
     }
 
+    /// <summary>
+    /// Allowed difference (quantization steps) of fp32-requantized outputs from the builtin reference kernels:
+    /// one per op, more where differences compound through a network (upstream's XNNPACK path differs from the
+    /// reference by the same amounts on these cases).
+    /// </summary>
+    private static readonly Dictionary<string, long> BuiltinTolerance = new()
+    {
+        ["q_depthwise_odd_channels"] = 2, ["q_e2e_mobilenet_v2"] = 8,
+    };
+
+    /// <summary>
+    /// Allowed difference from upstream's XNNPACK outputs. CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED use
+    /// XNNPACK's requantization and match it exactly; other quantized kernels (and all uint8 kernels) keep the
+    /// builtin kernels' arithmetic, which XNNPACK rounds differently (one step, more for some uint8 ops).
+    /// </summary>
+    private static readonly Dictionary<string, long> XnnpackTolerance = new() { ["q_uint8_ops"] = 255 };
+
+    private void CompareWithinLsb(string name, int index, NpyArray reference, TfLiteTensor actual, string what, long tol)
+    {
+        var act = new NpyArray(reference.Dtype, reference.Shape, actual.AsBytes().ToArray());
+        long maxDiff = 0, mismatches = 0;
+        for (long i = 0; i < reference.Count; i++)
+        {
+            long d = (long)Math.Abs(reference.Get(i) - act.Get(i));
+            maxDiff = Math.Max(maxDiff, d);
+            if (d != 0) mismatches++;
+        }
+        output.WriteLine($"{name}[{index}] vs {what}: {mismatches}/{reference.Count} elements differ, max diff {maxDiff}");
+        Assert.True(maxDiff <= tol, $"{name} output {index}: differs from upstream {what} by {maxDiff} > {tol} LSB");
+    }
+
     private static readonly Dictionary<string, double> HalfCaseUlp = new() { ["half_ops"] = 1.0 / 1024, ["bf16_ops"] = 1.0 / 128 };
 
-    private void Compare(string name, int index, NpyArray expected, TfLiteTensor actual)
+    private void Compare(string name, int index, NpyArray expected, TfLiteTensor actual, double minTol = 0)
     {
         if (expected.Kind == 'S')
         {
@@ -155,7 +210,7 @@ public class GoldenTests(ITestOutputHelper output)
             maxRel = Math.Max(maxRel, d / Math.Max(Math.Abs(e), 1e-6));
         }
         // Float tolerance: relative to the output's magnitude (accumulation order differs).
-        double tol = 1e-5 * Math.Max(1.0, scale) + 1e-6;
+        double tol = Math.Max(1e-5 * Math.Max(1.0, scale) + 1e-6, minTol);
         output.WriteLine($"{name}[{index}]: max abs err {maxAbs:g3} (tol {tol:g3}), max rel err {maxRel:g3}");
         if (maxAbs > tol)
             Assert.Fail($"{name} output {index}: max abs error {maxAbs} at {worst} exceeds {tol} (expected {expected.Get(worst)}, got {act.Get(worst)})");

@@ -128,6 +128,14 @@ public sealed class GraphFloat32
         return n;
     }
 
+    /// <summary>Removes a node (its input / output links must already be detached or no longer needed).</summary>
+    public void RemoveNode(Node node)
+    {
+        foreach (var v in node.Inputs) v.Consumers.Remove(node);
+        foreach (var v in node.Outputs) if (v.Producer == node) v.Producer = null;
+        _nodes.Remove(node);
+    }
+
     /// <summary>Graph inputs: runtime values without a producer.</summary>
     public IEnumerable<Value> Inputs => _values.Where(v => v.Producer == null && v.ConstData == null);
 }

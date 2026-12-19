@@ -486,8 +486,12 @@ public static class ModelBuilder
             var parser = NewParser(reg.BuiltinCode, allowQuantOps) ?? throw new GpuDelegateException($"No parser for {reg.OpName}");
             parser.Parse(node, reg, graph, new ObjectReader(context, graph, tensorToValue, node, allowQuantOps));
         }
-        // BuildFinalModel with a quant_conversion_map applies AddQuantAdjustments (model_transformations.cc).
+        // BuildFinalModel with a quant_conversion_map applies AddQuantAdjustments (model_transformations.cc), then
+        // the general transformations the port implements.
         if (allowQuantOps) AddQuantAdjustments(graph);
+        var outputs = new HashSet<int>(p.OutputTensors);
+        GraphTransformations.RemoveIdentityReshape(graph, outputs);
+        GraphTransformations.MergePaddingWithConvolution(graph, outputs);
         foreach (int o in p.OutputTensors)
             if (!tensorToValue.ContainsKey(o)) throw new GpuDelegateException($"Partition output tensor {o} is not produced.");
         return graph;
@@ -629,5 +633,71 @@ internal sealed class HardSwishOperationParser : IOperationParser
         var node = graph.NewNode(OperationType.HardSwish);
         reader.AddInput(node, 0);
         reader.AddOutputs(node);
+    }
+}
+
+/// <summary>
+/// Ports of the numerically neutral transformations of transformations/model_transformations.cc
+/// (ApplyGeneralTransformations): remove_identity_reshape and merge_padding_with_convolution /
+/// merge_padding_with_depthwise_convolution. Port note: merge_padding_with_pooling is not applied: the port's
+/// pooling tasks skip out-of-image taps (TfLite's padded pooling), which differs from pooling explicit zeros.
+/// </summary>
+internal static class GraphTransformations
+{
+    /// <summary>A RESHAPE whose output shape equals its input shape is removed; its consumers read the input.</summary>
+    public static void RemoveIdentityReshape(GraphFloat32 graph, HashSet<int> partitionOutputs)
+    {
+        foreach (var node in graph.Nodes.ToArray())
+        {
+            if (node.Type != OperationType.Reshape || node.Inputs.Count != 1 || node.Outputs.Count != 1) continue;
+            Value input = node.Inputs[0], output = node.Outputs[0];
+            if (!input.Shape.Equals(output.Shape) || partitionOutputs.Contains(output.TensorIndex)) continue;
+            Bypass(graph, node, input, output);
+        }
+    }
+
+    /// <summary>
+    /// PAD (zeros, H / W only) feeding only a CONVOLUTION_2D or DEPTHWISE_CONVOLUTION: the leading padding moves into
+    /// the convolution's padding (the trailing padding is implicit in the convolution's output size, and taps past
+    /// the input read zeros in the port's tasks), and the convolution reads the PAD's input.
+    /// </summary>
+    public static void MergePaddingWithConvolution(GraphFloat32 graph, HashSet<int> partitionOutputs)
+    {
+        foreach (var node in graph.Nodes.ToArray())
+        {
+            if (node.Type != OperationType.Pad || node.Attributes is not PadAttributes pa || node.Inputs.Count != 1) continue;
+            if (pa.Mode != PadMode.Zeros || pa.Value != 0 || pa.Before[0] != 0 || pa.Before[3] != 0) continue;
+            Value input = node.Inputs[0], output = node.Outputs[0];
+            if (input.Shape.B != output.Shape.B || input.Shape.C != output.Shape.C) continue;
+            if (output.Consumers.Count != 1 || partitionOutputs.Contains(output.TensorIndex)) continue;
+            var consumer = output.Consumers[0];
+            switch (consumer.Attributes)
+            {
+                case Convolution2DAttributes c when consumer.Type == OperationType.Convolution2D && consumer.Inputs[0] == output:
+                    c.PadTop += pa.Before[1];
+                    c.PadLeft += pa.Before[2];
+                    break;
+                case DepthwiseConvolution2DAttributes d when consumer.Type == OperationType.DepthwiseConvolution && consumer.Inputs[0] == output:
+                    d.PadTop += pa.Before[1];
+                    d.PadLeft += pa.Before[2];
+                    break;
+                default:
+                    continue;
+            }
+            Bypass(graph, node, input, output);
+        }
+    }
+
+    /// <summary>Removes single-input single-output <paramref name="node"/>: consumers of <paramref name="output"/> read <paramref name="input"/>.</summary>
+    private static void Bypass(GraphFloat32 graph, Node node, Value input, Value output)
+    {
+        foreach (var c in output.Consumers)
+        {
+            for (int i = 0; i < c.Inputs.Count; i++)
+                if (c.Inputs[i] == output) c.Inputs[i] = input;
+            input.Consumers.Add(c);
+        }
+        output.Consumers.Clear();
+        graph.RemoveNode(node);
     }
 }

@@ -493,8 +493,12 @@ Correctness work that can be validated here (pocl):
       non-1-D indices and SELECT (v1) with a lower-rank condition are not delegated by upstream either
       (gpu_compatibility.cc), so they stay on the CPU in the port too
 - [ ] BATCH_MATMUL of two rank-2 runtime operands (upstream emits BATCHED_MATMUL; the port's task needs rank 3 / 4)
-- [ ] Graph transformations of upstream's model_transformer (fusing elementwise ops into their producer, merging
-      padding into convolution, removing no-op reshapes): numerically neutral, mostly a performance item
+- [x] Graph transformations (numerically neutral ones of ApplyGeneralTransformations): remove_identity_reshape and
+      merge_padding_with_convolution / _depthwise_convolution (zero PAD on H / W folded into the convolution's
+      padding). Golden `pad_then_valid_conv` + `ZeroPaddingMergesIntoConvolutions` (2 GPU operations remain)
+- [ ] Remaining transformations: merge_padding_with_pooling (the port's pooling skips out-of-image taps, which is
+      not the same as pooling explicit zeros), merge_convolution_with_mul / _add (change float rounding),
+      make_padding_from_concat, remove_degenerate_upsampling, remove_single_input_add / concat
 - [ ] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc). Today the host
       converts partition inputs / outputs
 - [ ] OpenCL `TensorBuffer` type for `CompiledModel` (device buffers bound to inputs / outputs without a host round
@@ -535,7 +539,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1820 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1826 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

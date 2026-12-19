@@ -241,6 +241,18 @@ conv_case("conv2d_5x5_same_stride2", (1, 15, 13, 6), 7, 5, strides=2)
 conv_case("conv2d_valid_stride2_c6to5", (1, 9, 9, 6), 5, 3, strides=2, padding="valid")
 
 
+@case("pad_then_valid_conv")
+def _():
+    # Explicit ZeroPadding2D before VALID stride-2 conv / depthwise (Keras EfficientNet style): the GPU delegate merges
+    # the PAD into the convolution's padding.
+    inp = tf.keras.Input((15, 14, 8), batch_size=1)
+    x = L.ZeroPadding2D(((1, 0), (2, 1)))(inp)
+    x = L.Conv2D(12, 3, strides=2, padding="valid", bias_initializer="random_normal")(x)
+    x = L.ZeroPadding2D(((0, 1), (1, 1)))(x)
+    x = L.DepthwiseConv2D(3, strides=2, padding="valid", bias_initializer="random_normal")(x)
+    return convert_keras(tf.keras.Model(inp, x)), [randn(1, 15, 14, 8)]
+
+
 def dw_case(name, in_shape, kernel, strides=1, padding="same", mult=1, dilation=1):
     @case(name)
     def _():

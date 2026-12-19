@@ -42,6 +42,9 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
     public IReadOnlyDictionary<int, string> RejectedNodes { get; private set; } = new Dictionary<int, string>();
 
     /// <summary>Device bytes of intermediate values across the delegate's partitions: shared, and one buffer each.</summary>
+    /// <summary>GPU operations across the delegate's partitions, after the graph transformations.</summary>
+    public IReadOnlyList<string> Operations => _kernels.SelectMany(k => k.Context.Operations.Select(o => o.GetType().Name)).ToList();
+
     public (long Shared, long Unshared) IntermediateBytes =>
         (_kernels.Sum(k => k.Context.SharedBytes), _kernels.Sum(k => k.Context.UnsharedBytes));
 

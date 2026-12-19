@@ -78,6 +78,18 @@ public class GpuDelegateTests(ITestOutputHelper output)
         Assert.Equal(9, RunGolden("e2e_cnn", out _));
     }
 
+    /// <summary>merge_padding_with_convolution: the two PADs fold into the convolutions (two GPU operations remain).</summary>
+    [Fact]
+    public void ZeroPaddingMergesIntoConvolutions()
+    {
+        if (!HaveOpenCL()) return;
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "pad_then_valid_conv.tflite"));
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).AddDelegate(gpu).Build();
+        Assert.Equal(2, gpu.Operations.Count);
+        Assert.Equal(4, RunGolden("pad_then_valid_conv", out _));
+    }
+
     public static IEnumerable<object[]> FloatGoldens() =>
         GoldenTests.Cases().Select(c => (string)c[0]).Where(n => !n.Contains('/') && !n.StartsWith("q_") && !n.Contains("hybrid"))
             .Select(n => new object[] { n });

@@ -510,8 +510,9 @@ Correctness work that can be validated here (pocl):
       (same-size RESIZE dropped, two zero CONCATs become PADs)
 - [ ] Remaining transformations: merge_padding_with_pooling (the port's pooling skips out-of-image taps, which is
       not the same as pooling explicit zeros), merge_convolution_with_mul / _add (change float rounding)
-- [ ] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc). Today the host
-      converts partition inputs / outputs
+- [x] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc): the host copies flat
+      BHWC floats into a device buffer and `bhwc_to_slices` / `slices_to_bhwc` kernels reorder them
+      (`InferenceContext.ConverterSource`); non-float32 tensors are still widened / quantized on the host
 - [ ] OpenCL `TensorBuffer` type for `CompiledModel` (device buffers bound to inputs / outputs without a host round
       trip; uses the delegate buffer-handle API already ported)
 - [x] `max_delegated_partitions` > 1: golden `two_gpu_regions` (two GPU regions split by REVERSE_V2);

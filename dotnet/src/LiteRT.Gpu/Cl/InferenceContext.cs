@@ -2,7 +2,8 @@
 // programs compiled once per distinct source, arguments bound at build time, host <-> device conversion of the
 // partition's inputs / outputs.
 // Intermediate values share device buffers like upstream (memory_management, GREEDY_BEST).
-// Port note: upstream converts layouts on the GPU (converter kernels in cl/api.cc); the port converts on the host.
+// Partition inputs / outputs are converted between the host's BHWC layout and the device's slice layout on the GPU
+// (like the converter kernels of cl/api.cc): the host copies flat BHWC floats, a converter kernel reorders them.
 using LiteRT.Gpu.Common;
 using LiteRT.Gpu.Tasks;
 using LiteRT.Runtime;
@@ -17,7 +18,71 @@ public sealed unsafe class InferenceContext : IDisposable
     private readonly List<ClBuffer> _constBuffers = [];
     private readonly List<(GpuOperation Op, ClKernel Kernel)> _ops = [];
     private readonly Dictionary<string, ClProgram> _programs = [];
-    private readonly List<(Value Value, int TensorIndex, float[] Staging)> _inputs = [], _outputs = [];
+    private readonly List<IoBinding> _inputs = [], _outputs = [];
+    private ClProgram? _converterProgram;
+
+    /// <summary>
+    /// A partition input or output: <see cref="Flat"/> holds the tensor's floats in host (BHWC) order and
+    /// <see cref="Converter"/> moves them to / from the value's slice-layout buffer.
+    /// </summary>
+    private sealed class IoBinding(Value value, int tensorIndex, ClBuffer flat, ClKernel converter, int total)
+    {
+        public readonly Value Value = value;
+        public readonly int TensorIndex = tensorIndex;
+        public readonly ClBuffer Flat = flat;
+        public readonly ClKernel Converter = converter;
+        public readonly int Total = total;
+    }
+
+    /// <summary>
+    /// Converter kernels (port of the BHWC &lt;-&gt; tensor converters of cl/api.cc / tensor_type_util): one work item per
+    /// destination float; lanes past the channel count are written as zero.
+    /// </summary>
+    internal const string ConverterSource = """
+        __kernel void bhwc_to_slices(__global const float* src, __global float* dst, int B, int H, int W, int C, int total) {
+          int i = get_global_id(0);
+          if (i >= total) return;
+          int lane = i & 3, r = i >> 2;
+          int b = r % B; r /= B;
+          int x = r % W; r /= W;
+          int y = r % H;
+          int c = (r / H) * 4 + lane;
+          dst[i] = c < C ? src[((b * H + y) * W + x) * C + c] : 0.0f;
+        }
+        __kernel void slices_to_bhwc(__global const float* src, __global float* dst, int B, int H, int W, int C, int total) {
+          int i = get_global_id(0);
+          if (i >= total) return;
+          int c = i % C, r = i / C;
+          int x = r % W; r /= W;
+          int y = r % H;
+          int b = r / H;
+          dst[i] = src[((((c >> 2) * H + y) * W + x) * B + b) * 4 + (c & 3)];
+        }
+        """;
+
+    private const int ConverterGroup = 64;
+
+    private IoBinding NewBinding(Value v, int tensorIndex, bool input)
+    {
+        _converterProgram ??= new ClProgram(_env.Context, ConverterSource);
+        var s = v.Shape;
+        int hostCount = checked(s.B * s.H * s.W * s.C);
+        var flat = Own(new ClBuffer(_env.Context, (long)hostCount * sizeof(float)));
+        var k = new ClKernel(_converterProgram, input ? "bhwc_to_slices" : "slices_to_bhwc", _env.Device);
+        int total = input ? checked(s.Slices * s.H * s.W * s.B * 4) : hostCount;
+        k.ResetBindingCounter();
+        k.SetMemoryAuto(input ? flat.Handle : _buffers[v].Handle);
+        k.SetMemoryAuto(input ? _buffers[v].Handle : flat.Handle);
+        k.SetBytesAuto(s.B);
+        k.SetBytesAuto(s.H);
+        k.SetBytesAuto(s.W);
+        k.SetBytesAuto(s.C);
+        k.SetBytesAuto(total);
+        return new IoBinding(v, tensorIndex, flat, k, total);
+    }
+
+    private void Convert(IoBinding b) =>
+        _env.Queue.Dispatch(b.Converter, ((b.Total + ConverterGroup - 1) / ConverterGroup, 1, 1), (ConverterGroup, 1, 1));
     /// <summary>Host-order float copies of non-float32 partition inputs / outputs (bool, int32, float16).</summary>
     private float[] _hostScratch = [];
 
@@ -61,12 +126,8 @@ public sealed unsafe class InferenceContext : IDisposable
             UnsharedBytes = records.Sum(r => r.TensorSize);
             foreach (var v in graph.Inputs)
                 if (v.TensorIndex >= 0 && v.Consumers.Count > 0)
-                    _inputs.Add((v, v.TensorIndex, new float[(long)v.Shape.Slices * v.Shape.H * v.Shape.W * v.Shape.B * 4]));
-            foreach (int t in outputTensors)
-            {
-                var v = tensorToValue[t];
-                _outputs.Add((v, t, new float[(long)v.Shape.Slices * v.Shape.H * v.Shape.W * v.Shape.B * 4]));
-            }
+                    _inputs.Add(NewBinding(v, v.TensorIndex, input: true));
+            foreach (int t in outputTensors) _outputs.Add(NewBinding(tensorToValue[t], t, input: false));
             foreach (var node in graph.Nodes)
             {
                 var op = OperationSelector.FromNode(node);
@@ -137,11 +198,10 @@ public sealed unsafe class InferenceContext : IDisposable
     /// <summary>Uploads the partition inputs, runs every operation, downloads the outputs into the TfLite tensors.</summary>
     public void Run(TfLiteContext context)
     {
-        foreach (var (v, ti, staging) in _inputs)
+        foreach (var b in _inputs)
         {
-            var t = context.GetTensor(ti);
-            ToDevice(HostFloats(t), v.Shape, staging);
-            _buffers[v].Write<float>(_env.Queue, staging);
+            b.Flat.Write(_env.Queue, HostFloats(context.GetTensor(b.TensorIndex)));
+            Convert(b);
         }
         foreach (var (op, kernel) in _ops)
         {
@@ -149,17 +209,17 @@ public sealed unsafe class InferenceContext : IDisposable
             var wg = op.WorkGroup;
             _env.Queue.Dispatch(kernel, ((g.X + wg.X - 1) / wg.X, (g.Y + wg.Y - 1) / wg.Y, (g.Z + wg.Z - 1) / wg.Z), wg);
         }
-        foreach (var (v, ti, staging) in _outputs)
+        foreach (var b in _outputs)
         {
-            _buffers[v].Read<float>(_env.Queue, staging);
-            var t = context.GetTensor(ti);
+            Convert(b);
+            var t = context.GetTensor(b.TensorIndex);
             if (t.Type == TfLiteType.Float32)
             {
-                FromDevice(staging, v.Shape, t.AsSpan<float>());
+                b.Flat.Read(_env.Queue, t.AsSpan<float>());
                 continue;
             }
             var host = Scratch(t.NumElements);
-            FromDevice(staging, v.Shape, host);
+            b.Flat.Read(_env.Queue, host);
             StoreHost(host, t);
         }
     }
@@ -256,6 +316,11 @@ public sealed unsafe class InferenceContext : IDisposable
     {
         foreach (var (_, k) in _ops) k.Dispose();
         _ops.Clear();
+        foreach (var b in _inputs.Concat(_outputs)) b.Converter.Dispose();
+        _inputs.Clear();
+        _outputs.Clear();
+        _converterProgram?.Dispose();
+        _converterProgram = null;
         foreach (var p in _programs.Values) p.Dispose();
         _programs.Clear();
         foreach (var b in _owned) b.Dispose();

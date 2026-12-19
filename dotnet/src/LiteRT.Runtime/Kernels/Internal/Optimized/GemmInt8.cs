@@ -1016,7 +1016,18 @@ public static unsafe class GemmInt8
             var scale = Avx512F.MaskLoad(st.Scale + n0, m32.AsSingle(), Vector512<float>.Zero);
             if (cols == 16)
             {
-                for (int r = 0; r < rows; r++)
+                int r = 0;
+                if (Avx512BW.IsSupported)
+                {
+                    // XNNPACK's qs8 fp32 AVX-512 epilogue, four rows at a time (Requantize.StoreFp32x4).
+                    var zp16 = Vector512.Create((short)st.OutputOffset);
+                    var mnb = Vector512.Create((sbyte)st.ActMin);
+                    long lc = ldc;
+                    for (; r + 4 <= rows; r += 4)
+                        Requantize.StoreFp32x4(Vector512.Load(acc + r * 16), Vector512.Load(acc + r * 16 + 16), Vector512.Load(acc + r * 16 + 32),
+                            Vector512.Load(acc + r * 16 + 48), bias, scale, hi, zp16, mnb, c + r * lc, c + (r + 1) * lc, c + (r + 2) * lc, c + (r + 3) * lc);
+                }
+                for (; r < rows; r++)
                     Requantize.StoreInt8(c + (long)r * ldc, Requantize.StageFp32(Vector512.Load(acc + r * 16), bias, scale, lo, hi, off));
             }
             else

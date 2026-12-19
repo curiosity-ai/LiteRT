@@ -350,6 +350,11 @@ CPU: closing the XNNPACK gap (in progress)
       clamp becomes saturating packs + an int16 saturating output-offset add + an int8 clamp (same integers: the bounds
       are integers). 48x48x96 swish MUL 21.2 -> 19.0 us. `Int8MulFp32VectorMatchesScalar` checks both forms bit-exact
       against `Requantize.Fp32Scalar`
+- [x] XNNPACK's qs8 fp32 AVX-512 epilogue (`Requantize.StoreFp32x4`): float min only, saturating packs, zero point as
+      saturating int16, one int8 max, four 16-lane accumulators per pack; used by the int8 GEMM output stage (full
+      16-column tiles) and the paired int8 depthwise (four outputs). Same integers as the float clamp. q_efficientnet_b0
+      convs 317 -> 260 us (48x48 16->96 expand 48 -> 31 us); interleaved q_efficientnet_b0 T=1 1.19x -> 1.14x,
+      mobilenet_v2_int8 T=1 0.92x
 - Investigated, not adopted: splitting threaded GEMMs by weight panels when W > A + C (f_densenet121 T=4 slightly
   worse), pinning workers to CPUs (inconclusive within noise). Measured: at T=4, MobileNetV2's layers cost ~1.9x their
   isolated time in sequence (isolated sum 1.33 ms, in order 2.5 ms) and DenseNet121's convs 2.3x, from activations /

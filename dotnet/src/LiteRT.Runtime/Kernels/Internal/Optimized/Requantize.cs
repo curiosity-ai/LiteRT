@@ -157,6 +157,31 @@ public static class Requantize
         return Avx512F.ConvertToVector512Int32(f) + offset;
     }
 
+    /// <summary>
+    /// <see cref="StageFp32"/> of four 16-lane accumulators stored as int8 to <paramref name="d0"/> .. <paramref name="d3"/>,
+    /// the way XNNPACK's qs8 fp32 AVX-512 epilogue does it: min(·, <paramref name="hi"/>) in float (a value below the range
+    /// converts to INT_MIN, which saturates to the bottom), packs with saturation, the zero point added as saturating
+    /// int16, packs to int8, max(<paramref name="minB"/>). Same integers as clamping in float: the bounds are integers.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void StoreFp32x4(Vector512<int> a0, Vector512<int> a1, Vector512<int> a2, Vector512<int> a3, Vector512<int> bias,
+        Vector512<float> scale, Vector512<float> hi, Vector512<short> zp16, Vector512<sbyte> minB, sbyte* d0, sbyte* d1, sbyte* d2, sbyte* d3)
+    {
+        var v0 = Avx512F.ConvertToVector512Int32(Avx512F.Min(Vector512.ConvertToSingle(a0 + bias) * scale, hi));
+        var v1 = Avx512F.ConvertToVector512Int32(Avx512F.Min(Vector512.ConvertToSingle(a1 + bias) * scale, hi));
+        var v2 = Avx512F.ConvertToVector512Int32(Avx512F.Min(Vector512.ConvertToSingle(a2 + bias) * scale, hi));
+        var v3 = Avx512F.ConvertToVector512Int32(Avx512F.Min(Vector512.ConvertToSingle(a3 + bias) * scale, hi));
+        var w01 = Avx512BW.AddSaturate(Avx512BW.PackSignedSaturate(v0, v1), zp16);
+        var w23 = Avx512BW.AddSaturate(Avx512BW.PackSignedSaturate(v2, v3), zp16);
+        var bytes = Avx512BW.Max(Avx512BW.PackSignedSaturate(w01, w23), minB);
+        // Per 128-bit lane L: dwords (a0 .. a3, lanes 4L .. 4L + 3); regroup by accumulator.
+        var v = Avx512F.PermuteVar16x32(bytes.AsInt32(), Vector512.Create(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15));
+        v.GetLower().GetLower().AsSByte().Store(d0);
+        v.GetLower().GetUpper().AsSByte().Store(d1);
+        v.GetUpper().GetLower().AsSByte().Store(d2);
+        v.GetUpper().GetUpper().AsSByte().Store(d3);
+    }
+
     /// <summary>8-lane form of <see cref="StageFp32"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector256<int> StageFp32(Vector256<int> acc, Vector256<int> bias, Vector256<float> scale,

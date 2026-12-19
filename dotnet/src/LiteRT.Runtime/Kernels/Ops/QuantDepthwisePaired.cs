@@ -237,6 +237,8 @@ internal static unsafe partial class QuantDepthwise
         var flo = Vector512.Create((float)(a.ActMin - a.OutputOffset));
         var fhi = Vector512.Create((float)(a.ActMax - a.OutputOffset));
         bool fast = a.Scale != null;
+        var zp16 = Vector512.Create((short)a.OutputOffset);
+        var mnb = Vector512.Create((sbyte)Math.Max(a.ActMin, -128));
         int blocks = cp / 16;
         int tail = c - (blocks - 1) * 16;
         var tailMask = Vector128.LessThan(Vector128.Create((sbyte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector128.Create((sbyte)tail));
@@ -287,7 +289,9 @@ internal static unsafe partial class QuantDepthwise
                         }
                     }
                     sbyte* o = orow + (long)ox * c + c0;
-                    if (!partial)
+                    if (!partial && fast && !a.UInt8)
+                        Requantize.StoreFp32x4(acc0, acc1, acc2, acc3, bias, sc, fhi, zp16, mnb, o, o + c, o + 2 * c, o + 3 * c);
+                    else if (!partial)
                     {
                         StoreQ(o, Req(acc0, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));
                         StoreQ(o + c, Req(acc1, bias, in q, fast, sc, flo, fhi, outOff, mn, mx));

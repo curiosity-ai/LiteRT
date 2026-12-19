@@ -454,7 +454,7 @@ public static unsafe class Rfft2dKernel
     }
 
     /// <summary>In-place iterative radix-2 forward DFT of length <paramref name="n"/> (twiddles tabulated for <paramref name="tableLen"/>).</summary>
-    private static void Fft(double[] re, double[] im, int n, double[] cos, double[] sin, int tableLen)
+    internal static void Fft(double[] re, double[] im, int n, double[] cos, double[] sin, int tableLen)
     {
         if (n <= 1) return;
         for (int i = 1, j = 0; i < n; i++)

@@ -2361,6 +2361,33 @@ def _():
                        RNG.integers(-20000, 20000, (2, 3, 12)).astype(np.int16)]
 
 
+
+@case("audio_custom_ops")
+def _():
+    # Custom ops of the builtin resolver: AudioSpectrogram -> Mfcc, NumericVerify, aeq.hadamard_rotation.
+    m = hand_model()
+    wav = m.input("wav", [400, 2], np.float32)
+    spec = m.tensor("spec", [2, 5, 65], np.float32)
+    m.custom_op("AudioSpectrogram", [wav], [spec], {"window_size": 100, "stride": 75, "magnitude_squared": True})
+    spec2 = m.tensor("spec2", [2, 3, 129], np.float32)
+    m.custom_op("AudioSpectrogram", [wav], [spec2], {"window_size": 160, "stride": 100, "magnitude_squared": False})
+    mfcc = m.tensor("mfcc", [2, 5, 13], np.float32)
+    m.custom_op("Mfcc", [spec, m.const("rate", np.array([16000], np.int32))], [mfcc],
+                {"upper_frequency_limit": 4000, "lower_frequency_limit": 20, "filterbank_channel_count": 20,
+                 "dct_coefficient_count": 13})
+    q = m.input("q", [3, 4], np.int8, quant=(0.05, 3))
+    ref = m.input("ref", [3, 4], np.float32)
+    nv = m.tensor("nv", [3, 4], np.float32)
+    m.custom_op("NumericVerify", [q, ref], [nv], {"tolerance": 0.05, "log_if_failed": False})
+    hx = m.input("hx", [2, 3, 64], np.float32)
+    hy = m.tensor("hy", [2, 3, 64], np.float32)
+    m.custom_op("aeq.hadamard_rotation", [hx], [hy], {"hadamard_size": 16, "random_binary_vector": [1, -1, 1]})
+    m.output(spec, spec2, mfcc, nv, hy)
+    t = np.arange(400, dtype=np.float32)[:, None]
+    w = (np.sin(t * np.array([[0.05, 0.13]], np.float32)) + 0.1 * RNG.standard_normal((400, 2))).astype(np.float32)
+    return m.build(), [w, RNG.integers(-128, 128, (3, 4)).astype(np.int8), randn(3, 4), randn(2, 3, 64)]
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None

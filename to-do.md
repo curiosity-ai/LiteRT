@@ -120,6 +120,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] NON_MAX_SUPPRESSION_V4/V5 (libstdc++ heap order for tied scores)
 - [x] DETECTION_POSTPROCESS (custom "TFLite_Detection_PostProcess": FlexBuffers options reader, float / uint8 inputs,
       fast NMS with libstdc++ partial_sort tie order, regular NMS; goldens with tied scores)
+- [x] Remaining custom ops of the builtin resolver: AudioSpectrogram, Mfcc, NumericVerify, aeq.hadamard_rotation
+      (golden `audio_custom_ops`; the spectrogram uses a radix-2 double FFT in place of Ooura's rdft)
 - [x] RANDOM_UNIFORM, RANDOM_STANDARD_NORMAL, MULTINOMIAL (Philox4x32-10 port; bit-exact streams across invokes)
 - [x] RFFT2D, COMPLEX_ABS, REAL, IMAG
 - [x] BITCAST, BITWISE_XOR, RIGHT_SHIFT
@@ -256,7 +258,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 998 passing.
+- `dotnet test` → 1001 passing.
 
 ## Performance status (CPU)
 

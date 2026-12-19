@@ -18,6 +18,8 @@ public class AllocationTests
     [
         "if_", "while_", "stablehlo_case", "where_indices", "segment_sum", "unsorted_segment", "resource_variable",
         "fill_range", "broadcast_args", "gather", "scatter_nd", "reverse_sequence", "floor_div_int32", "unique", "string_", "hashtable", "skip_gram",
+        // NumericVerify is a debugging op that formats a log message on every invoke (as upstream).
+        "audio_custom_ops",
     ];
 
     public static IEnumerable<object[]> Models() =>

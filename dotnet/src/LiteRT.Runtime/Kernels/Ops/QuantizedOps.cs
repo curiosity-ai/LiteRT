@@ -280,7 +280,7 @@ public static unsafe class DequantizeKernel
         },
     };
 
-    private static void DequantizeImpl(TfLiteContext c, TfLiteTensor input, TfLiteTensor output, sbyte* unpacked)
+    internal static void DequantizeImpl(TfLiteContext c, TfLiteTensor input, TfLiteTensor output, sbyte* unpacked)
     {
         long count = input.NumElements;
         float* dst = (float*)output.Data;

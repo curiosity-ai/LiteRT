@@ -17,6 +17,10 @@ public sealed partial class BuiltinOpResolver : MutableOpResolver
 
         // Custom ops registered by upstream's BuiltinOpResolver (tflite/kernels/register.cc).
         AddCustom(DetectionPostprocessKernel.CustomName, DetectionPostprocessKernel.Register());
+        AddCustom(NumericVerifyKernel.CustomName, NumericVerifyKernel.Register());
+        AddCustom(MfccKernel.CustomName, MfccKernel.Register());
+        AddCustom(AudioSpectrogramKernel.CustomName, AudioSpectrogramKernel.Register());
+        AddCustom(HadamardRotationKernel.CustomName, HadamardRotationKernel.Register());
 
         Add(BuiltinOperator.Add, AddKernel.Register());
         Add(BuiltinOperator.Sub, SubKernel.Register());

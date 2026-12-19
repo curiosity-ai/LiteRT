@@ -9,6 +9,28 @@ namespace LiteRT.Tests;
 
 public class SimpleMemoryArenaTests
 {
+    /// <summary>
+    /// FixedPoint16.Logistic / Tanh against gemmlowp's FixedPoint&lt;int16_t, I&gt; for every raw input and I = 0..6.
+    /// The expected hashes fold (logistic, tanh) of all 65536 inputs, computed from tables dumped with
+    /// gemmlowp/fixedpoint/fixedpoint.h.
+    /// </summary>
+    [Fact]
+    public void FixedPoint16MatchesGemmlowp()
+    {
+        long[] expected = [-2176453585733924323L, -8649286867350845273L, -3882044004065041249L, -6140791863044760250L,
+                           -2162202398684801615L, -1658223533452273743L, -2640540225285114319L];
+        for (int bits = 0; bits <= 6; bits++)
+        {
+            long h = 17;
+            for (int v = -32768; v <= 32767; v++)
+            {
+                h = unchecked(h * 31 + LiteRT.Runtime.Kernels.Internal.FixedPoint16.Logistic((short)v, bits));
+                h = unchecked(h * 31 + LiteRT.Runtime.Kernels.Internal.FixedPoint16.Tanh((short)v, bits));
+            }
+            Assert.Equal(expected[bits], h);
+        }
+    }
+
     [Fact]
     public void BasicArenaOperations()
     {

@@ -1245,6 +1245,55 @@ def _():
     m.output(*outs)
     return m.build(), [randn(3, 2, 5), randn(3, 2, 5)]
 
+def _int_lstm(m, prefix, x, n_in, n_cell, n_out, batch, cifg=False, peephole=False, proj=False, ln=False, cell_clip=0.0,
+              proj_clip=0.0, seq=True, tm=False, out_shape=None):
+    """A full-integer (8x8 -> 16) LSTM op with hand-picked quantization (5 intermediates)."""
+    from ai_edge_litert import schema_py_generated as fb
+    q8 = lambda name, *shape, s=0.02: m.const(prefix + name, RNG.integers(-127, 128, shape).astype(np.int8), quant=(s, 0))
+    q16 = lambda name, *shape, s=2.0 ** -10: m.const(prefix + name, RNG.integers(-20000, 20000, shape).astype(np.int16), quant=(s, 0))
+    b32 = lambda name, *shape: m.const(prefix + name, RNG.integers(-30000, 30000, shape).astype(np.int32), quant=(1e-5, 0))
+    ins = [x, -1 if cifg else q8("i2i", n_cell, n_in), q8("i2f", n_cell, n_in), q8("i2c", n_cell, n_in), q8("i2o", n_cell, n_in),
+           -1 if cifg else q8("r2i", n_cell, n_out), q8("r2f", n_cell, n_out), q8("r2c", n_cell, n_out), q8("r2o", n_cell, n_out),
+           q16("c2i", n_cell) if peephole and not cifg else -1, q16("c2f", n_cell) if peephole else -1,
+           q16("c2o", n_cell) if peephole else -1,
+           -1 if cifg else b32("ib", n_cell), b32("fb", n_cell), b32("cb", n_cell), b32("ob", n_cell),
+           q8("pw", n_out, n_cell) if proj else -1, b32("pb", n_out) if proj else -1,
+           m.tensor(prefix + "os", [batch, n_out], np.int8, quant=(0.03, 2), variable=True),
+           m.tensor(prefix + "cs", [batch, n_cell], np.int16, quant=(2.0 ** -11, 0), variable=True)]
+    if ln:
+        ins += [-1 if cifg else q16("lni", n_cell, s=2.0 ** -12), q16("lnf", n_cell, s=2.0 ** -12),
+                q16("lnc", n_cell, s=2.0 ** -12), q16("lno", n_cell, s=2.0 ** -12)]
+    inter = [m.tensor(prefix + f"inter{k}", [0], np.int16, quant=(0.0007 + 0.0001 * k, 0)) for k in range(4)]
+    inter.append(m.tensor(prefix + "hidden", [0], np.int8, quant=(0.006, -3)))
+    o = m.tensor(prefix + "out", out_shape, np.int8, quant=(0.03, 2))
+    if seq:
+        opt = fb.UnidirectionalSequenceLSTMOptionsT(); opt.timeMajor = tm
+        opt.fusedActivationFunction = fb.ActivationFunctionType.TANH; opt.cellClip = cell_clip; opt.projClip = proj_clip
+        m.op("UNIDIRECTIONAL_SEQUENCE_LSTM", ins, [o], "UnidirectionalSequenceLSTMOptions", opt, intermediates=inter)
+    else:
+        opt = fb.LSTMOptionsT(); opt.fusedActivationFunction = fb.ActivationFunctionType.TANH
+        opt.cellClip = cell_clip; opt.projClip = proj_clip
+        m.op("LSTM", ins, [o], "LSTMOptions", opt, intermediates=inter)
+    return o
+
+
+@case("q_lstm_int8")
+def _():
+    # Full-integer UNIDIRECTIONAL_SEQUENCE_LSTM / LSTM (8x8 -> 16): plain, layer norm, CIFG, peephole, projection, clips.
+    INVOKES["q_lstm_int8"] = 2
+    m = hand_model()
+    xs = m.input("xs", [2, 3, 6], np.int8, quant=(0.04, -1))
+    x1 = m.input("x1", [2, 6], np.int8, quant=(0.04, -1))
+    outs = [
+        _int_lstm(m, "a", xs, 6, 8, 8, 2, out_shape=[2, 3, 8]),
+        _int_lstm(m, "b", xs, 6, 8, 8, 3, tm=True, ln=True, peephole=True, cell_clip=2.0, out_shape=[2, 3, 8]),
+        _int_lstm(m, "c", xs, 6, 8, 4, 2, cifg=True, ln=True, peephole=True, proj=True, proj_clip=1.5, out_shape=[2, 3, 4]),
+        _int_lstm(m, "d", x1, 6, 8, 8, 2, ln=True, seq=False, out_shape=[2, 8]),
+    ]
+    m.output(*outs)
+    return m.build(), [RNG.integers(-128, 128, (2, 3, 6)).astype(np.int8), RNG.integers(-128, 128, (2, 6)).astype(np.int8)]
+
+
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")
 def _():

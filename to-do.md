@@ -181,7 +181,9 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] Hybrid LSTM (LstmStepHybrid: per-step BatchQuantizeFloats, row sums, peephole / layer norm / projection)
 - [x] Hybrid BIDIRECTIONAL_SEQUENCE_LSTM (EvalHybrid both directions, aux inputs, reversed time, merged outputs);
       golden `hybrid_bidirectional_lstm`
-- [ ] LSTM BASIC kernel; int8x8_16 / int8x8_8 integer LSTM
+- [x] Full-integer LSTM 8x8 -> 16 (UNIDIRECTIONAL_SEQUENCE_LSTM and LSTM; layer norm, CIFG, peephole, projection, clips);
+      gemmlowp FixedPoint<int16> logistic / tanh port (`FixedPoint16`, exhaustively equal to gemmlowp); golden `q_lstm_int8`
+- [ ] LSTM BASIC kernel; 8x8 -> 8 integer LSTM (LSTM op with 12 intermediates)
 - [x] RNN, UNIDIRECTIONAL/BIDIRECTIONAL_SEQUENCE_RNN (incl. aux / non-stacking modes), SVDF (float); hybrid RNN, sequence RNN and SVDF
 - [x] Hybrid BIDIRECTIONAL_SEQUENCE_RNN (incl. upstream's repeated time-major loop), integer (int8) SVDF (EvalIntegerSVDF);
       goldens `hybrid_bidirectional_rnn`, `q_svdf_int8` (upstream segfaults on time-major symmetric hybrid bidi RNN)
@@ -253,7 +255,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 989 passing.
+- `dotnet test` → 994 passing.
 
 ## Performance status (CPU)
 

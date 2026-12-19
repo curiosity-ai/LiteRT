@@ -315,8 +315,9 @@ public static unsafe class UnidirectionalSequenceLstmKernel
     private sealed class OpData : IDisposable
     {
         public int ScratchIndex = -1;
-        public bool UseLayerNorm, Hybrid;
+        public bool UseLayerNorm, Hybrid, Integer;
         public LstmEvalHybrid.Cell? HybridCell;
+        public LstmInteger.Params? IntegerParams;
         public readonly LstmEvalFloat.Cell Cell = new();
         public void Dispose() => Cell.Dispose();
     }
@@ -341,9 +342,19 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         var input = GetInput(c, n, LstmTensors.Input);
         Ensure(input.Dims.Length > 1);
         var i2o = GetInput(c, n, LstmTensors.InputToOutputWeights);
-        EnsureMsg(input.Type == TfLiteType.Float32 && i2o.Type is TfLiteType.Float32 or TfLiteType.Int8,
-            "UNIDIRECTIONAL_SEQUENCE_LSTM: only the float and hybrid kernels are ported to C# so far.");
-        d.Hybrid = i2o.Type == TfLiteType.Int8;
+        d.Integer = input.Type == TfLiteType.Int8;
+        if (d.Integer)
+        {
+            // Full-integer LSTM: 5 intermediates select the 8x8 -> 16 kernel (lstm.cc also has an 8x8 -> 8
+            // variant with 12 intermediates).
+            EnsureMsg(n.Intermediates.Length == 5,
+                $"Integer LSTM with {n.Intermediates.Length} intermediates (8x8->8) is not supported yet by the C# port.");
+            EnsureTypesEq(i2o.Type, TfLiteType.Int8);
+        }
+        else
+            EnsureMsg(input.Type == TfLiteType.Float32 && i2o.Type is TfLiteType.Float32 or TfLiteType.Int8,
+                $"LSTM with {input.Type.GetName()} input is not supported.");
+        d.Hybrid = !d.Integer && i2o.Type == TfLiteType.Int8;
         d.HybridCell = null;
         // lstm.cc (LSTM op) takes one time step [batch, input]; the sequence op takes rank-3 input.
         if (p.IsLstmOp) EnsureEq(input.Dims.Length, 2);
@@ -368,9 +379,14 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         EnsureEq(cs.NumElements, (long)nBatch * nCell);
         var outShape = CopyDims(input);
         outShape[^1] = nOutput;
-        output.Type = TfLiteType.Float32;
+        if (!d.Integer) output.Type = TfLiteType.Float32;
         var s = c.ResizeTensor(output, outShape);
         if (s != TfLiteStatus.Ok) return s;
+        if (d.Integer)
+        {
+            d.IntegerParams = LstmInteger.Populate(c, n, d.UseLayerNorm, p.CellClip, p.ProjClip);
+            return TfLiteStatus.Ok;
+        }
 
         if (d.ScratchIndex < 0) c.AddTensors(1, out d.ScratchIndex);
         n.Temporaries = [d.ScratchIndex];
@@ -456,6 +472,7 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         var d = (OpData)n.UserData!;
         var p = (TfLiteUnidirectionalSequenceLSTMParams)n.BuiltinData!;
         if (d.Hybrid) return EvalHybrid(c, n, d, p);
+        if (d.Integer) return EvalInteger(c, n, d, p);
         var w = d.Cell;
         TfLiteTensor? Opt(int i) => GetOptionalInputTensor(c, n, i);
         var i2i = Opt(LstmTensors.InputToInputWeights);
@@ -501,6 +518,35 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         int nOutput = w.ODiag ? r2o.Dims[0] : r2o.Dims[1];
         LstmEvalFloat.Eval(w, input, null, p.Activation, p.CellClip, p.ProjClip, forwardSequence: true, p.TimeMajor, 0,
             c.GetTensor(d.ScratchIndex), os, cs, output, nCell, nOutput, c.CpuBackendContext);
+        return TfLiteStatus.Ok;
+    }
+
+    private static TfLiteStatus EvalInteger(TfLiteContext c, TfLiteNode n, OpData d, TfLiteUnidirectionalSequenceLSTMParams p)
+    {
+        TfLiteTensor? Opt(int i) => GetOptionalInputTensor(c, n, i);
+        sbyte* S8(TfLiteTensor? t) => t == null ? null : (sbyte*)t.Data;
+        short* S16(TfLiteTensor? t) => t == null ? null : (short*)t.Data;
+        int* S32(TfLiteTensor? t) => t == null ? null : (int*)t.Data;
+        bool ln = n.Inputs.Length == 24;
+        var w = new LstmInteger.Weights
+        {
+            I2i = S8(Opt(LstmTensors.InputToInputWeights)), I2f = S8(Opt(LstmTensors.InputToForgetWeights)),
+            I2c = S8(Opt(LstmTensors.InputToCellWeights)), I2o = S8(Opt(LstmTensors.InputToOutputWeights)),
+            R2i = S8(Opt(LstmTensors.RecurrentToInputWeights)), R2f = S8(Opt(LstmTensors.RecurrentToForgetWeights)),
+            R2c = S8(Opt(LstmTensors.RecurrentToCellWeights)), R2o = S8(Opt(LstmTensors.RecurrentToOutputWeights)),
+            C2i = S16(Opt(LstmTensors.CellToInputWeights)), C2f = S16(Opt(LstmTensors.CellToForgetWeights)),
+            C2o = S16(Opt(LstmTensors.CellToOutputWeights)),
+            LnI = ln ? S16(Opt(LstmTensors.InputLayerNorm)) : null, LnF = ln ? S16(Opt(LstmTensors.ForgetLayerNorm)) : null,
+            LnC = ln ? S16(Opt(LstmTensors.CellLayerNorm)) : null, LnO = ln ? S16(Opt(LstmTensors.OutputLayerNorm)) : null,
+            BiasI = S32(Opt(LstmTensors.InputGateBias)), BiasF = S32(Opt(LstmTensors.ForgetGateBias)),
+            BiasC = S32(Opt(LstmTensors.CellGateBias)), BiasO = S32(Opt(LstmTensors.OutputGateBias)),
+            Proj = S8(Opt(LstmTensors.ProjectionWeights)),
+        };
+        var i2o = GetInput(c, n, LstmTensors.InputToOutputWeights);
+        var r2o = GetInput(c, n, LstmTensors.RecurrentToOutputWeights);
+        // The LSTM op (one time step) runs time-major, as upstream.
+        LstmInteger.Eval(d.IntegerParams!, w, GetInput(c, n, LstmTensors.Input), p.TimeMajor || p.IsLstmOp,
+            GetInput(c, n, LstmTensors.OutputState), GetInput(c, n, LstmTensors.CellState), GetOutput(c, n, 0), i2o.Dims[0], r2o.Dims[1]);
         return TfLiteStatus.Ok;
     }
 

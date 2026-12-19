@@ -1,11 +1,16 @@
 // Port of tflite/tools/benchmark/benchmark_model (subset): times model invocations.
 // Usage: LiteRT.BenchmarkModel --graph=<model.tflite> [--num_threads=N] [--num_runs=N] [--warmup_runs=N]
+//        [--warmup_min_secs=S] [--min_secs=S] [--max_secs=S]
+// As upstream, warm-up and timed runs each continue until both their run count and their minimum time are
+// reached (the timed runs stop at max_secs). The time minimums matter more here than upstream: .NET's tiered
+// JIT recompiles hot kernels with full optimization only after they have run for a while.
 using System.Diagnostics;
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
 
 string? graph = null;
-int numThreads = 1, numRuns = 50, warmup = 100;
+int numThreads = 1, numRuns = 50, warmup = 1;
+double warmupMinSecs = 0.5, minSecs = 1.0, maxSecs = 150;
 bool profile = false;
 foreach (var a in args)
 {
@@ -13,11 +18,15 @@ foreach (var a in args)
     else if (a.StartsWith("--num_threads=")) numThreads = int.Parse(a[14..]);
     else if (a.StartsWith("--num_runs=")) numRuns = int.Parse(a[11..]);
     else if (a.StartsWith("--warmup_runs=")) warmup = int.Parse(a[14..]);
+    else if (a.StartsWith("--warmup_min_secs=")) warmupMinSecs = double.Parse(a[18..], System.Globalization.CultureInfo.InvariantCulture);
+    else if (a.StartsWith("--min_secs=")) minSecs = double.Parse(a[11..], System.Globalization.CultureInfo.InvariantCulture);
+    else if (a.StartsWith("--max_secs=")) maxSecs = double.Parse(a[11..], System.Globalization.CultureInfo.InvariantCulture);
     else if (a == "--enable_op_profiling=true") profile = true;
 }
 if (graph == null)
 {
-    Console.Error.WriteLine("Usage: --graph=<model.tflite> [--num_threads=N] [--num_runs=N] [--warmup_runs=N] [--enable_op_profiling=true]");
+    Console.Error.WriteLine("Usage: --graph=<model.tflite> [--num_threads=N] [--num_runs=N] [--warmup_runs=N] [--warmup_min_secs=S] " +
+                            "[--min_secs=S] [--max_secs=S] [--enable_op_profiling=true]");
     return 1;
 }
 
@@ -40,18 +49,24 @@ for (int i = 0; i < interpreter.Inputs.Count; i++)
 var firstSw = Stopwatch.StartNew();
 if (interpreter.Invoke() != TfLiteStatus.Ok) return 3;
 double firstMs = firstSw.Elapsed.TotalMilliseconds;
-for (int i = 0; i < warmup; i++) interpreter.Invoke();
+var warmSw = Stopwatch.StartNew();
+for (int i = 0; i < warmup || warmSw.Elapsed.TotalSeconds < warmupMinSecs; i++) interpreter.Invoke();
 
+// Preallocated so the timing loop itself allocates nothing (allocations per invoke are reported below).
+var buffer = new double[Math.Max(numRuns, 1 << 20)];
 long alloc0 = GC.GetTotalAllocatedBytes(true);
 int gc0 = GC.CollectionCount(0);
-var times = new double[numRuns];
-for (int i = 0; i < numRuns; i++)
+int count = 0;
+var runSw = Stopwatch.StartNew();
+while ((count < numRuns || runSw.Elapsed.TotalSeconds < minSecs) && runSw.Elapsed.TotalSeconds < maxSecs && count < buffer.Length)
 {
-    var sw = Stopwatch.StartNew();
+    long t0 = Stopwatch.GetTimestamp();
     interpreter.Invoke();
-    times[i] = sw.Elapsed.TotalMilliseconds * 1000;
+    buffer[count++] = Stopwatch.GetElapsedTime(t0).TotalMicroseconds;
 }
-long allocPerRun = (GC.GetTotalAllocatedBytes(true) - alloc0) / numRuns;
+long allocPerRun = (GC.GetTotalAllocatedBytes(true) - alloc0) / count;
+var times = buffer[..count];
+numRuns = count;
 int gcs = GC.CollectionCount(0) - gc0;
 Array.Sort(times);
 var (arena, persistent) = interpreter.GetMemoryAllocInfo();

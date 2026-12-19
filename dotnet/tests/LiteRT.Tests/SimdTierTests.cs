@@ -102,4 +102,23 @@ public class SimdTierTests
             for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
         }
     }
+
+    /// <summary>int8 TRANSPOSE_CONV on the GEMM + col2im path equals the reference scatter bit for bit.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Int8TransposeConvGemmMatchesReference(int seed)
+    {
+        if (!File.Exists(Path.Combine(GoldenTests.GoldenDir, "q_transpose_conv.tflite"))) return;
+        byte[][] expected;
+        try
+        {
+            Runtime.Kernels.Ops.TransposeConvKernel.ForceReference = true;
+            expected = Run("q_transpose_conv", 1, seed);
+        }
+        finally { Runtime.Kernels.Ops.TransposeConvKernel.ForceReference = false; }
+        var got = Run("q_transpose_conv", 4, seed);
+        for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+    }
 }

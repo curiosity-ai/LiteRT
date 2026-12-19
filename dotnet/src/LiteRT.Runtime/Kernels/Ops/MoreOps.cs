@@ -42,8 +42,14 @@ public static unsafe partial class TransposeConvKernel
         public Internal.Optimized.PackedMatrix? Packed;
         public nint PackedSource;
         public ScratchBuffer Col, Hwoi;
+        // int8 path: HWOI int8 weights for GemmInt8, effective bias ((input_offset − 128) · Σ_ic w), int32 col.
+        public Internal.Optimized.PackedInt8Matrix? PackedI8;
+        public ScratchBuffer EffBias, ColI32;
         public void Dispose()
         {
+            PackedI8?.Dispose();
+            EffBias.Free();
+            ColI32.Free();
             Packed?.Dispose();
             Col.Free();
             Hwoi.Free();
@@ -110,7 +116,7 @@ public static unsafe partial class TransposeConvKernel
             EnsureEq(compW, input.Dims[2]);
             if (input.Type == TfLiteType.Int8)
             {
-                EvalInt8(data, input, weights, bias, output, p);
+                EvalInt8(c, data, input, weights, bias, output, p);
                 return TfLiteStatus.Ok;
             }
             int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2];
@@ -184,7 +190,63 @@ public static unsafe partial class TransposeConvKernel
     }
 
     /// <summary>reference_integer_ops::TransposeConv (int8, per-channel): int32 scatter, then requantize.</summary>
-    private static void EvalInt8(OpData d, TfLiteTensor input, TfLiteTensor weights, TfLiteTensor? bias, TfLiteTensor output,
+    /// <summary>Tests: run the reference int8 scatter instead of the GEMM path.</summary>
+    [ThreadStatic] internal static bool ForceReference;
+
+    /// <summary>
+    /// int8 TransposeConvV2 (optimized_integer_ops): per-pixel tap sums Σ_ic (x + input_offset)·w from
+    /// <see cref="Internal.Optimized.GemmInt8"/> (exact int32), scatter-added (integer addition: any order gives
+    /// the reference int32 accumulator bit for bit).
+    /// </summary>
+    private static void TransposeConvInt8Gemm(TfLiteContext c, OpData d, sbyte* x, sbyte* w, bool constWeights, int* acc, int batches,
+        int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, int inOff, TfLiteTransposeConvParams p)
+    {
+        int taps = fh * fw, n = taps * outC;
+        d.PackedI8 ??= new Internal.Optimized.PackedInt8Matrix();
+        int* eb = d.EffBias.Get<int>(n);
+        if (d.PackedSource != (nint)w || !constWeights)
+        {
+            sbyte* hwoi = d.Hwoi.Get<sbyte>((long)n * inC);
+            for (int oc = 0; oc < outC; oc++)
+                for (int t = 0; t < taps; t++)
+                    new ReadOnlySpan<sbyte>(w + ((long)oc * taps + t) * inC, inC).CopyTo(new Span<sbyte>(hwoi + ((long)t * outC + oc) * inC, inC));
+            d.PackedI8.Pack(hwoi, n, inC, inC);
+            d.PackedSource = (nint)w;
+        }
+        for (int j = 0; j < n; j++) eb[j] = unchecked((inOff - 128) * d.PackedI8.RowSums[j]);
+        long rows = (long)inH * inW;
+        int* col = d.ColI32.Get<int>(rows * n);
+        for (int b = 0; b < batches; b++)
+        {
+            var a = new Internal.Optimized.FlipA { Src = x + b * rows * inC, LdSrc = inC, K = inC, Kp = d.PackedI8.Kp, Xor = 0x80 };
+            var epi = new Internal.Optimized.RawInt32Epilogue
+            {
+                Output = Internal.Optimized.RawInt32Epilogue.Kind.Int32, EffectiveBias = eb, RowCoef = 0, C = col, Ldc = n,
+            };
+            Internal.Optimized.GemmInt8.Run(checked((int)rows), n, in a, d.PackedI8, in epi, c.CpuBackendContext);
+            int* ob = acc + (long)b * outH * outW * outC;
+            for (int iy = 0; iy < inH; iy++)
+                for (int ix = 0; ix < inW; ix++)
+                {
+                    int oy0 = iy * p.StrideHeight - d.Padding.Height, ox0 = ix * p.StrideWidth - d.Padding.Width;
+                    int* cr = col + ((long)iy * inW + ix) * n;
+                    for (int ky = 0; ky < fh; ky++)
+                    {
+                        int oy = oy0 + ky;
+                        if ((uint)oy >= (uint)outH) continue;
+                        for (int kx = 0; kx < fw; kx++)
+                        {
+                            int ox = ox0 + kx;
+                            if ((uint)ox >= (uint)outW) continue;
+                            var dst = new Span<int>(ob + ((long)oy * outW + ox) * outC, outC);
+                            System.Numerics.Tensors.TensorPrimitives.Add(dst, new ReadOnlySpan<int>(cr + (ky * fw + kx) * outC, outC), dst);
+                        }
+                    }
+                }
+        }
+    }
+
+    private static void EvalInt8(TfLiteContext c, OpData d, TfLiteTensor input, TfLiteTensor weights, TfLiteTensor? bias, TfLiteTensor output,
         TfLiteTransposeConvParams p)
     {
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
@@ -197,6 +259,11 @@ public static unsafe partial class TransposeConvKernel
         int inOff = -input.Params.ZeroPoint, outOff = output.Params.ZeroPoint;
         sbyte* x = (sbyte*)input.Data;
         sbyte* w = (sbyte*)weights.Data;
+        if (!ForceReference)
+        {
+            fixed (int* sp = scratch) TransposeConvInt8Gemm(c, d, x, w, IsConstantTensor(weights), sp, batches, inH, inW, inC, outH, outW, outC, fh, fw, inOff, p);
+        }
+        else
         for (int b = 0; b < batches; b++)
             for (int iy = 0; iy < inH; iy++)
                 for (int ix = 0; ix < inW; ix++)

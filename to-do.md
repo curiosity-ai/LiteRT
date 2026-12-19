@@ -200,6 +200,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       narrow-N kernel (N <= 8: 16 x 8 Vector256 tile instead of a mostly empty 8 x 32 one; `FloatGemmNarrowMatchesWideAndNaive`).
       Conv3D + Conv3DTranspose model (8x16x16x16): 7.0 -> 1.64 ms at T=1 (builtin 2.0, XNNPACK 2.6), 1.23 ms at T=4;
       transpose-conv decoder (32x32x64 -> 128x128x16): 2.2 ms vs 4.0 builtin / 2.6 XNNPACK at T=1
+- [x] int8 TRANSPOSE_CONV as TransposeConvV2: HWOI int8 GEMM (`GemmInt8`, exact int32 tap sums) + integer col2im
+      (bit-exact with the reference scatter; `Int8TransposeConvGemmMatchesReference`), 12 -> 5 us on the golden case
 - [x] Real uint8 model: upstream's `mobilenet_v1_1.0_224_quant.tflite` is bit-exact with BUILTIN_REF;
       6.6 ms vs 11.7 (builtin) / 11.9 (XNNPACK) at T=1, 1.7 ms vs 12.0 / 2.9 at T=4
 - [x] int8 / uint8 SOFTMAX: reference fixed-point exp tabulated per input difference in Prepare (bit-exact,

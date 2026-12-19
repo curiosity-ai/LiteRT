@@ -447,7 +447,7 @@ public static unsafe class GemmInt8
                 curRb = rb;
                 if (epi.NeedsRowSums) RowSums(ap, lda, rows, g.Kp, sums);
             }
-            if (UseVnni && rows > 4 && p + 1 < g.Panels && i + 1 < end)
+            if (UseVnni && ForcedTile == TileKind.Auto && rows > 4 && p + 1 < g.Panels && i + 1 < end)
             {
                 // Two panels at once (8 x 32 tile): half the A broadcasts per multiply.
                 TileVnni2(rows, g.Kp, ap, lda, bp, bp + (long)g.Kp * PackedInt8Matrix.Panel, acc, acc2);
@@ -457,8 +457,7 @@ public static unsafe class GemmInt8
                 p++;
                 continue;
             }
-            if (UseVnni) TileVnni(rows, g.Kp, ap, lda, bp, acc);
-            else TileScalar(rows, g.Kp, ap, lda, bp, acc);
+            Tile(rows, g.Kp, ap, lda, bp, acc);
             epi.Apply(rows, cols, acc, m0, n0, rs);
         }
     }
@@ -566,6 +565,186 @@ public static unsafe class GemmInt8
         d4.Store(acc1 + 64); d5.Store(acc1 + 80); d6.Store(acc1 + 96); d7.Store(acc1 + 112);
     }
 
+    /// <summary>Which micro-tile computes the int32 accumulators (all produce identical integers).</summary>
+    internal enum TileKind { Auto, Vnni512, Vnni256, Avx2, Vector128, Scalar }
+
+    /// <summary>Test hook: forces a tile implementation on the current thread (must be supported by the CPU;
+    /// single-threaded runs only, since the GEMM's worker threads do not see it).</summary>
+    [ThreadStatic] internal static TileKind ForcedTile;
+
+    private static readonly TileKind BestTile =
+        AvxVnni.V512.IsSupported ? TileKind.Vnni512
+        : AvxVnni.IsSupported ? TileKind.Vnni256
+        : Avx2.IsSupported ? TileKind.Avx2
+        : Sse2.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported ? TileKind.Vector128
+        : TileKind.Scalar;
+
+    internal static bool IsTileSupported(TileKind k) => k switch
+    {
+        TileKind.Vnni512 => AvxVnni.V512.IsSupported,
+        TileKind.Vnni256 => AvxVnni.IsSupported,
+        TileKind.Avx2 => Avx2.IsSupported,
+        TileKind.Vector128 => Sse2.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported,
+        _ => true,
+    };
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Tile(int rows, int kp, byte* a, int lda, sbyte* b, int* acc)
+    {
+        switch (ForcedTile == TileKind.Auto ? BestTile : ForcedTile)
+        {
+            case TileKind.Vnni512: TileVnni(rows, kp, a, lda, b, acc); break;
+            case TileKind.Vnni256: TileVnni256(rows, kp, a, lda, b, acc); break;
+            case TileKind.Avx2: TileAvx2(rows, kp, a, lda, b, acc); break;
+            case TileKind.Vector128: TileVector128(rows, kp, a, lda, b, acc); break;
+            default: TileScalar(rows, kp, a, lda, b, acc); break;
+        }
+    }
+
+    /// <summary>AVX-VNNI (VEX, 256-bit) tile: the 64-byte k-group of a panel is two registers of 8 columns.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void TileVnni256(int rows, int kp, byte* a, int lda, sbyte* b, int* acc)
+    {
+        int kg = kp >> 2;
+        for (int r0 = 0; r0 < rows; r0 += 4)
+        {
+            int last = rows - 1;
+            byte* a0 = a + (long)r0 * lda, a1 = a + (long)Math.Min(r0 + 1, last) * lda;
+            byte* a2 = a + (long)Math.Min(r0 + 2, last) * lda, a3 = a + (long)Math.Min(r0 + 3, last) * lda;
+            Vector256<int> c00 = default, c01 = default, c10 = default, c11 = default, c20 = default, c21 = default, c30 = default, c31 = default;
+            sbyte* bq = b;
+            for (int q = 0; q < kg; q++, bq += 64)
+            {
+                var b0 = Vector256.Load(bq);
+                var b1 = Vector256.Load(bq + 32);
+                int o = q * 4;
+                var x = Vector256.Create(Unsafe.ReadUnaligned<int>(a0 + o)).AsByte();
+                c00 = AvxVnni.MultiplyWideningAndAdd(c00, x, b0); c01 = AvxVnni.MultiplyWideningAndAdd(c01, x, b1);
+                x = Vector256.Create(Unsafe.ReadUnaligned<int>(a1 + o)).AsByte();
+                c10 = AvxVnni.MultiplyWideningAndAdd(c10, x, b0); c11 = AvxVnni.MultiplyWideningAndAdd(c11, x, b1);
+                x = Vector256.Create(Unsafe.ReadUnaligned<int>(a2 + o)).AsByte();
+                c20 = AvxVnni.MultiplyWideningAndAdd(c20, x, b0); c21 = AvxVnni.MultiplyWideningAndAdd(c21, x, b1);
+                x = Vector256.Create(Unsafe.ReadUnaligned<int>(a3 + o)).AsByte();
+                c30 = AvxVnni.MultiplyWideningAndAdd(c30, x, b0); c31 = AvxVnni.MultiplyWideningAndAdd(c31, x, b1);
+            }
+            int* o0 = acc + r0 * 16;
+            c00.Store(o0); c01.Store(o0 + 8);
+            if (r0 + 1 < rows) { c10.Store(o0 + 16); c11.Store(o0 + 24); }
+            if (r0 + 2 < rows) { c20.Store(o0 + 32); c21.Store(o0 + 40); }
+            if (r0 + 3 < rows) { c30.Store(o0 + 48); c31.Store(o0 + 56); }
+        }
+    }
+
+    /// <summary>
+    /// AVX2 tile without VNNI: each 16-byte quarter of a k-group (4 columns x 4 k) is sign-extended to int16 and
+    /// multiplied with the row's 4 activations (zero-extended, broadcast) by vpmaddwd; u8 x s8 products and their
+    /// pairwise sums fit in int16 / int32, so the result is exact. Lanes hold (column, k-pair) partial sums that
+    /// are folded with vphaddd at the end.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void TileAvx2(int rows, int kp, byte* a, int lda, sbyte* b, int* acc)
+    {
+        int kg = kp >> 2;
+        for (int r0 = 0; r0 < rows; r0 += 2)
+        {
+            byte* a0 = a + (long)r0 * lda, a1 = a + (long)Math.Min(r0 + 1, rows - 1) * lda;
+            Vector256<int> p0 = default, p1 = default, p2 = default, p3 = default, q0 = default, q1 = default, q2 = default, q3 = default;
+            sbyte* bq = b;
+            for (int q = 0; q < kg; q++, bq += 64)
+            {
+                var w0 = Avx2.ConvertToVector256Int16(bq);
+                var w1 = Avx2.ConvertToVector256Int16(bq + 16);
+                var w2 = Avx2.ConvertToVector256Int16(bq + 32);
+                var w3 = Avx2.ConvertToVector256Int16(bq + 48);
+                int o = q * 4;
+                var x = Vector256.Create(Sse41.ConvertToVector128Int16(Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<int>(a0 + o)).AsByte())
+                    .AsInt64().ToScalar()).AsInt16();
+                p0 = Avx2.Add(p0, Avx2.MultiplyAddAdjacent(x, w0)); p1 = Avx2.Add(p1, Avx2.MultiplyAddAdjacent(x, w1));
+                p2 = Avx2.Add(p2, Avx2.MultiplyAddAdjacent(x, w2)); p3 = Avx2.Add(p3, Avx2.MultiplyAddAdjacent(x, w3));
+                var y = Vector256.Create(Sse41.ConvertToVector128Int16(Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<int>(a1 + o)).AsByte())
+                    .AsInt64().ToScalar()).AsInt16();
+                q0 = Avx2.Add(q0, Avx2.MultiplyAddAdjacent(y, w0)); q1 = Avx2.Add(q1, Avx2.MultiplyAddAdjacent(y, w1));
+                q2 = Avx2.Add(q2, Avx2.MultiplyAddAdjacent(y, w2)); q3 = Avx2.Add(q3, Avx2.MultiplyAddAdjacent(y, w3));
+            }
+            StoreFolded(acc + r0 * 16, p0, p1, p2, p3);
+            if (r0 + 1 < rows) StoreFolded(acc + (r0 + 1) * 16, q0, q1, q2, q3);
+        }
+    }
+
+    /// <summary>vphaddd + vpermq: lanes (col, k01), (col, k23) of four registers become 16 column sums.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreFolded(int* dst, Vector256<int> v0, Vector256<int> v1, Vector256<int> v2, Vector256<int> v3)
+    {
+        Avx2.Permute4x64(Avx2.HorizontalAdd(v0, v1).AsInt64(), 0b11_01_10_00).AsInt32().Store(dst);
+        Avx2.Permute4x64(Avx2.HorizontalAdd(v2, v3).AsInt64(), 0b11_01_10_00).AsInt32().Store(dst + 8);
+    }
+
+    /// <summary>
+    /// Portable 128-bit tile (SSE2 / AdvSimd): u8 x s8 products are exact in int16 (|p| &lt;= 255 · 128), then widened
+    /// to int32 and accumulated per column.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void TileVector128(int rows, int kp, byte* a, int lda, sbyte* b, int* acc)
+    {
+        int kg = kp >> 2;
+        for (int r = 0; r < rows; r++)
+        {
+            byte* ar = a + (long)r * lda;
+            // c[j] holds column pairs: chunk j covers columns 2j, 2j+1 with lanes (col, k0..k3) after widening.
+            Vector128<int> s0 = default, s1 = default, s2 = default, s3 = default, s4 = default, s5 = default, s6 = default, s7 = default;
+            sbyte* bq = b;
+            for (int q = 0; q < kg; q++, bq += 64)
+            {
+                // Activations k0..k3 as int16, repeated for two columns: (a0 a1 a2 a3 a0 a1 a2 a3).
+                var x8 = Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<uint>(ar + q * 4)).AsByte();
+                var x16 = Vector128.WidenLower(x8).AsInt16();
+                x16 = Vector128.Create(x16.AsInt64().ToScalar()).AsInt16();
+                s0 += Pair(x16, Vector128.Load(bq));
+                s1 += Pair(x16, Vector128.Load(bq + 16));
+                s2 += Pair(x16, Vector128.Load(bq + 32));
+                s3 += Pair(x16, Vector128.Load(bq + 48));
+                // (columns 8..15 come from the upper halves)
+                s4 += PairHigh(x16, Vector128.Load(bq));
+                s5 += PairHigh(x16, Vector128.Load(bq + 16));
+                s6 += PairHigh(x16, Vector128.Load(bq + 32));
+                s7 += PairHigh(x16, Vector128.Load(bq + 48));
+            }
+            int* o = acc + r * 16;
+            // s0: lanes = (col0 k01, col0 k23, col1 k01, col1 k23) from bytes 0..7 of chunk 0; s4 from bytes 8..15.
+            FoldPairs(o + 0, s0, s4);
+            FoldPairs(o + 4, s1, s5);
+            FoldPairs(o + 8, s2, s6);
+            FoldPairs(o + 12, s3, s7);
+        }
+    }
+
+    /// <summary>
+    /// For the two columns in the low 8 bytes of <paramref name="w8"/>: lanes (col A k0+k1, col A k2+k3, col B k0+k1,
+    /// col B k2+k3). The int16 products are exact; the pairwise sums are formed in int32 (pmaddwd / saddlp).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<int> Pair(Vector128<short> x, Vector128<sbyte> w8) => PairSums(x, Vector128.WidenLower(w8));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<int> PairHigh(Vector128<short> x, Vector128<sbyte> w8) => PairSums(x, Vector128.WidenUpper(w8));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<int> PairSums(Vector128<short> x, Vector128<short> w)
+    {
+        if (Sse2.IsSupported) return Sse2.MultiplyAddAdjacent(x, w);
+        return System.Runtime.Intrinsics.Arm.AdvSimd.AddPairwiseWidening(x * w);
+    }
+
+    /// <summary>lo lanes: (c0 kA, c0 kB, c1 kA, c1 kB) style partial sums of columns (2·i, 2·i+1) and hi of (2·i+2, 2·i+3).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void FoldPairs(int* dst, Vector128<int> lo, Vector128<int> hi)
+    {
+        dst[0] = lo.GetElement(0) + lo.GetElement(1);
+        dst[1] = lo.GetElement(2) + lo.GetElement(3);
+        dst[2] = hi.GetElement(0) + hi.GetElement(1);
+        dst[3] = hi.GetElement(2) + hi.GetElement(3);
+    }
+
     private static void TileScalar(int rows, int kp, byte* a, int lda, sbyte* b, int* acc)
     {
         int kg = kp >> 2;
@@ -623,11 +802,30 @@ public static unsafe class GemmInt8
                 return;
             }
         }
+        int j0 = 0;
+        if (Requantize.IsSupported256 && st.LeftShift != null && cols >= 8)
+        {
+            // AVX2: 8 columns at a time (bit-exact with the scalar loop below, which handles the tail).
+            var off = Vector256.Create(st.OutputOffset);
+            var mn = Vector256.Create(st.ActMin);
+            var mx = Vector256.Create(st.ActMax);
+            for (; j0 + 8 <= cols; j0 += 8)
+            {
+                int n = n0 + j0;
+                var bias = Vector256.Load(st.EffectiveBias + n);
+                var mult = Vector256.Load(st.Multiplier + n);
+                var ls = Vector256.Load(st.LeftShift + n);
+                var rs = Vector256.Load(st.RightShift + n);
+                for (int r = 0; r < rows; r++)
+                    Requantize.StoreInt8x8(c + (long)r * ldc + j0,
+                        Requantize.Stage256(Vector256.Load(acc + r * 16 + j0), bias, mult, ls, rs, off, mn, mx));
+            }
+        }
         for (int r = 0; r < rows; r++)
         {
             int* ar = acc + r * 16;
             sbyte* cr = c + (long)r * ldc;
-            for (int j = 0; j < cols; j++)
+            for (int j = j0; j < cols; j++)
             {
                 int n = n0 + j;
                 int v = unchecked(ar[j] + st.EffectiveBias[n]);

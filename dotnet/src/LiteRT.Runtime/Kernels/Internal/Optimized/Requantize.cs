@@ -137,6 +137,45 @@ public static class Requantize
         return Vector512.Min(Vector512.Max(v, min), max);
     }
 
+    // ------------------------------------------------------------------ AVX2 (8 lanes)
+
+    /// <summary>True when the 8-lane AVX2 form (<see cref="Apply256"/>) is available.</summary>
+    public static bool IsSupported256 => Avx2.IsSupported && !QuantizationUtil.UseSingleRounding;
+
+    private static Vector256<int> OddLanes256 { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector256.Create(0, -1, 0, -1, 0, -1, 0, -1); }
+
+    /// <summary>MultiplyByQuantizedMultiplier for 8 lanes (the algorithm of the first 512-bit <see cref="Apply(Vector512{int}, Vector512{int}, Vector512{int}, Vector512{int})"/>).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector256<int> Apply256(Vector256<int> x, Vector256<int> multiplier, Vector256<int> leftShift, Vector256<int> rightShift)
+    {
+        x = Avx2.ShiftLeftLogicalVariable(x, leftShift.AsUInt32());
+        var half = Vector256.Create(1L << 30);
+        var pe = Avx2.Multiply(x, multiplier) + half;
+        var po = Avx2.Multiply(Avx2.ShiftRightLogical(x.AsInt64(), 32).AsInt32(), Avx2.ShiftRightLogical(multiplier.AsInt64(), 32).AsInt32()) + half;
+        var h = Vector256.ConditionalSelect(OddLanes256, Avx2.ShiftLeftLogical(po, 1).AsInt32(), Avx2.ShiftRightLogical(pe, 31).AsInt32());
+        var mask = Avx2.ShiftLeftLogicalVariable(Vector256<int>.One, rightShift.AsUInt32()) - Vector256<int>.One;
+        var remainder = h & mask;
+        var threshold = Avx2.ShiftRightArithmetic(mask, 1) + Avx2.ShiftRightLogical(h.AsUInt32(), 31).AsInt32();
+        return Avx2.ShiftRightArithmeticVariable(h, rightShift.AsUInt32()) - Vector256.GreaterThan(remainder, threshold);
+    }
+
+    /// <summary>clamp(MBQM(acc + bias) + offset) for 8 lanes.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector256<int> Stage256(Vector256<int> acc, Vector256<int> bias, Vector256<int> mult, Vector256<int> ls, Vector256<int> rs,
+        Vector256<int> offset, Vector256<int> min, Vector256<int> max)
+    {
+        var v = Apply256(acc + bias, mult, ls, rs) + offset;
+        return Vector256.Min(Vector256.Max(v, min), max);
+    }
+
+    /// <summary>Narrows 8 int32 (already clamped to int8 range) to int8 and stores them.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static unsafe void StoreInt8x8(sbyte* dst, Vector256<int> v)
+    {
+        var w = Sse2.PackSignedSaturate(v.GetLower(), v.GetUpper());
+        Unsafe.WriteUnaligned(dst, Sse2.PackSignedSaturate(w, w).AsInt64().ToScalar());
+    }
+
     /// <summary>Saturating narrow of 16 int32 (already clamped to int8 range) to int8 and store.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe void StoreInt8(sbyte* dst, Vector512<int> v) =>

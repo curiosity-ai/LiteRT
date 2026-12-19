@@ -585,6 +585,7 @@ internal static unsafe partial class QuantArith
     {
         static Requantize.Params Q(int m, int shift) => Requantize.Prepare(Vector512.Create(m),
             Vector512.Create(shift > 0 ? shift : 0), Vector512.Create(shift > 0 ? 0 : -shift));
+        if (!Requantize.IsSupported) return new Int8Arith { Op = op }; // the AVX2 / scalar loops read QuantArithParams
         return new Int8Arith
         {
             Op = op,
@@ -641,10 +642,60 @@ internal static unsafe partial class QuantArith
         return i;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<int> Load8(sbyte* p) => Avx2.ConvertToVector256Int32(Vector128.CreateScalarUnsafe(Unsafe.ReadUnaligned<long>(p)).AsSByte());
+
+    private static (Vector256<int> M, Vector256<int> L, Vector256<int> R) Q256(int m, int shift) =>
+        (Vector256.Create(m), Vector256.Create(shift > 0 ? shift : 0), Vector256.Create(shift > 0 ? 0 : -shift));
+
+    /// <summary>AVX2 form of <see cref="MulInt8Vec"/> (8 lanes; the product of the offset inputs is exact in int32).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long MulInt8Vec256(QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        var off1 = Vector256.Create(p.Input1Offset); var off2 = Vector256.Create(p.Input2Offset);
+        var outOff = Vector256.Create(p.OutputOffset); var mn = Vector256.Create(p.ActMin); var mx = Vector256.Create(p.ActMax);
+        var (qm, ql, qr) = Q256(p.OutputMultiplier, p.OutputShift);
+        long i = 0;
+        for (; i <= n - 8; i += 8)
+        {
+            var xy = (Load8(a + i) + off1) * (Load8(b + i) + off2);
+            var r = Requantize.Apply256(xy, qm, ql, qr) + outOff;
+            Requantize.StoreInt8x8(o + i, Vector256.Min(Vector256.Max(r, mn), mx));
+        }
+        return i;
+    }
+
+    /// <summary>AVX2 form of <see cref="AddInt8Vec"/> (ADD / SUB / SQUARED_DIFFERENCE).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long AddInt8Vec256(Op op, QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        var off1 = Vector256.Create(p.Input1Offset); var off2 = Vector256.Create(p.Input2Offset);
+        var outOff = Vector256.Create(p.OutputOffset); var mn = Vector256.Create(p.ActMin); var mx = Vector256.Create(p.ActMax);
+        var lsh = Vector256.Create((uint)p.LeftShift);
+        var (m1, l1, r1) = Q256(p.Input1Multiplier, p.Input1Shift);
+        var (m2, l2, r2) = Q256(p.Input2Multiplier, p.Input2Shift);
+        var (mo, lo, ro) = Q256(p.OutputMultiplier, p.OutputShift);
+        long i = 0;
+        for (; i <= n - 8; i += 8)
+        {
+            var x = Avx2.ShiftLeftLogicalVariable(Load8(a + i) + off1, lsh);
+            var y = Avx2.ShiftLeftLogicalVariable(Load8(b + i) + off2, lsh);
+            var sx = Requantize.Apply256(x, m1, l1, r1);
+            var sy = Requantize.Apply256(y, m2, l2, r2);
+            var sum = op == Op.Add ? sx + sy : sx - sy;
+            if (op == Op.SquaredDiff) sum *= sum;
+            var r = Requantize.Apply256(sum, mo, lo, ro) + outOff;
+            Requantize.StoreInt8x8(o + i, Vector256.Min(Vector256.Max(r, mn), mx));
+        }
+        return i;
+    }
+
     private static void EvalInt8Flat(in Int8Arith k, QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
     {
         Op op = k.Op;
-        long i = op == Op.Mul ? MulInt8Vec(in k, a, b, o, n) : AddInt8Vec(in k, a, b, o, n);
+        long i = Requantize.IsSupported ? (op == Op.Mul ? MulInt8Vec(in k, a, b, o, n) : AddInt8Vec(in k, a, b, o, n))
+            : Requantize.IsSupported256 ? (op == Op.Mul ? MulInt8Vec256(p, a, b, o, n) : AddInt8Vec256(op, p, a, b, o, n))
+            : 0;
         for (; i < n; i++)
         {
             int x = a[i], y = b[i], raw;
@@ -769,7 +820,7 @@ internal static unsafe partial class QuantArith
             EnsureEq(p.Input2Offset, 0);
             EnsureEq(p.OutputOffset, 0);
         }
-        if (output.Type == TfLiteType.Int8 && Requantize.IsSupported)
+        if (output.Type == TfLiteType.Int8 && (Requantize.IsSupported || Requantize.IsSupported256))
         {
             EvalInt8Broadcast(op, p, in1, in2, output, ctx);
             return;
@@ -1406,6 +1457,71 @@ internal static unsafe partial class QuantDepthwise
         }
     }
 
+    private struct RowsVec256Task : IRangeTask
+    {
+        public DwArgs A;
+        public void Run(long start, long end) => RowsVec256(in A, (int)start, (int)end);
+    }
+
+    /// <summary>AVX2 form of <see cref="RowsVec"/>: 8 channels per step (the parameter arrays are padded to 16).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static void RowsVec256(in DwArgs a, int r0, int r1)
+    {
+        sbyte* inp = a.In, outp = a.Out;
+        int* flt = a.Filter, bs = a.Bias;
+        int inH = a.InH, inW = a.InW, inC = a.InC, fh = a.Fh, fw = a.Fw, outH = a.OutH, outW = a.OutW, outC = a.OutC;
+        var off = Vector256.Create(a.InputOffset);
+        var outOff = Vector256.Create(a.OutputOffset);
+        var mn = Vector256.Create(a.ActMin);
+        var mx = Vector256.Create(a.ActMax);
+        long tail = 0;
+        for (int r = r0; r < r1; r++)
+        {
+            int b = r / outH, oy = r % outH;
+            int iy0 = oy * a.Sh - a.PadH;
+            int kys = 0, kye = fh;
+            while (kys < fh && iy0 + a.Dh * kys < 0) kys++;
+            while (kye > kys && iy0 + a.Dh * (kye - 1) >= inH) kye--;
+            sbyte* inB = inp + (long)b * inH * inW * inC;
+            for (int ox = 0; ox < outW; ox++)
+            {
+                int ix0 = ox * a.Sw - a.PadW;
+                int kxs = 0, kxe = fw;
+                while (kxs < fw && ix0 + a.Dw * kxs < 0) kxs++;
+                while (kxe > kxs && ix0 + a.Dw * (kxe - 1) >= inW) kxe--;
+                sbyte* dst = outp + (((long)b * outH + oy) * outW + ox) * outC;
+                int outCp = a.OutCp;
+                for (int c = 0; c < outC; c += 8)
+                {
+                    int cl = Math.Min(8, outC - c);
+                    var acc = Vector256<int>.Zero;
+                    for (int ky = kys; ky < kye; ky++)
+                    {
+                        sbyte* irow = inB + ((long)(iy0 + a.Dh * ky) * inW) * inC + c;
+                        int* frow = flt + (long)ky * fw * outCp + c;
+                        for (int kx = kxs; kx < kxe; kx++)
+                        {
+                            sbyte* ip = irow + (long)(ix0 + a.Dw * kx) * inC;
+                            long bytes8;
+                            if (cl == 8) bytes8 = Unsafe.ReadUnaligned<long>(ip);
+                            else { bytes8 = 0; Buffer.MemoryCopy(ip, &bytes8, 8, cl); }
+                            var iv = Avx2.ConvertToVector256Int32(Vector128.CreateScalarUnsafe(bytes8).AsSByte()) + off;
+                            acc += Avx2.MultiplyAddAdjacent(iv.AsInt16(), Vector256.Load(frow + (long)kx * outCp).AsInt16());
+                        }
+                    }
+                    var v = Requantize.Stage256(acc, Vector256.Load(bs + c), Vector256.Load(a.Mult + c), Vector256.Load(a.Ls + c),
+                        Vector256.Load(a.Rs + c), outOff, mn, mx);
+                    if (cl == 8) Requantize.StoreInt8x8(dst + c, v);
+                    else
+                    {
+                        Requantize.StoreInt8x8((sbyte*)&tail, v);
+                        Buffer.MemoryCopy(&tail, dst + c, cl, cl);
+                    }
+                }
+            }
+        }
+    }
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     internal static Vector128<sbyte> LoadPartial(sbyte* p, int n)
     {
@@ -1570,8 +1686,9 @@ internal static unsafe partial class QuantDepthwise
                 inputOffset, data.FilterOffset, outputOffset, data);
             return;
         }
-        if (dm == 1 && Requantize.IsSupported && Avx512BW.IsSupported && data.Filter32 != null)
+        if (dm == 1 && data.Filter32 != null && ((Requantize.IsSupported && Avx512BW.IsSupported) || Requantize.IsSupported256))
         {
+            bool wide = Requantize.IsSupported && Avx512BW.IsSupported;
             Array.Clear(data.BiasP);
             if (bs != null) new ReadOnlySpan<int>(bs, outC).CopyTo(data.BiasP);
             var a = new DwArgs
@@ -1586,12 +1703,17 @@ internal static unsafe partial class QuantDepthwise
                 a.Filter = f32; a.Mult = qm; a.Ls = qls; a.Rs = qrs; a.Bias = qb;
                 int thr = ctx.EffectiveNumThreads;
                 long wk = (long)totalRows * outW * outC * fh * fw;
-                if (thr <= 1 || wk < 1 << 15 || totalRows < 2) RowsVec(in a, 0, totalRows);
+                bool single = thr <= 1 || wk < 1 << 15 || totalRows < 2;
+                int tk = Math.Min(thr * 2, totalRows);
+                if (wide)
+                {
+                    if (single) RowsVec(in a, 0, totalRows);
+                    else { var vtask = new RowsVecTask { A = a }; ctx.ExecuteRanges(tk, totalRows, ref vtask); }
+                }
                 else
                 {
-                    int tk = Math.Min(thr * 2, totalRows);
-                    var vtask = new RowsVecTask { A = a };
-                    ctx.ExecuteRanges(tk, totalRows, ref vtask);
+                    if (single) RowsVec256(in a, 0, totalRows);
+                    else { var vtask = new RowsVec256Task { A = a }; ctx.ExecuteRanges(tk, totalRows, ref vtask); }
                 }
             }
             return;

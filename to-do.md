@@ -169,7 +169,11 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
 - [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses paired taps + vpdpwssd
 - [x] CONV_2D / DEPTHWISE_CONV_2D uint8 (VNNI GEMM with row-sum correction; paired depthwise, reference for multiplier > 1)
-- [ ] vectorized int16x8 conv/FC
+- [x] vectorized int16x8 conv/FC/depthwise: exact `SubByteDot.DotI16I8` (vpmaddwd, int32 lane blocks widened to int64;
+      int32-accumulator variants truncate the exact sum), contiguous kx·C runs in CONV_2D, 8-channel depthwise for any
+      depth multiplier; int16 ADD / SUB / MUL rows on AVX2 (`QuantArith.Int16Row`); vectorized float -> int16 / uint8
+      QUANTIZE and int8 / uint8 / int16 DEQUANTIZE. `Int16x8KernelsMatchReference` (full-range random inputs vs the
+      reference loops), `AffineQuantizeVecMatchesScalar`, `DequantizeVecMatchesScalar`
 - [x] AVERAGE/MAX_POOL int8/uint8
 - [x] pooling int16
 - [x] SOFTMAX int8/uint8 (reference gemmlowp path; LUT fallback for tiny scales), LOGISTIC/TANH int8/uint8 (LUT)
@@ -190,7 +194,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       runtime weights every invoke (small batches now use a direct matrix-vector product; fp16-weight CNN 14 -> 3 us),
       float depthwise multiplier > 1 (AVX2 gather path; 9 -> 3.7 us). Remaining slower-than-builtin cases are
       tiny models dominated by per-op overhead, AudioSpectrogram (complex FFT where upstream uses a real FFT),
-      uint8 depthwise with multiplier > 1 (scalar) and the int16 conv / FC / depthwise kernels (see 3c).
+      uint8 depthwise with multiplier > 1 (scalar), and small-channel int16 conv (scalar dots of < 16 values).
 - [x] Real uint8 model: upstream's `mobilenet_v1_1.0_224_quant.tflite` is bit-exact with BUILTIN_REF;
       6.6 ms vs 11.7 (builtin) / 11.9 (XNNPACK) at T=1, 1.7 ms vs 12.0 / 2.9 at T=4
 - [x] int8 / uint8 SOFTMAX: reference fixed-point exp tabulated per input difference in Prepare (bit-exact,

@@ -72,4 +72,34 @@ public class SimdTierTests
         got = Run("q_batch_matmul_int8", threads, seed);
         for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
     }
+
+    /// <summary>int16 x int8 CONV_2D / DEPTHWISE / FULLY_CONNECTED: SIMD dot products equal the reference loops
+    /// bit for bit on full-range random int16 inputs (int32 and int64 accumulator variants).</summary>
+    [Theory]
+    [InlineData("q_i16_conv")]
+    [InlineData("q_i16_fc")]
+    [InlineData("q_i16_depthwise")]
+    [InlineData("q_i16_arith")]
+    [InlineData("q_i16_sum_prod")]
+    public void Int16x8KernelsMatchReference(string model)
+    {
+        if (!File.Exists(Path.Combine(GoldenTests.GoldenDir, model + ".tflite"))) return;
+        for (int seed = 1; seed <= 3; seed++)
+        {
+            byte[][] expected;
+            try
+            {
+                Runtime.Kernels.Ops.Int16Kernels.ForceReference = true;
+                Runtime.Kernels.Ops.QuantArith.ForceGeneric16 = true;
+                expected = Run(model, 1, seed);
+            }
+            finally
+            {
+                Runtime.Kernels.Ops.Int16Kernels.ForceReference = false;
+                Runtime.Kernels.Ops.QuantArith.ForceGeneric16 = false;
+            }
+            var got = Run(model, 1, seed);
+            for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+        }
+    }
 }

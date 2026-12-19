@@ -125,6 +125,32 @@ internal static unsafe class SubByteDot
         sums[0] = s0; sums[1] = s1; sums[2] = s2; sums[3] = s3;
     }
 
+    /// <summary>
+    /// Exact Σ x[i]·f[i] for int16 activations and int8 weights. Each product is below 2^22 in magnitude, so
+    /// vpmaddwd pair sums are accumulated in int32 lanes for at most 256 elements per lane block before widening.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static long DotI16I8(short* x, sbyte* f, int n)
+    {
+        int i = 0;
+        long sum = 0;
+        if (Avx2.IsSupported)
+        {
+            while (n - i >= 16)
+            {
+                int end = Math.Min(n, i + 16 * 256) & ~15;
+                if (end - i < 16) break;
+                var acc = Vector256<int>.Zero;
+                for (; i + 16 <= end; i += 16)
+                    acc = Avx2.Add(acc, Avx2.MultiplyAddAdjacent(Vector256.Load(x + i), Avx2.ConvertToVector256Int16(Vector128.Load(f + i))));
+                var (lo, hi) = Vector256.Widen(acc);
+                sum += Vector256.Sum(lo + hi);
+            }
+        }
+        for (; i < n; i++) sum += x[i] * f[i];
+        return sum;
+    }
+
     /// <summary>Σ a[i]·b[i] for int16 rows, accumulated in int32 (caller guarantees no overflow).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static int DotI16(short* a, short* b, int n)

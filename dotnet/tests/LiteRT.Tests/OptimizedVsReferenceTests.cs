@@ -209,4 +209,49 @@ public unsafe class OptimizedVsReferenceTests
             NativeMemory.AlignedFree(dst);
         }
     }
+
+    [Theory]
+    [InlineData(TfLiteType.Int16, 0.0007f, 3, -32768, 32767)]
+    [InlineData(TfLiteType.UInt8, 0.05f, 117, 0, 255)]
+    public void AffineQuantizeVecMatchesScalar(TfLiteType type, float scale, int zp, int min, int max)
+    {
+        var rng = new Random(7);
+        const int n = 1003;
+        var src = new float[n];
+        for (int i = 0; i < n; i++)
+            src[i] = i % 7 == 0 ? (rng.Next(-40000, 40000) + 0.5f) * scale : (float)(rng.NextDouble() * 60000 - 30000) * scale;
+        var dst = new byte[n * 2];
+        fixed (float* s = src) fixed (byte* d = dst)
+        {
+            long done = QuantizeKernel.AffineQuantizeVec(s, d, type, n, scale, zp, min, max);
+            for (long i = 0; i < done; i++)
+            {
+                int expect = Math.Min(Math.Max(RoundAway(src[i] / scale) + zp, min), max);
+                int got = type == TfLiteType.Int16 ? ((short*)d)[i] : d[i];
+                Assert.Equal(expect, got);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(TfLiteType.Int16, 2)]
+    [InlineData(TfLiteType.Int8, 1)]
+    [InlineData(TfLiteType.UInt8, 1)]
+    public void DequantizeVecMatchesScalar(TfLiteType type, int elem)
+    {
+        var rng = new Random(3);
+        const int n = 517;
+        var input = NewTensor(type, [n], elem);
+        var output = NewTensor(TfLiteType.Float32, [n], 4);
+        rng.NextBytes(new Span<byte>(input.Data, n * elem));
+        input.Params = new TfLiteQuantizationParams { Scale = 0.0123f, ZeroPoint = type == TfLiteType.UInt8 ? 130 : -5 };
+        DequantizeKernel.DequantizeImpl(null!, input, output, null);
+        for (int i = 0; i < n; i++)
+        {
+            float expect = (float)((double)input.Params.Scale * (QuantizeKernel.Load(input, i) - input.Params.ZeroPoint));
+            Assert.Equal(BitConverter.SingleToInt32Bits(expect), BitConverter.SingleToInt32Bits(((float*)output.Data)[i]));
+        }
+        NativeMemory.AlignedFree(input.Data);
+        NativeMemory.AlignedFree(output.Data);
+    }
 }

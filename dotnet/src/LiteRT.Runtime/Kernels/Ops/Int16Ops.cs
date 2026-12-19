@@ -4,7 +4,9 @@
 //   reference_integer_ops::DepthwiseConvPerChannel (int16, int64 accumulators),
 //   reference_integer_ops::Tanh / Logistic (int16, sigmoid_table_uint16),
 //   reference_ops::SoftmaxInt16 with the LUTPopulate<int16_t> tables (activations.cc).
-// Port note: these are straightforward reference loops (no SIMD yet); 16x8 models are uncommon.
+// Port note: dot products use exact SIMD sums (SubByteDot.DotI16I8, int16 x int8 products widen without
+// overflow); the int32-accumulator variants truncate the exact sum, which equals the reference's wrapping
+// int32 arithmetic. Requantization is the reference code.
 using LiteRT.Runtime.Kernels.Internal;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 using static LiteRT.Runtime.Kernels.Internal.QuantizationUtil;
@@ -13,6 +15,17 @@ namespace LiteRT.Runtime.Kernels.Ops;
 
 internal static unsafe class Int16Kernels
 {
+    /// <summary>Tests: scalar reference dot products and no channel vectorization (per thread).</summary>
+    [ThreadStatic] internal static bool ForceReference;
+
+    private static long Dot(short* x, sbyte* f, int n)
+    {
+        if (!ForceReference) return SubByteDot.DotI16I8(x, f, n);
+        long s = 0;
+        for (int i = 0; i < n; i++) s += x[i] * f[i];
+        return s;
+    }
+
     /// <summary>The accumulator type follows the quantized bias type (int32, else int64), like upstream.</summary>
     public static bool UseInt32Accumulator(TfLiteTensor? bias, TfLiteType optionBiasType)
     {
@@ -46,12 +59,17 @@ internal static unsafe class Int16Kernels
         for (int b = 0; b < batches; b++)
             for (int oc = 0; oc < units; oc++)
             {
-                long acc64 = 0;
-                int acc32 = 0;
                 short* x = inp + (long)b * depth;
                 sbyte* f = w + (long)oc * depth;
-                if (int32Acc) for (int d = 0; d < depth; d++) acc32 = unchecked(acc32 + (f[d] + wOff) * (x[d] + inOff));
-                else for (int d = 0; d < depth; d++) acc64 += (f[d] + wOff) * (x[d] + inOff);
+                // Σ (f + wOff)(x + inOff) = Σ f·x + wOff·Σ x + inOff·Σ f + depth·wOff·inOff (exact in int64).
+                long acc64 = Dot(x, f, depth);
+                if (wOff != 0 || inOff != 0)
+                {
+                    long sx = 0, sf = 0;
+                    for (int d = 0; d < depth; d++) { sx += x[d]; sf += f[d]; }
+                    acc64 += wOff * sx + inOff * sf + (long)depth * wOff * inOff;
+                }
+                int acc32 = unchecked((int)acc64);
                 if (bias != null)
                 {
                     if (int32Acc) acc32 = unchecked(acc32 + (int)BiasAt(bias, oc));
@@ -95,16 +113,26 @@ internal static unsafe class Int16Kernels
                         for (int ky = 0; ky < fh; ky++)
                         {
                             int iy = iy0 + p.DilationHeightFactor * ky;
+                            if ((uint)iy >= (uint)inH) continue;
+                            if (p.DilationWidthFactor == 1 && groups == 1)
+                            {
+                                // In-bounds taps of this filter row are one contiguous run of input and filter.
+                                int kxs = Math.Max(0, -ix0), kxe = Math.Min(fw, inW - ix0);
+                                if (kxe > kxs)
+                                    acc64 += Dot(inp + (((long)b * inH + iy) * inW + ix0 + kxs) * inC,
+                                        w + (((long)oc * fh + ky) * fw + kxs) * fIn, (kxe - kxs) * fIn);
+                                continue;
+                            }
                             for (int kx = 0; kx < fw; kx++)
                             {
                                 int ix = ix0 + p.DilationWidthFactor * kx;
-                                if ((uint)ix >= (uint)inW || (uint)iy >= (uint)inH) continue;
+                                if ((uint)ix >= (uint)inW) continue;
                                 short* x = inp + (((long)b * inH + iy) * inW + ix) * inC + g * fIn;
                                 sbyte* f = w + (((long)oc * fh + ky) * fw + kx) * fIn;
-                                if (int32Acc) for (int ic = 0; ic < fIn; ic++) acc32 = unchecked(acc32 + f[ic] * x[ic]);
-                                else for (int ic = 0; ic < fIn; ic++) acc64 += f[ic] * x[ic];
+                                acc64 += Dot(x, f, fIn);
                             }
                         }
+                        acc32 = unchecked((int)acc64);
                         int v;
                         if (int32Acc)
                         {
@@ -135,13 +163,56 @@ internal static unsafe class Int16Kernels
         short* inp = (short*)input.Data;
         sbyte* w = (sbyte*)filter.Data;
         short* o = (short*)output.Data;
+        bool vec = !ForceReference && System.Runtime.Intrinsics.X86.Avx2.IsSupported && fh * fw <= 512 && (dm == 1 || outC <= 4096);
+        int* accV = stackalloc int[8];
+        // Input channel of each output channel (oc / dm), computed once.
+        int* icOf = stackalloc int[vec && dm != 1 ? outC : 1];
+        if (vec && dm != 1) for (int oc = 0; oc < outC; oc++) icOf[oc] = oc / dm;
         for (int b = 0; b < batches; b++)
             for (int oy = 0; oy < outH; oy++)
                 for (int ox = 0; ox < outW; ox++)
-                    for (int ic = 0; ic < inC; ic++)
-                        for (int m = 0; m < dm; m++)
+                {
+                    int c0 = 0;
+                    if (vec)
+                    {
+                        // Σ over taps of int16 x int8 products (|·| < 2^22, at most 512 taps): exact in int32 lanes.
+                        int ix0 = ox * p.StrideWidth - pad.Width, iy0 = oy * p.StrideHeight - pad.Height;
+                        long obase = (((long)b * outH + oy) * outW + ox) * outC;
+                        for (; c0 + 8 <= outC; c0 += 8)
                         {
-                            int oc = m + ic * dm;
+                            var acc = System.Runtime.Intrinsics.Vector256<int>.Zero;
+                            for (int ky = 0; ky < fh; ky++)
+                            {
+                                int iy = iy0 + p.DilationHeightFactor * ky;
+                                if ((uint)iy >= (uint)inH) continue;
+                                for (int kx = 0; kx < fw; kx++)
+                                {
+                                    int ix = ix0 + p.DilationWidthFactor * kx;
+                                    if ((uint)ix >= (uint)inW) continue;
+                                    short* xp = inp + (((long)b * inH + iy) * inW + ix) * inC;
+                                    var xv = dm == 1 ? System.Runtime.Intrinsics.X86.Avx2.ConvertToVector256Int32(xp + c0)
+                                        : System.Runtime.Intrinsics.Vector256.Create((int)xp[icOf[c0]], xp[icOf[c0 + 1]], xp[icOf[c0 + 2]],
+                                            xp[icOf[c0 + 3]], xp[icOf[c0 + 4]], xp[icOf[c0 + 5]], xp[icOf[c0 + 6]], xp[icOf[c0 + 7]]);
+                                    var fv = System.Runtime.Intrinsics.X86.Avx2.ConvertToVector256Int32(w + ((long)ky * fw + kx) * outC + c0);
+                                    acc += xv * fv;
+                                }
+                            }
+                            System.Runtime.Intrinsics.Vector256.Store(acc, accV);
+                            for (int j = 0; j < 8; j++)
+                            {
+                                int oc = c0 + j;
+                                long a = accV[j];
+                                if (bias != null) a += BiasAt(bias, oc);
+                                int v = MultiplyByQuantizedMultiplier(a, mult[oc], shift[oc]);
+                                v = Math.Max(v, actMin);
+                                v = Math.Min(v, actMax);
+                                o[obase + oc] = (short)v;
+                            }
+                        }
+                    }
+                    for (int oc = c0; oc < outC; oc++)
+                        {
+                            int ic = oc / dm;
                             int ix0 = ox * p.StrideWidth - pad.Width, iy0 = oy * p.StrideHeight - pad.Height;
                             long acc = 0;
                             for (int ky = 0; ky < fh; ky++)
@@ -157,6 +228,7 @@ internal static unsafe class Int16Kernels
                             v = Math.Min(v, actMax);
                             o[(((long)b * outH + oy) * outW + ox) * outC + oc] = (short)v;
                         }
+                }
     }
 
     // ------------------------------------------------------------------- TANH / LOGISTIC

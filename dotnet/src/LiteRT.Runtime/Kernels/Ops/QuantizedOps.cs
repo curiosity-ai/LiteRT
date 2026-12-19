@@ -135,7 +135,12 @@ public static unsafe class QuantizeKernel
                 // reference_ops::AffineQuantize: round(val / (float)scale) + zp, clamped.
                 float scale = (float)(double)output.Params.Scale;
                 float* src = (float*)input.Data;
-                long i0 = output.Type == TfLiteType.Int8 ? AffineQuantizeInt8Vec(src, (sbyte*)output.Data, count, scale, zp, min, max) : 0;
+                long i0 = output.Type switch
+                {
+                    TfLiteType.Int8 => AffineQuantizeInt8Vec(src, (sbyte*)output.Data, count, scale, zp, min, max),
+                    TfLiteType.UInt8 or TfLiteType.Int16 => AffineQuantizeVec(src, output.Data, output.Type, count, scale, zp, min, max),
+                    _ => 0,
+                };
                 for (long i = i0; i < count; i++)
                 {
                     int v = (int)TfLiteRound(src[i] / scale) + zp;
@@ -178,6 +183,31 @@ public static unsafe class QuantizeKernel
             var v = Vector512.ConvertToInt32(t + adj) + vzp;
             v = Vector512.Min(Vector512.Max(v, vmin), vmax);
             Avx512F.ConvertToVector128SByte(v).Store(dst + i);
+        }
+        return i;
+    }
+
+    /// <summary><see cref="AffineQuantizeInt8Vec"/> for uint8 / int16 outputs (values are clamped before narrowing).</summary>
+    internal static long AffineQuantizeVec(float* src, byte* dst, TfLiteType type, long count, float scale, int zp, int min, int max)
+    {
+        if (!Avx512F.IsSupported) return 0;
+        var vs = Vector512.Create(scale);
+        var vzp = Vector512.Create(zp);
+        var vmin = Vector512.Create(min);
+        var vmax = Vector512.Create(max);
+        var half = Vector512.Create(0.5f);
+        bool i16 = type == TfLiteType.Int16;
+        long i = 0;
+        for (; i <= count - 16; i += 16)
+        {
+            var x = Vector512.Load(src + i) / vs;
+            var t = Vector512.Truncate(x);
+            var adj = Vector512.ConditionalSelect(Vector512.GreaterThanOrEqual(Vector512.Abs(x - t), half),
+                Vector512.CopySign(Vector512<float>.One, x), Vector512<float>.Zero);
+            var v = Vector512.ConvertToInt32(t + adj) + vzp;
+            v = Vector512.Min(Vector512.Max(v, vmin), vmax);
+            if (i16) Avx512F.ConvertToVector256Int16(v).Store((short*)dst + i);
+            else Avx512F.ConvertToVector128Byte(v).Store(dst + i);
         }
         return i;
     }
@@ -324,7 +354,27 @@ public static unsafe class DequantizeKernel
         if (packed)
             for (long i = 0; i < count; i++) dst[i] = (float)(scale * (q8[i] - zp));
         else
-            for (long i = 0; i < count; i++) dst[i] = (float)(scale * (QuantizeKernel.Load(input, i) - zp));
+        {
+            long i = 0;
+            if (Avx512F.IsSupported && input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
+            {
+                // Same double-precision product per lane (int -> double is exact), then rounded to float.
+                var vs = Vector512.Create(scale);
+                var vzp = Vector256.Create(zp);
+                for (; i <= count - 8; i += 8)
+                {
+                    Vector256<int> v = input.Type switch
+                    {
+                        TfLiteType.Int8 => Avx2.ConvertToVector256Int32((sbyte*)input.Data + i),
+                        TfLiteType.UInt8 => Avx2.ConvertToVector256Int32(input.Data + i),
+                        _ => Avx2.ConvertToVector256Int32((short*)input.Data + i),
+                    };
+                    var d = Avx512F.ConvertToVector512Double(v - vzp) * vs;
+                    Avx512F.ConvertToVector256Single(d).Store(dst + i);
+                }
+            }
+            for (; i < count; i++) dst[i] = (float)(scale * (QuantizeKernel.Load(input, i) - zp));
+        }
     }
 
     /// <summary>Port of dequantize.h BlockwiseDequantizeImpl.</summary>
@@ -826,7 +876,105 @@ internal static unsafe partial class QuantArith
             EvalInt8Broadcast(op, p, in1, in2, output, ctx);
             return;
         }
+        if (output.Type == TfLiteType.Int16 && in1.Type == TfLiteType.Int16 && in2.Type == TfLiteType.Int16 &&
+            op is Op.Add or Op.Sub or Op.Mul && Requantize.IsSupported256 && !ForceGeneric16 && EvalInt16Rows(op, p, in1, in2, output))
+            return;
         EvalGeneric(op, p, in1, in2, output);
+    }
+
+    /// <summary>Tests: keep int16 ADD / SUB / MUL on the generic (reference) loop.</summary>
+    [ThreadStatic] internal static bool ForceGeneric16;
+
+    /// <summary>
+    /// int16 ADD / SUB / MUL over rows of the innermost dimension, each operand either a full row or one value
+    /// broadcast along it (same arithmetic as <see cref="GenericBody"/>, 8 lanes at a time). Returns false for
+    /// broadcasts it does not handle.
+    /// </summary>
+    private static bool EvalInt16Rows(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output)
+    {
+        int rank = output.Dims.Length;
+        long total = output.NumElements;
+        if (total == 0) return true;
+        if (rank == 0) { Int16Row(op, p, (short*)in1.Data, 1, (short*)in2.Data, 1, (short*)output.Data, 1); return true; }
+        Span<long> t1 = stackalloc long[rank];
+        Span<long> t2 = stackalloc long[rank];
+        Strides(in1.Dims, output.Dims, t1);
+        Strides(in2.Dims, output.Dims, t2);
+        long d = output.Dims[rank - 1];
+        if (d > 1 && (t1[rank - 1] > 1 || t2[rank - 1] > 1)) return false;
+        int sa = d == 1 ? 1 : (int)t1[rank - 1], sb = d == 1 ? 1 : (int)t2[rank - 1];
+        if (in1.NumElements == total && in2.NumElements == total)
+        {
+            Int16Row(op, p, (short*)in1.Data, 1, (short*)in2.Data, 1, (short*)output.Data, total);
+            return true;
+        }
+        if (in1.NumElements == total && in2.NumElements == 1)
+        {
+            Int16Row(op, p, (short*)in1.Data, 1, (short*)in2.Data, 0, (short*)output.Data, total);
+            return true;
+        }
+        if (in1.NumElements == 1 && in2.NumElements == total)
+        {
+            Int16Row(op, p, (short*)in1.Data, 0, (short*)in2.Data, 1, (short*)output.Data, total);
+            return true;
+        }
+        Span<int> idx = stackalloc int[rank];
+        idx.Clear();
+        long o1 = 0, o2 = 0;
+        for (long row = 0, rows = total / Math.Max(d, 1); row < rows; row++)
+        {
+            Int16Row(op, p, (short*)in1.Data + o1, sa, (short*)in2.Data + o2, sb, (short*)output.Data + row * d, d);
+            for (int k = rank - 2; k >= 0; k--)
+            {
+                o1 += t1[k]; o2 += t2[k];
+                if (++idx[k] < output.Dims[k]) break;
+                o1 -= t1[k] * idx[k]; o2 -= t2[k] * idx[k];
+                idx[k] = 0;
+            }
+        }
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Int16Row(Op op, QuantArithParams p, short* a, int sa, short* b, int sb, short* o, long n)
+    {
+        long i = 0;
+        var off1 = Vector256.Create(p.Input1Offset); var off2 = Vector256.Create(p.Input2Offset);
+        var outOff = Vector256.Create(p.OutputOffset); var mn = Vector256.Create(p.ActMin); var mx = Vector256.Create(p.ActMax);
+        var (m1, l1, r1) = Q256(p.Input1Multiplier, p.Input1Shift);
+        var (m2, l2, r2) = Q256(p.Input2Multiplier, p.Input2Shift);
+        var (mo, lo, ro) = Q256(p.OutputMultiplier, p.OutputShift);
+        var lsh = Vector256.Create((uint)p.LeftShift);
+        var ba = Vector256.Create((int)a[0]); var bb = Vector256.Create((int)b[0]);
+        for (; i <= n - 8; i += 8)
+        {
+            var x = (sa == 0 ? ba : Avx2.ConvertToVector256Int32(a + i)) + off1;
+            var y = (sb == 0 ? bb : Avx2.ConvertToVector256Int32(b + i)) + off2;
+            Vector256<int> r;
+            if (op == Op.Mul) r = Requantize.Apply256(x * y, mo, lo, ro) + outOff;
+            else
+            {
+                var sx = Requantize.Apply256(Avx2.ShiftLeftLogicalVariable(x, lsh), m1, l1, r1);
+                var sy = Requantize.Apply256(Avx2.ShiftLeftLogicalVariable(y, lsh), m2, l2, r2);
+                r = Requantize.Apply256(op == Op.Add ? sx + sy : sx - sy, mo, lo, ro) + outOff;
+            }
+            Vector256.Narrow(Vector256.Min(Vector256.Max(r, mn), mx), Vector256<int>.Zero).GetLower().Store(o + i);
+        }
+        for (; i < n; i++)
+        {
+            int x = a[sa * i], y = b[sb * i], raw;
+            if (op == Op.Mul)
+                raw = p.OutputOffset + MultiplyByQuantizedMultiplier((p.Input1Offset + x) * (p.Input2Offset + y), p.OutputMultiplier, p.OutputShift);
+            else
+            {
+                int s1 = (p.Input1Offset + x) * (1 << p.LeftShift);
+                int s2 = (p.Input2Offset + y) * (1 << p.LeftShift);
+                int sc1 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s1, p.Input1Multiplier, p.Input1Shift);
+                int sc2 = MultiplyByQuantizedMultiplierSmallerThanOneExp(s2, p.Input2Multiplier, p.Input2Shift);
+                raw = MultiplyByQuantizedMultiplierSmallerThanOneExp(op == Op.Add ? sc1 + sc2 : sc1 - sc2, p.OutputMultiplier, p.OutputShift) + p.OutputOffset;
+            }
+            o[i] = (short)Math.Min(p.ActMax, Math.Max(p.ActMin, raw));
+        }
     }
 
     // Port note: kept out of Eval so the closure below is only allocated on this (reference) path.

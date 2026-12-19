@@ -9,9 +9,55 @@ namespace LiteRT.Runtime.Kernels.Ops;
 
 public static unsafe partial class BatchMatMulKernel
 {
+    /// <summary>Float BATCH_MATMUL over batches [Batches·t/Tasks, Batches·(t+1)/Tasks) of task t.</summary>
+    private struct FloatBatchTask : IRangeTask
+    {
+        public float* Lhs, Rhs, Out, Scratch;
+        public long LhsMat, RhsMat, Batches;
+        public int M, N, K, Tasks;
+        public bool AdjX, AdjY;
+        public long* BL, BR;
+        public PackedMatrix[] Packs;
+
+        public void Run(long start, long end)
+        {
+            for (long t = start; t < end; t++)
+            {
+                long b0 = Batches * t / Tasks, b1 = Batches * (t + 1) / Tasks;
+                var pack = Packs[t];
+                int m = M, n = N, k = K;
+                float* scratch = Scratch + t * (long)m * k;
+                long prevRb = -1;
+                for (long b = b0; b < b1; b++)
+                {
+                    float* l = Lhs + BL[b] * LhsMat;
+                    float* r = Rhs + BR[b] * RhsMat;
+                    if (BR[b] != prevRb)
+                    {
+                        if (AdjY) pack.PackRowMajorNK(r, n, k, k);
+                        else pack.PackRowMajorKN(r, n, k, n);
+                        prevRb = BR[b];
+                    }
+                    float* a = l;
+                    if (AdjX)
+                    {
+                        for (int i = 0; i < m; i++)
+                            for (int j = 0; j < k; j++)
+                                scratch[(long)i * k + j] = l[(long)j * m + i];
+                        a = scratch;
+                    }
+                    Gemm.Run(m, n, k, a, k, pack, Out + b * m * n, n, null, float.MinValue, float.MaxValue, null);
+                }
+            }
+        }
+    }
+
     private sealed class OpData : IDisposable
     {
         public readonly PackedMatrix Packed = new();
+        /// <summary>Float path, batches split across threads: one packed RHS per task, and per-batch matrix offsets.</summary>
+        public PackedMatrix[] TaskPacks = [];
+        public long[] BatchLhs = [], BatchRhs = [];
         public int OutputMultiplier, OutputShift, ActMin, ActMax;
         public float* LhsScratch;
         public long LhsScratchSize;
@@ -33,6 +79,7 @@ public static unsafe partial class BatchMatMulKernel
         public void Dispose()
         {
             Packed.Dispose();
+            foreach (var tp in TaskPacks) tp.Dispose();
             if (LhsScratch != null) NativeMemory.AlignedFree(LhsScratch);
             LhsScratch = null;
             RhsUnpacked.Free();
@@ -226,6 +273,44 @@ public static unsafe partial class BatchMatMulKernel
         Span<int> idx = stackalloc int[Math.Max(nb, 1)];
         long lb = 0, rb = 0;
         long prevRb = -1;
+        var cpu = c.CpuBackendContext;
+        int threads = cpu.EffectiveNumThreads;
+        if (threads > 1 && batches >= threads && (long)m * nn * k <= 1L << 22)
+        {
+            // Port note: many small matrices (attention heads): whole batches per task, each packing its RHS and
+            // running a single-threaded GEMM, instead of a serial pack plus a tiny fork-join GEMM per batch.
+            int tasks = threads;
+            if (data.BatchLhs.Length != batches) { data.BatchLhs = new long[batches]; data.BatchRhs = new long[batches]; }
+            for (long b = 0; b < batches; b++)
+            {
+                data.BatchLhs[b] = lb; data.BatchRhs[b] = rb;
+                for (int d = nb - 1; d >= 0; d--)
+                {
+                    lb += ls[d]; rb += rs[d];
+                    if (++idx[d] < outBatch[d]) break;
+                    lb -= ls[d] * idx[d]; rb -= rs[d] * idx[d];
+                    idx[d] = 0;
+                }
+            }
+            if (data.TaskPacks.Length < tasks)
+            {
+                int old = data.TaskPacks.Length;
+                Array.Resize(ref data.TaskPacks, tasks);
+                for (int t = old; t < tasks; t++) data.TaskPacks[t] = new PackedMatrix();
+            }
+            if (p.AdjX) data.EnsureLhs((long)m * k * tasks);
+            fixed (long* bl = data.BatchLhs) fixed (long* br = data.BatchRhs)
+            {
+                var task = new FloatBatchTask
+                {
+                    Lhs = (float*)lhs.Data, Rhs = (float*)rhs.Data, Out = (float*)output.Data, Scratch = data.LhsScratch,
+                    LhsMat = lhsMat, RhsMat = rhsMat, M = m, N = nn, K = k, AdjX = p.AdjX, AdjY = p.AdjY,
+                    BL = bl, BR = br, Packs = data.TaskPacks, Tasks = tasks, Batches = batches,
+                };
+                cpu.ExecuteRanges(tasks, tasks, ref task);
+            }
+            return TfLiteStatus.Ok;
+        }
         if (p.AdjX) data.EnsureLhs((long)m * k);
         for (long b = 0; b < batches; b++)
         {
@@ -247,7 +332,7 @@ public static unsafe partial class BatchMatMulKernel
                 a = data.LhsScratch;
             }
             Gemm.Run(m, nn, k, a, k, data.Packed, (float*)output.Data + b * m * nn, nn, null,
-                float.MinValue, float.MaxValue, c.CpuBackendContext);
+                float.MinValue, float.MaxValue, cpu);
             for (int d = nb - 1; d >= 0; d--)
             {
                 lb += ls[d]; rb += rs[d];

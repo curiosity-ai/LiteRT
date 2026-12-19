@@ -229,6 +229,49 @@ public unsafe class OptimizedVsReferenceTests
         }
     }
 
+    /// <summary>Threaded TRANSPOSE (rows split across tasks) equals a direct index computation, for every
+    /// rank-4 permutation and element sizes 1 and 4.</summary>
+    [Theory]
+    [InlineData(4)]
+    [InlineData(1)]
+    public void TransposeThreadedMatchesIndexing(int es)
+    {
+        int[] dims = [3, 40, 9, 66]; // >= 64 KB even for int8, so the threaded path runs
+        var type = es == 4 ? TfLiteType.Float32 : TfLiteType.Int8;
+        var input = NewTensor(type, dims, es);
+        new Random(es).NextBytes(new Span<byte>(input.Data, (int)input.Bytes));
+        using var ctx = new CpuBackendContext { MaxNumThreads = 4 };
+        static IEnumerable<int[]> Perms(int[] a, int k)
+        {
+            if (k == a.Length) { yield return (int[])a.Clone(); yield break; }
+            for (int i = k; i < a.Length; i++)
+            {
+                (a[k], a[i]) = (a[i], a[k]);
+                foreach (var p in Perms(a, k + 1)) yield return p;
+                (a[k], a[i]) = (a[i], a[k]);
+            }
+        }
+        int[] inStr = [dims[1] * dims[2] * dims[3], dims[2] * dims[3], dims[3], 1];
+        foreach (var perm in Perms([0, 1, 2, 3], 0))
+        {
+            int[] od = [dims[perm[0]], dims[perm[1]], dims[perm[2]], dims[perm[3]]];
+            var output = NewTensor(type, od, es);
+            TransposeKernel.Transpose(input, output, perm, ctx);
+            long o = 0;
+            for (int i0 = 0; i0 < od[0]; i0++)
+                for (int i1 = 0; i1 < od[1]; i1++)
+                    for (int i2 = 0; i2 < od[2]; i2++)
+                        for (int i3 = 0; i3 < od[3]; i3++, o++)
+                        {
+                            long src = (long)i0 * inStr[perm[0]] + (long)i1 * inStr[perm[1]] + (long)i2 * inStr[perm[2]] + (long)i3 * inStr[perm[3]];
+                            Assert.True(new ReadOnlySpan<byte>(input.Data + src * es, es).SequenceEqual(new ReadOnlySpan<byte>(output.Data + o * es, es)),
+                                $"perm {string.Join(",", perm)} at {o}");
+                        }
+            NativeMemory.AlignedFree(output.Data);
+        }
+        NativeMemory.AlignedFree(input.Data);
+    }
+
     [Fact]
     public void AffineQuantizeInt8VectorMatchesScalar()
     {

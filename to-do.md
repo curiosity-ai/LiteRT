@@ -353,6 +353,12 @@ CPU: closing the XNNPACK gap (in progress)
 - [x] int8 paired depthwise: tasks split the 16-channel blocks instead of the output rows when that gives the
       shorter critical path (few rows: 14x14 / 7x7 layers, where row tasks were uneven and each rebuilt ring - 1
       input rows). mobilenet_v2_int8 T=4 depthwise node sum 616 -> 511 us
+- [x] Float BATCH_MATMUL with many small matrices (attention heads): whole batches per task, each with its own
+      packed RHS and a single-threaded GEMM (was: serial RHS pack + a tiny fork-join GEMM per batch, slower at T=4
+      than T=1). New golden `batch_matmul_adj_x` (adj_x, 6 batches). transformer T=4 BATCH_MATMUL 644 -> 188 us
+- [x] TRANSPOSE threaded over output rows (row-copy and strided paths); `TransposeThreadedMatchesIndexing` checks
+      every rank-4 permutation. transformer T=4 TRANSPOSE 173 -> 64 us; transformer T=4 vs XNNPACK 4.11 vs 2.82 ms ->
+      3.03 vs 2.81 ms
 - [ ] XNNPACK arithmetic for the other int8 ops (MEAN, AVERAGE_POOL, LEAKY_RELU,
       TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
       XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)
@@ -489,7 +495,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1777 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1784 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 
@@ -531,7 +537,7 @@ Keras applications with random weights in float (`f_`), dynamic-range (`h_`) and
 Against upstream's builtin kernels (`BUILTIN_WITHOUT_DEFAULT_DELEGATES`, the kernels being ported) the port is faster
 on all 23 models at 1 and 4 threads. Against XNNPACK it is faster or within 5% on 16 of 23 models at T=1 and 14 of 23
 at T=4. Remaining gaps:
-- float transformer at T=4 (1.45x): thread scaling of its FC / BATCH_MATMUL / softmax / layer-norm ops.
+- float transformer at T=4: was 1.45x before BATCH_MATMUL / TRANSPOSE threading (now ~1.07x).
 - mobilenet_v2_int8 (1.09x / 1.23x) and q_efficientnet_b0 (1.27x / 1.18x): single layers measured alone are at or
   ahead of XNNPACK for depthwise (112x112x32: 197 vs 239 us) and the stem conv (211 vs 301 us), but behind on
   low-K / small-N 1x1 convolutions (56x56 144 -> 24: 66 vs 38 us; the AMX path pads K = 144 to 192), and the

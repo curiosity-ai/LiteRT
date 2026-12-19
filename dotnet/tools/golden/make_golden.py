@@ -327,6 +327,13 @@ def _():
     return convert(f, [spec(3, 1, 4, 7), spec(1, 2, 9, 7)]), [randn(3, 1, 4, 7), randn(1, 2, 9, 7)]
 
 
+@case("batch_matmul_adj_x")
+def _():
+    # adj_x with enough batches (6) that the multi-threaded run splits batches across tasks.
+    f = lambda a, b: tf.matmul(a, b, transpose_a=True)
+    return convert(f, [spec(2, 3, 7, 5), spec(2, 3, 7, 6)]), [randn(2, 3, 7, 5), randn(2, 3, 7, 6)]
+
+
 @case("gather")
 def _():
     f = lambda x, i: tf.gather(x, i, axis=1)

@@ -1221,50 +1221,82 @@ public static unsafe class TransposeKernel
             Transpose2D((uint*)input.Data, (uint*)output.Data, input.Dims[0], input.Dims[1]);
             return;
         }
-        if (perm[rank - 1] == rank - 1 && rank > 1)
+        if (rank == 0)
         {
-            // The innermost axis is preserved: copy contiguous rows.
-            long row = (long)outDims[rank - 1] * es;
-            long rowsTotal = total / outDims[rank - 1];
-            Span<int> ri = stackalloc int[rank];
-            for (long o = 0; o < rowsTotal; o++)
-            {
-                long off = 0;
-                for (int d = 0; d < rank - 1; d++) off += ri[d] * st[d];
-                Buffer.MemoryCopy(input.Data + off * es, output.Data + o * row, row, row);
-                for (int d = rank - 2; d >= 0; d--)
-                {
-                    if (++ri[d] < outDims[d]) break;
-                    ri[d] = 0;
-                }
-            }
+            Buffer.MemoryCopy(input.Data, output.Data, es, es);
             return;
         }
-        // Generic: iterate output in row-major order with an inner loop over the last dimension.
-        int innerDim = rank - 1;
-        long inner = outDims[innerDim];
-        long innerStride = st[innerDim] * es;
-        long outer = total / inner;
-        byte* src = input.Data;
-        byte* dst = output.Data;
-        Span<int> idx = stackalloc int[Math.Max(rank, 1)];
-        for (long o = 0; o < outer; o++)
+        EnsureMsg(rank <= TransposeArgs.MaxRank, "TRANSPOSE: rank too large.");
+        var args = new TransposeArgs { Src = input.Data, Dst = output.Data, Es = es, Rank = rank };
+        for (int i = 0; i < rank; i++) { args.St[i] = st[i]; args.Dims[i] = outDims[i]; }
+        // Rows of the output: whole innermost runs (copied contiguously when the innermost axis is preserved).
+        long rows = total / outDims[rank - 1];
+        int threads = ctx?.EffectiveNumThreads ?? 1;
+        // Port note: upstream's transpose is single-threaded; rows are split across the CPU backend's threads
+        // (each element is copied once either way).
+        if (threads > 1 && total * es >= 1 << 16 && rows >= threads)
         {
-            long off = 0;
-            for (int d = 0; d < innerDim; d++) off += idx[d] * st[d];
+            var task = new TransposeTask { A = args };
+            ctx!.ExecuteRanges(threads, rows, ref task);
+        }
+        else TransposeRows(in args, 0, rows);
+    }
+
+    private struct TransposeArgs
+    {
+        public const int MaxRank = 8;
+        public byte* Src, Dst;
+        public int Es, Rank;
+        public RankLongs St, Dims;
+    }
+
+    [System.Runtime.CompilerServices.InlineArray(TransposeArgs.MaxRank)] private struct RankLongs { private long _e; }
+
+    private struct TransposeTask : IRangeTask
+    {
+        public TransposeArgs A;
+        public void Run(long start, long end) => TransposeRows(in A, start, end);
+    }
+
+    /// <summary>Output rows [r0, r1) (a row is one run along the output's innermost dimension).</summary>
+    private static void TransposeRows(in TransposeArgs a, long r0, long r1)
+    {
+        int rank = a.Rank, es = a.Es, innerDim = rank - 1;
+        long inner = a.Dims[innerDim];
+        long innerStride = a.St[innerDim] * es;
+        bool contiguous = a.St[innerDim] == 1;
+        long rowBytes = inner * es;
+        Span<long> idx = stackalloc long[rank];
+        // Mixed-radix decomposition of r0 over the outer dimensions.
+        long rem = r0, off = 0;
+        for (int d = innerDim - 1; d >= 0; d--)
+        {
+            idx[d] = rem % a.Dims[d];
+            rem /= a.Dims[d];
+            off += idx[d] * a.St[d];
+        }
+        byte* src = a.Src, dst = a.Dst;
+        for (long o = r0; o < r1; o++)
+        {
             byte* s = src + off * es;
-            byte* t = dst + o * inner * es;
-            switch (es)
+            byte* t = dst + o * rowBytes;
+            if (contiguous) Buffer.MemoryCopy(s, t, rowBytes, rowBytes);
+            else
             {
-                case 1: for (long k = 0; k < inner; k++) t[k] = s[k * innerStride]; break;
-                case 2: for (long k = 0; k < inner; k++) ((ushort*)t)[k] = *(ushort*)(s + k * innerStride); break;
-                case 4: for (long k = 0; k < inner; k++) ((uint*)t)[k] = *(uint*)(s + k * innerStride); break;
-                case 8: for (long k = 0; k < inner; k++) ((ulong*)t)[k] = *(ulong*)(s + k * innerStride); break;
-                default: for (long k = 0; k < inner; k++) Buffer.MemoryCopy(s + k * innerStride, t + k * es, es, es); break;
+                switch (es)
+                {
+                    case 1: for (long k = 0; k < inner; k++) t[k] = s[k * innerStride]; break;
+                    case 2: for (long k = 0; k < inner; k++) ((ushort*)t)[k] = *(ushort*)(s + k * innerStride); break;
+                    case 4: for (long k = 0; k < inner; k++) ((uint*)t)[k] = *(uint*)(s + k * innerStride); break;
+                    case 8: for (long k = 0; k < inner; k++) ((ulong*)t)[k] = *(ulong*)(s + k * innerStride); break;
+                    default: for (long k = 0; k < inner; k++) Buffer.MemoryCopy(s + k * innerStride, t + k * es, es, es); break;
+                }
             }
             for (int d = innerDim - 1; d >= 0; d--)
             {
-                if (++idx[d] < outDims[d]) break;
+                off += a.St[d];
+                if (++idx[d] < a.Dims[d]) break;
+                off -= a.St[d] * a.Dims[d];
                 idx[d] = 0;
             }
         }

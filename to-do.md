@@ -336,6 +336,10 @@ CPU: closing the XNNPACK gap (in progress)
       (`DepthwiseConvKernel.ZeroRow`) instead of the generic loop; edge and remainder outputs use one FMA chain per
       filter row. MobileNetV2 depthwise total 1062 -> 928 us; interleaved: mobilenet_v2 T=1 1.06x (was 1.10x),
       f_densenet121 T=4 0.96x
+- [x] Float GEMM tail panel: on AVX-512 the last panel is packed 16 wide when at most 16 columns remain
+      (`PackedMatrix.TailWidth`, 8 x 16 `Kernel8x16`), and N <= 8 packs 8 wide (XNNPACK's AVX-512 f32 GEMMs use
+      16-wide panels); an N = 40 layer computed 64 columns. `ForceWide` now applies at pack time. Interleaved:
+      mobilenet_v2 T=1 0.99x, f_efficientnet_b0 0.96x, transformer 1.04x / T=4 1.10x
 - Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
   f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
   mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7

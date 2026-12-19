@@ -21,9 +21,19 @@ public sealed unsafe class PackedMatrix : IDisposable
 
     public int Panels => (N + Gemm.NR - 1) / Gemm.NR;
 
+    /// <summary>
+    /// Width of the last panel (<see cref="Gemm.TailWidthFor"/>): 16 on AVX-512 when at most 16 columns remain, 8 for the
+    /// N &lt;= 8 narrow kernel, else <see cref="Gemm.NR"/>. Panel p starts at p · K · NR either way.
+    /// </summary>
+    public int TailWidth { get; private set; }
+
+    private int Width(int p) => p == Panels - 1 ? TailWidth : Gemm.NR;
+
     public void EnsureCapacity(int n, int k)
     {
-        long needed = (long)((n + Gemm.NR - 1) / Gemm.NR) * k * Gemm.NR;
+        int tail = Gemm.TailWidthFor(n);
+        int panels = (n + Gemm.NR - 1) / Gemm.NR;
+        long needed = (long)Math.Max(panels - 1, 0) * k * Gemm.NR + (long)k * tail;
         if (needed > _capacity)
         {
             if (Data != null) NativeMemory.AlignedFree(Data);
@@ -32,6 +42,7 @@ public sealed unsafe class PackedMatrix : IDisposable
         }
         N = n;
         K = k;
+        TailWidth = tail;
     }
 
     /// <summary>Packs W given as rows of length K with row stride <paramref name="ldw"/> (W[n,k] = w[n*ldw + k]).</summary>
@@ -42,14 +53,14 @@ public sealed unsafe class PackedMatrix : IDisposable
         for (int p = 0; p < Panels; p++)
         {
             float* dst = Data + (long)p * k * nr;
-            int n0 = p * nr;
-            int cols = Math.Min(nr, n - n0);
+            int n0 = p * nr, pw = Width(p);
+            int cols = Math.Min(pw, n - n0);
             for (int kk = 0; kk < k; kk++)
             {
-                float* d = dst + (long)kk * nr;
+                float* d = dst + (long)kk * pw;
                 int j = 0;
                 for (; j < cols; j++) d[j] = w[(long)(n0 + j) * ldw + kk];
-                for (; j < nr; j++) d[j] = 0f;
+                for (; j < pw; j++) d[j] = 0f;
             }
         }
     }
@@ -62,15 +73,15 @@ public sealed unsafe class PackedMatrix : IDisposable
         for (int p = 0; p < Panels; p++)
         {
             float* dst = Data + (long)p * k * nr;
-            int n0 = p * nr;
-            int cols = Math.Min(nr, n - n0);
+            int n0 = p * nr, pw = Width(p);
+            int cols = Math.Min(pw, n - n0);
             for (int kk = 0; kk < k; kk++)
             {
-                float* d = dst + (long)kk * nr;
+                float* d = dst + (long)kk * pw;
                 float* s = w + (long)kk * ldw + n0;
                 int j = 0;
                 for (; j < cols; j++) d[j] = s[j];
-                for (; j < nr; j++) d[j] = 0f;
+                for (; j < pw; j++) d[j] = 0f;
             }
         }
     }
@@ -94,17 +105,30 @@ public static unsafe class Gemm
     /// <summary>Rows per micro-tile.</summary>
     public static readonly int MR = Use512 ? 8 : 6;
 
+    /// <summary>
+    /// Packed width of the last panel of an N-column W: 8 for the N &lt;= 8 (256-bit FMA) narrow kernel, 16 on AVX-512
+    /// when at most 16 columns remain (the 8 x 16 tail kernel, and the N &lt;= 16 narrow kernel), else NR. Port note:
+    /// XNNPACK's AVX-512 f32 GEMMs use 16-wide panels; a 32-wide tail panel wasted up to half its work and weight traffic.
+    /// </summary>
+    internal static int TailWidthFor(int n)
+    {
+        if (ForceWide) return NR;
+        if (n <= 8 && NR >= 8 && Fma.IsSupported) return 8;
+        if (Use512 && n % NR is > 0 and <= 16) return 16;
+        return NR;
+    }
+
     /// <summary>C[m, n] = clamp(Σ_k A[m,k]·W[n,k] + bias[n], min, max).</summary>
     public static void Run(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
         float* bias, float actMin, float actMax, CpuBackendContext? ctx)
     {
         if (m == 0 || n == 0) return;
-        if (n <= 8 && NR >= 8 && Fma.IsSupported && !ForceWide)
+        if (n <= 8 && w.TailWidth == 8 && Fma.IsSupported)
         {
             RunNarrow(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx);
             return;
         }
-        if (n <= 16 && Use512 && !ForceWide)
+        if (n <= 16 && Use512 && w.TailWidth == 16)
         {
             RunNarrow16(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx);
             return;
@@ -112,7 +136,7 @@ public static unsafe class Gemm
         var args = new Args
         {
             M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax,
-            Panels = w.Panels, RowBlocks = (m + MR - 1) / MR,
+            Panels = w.Panels, RowBlocks = (m + MR - 1) / MR, TailWidth = w.TailWidth,
         };
         // Tile order: when A is small enough to stay cache resident, sweep panel-major so each packed
         // W panel is loaded once; otherwise sweep row-block-major so each A block is loaded once.
@@ -148,7 +172,7 @@ public static unsafe class Gemm
     private static void RunNarrow(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
         float* bias, float actMin, float actMax, CpuBackendContext? ctx)
     {
-        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax };
+        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax, TailWidth = w.TailWidth };
         int blocks = (m + NarrowRows - 1) / NarrowRows;
         int threads = ctx?.EffectiveNumThreads ?? 1;
         if (threads <= 1 || 2L * m * n * k < (1 << 17) || blocks == 1)
@@ -169,7 +193,7 @@ public static unsafe class Gemm
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void NarrowBlocks(in Args g, long start, long end)
     {
-        int nr = NR, rowsPer = NarrowRows, n = g.N, k = g.K, lda = g.Lda;
+        int nr = g.TailWidth, rowsPer = NarrowRows, n = g.N, k = g.K, lda = g.Lda;
         float* bv = stackalloc float[8];
         for (int j = 0; j < 8; j++) bv[j] = g.Bias != null && j < n ? g.Bias[j] : 0f;
         var bias = Vector256.Load(bv);
@@ -262,7 +286,7 @@ public static unsafe class Gemm
     private static void RunNarrow16(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
         float* bias, float actMin, float actMax, CpuBackendContext? ctx)
     {
-        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax };
+        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax, TailWidth = w.TailWidth };
         int blocks = (m + 15) / 16;
         int threads = ctx?.EffectiveNumThreads ?? 1;
         if (threads <= 1 || 2L * m * n * k < (1 << 17) || blocks == 1)
@@ -283,7 +307,7 @@ public static unsafe class Gemm
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Narrow16Blocks(in Args g, long start, long end)
     {
-        int nr = NR, n = g.N, k = g.K, lda = g.Lda;
+        int nr = g.TailWidth, n = g.N, k = g.K, lda = g.Lda;
         var mask = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(n)).AsSingle();
         var bias = g.Bias != null ? Avx512F.MaskLoad(g.Bias, mask, Vector512<float>.Zero) : Vector512<float>.Zero;
         var lo = Vector512.Create(g.ActMin);
@@ -376,7 +400,7 @@ public static unsafe class Gemm
 
     private struct Args
     {
-        public int M, N, K, Lda, Ldc, Panels, RowBlocks;
+        public int M, N, K, Lda, Ldc, Panels, RowBlocks, TailWidth;
         public float* A, W, C, Bias;
         public float ActMin, ActMax;
         public bool PanelMajor;
@@ -404,7 +428,8 @@ public static unsafe class Gemm
             float* biasP = bias != null ? bias + n0 : null;
             if (Use512)
             {
-                if (rows == mr) Kernel8x32(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols);
+                if (p == g.Panels - 1 && g.TailWidth == 16) Kernel8x16(rows, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols);
+                else if (rows == mr) Kernel8x32(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols);
                 else KernelEdge512(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax);
             }
             else if (rows == mr && cols == nr)
@@ -499,6 +524,52 @@ public static unsafe class Gemm
     }
 
     /// <summary>Fewer than MR rows (AVX-512): one row at a time with masked stores.</summary>
+    /// <summary>
+    /// The 16-wide tail panel: up to 8 rows x <paramref name="cols"/> (&lt;= 16) columns, one accumulator per row (same
+    /// per-output FMA order and epilogue as the 32-wide tile).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Kernel8x16(int rows, int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax,
+        int cols)
+    {
+        var mask = Vector512.LessThan(LaneIndex, Vector512.Create((float)cols));
+        var pb = bias != null ? System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, mask, Vector512<float>.Zero) : Vector512<float>.Zero;
+        var lo = Vector512.Create(actMin);
+        var hi = Vector512.Create(actMax);
+        if (rows == 8)
+        {
+            Vector512<float> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
+            long la = lda, la2 = 2L * lda;
+            float* p0 = a, p3 = a + 3 * la, p6 = a + 6 * la;
+            for (int kk = 0; kk < k; kk++, b += 16, p0++, p3++, p6++)
+            {
+                var w = Vector512.Load(b);
+                c0 = Vector512.FusedMultiplyAdd(Vector512.Create(*p0), w, c0);
+                c1 = Vector512.FusedMultiplyAdd(Vector512.Create(p0[la]), w, c1);
+                c2 = Vector512.FusedMultiplyAdd(Vector512.Create(p0[la2]), w, c2);
+                c3 = Vector512.FusedMultiplyAdd(Vector512.Create(*p3), w, c3);
+                c4 = Vector512.FusedMultiplyAdd(Vector512.Create(p3[la]), w, c4);
+                c5 = Vector512.FusedMultiplyAdd(Vector512.Create(p3[la2]), w, c5);
+                c6 = Vector512.FusedMultiplyAdd(Vector512.Create(*p6), w, c6);
+                c7 = Vector512.FusedMultiplyAdd(Vector512.Create(p6[la]), w, c7);
+            }
+            long lc = ldc;
+            Narrow16Store(c0, pb, lo, hi, c, mask); Narrow16Store(c1, pb, lo, hi, c + lc, mask);
+            Narrow16Store(c2, pb, lo, hi, c + 2 * lc, mask); Narrow16Store(c3, pb, lo, hi, c + 3 * lc, mask);
+            Narrow16Store(c4, pb, lo, hi, c + 4 * lc, mask); Narrow16Store(c5, pb, lo, hi, c + 5 * lc, mask);
+            Narrow16Store(c6, pb, lo, hi, c + 6 * lc, mask); Narrow16Store(c7, pb, lo, hi, c + 7 * lc, mask);
+            return;
+        }
+        for (int r = 0; r < rows; r++)
+        {
+            float* ar = a + (long)r * lda;
+            float* bb = b;
+            var acc = Vector512<float>.Zero;
+            for (int kk = 0; kk < k; kk++, bb += 16) acc = Vector512.FusedMultiplyAdd(Vector512.Create(ar[kk]), Vector512.Load(bb), acc);
+            Narrow16Store(acc, pb, lo, hi, c + (long)r * ldc, mask);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void KernelEdge512(int rows, int cols, int k, float* a, int lda, float* b, float* c, int ldc,
         float* bias, float actMin, float actMax)

@@ -466,6 +466,10 @@ public unsafe class OptimizedVsReferenceTests
     [InlineData(2304, 16, 27)]
     [InlineData(45, 12, 33)]
     [InlineData(17, 9, 5)]
+    [InlineData(36, 40, 240)]
+    [InlineData(19, 48, 33)]
+    [InlineData(64, 72, 16)]
+    [InlineData(7, 144, 9)]
     public void FloatGemmNarrowMatchesWideAndNaive(int m, int n, int k)
     {
         var rng = new Random(m * 31 + n * 7 + k);
@@ -483,8 +487,15 @@ public unsafe class OptimizedVsReferenceTests
         {
             packed.PackRowMajorNK(pw, n, k, k);
             LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.Run(m, n, k, pa, k, packed, pn, n, pb, -0.5f, 3f, ctx);
+            // The wide kernels need full-width panels: repack with ForceWide.
             LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.ForceWide = true;
-            try { LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.Run(m, n, k, pa, k, packed, pwd, n, pb, -0.5f, 3f, ctx); }
+            try
+            {
+                using var widePacked = new LiteRT.Runtime.Kernels.Internal.Optimized.PackedMatrix();
+                widePacked.PackRowMajorNK(pw, n, k, k);
+                Assert.Equal(LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.NR, widePacked.TailWidth);
+                LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.Run(m, n, k, pa, k, widePacked, pwd, n, pb, -0.5f, 3f, ctx);
+            }
             finally { LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.ForceWide = false; }
         }
         for (int i = 0; i < m; i++)

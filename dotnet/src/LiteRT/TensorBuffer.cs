@@ -3,11 +3,46 @@ using System.Runtime.InteropServices;
 
 namespace LiteRT;
 
-/// <summary>Port of <c>litert::TensorBufferType</c> (host memory types only for now).</summary>
+/// <summary>Port of <c>litert::TensorBufferType</c> (values of <c>LiteRtTensorBufferType</c>). The CPU runtime
+/// creates and accepts host memory only; the other types exist for API parity (GPU / NPU phases).</summary>
 public enum TensorBufferType
 {
     Unknown = 0,
     HostMemory = 1,
+    Ahwb = 2,
+    Ion = 3,
+    DmaBuf = 4,
+    FastRpc = 5,
+    GlBuffer = 6,
+    GlTexture = 7,
+    OpenClBuffer = 10,
+    OpenClBufferFp16 = 11,
+    OpenClTexture = 12,
+    OpenClTextureFp16 = 13,
+    OpenClBufferPacked = 14,
+    OpenClImageBuffer = 15,
+    OpenClImageBufferFp16 = 16,
+    WebGpuBuffer = 20,
+    WebGpuBufferFp16 = 21,
+    WebGpuTexture = 22,
+    WebGpuTextureFp16 = 23,
+    WebGpuImageBuffer = 24,
+    WebGpuImageBufferFp16 = 25,
+    WebGpuBufferPacked = 26,
+    MetalBuffer = 30,
+    MetalBufferFp16 = 31,
+    MetalTexture = 32,
+    MetalTextureFp16 = 33,
+    MetalBufferPacked = 34,
+    VulkanBuffer = 40,
+    VulkanBufferFp16 = 41,
+    VulkanTexture = 42,
+    VulkanTextureFp16 = 43,
+    VulkanImageBuffer = 44,
+    VulkanImageBufferFp16 = 45,
+    VulkanBufferPacked = 46,
+    UserCustomBuffer = 100,
+    UserCustomBufferEnd = 199,
 }
 
 /// <summary>
@@ -77,9 +112,32 @@ public sealed unsafe class TensorBuffer : IDisposable
         TensorType = type;
     }
 
+    private Event? _event;
+
+    /// <summary>Port of <c>TensorBuffer::HasEvent</c>.</summary>
+    public bool HasEvent => _event != null;
+
+    /// <summary>Port of <c>TensorBuffer::GetEvent</c>.</summary>
+    public Event GetEvent() => _event ?? throw new LiteRtException(LiteRtStatus.ErrorRuntimeFailure, "Tensor buffer has no event.");
+
+    /// <summary>Port of <c>TensorBuffer::SetEvent</c>: the buffer takes ownership of the event.</summary>
+    public void SetEvent(Event e)
+    {
+        if (!ReferenceEquals(_event, e)) _event?.Dispose();
+        _event = e;
+    }
+
+    /// <summary>Port of <c>TensorBuffer::ClearEvent</c>.</summary>
+    public void ClearEvent()
+    {
+        _event?.Dispose();
+        _event = null;
+    }
+
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        ClearEvent();
         if (_owned && _data != null) NativeMemory.AlignedFree(_data);
         _data = null;
     }

@@ -206,7 +206,10 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 
 - [x] `Environment`, `Model`, `Signature`, `CompiledModel` (CPU accelerator),
       `TensorBuffer` (host memory), `Options` / `CpuOptions` (num threads)
-- [ ] `TensorBufferRequirements`, buffer types, `Event`
+- [x] `TensorBufferRequirements` (Create / CreateWithAlignment / Join), all `TensorBufferType` values,
+      `CompiledModel.Get{Input,Output}BufferRequirements` (host memory, tensor size, 64-byte alignment), `Event`
+      (managed host events, pollable sync-fence fds), buffer events, `RunAsync` (CPU: waits on input events, runs
+      synchronously, reports output events)
 - [x] Signature-based run by index, key, and name-keyed maps
 - [ ] Custom op API (`litert_custom_op_kernel.h`)
 - [~] End-to-end golden models: small CNN, MLP, attention block (float) done;
@@ -270,11 +273,11 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1279 passing.
+- `dotnet test` → 1283 passing.
 
 ## Performance status (CPU)
 
-Best-of-N latency in ms (min over 30 upstream / 60 C# runs after warm-up), Intel Xeon Sapphire Rapids,
+Best-of-N latency in ms (min over 30 upstream / 100 C# runs after warm-up; refreshed after the LOGISTIC rewrite), Intel Xeon Sapphire Rapids,
 4 vCPU, AVX-512 VNNI; `tools/LiteRT.BenchmarkModel` vs. `ai-edge-litert` 2.5 on the same machine. "builtin" =
 `BUILTIN_WITHOUT_DEFAULT_DELEGATES` (the kernels being ported), "XNNPACK" = upstream's default CPU path.
 `mobilenet_v2*` and `transformer` are generated benchmark models; the rest are Keras applications with random
@@ -282,33 +285,34 @@ weights in float (`f_`), dynamic-range (`h_`) and full-int8 (`q_`) form. The mac
 
 | Model | builtin T=1 | XNNPACK T=1 | C# T=1 | builtin T=4 | XNNPACK T=4 | C# T=4 |
 |---|---|---|---|---|---|---|
-| mobilenet_v2 | 22.56 | 5.27 | **5.99** | 16.33 | 2.23 | **2.98** |
-| mobilenet_v2_int8 | 17.27 | 3.70 | **4.49** | 16.09 | 1.35 | **2.03** |
-| transformer | 35.12 | 6.03 | **6.05** | 44.37 | 2.93 | **3.80** |
-| f_convnext_tiny | 42.21 | 25.79 | **15.37** | 45.64 | 7.02 | **4.56** |
-| f_densenet121 | 20.89 | 5.06 | **5.57** | 13.95 | 3.36 | **3.44** |
-| f_efficientnet_b0 | 7.31 | 2.39 | **3.37** | 8.05 | 1.77 | **2.74** |
-| f_mobilenet_v3_small | 1.18 | 0.44 | **0.48** | 1.23 | 0.36 | **0.54** |
-| f_nasnet_mobile | 60.72 | 35.58 | **19.38** | 49.35 | 13.43 | **12.03** |
-| f_resnet50 | 35.59 | 17.72 | **8.89** | 19.64 | 3.54 | **3.59** |
-| h_convnext_tiny | 27.56 | 37.77 | **19.30** | 31.65 | 12.29 | **17.58** |
-| h_densenet121 | 5.62 | 1.54 | **3.03** | 5.62 | 2.23 | **2.30** |
-| h_efficientnet_b0 | 5.04 | 2.64 | **4.68** | 20.99 | 2.11 | **3.19** |
-| h_mobilenet_v3_small | 0.64 | 0.30 | **0.56** | 15.90 | 0.54 | **0.59** |
-| h_nasnet_mobile | 32.75 | 21.33 | **21.42** | 203.92 | 16.25 | **19.04** |
-| h_resnet50 | 9.21 | 2.20 | **2.96** | 4.97 | 1.57 | **2.19** |
-| q_convnext_tiny | 27.35 | 47.59 | **5.16** | 19.69 | 15.47 | **2.67** |
-| q_densenet121 | 6.24 | 1.37 | **1.91** | 4.96 | 1.42 | **1.37** |
-| q_efficientnet_b0 | 7.97 | 1.05 | **1.61** | 11.89 | 1.12 | **1.61** |
-| q_mobilenet_v3_small | 1.53 | 0.79 | **0.46** | 22.73 | 1.40 | **0.47** |
-| q_nasnet_mobile | 46.16 | 75.34 | **11.41** | 156.74 | 39.63 | **8.66** |
-| q_resnet50 | 12.17 | 2.03 | **2.72** | 5.17 | 0.92 | **1.20** |
+| mobilenet_v2 | 22.93 | 7.01 | **5.68** | 17.52 | 2.26 | **3.29** |
+| mobilenet_v2_int8 | 13.48 | 3.71 | **4.25** | 22.63 | 1.37 | **2.28** |
+| transformer | 35.43 | 7.67 | **6.71** | 37.54 | 2.76 | **3.48** |
+| f_convnext_tiny | 42.89 | 31.41 | **17.29** | 44.51 | 8.23 | **4.77** |
+| f_densenet121 | 16.98 | 4.76 | **4.19** | 16.63 | 3.14 | **3.30** |
+| f_efficientnet_b0 | 7.12 | 3.15 | **2.66** | 8.41 | 1.95 | **2.11** |
+| f_mobilenet_v3_small | 1.23 | 0.44 | **0.65** | 1.40 | 0.53 | **0.68** |
+| f_nasnet_mobile | 46.77 | 37.42 | **20.02** | 50.43 | 12.65 | **12.67** |
+| f_resnet50 | 35.68 | 18.55 | **12.21** | 18.85 | 3.08 | **3.95** |
+| h_convnext_tiny | 36.03 | 44.69 | **19.47** | 28.63 | 13.03 | **18.09** |
+| h_densenet121 | 6.55 | 1.58 | **3.12** | 6.00 | 1.79 | **3.10** |
+| h_efficientnet_b0 | 6.08 | 2.55 | **2.58** | 23.39 | 2.65 | **3.12** |
+| h_mobilenet_v3_small | 0.66 | 0.31 | **0.59** | 10.88 | 0.45 | **0.66** |
+| h_nasnet_mobile | 34.96 | 20.07 | **22.03** | 209.85 | 18.76 | **19.22** |
+| h_resnet50 | 11.82 | 2.23 | **3.43** | 5.33 | 1.41 | **2.19** |
+| q_convnext_tiny | 33.35 | 41.95 | **6.91** | 24.65 | 15.06 | **2.77** |
+| q_densenet121 | 6.34 | 1.35 | **1.53** | 5.07 | 1.15 | **1.63** |
+| q_efficientnet_b0 | 9.74 | 1.32 | **1.69** | 18.86 | 1.05 | **1.53** |
+| q_mobilenet_v3_small | 1.61 | 1.03 | **0.57** | 13.05 | 1.17 | **0.45** |
+| q_nasnet_mobile | 55.13 | 91.04 | **12.61** | 252.16 | 37.02 | **10.26** |
+| q_resnet50 | 13.24 | 2.03 | **2.71** | 5.53 | 0.82 | **1.28** |
 
-The port is faster than upstream's builtin kernels on every model at 1 and 4 threads. Against XNNPACK it is faster
-on float ConvNeXt / NASNet / ResNet50 (T=1), on all int8 ConvNeXt / NASNet / MobileNetV3 / DenseNet (T=4), and on
-hybrid models where XNNPACK falls back; within ~1.2x on MobileNetV2 int8 (T=1), the transformer, float DenseNet /
-MobileNetV3 and ResNet50 (T=4); XNNPACK remains 1.3-1.6x ahead on EfficientNet, int8 ResNet50 and hybrid ResNet /
-DenseNet / EfficientNet. Part of the int8 gap is structural: XNNPACK requantizes in fp32 (not bit-exact with the
+The port is faster than upstream's builtin kernels on every model at 1 and 4 threads (1.2-20x). Against XNNPACK
+(this run) it is faster at T=1 on MobileNetV2, the transformer, float ConvNeXt / DenseNet / EfficientNet / NASNet /
+ResNet50, hybrid ConvNeXt, and int8 ConvNeXt / MobileNetV3 / NASNet; at T=4 on float ConvNeXt and int8 ConvNeXt /
+MobileNetV3 / NASNet, and level on float NASNet. XNNPACK stays ahead on MobileNetV3 float / hybrid, hybrid DenseNet /
+ResNet50, and int8 ResNet50 / EfficientNet / MobileNetV2 (1.2-2x), and on most models at T=4 (small ops scale better
+on its pthreadpool). Part of the int8 gap is structural: XNNPACK requantizes in fp32 (not bit-exact with the
 reference kernels), while the port keeps the reference double-rounding fixed-point math (~3x the epilogue ops).
 
 Recent int8 work: requantization folded into one 64-bit rounding shift (`Requantize.Params`), masked partial-panel

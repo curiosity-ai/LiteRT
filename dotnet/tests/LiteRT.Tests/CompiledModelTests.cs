@@ -177,4 +177,72 @@ public class CompiledModelTests
         Assert.Equal(expected.Length, actual.Length);
         for (int k = 0; k < expected.Length; k++) Assert.True(Math.Abs(expected[k] - actual[k]) < 1e-4, $"[{k}]: {expected[k]} vs {actual[k]}");
     }
+
+    // Port of litert_tensor_buffer_requirements_test.cc.
+    [Fact]
+    public void TensorBufferRequirementsCreateAndJoin()
+    {
+        var r1 = TensorBufferRequirements.Create([TensorBufferType.HostMemory, TensorBufferType.Ahwb], 1000);
+        Assert.Equal(2, r1.SupportedTypes.Count);
+        Assert.Equal(TensorBufferType.Ahwb, r1.SupportedType(1));
+        Assert.Equal(1000, r1.BufferSize);
+        Assert.Equal(64, r1.Alignment);
+        Assert.True(r1.Strides.IsEmpty);
+        Assert.Throws<LiteRtException>(() => r1.SupportedType(2));
+        Assert.Throws<LiteRtException>(() => TensorBufferRequirements.CreateWithAlignment([TensorBufferType.HostMemory], 8, 3));
+        Assert.Throws<LiteRtException>(() => TensorBufferRequirements.Create([], 8));
+        var r2 = TensorBufferRequirements.CreateWithAlignment([TensorBufferType.Ahwb, TensorBufferType.DmaBuf], 1500, 128);
+        var j = TensorBufferRequirements.Join(r1, r2);
+        Assert.Equal([TensorBufferType.Ahwb], j.SupportedTypes);
+        Assert.Equal(1500, j.BufferSize);
+        Assert.Equal(128, j.Alignment);
+        var r3 = TensorBufferRequirements.Create([TensorBufferType.DmaBuf], 10);
+        Assert.Throws<LiteRtException>(() => TensorBufferRequirements.Join(r1, r3));
+        var r4 = TensorBufferRequirements.Create([TensorBufferType.HostMemory], 10, [4u, 1u]);
+        Assert.Throws<LiteRtException>(() => TensorBufferRequirements.Join(r1, r4));
+    }
+
+    [Fact]
+    public void CpuBufferRequirementsAreHostMemoryOfTensorSize()
+    {
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("add.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        var inType = compiled.GetInputTensorType(0, 0);
+        var req = compiled.GetInputBufferRequirements(0);
+        Assert.Equal([TensorBufferType.HostMemory], req.SupportedTypes);
+        Assert.Equal(inType.Bytes, req.BufferSize);
+        Assert.Equal(64, req.Alignment);
+        Assert.Equal(compiled.GetOutputTensorType(0, 0).Bytes, compiled.GetOutputBufferRequirements(0).BufferSize);
+    }
+
+    [Fact]
+    public async Task RunWaitsOnEventsAndRunAsyncReportsOutputEvents()
+    {
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("add.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        var inputs = compiled.CreateInputBuffers();
+        var outputs = compiled.CreateOutputBuffers();
+        // A producer signals the input's event from another thread; Run must wait for it.
+        var ev = Event.CreateManaged(env, Event.EventType.Custom);
+        Assert.False(ev.IsSignaled);
+        inputs[0].SetEvent(ev);
+        var producer = Task.Run(() => { Thread.Sleep(50); inputs[0].AsSpan<float>().Fill(2f); ev.Signal(); });
+        inputs[1].AsSpan<float>().Fill(3f);
+        Assert.False(compiled.RunAsync(inputs, outputs));
+        await producer;
+        Assert.True(ev.IsSignaled);
+        Assert.All(outputs[0].ToArray<float>(), v => Assert.Equal(5f, v));
+        var outEv = Event.CreateManaged(env, Event.EventType.Custom);
+        outEv.Signal();
+        outputs[0].SetEvent(outEv);
+        Assert.True(compiled.RunAsync(inputs, outputs));
+        compiled.Run(inputs, outputs); // waits on the (signalled) output event
+        Assert.Throws<LiteRtException>(() => Event.CreateManaged(env, Event.EventType.OpenCl));
+        var timeout = Event.CreateManaged(env, Event.EventType.Custom);
+        Assert.Throws<LiteRtException>(() => timeout.Wait(10));
+        timeout.Dispose();
+        foreach (var b in inputs.Concat(outputs)) b.Dispose();
+    }
 }

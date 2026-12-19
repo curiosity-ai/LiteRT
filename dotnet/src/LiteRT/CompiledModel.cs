@@ -126,7 +126,10 @@ public sealed unsafe class CompiledModel : IDisposable
     public void ResizeInputTensor(int inputIndex, ReadOnlySpan<int> dims) => ResizeInputTensor(0, inputIndex, dims);
 
     /// <summary>Port of <c>CompiledModel::Run(signature_index, inputs, outputs)</c>.</summary>
-    public void Run(int signatureIndex, IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs)
+    public void Run(int signatureIndex, IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs) =>
+        RunCore(signatureIndex, inputs, outputs, async: false);
+
+    private void RunCore(int signatureIndex, IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs, bool async)
     {
         var r = Runner(signatureIndex);
         if (inputs.Count != r.InputCount)
@@ -145,6 +148,9 @@ public sealed unsafe class CompiledModel : IDisposable
         if (_staging.Count > 0)
             foreach (var key in _staging.Keys.ToList())
                 if (key.Item1 == r.Subgraph && _bound.TryGetValue(key, out var p) && p == (_staging[key].Ptr, long.MaxValue)) MoveToStaging(key.Item1, key.Item2);
+        // CPU consumers wait for the producers of their input buffers.
+        foreach (var b in inputs)
+            if (b.HasEvent) b.GetEvent().Wait();
         for (int i = 0; i < inputs.Count; i++)
         {
             var t = r.InputTensor(i);
@@ -161,10 +167,65 @@ public sealed unsafe class CompiledModel : IDisposable
             if (t.Bytes > 0 && t.Data != outputs[i].Pointer) Buffer.MemoryCopy(t.Data, outputs[i].Pointer, outputs[i].Size, t.Bytes);
             if (!outputs[i].TensorType.Layout.Equals(new Layout(t.Dims))) outputs[i].Reshape(TypeOf(t));
         }
+        // A synchronous run waits on events attached to the outputs (LiteRtCompiledModelT::Run).
+        if (!async)
+            foreach (var b in outputs)
+                if (b.HasEvent) b.GetEvent().Wait();
         LastInferenceDurationNanoseconds = (long)(sw.Elapsed.TotalMilliseconds * 1e6);
     }
 
     public void Run(IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs) => Run(0, inputs, outputs);
+
+    /// <summary>
+    /// Port of <c>CompiledModel::RunAsync</c>. On the CPU the model runs synchronously (after waiting for the
+    /// input buffers' events); the return value is upstream's <c>async</c> out-parameter: true when an output
+    /// buffer carries an event the caller must wait on.
+    /// </summary>
+    public bool RunAsync(int signatureIndex, IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs)
+    {
+        RunCore(signatureIndex, inputs, outputs, async: true);
+        bool async = false;
+        foreach (var b in outputs) async |= b.HasEvent;
+        return async;
+    }
+
+    public bool RunAsync(IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs) => RunAsync(0, inputs, outputs);
+
+    // ------------------------------------------------------------------ buffer requirements
+
+    /// <summary>
+    /// Port of <c>CompiledModel::GetInputBufferRequirements</c>. CPU tensors accept host memory of the tensor's
+    /// size with the default 64-byte alignment and no strides (LiteRtCompiledModelT::GetTensorBufferRequirements).
+    /// </summary>
+    public TensorBufferRequirements GetInputBufferRequirements(int signatureIndex, int inputIndex) =>
+        CpuRequirements(Runner(signatureIndex).InputTensor(inputIndex));
+
+    public TensorBufferRequirements GetInputBufferRequirements(int signatureIndex, string inputName) =>
+        GetInputBufferRequirements(signatureIndex, IndexOf(Runner(signatureIndex).InputNames, inputName, "input"));
+
+    public TensorBufferRequirements GetInputBufferRequirements(int inputIndex) => GetInputBufferRequirements(0, inputIndex);
+
+    public TensorBufferRequirements GetInputBufferRequirements(string inputName) => GetInputBufferRequirements(0, inputName);
+
+    /// <summary>Port of <c>CompiledModel::GetOutputBufferRequirements</c>.</summary>
+    public TensorBufferRequirements GetOutputBufferRequirements(int signatureIndex, int outputIndex) =>
+        CpuRequirements(Runner(signatureIndex).OutputTensor(outputIndex));
+
+    public TensorBufferRequirements GetOutputBufferRequirements(int signatureIndex, string outputName) =>
+        GetOutputBufferRequirements(signatureIndex, IndexOf(Runner(signatureIndex).OutputNames, outputName, "output"));
+
+    public TensorBufferRequirements GetOutputBufferRequirements(int outputIndex) => GetOutputBufferRequirements(0, outputIndex);
+
+    public TensorBufferRequirements GetOutputBufferRequirements(string outputName) => GetOutputBufferRequirements(0, outputName);
+
+    private static TensorBufferRequirements CpuRequirements(TfLiteTensor t) =>
+        TensorBufferRequirements.Create([TensorBufferType.HostMemory], t.Bytes);
+
+    private static int IndexOf(IReadOnlyList<string> names, string name, string what)
+    {
+        for (int i = 0; i < names.Count; i++) if (names[i] == name) return i;
+        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"No {what} named '{name}'.");
+    }
 
     public void Run(string signatureKey, IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs) =>
         Run(_model.GetSignatureIndex(signatureKey), inputs, outputs);

@@ -54,14 +54,15 @@ internal static unsafe class HalfDispatch
     /// Runs <paramref name="reg"/> with every Float16 / BFloat16 input and output viewed as Int16 (for kernels
     /// that only move elements; non-quantized int16 tensors are moved bit for bit).
     /// </summary>
-    public static TfLiteRegistration AsInt16(TfLiteRegistration reg) => new()
+    public static TfLiteRegistration AsInt16(TfLiteRegistration reg)
     {
-        Init = reg.Init,
-        Free = reg.Free,
-        Prepare = reg.Prepare == null ? null : (c, n) => Swapped(c, n, (cc, nn) => reg.Prepare(cc, nn)),
-        Invoke = (c, n) => Swapped(c, n, reg.Invoke!),
-        CustomName = reg.CustomName,
-    };
+        var r = reg.Clone(); // keeps InplaceOperator and the rest of the registration
+        var prepare = reg.Prepare;
+        var invoke = reg.Invoke!;
+        r.Prepare = prepare == null ? null : (c, n) => Swapped(c, n, (cc, nn) => prepare(cc, nn));
+        r.Invoke = (c, n) => Swapped(c, n, invoke);
+        return r;
+    }
 
     private static TfLiteStatus Swapped(TfLiteContext c, TfLiteNode n, KernelInvokeFn f)
     {
@@ -104,11 +105,10 @@ internal static unsafe class HalfDispatch
     /// QUANTIZE from Float16: upstream widens the input to float32 (exactly) and quantizes it as float32. The
     /// wrapper widens input 0 into a per-node buffer and runs <paramref name="reg"/> on the float32 view.
     /// </summary>
-    public static TfLiteRegistration WidenHalfInput(TfLiteRegistration reg) => new()
+    public static TfLiteRegistration WidenHalfInput(TfLiteRegistration reg)
     {
-        Init = reg.Init,
-        Free = reg.Free,
-        Prepare = (c, n) =>
+        var r = reg.Clone();
+        r.Prepare = (c, n) =>
         {
             var t = GetInput(c, n, 0);
             if (t.Type != TfLiteType.Float16) return reg.Prepare?.Invoke(c, n) ?? TfLiteStatus.Ok;
@@ -119,8 +119,8 @@ internal static unsafe class HalfDispatch
             t.Bytes = t.NumElements * 4;
             try { return reg.Prepare?.Invoke(c, n) ?? TfLiteStatus.Ok; }
             finally { t.Type = TfLiteType.Float16; t.Bytes = bytes; }
-        },
-        Invoke = (c, n) =>
+        };
+        r.Invoke = (c, n) =>
         {
             var t = GetInput(c, n, 0);
             if (t.Type != TfLiteType.Float16) return reg.Invoke!(c, n);
@@ -138,23 +138,24 @@ internal static unsafe class HalfDispatch
                 try { return reg.Invoke!(c, n); }
                 finally { t.Type = TfLiteType.Float16; t.Bytes = bytes; t.Data = data; }
             }
-        },
-        CustomName = reg.CustomName,
-    };
+        };
+        return r;
+    }
 
     /// <summary>
     /// Uses <paramref name="prepare"/> / <paramref name="eval"/> when input 0 is Float16 / BFloat16, else the
     /// original kernel. The original Init runs as usual (its OpData is left untouched on the half path).
     /// </summary>
     public static TfLiteRegistration WithHalf(TfLiteRegistration reg, Func<TfLiteContext, TfLiteNode, TfLiteStatus> prepare,
-        Func<TfLiteContext, TfLiteNode, TfLiteStatus> eval) => new()
+        Func<TfLiteContext, TfLiteNode, TfLiteStatus> eval)
     {
-        Init = reg.Init,
-        Free = reg.Free,
-        Prepare = (c, n) => HalfUtil.IsHalf(GetInput(c, n, 0).Type) ? prepare(c, n) : reg.Prepare?.Invoke(c, n) ?? TfLiteStatus.Ok,
-        Invoke = (c, n) => HalfUtil.IsHalf(GetInput(c, n, 0).Type) ? eval(c, n) : reg.Invoke!(c, n),
-        CustomName = reg.CustomName,
-    };
+        var r = reg.Clone();
+        var basePrepare = reg.Prepare;
+        var baseInvoke = reg.Invoke!;
+        r.Prepare = (c, n) => HalfUtil.IsHalf(GetInput(c, n, 0).Type) ? prepare(c, n) : basePrepare?.Invoke(c, n) ?? TfLiteStatus.Ok;
+        r.Invoke = (c, n) => HalfUtil.IsHalf(GetInput(c, n, 0).Type) ? eval(c, n) : baseInvoke(c, n);
+        return r;
+    }
 }
 
 /// <summary>The 16-bit float kernels.</summary>

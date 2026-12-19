@@ -758,12 +758,13 @@ public static unsafe class BidirectionalSequenceLstmKernel
             n.Temporaries = [d.FwScratch, d.BwScratch];
             bool fwCifg = GetOptionalInputTensor(c, n, FwBase + LstmTensors.InputToInputWeights) == null;
             bool bwCifg = GetOptionalInputTensor(c, n, BwBase + LstmTensors.InputToInputWeights) == null;
-            foreach (var (idx, cells, cifg) in new[] { (d.FwScratch, fwCell, fwCifg), (d.BwScratch, bwCell, bwCifg) })
+            // As upstream: the forward scratch has 16 floats of padding per batch row, the backward one none.
+            foreach (var (idx, cells, cifg, pad) in new[] { (d.FwScratch, fwCell, fwCifg, 16), (d.BwScratch, bwCell, bwCifg, 0) })
             {
                 var t = c.GetTensor(idx);
                 t.Type = TfLiteType.Float32;
                 t.AllocationType = TfLiteAllocationType.ArenaRw;
-                s = c.ResizeTensor(t, [nBatch, cells * (cifg ? 4 : 5) + 16]);
+                s = c.ResizeTensor(t, [nBatch, cells * (cifg ? 4 : 5) + pad]);
                 if (s != TfLiteStatus.Ok) return s;
             }
             return TfLiteStatus.Ok;

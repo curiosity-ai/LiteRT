@@ -213,7 +213,12 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       MobileNetV2 int8, decoder LLM block, LSTM model to do
 - [~] Performance pass vs. upstream (see table below): float path done, quantized
       path to do; multi-thread scaling on small ops still behind XNNPACK
-- [ ] Memory pass: arena size within 5% of upstream (`ArenaPlanner` parity)
+- [x] Memory pass: `ArenaParityTests` compares the port's arena with the size upstream commits
+      (`tools/golden/arena_sizes.py`, LD_PRELOAD malloc shim; `tests/golden/arena_sizes.json`) for 238 golden models:
+      never larger; equal for float models (incl. the Keras apps: ConvNeXt, DenseNet, EfficientNet, MobileNetV3,
+      NASNet, ResNet50); smaller by < 64 B of tail alignment, or by kernel scratch that upstream keeps in arena
+      temporaries (im2col, hybrid quantization) and the port keeps in OpData. Found and fixed: half-type wrappers
+      dropping `InplaceOperator` (EfficientNet arena +42%), bidirectional LSTM backward scratch padding
 - [x] Zero managed allocations per `Invoke` (`AllocationTests` over every golden model; Keras apps checked
       too): struct-based `CpuBackendContext.ExecuteRanges` instead of closures, cached slice geometry,
       stack-allocated shape scratch, `EnsureMsg` interpolation handler, `ResizeTensorLike`. Exceptions:
@@ -265,7 +270,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1041 passing.
+- `dotnet test` → 1279 passing.
 
 ## Performance status (CPU)
 

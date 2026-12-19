@@ -72,7 +72,8 @@ public static unsafe class QuantizeKernel
             var output = GetOutput(c, n, 0);
             var data = (OpData)n.UserData!;
             EnsureEq((int)output.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
-            EnsureMsg(output.Quantization.Affine!.Scale.Length == 1, "Per-channel QUANTIZE is not supported yet by the C# port.");
+            EnsureMsg(output.Quantization.Affine!.Scale.Length == 1 || input.Type == TfLiteType.Float32,
+                "Per-channel requantization is not supported by QUANTIZE.");
             if (input.Type == TfLiteType.Float32)
             {
                 Ensure(output.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16);
@@ -94,6 +95,21 @@ public static unsafe class QuantizeKernel
             long count = input.NumElements;
             var (min, max) = QuantRange.Of(output.Type);
             int zp = output.Params.ZeroPoint;
+            if (input.Type == TfLiteType.Float32 && output.Quantization.Affine is { Scale.Length: > 1 } pc)
+            {
+                // reference_ops::PerChannelQuantize: round(val / scale[c]) + zp[c], clamped.
+                float* src = (float*)input.Data;
+                long inner = PerChannelInner(output.Dims, pc.QuantizedDimension);
+                int channels = pc.Scale.Length;
+                for (long i = 0; i < count; i++)
+                {
+                    int ch = (int)(i / inner % channels);
+                    int zpc = pc.ZeroPoint.Length == channels ? pc.ZeroPoint[ch] : pc.ZeroPoint[0];
+                    int v = (int)TfLiteRound(src[i] / pc.Scale[ch]) + zpc;
+                    Store(output, i, Math.Min(Math.Max(v, min), max));
+                }
+                return TfLiteStatus.Ok;
+            }
             if (input.Type == TfLiteType.Float32)
             {
                 // reference_ops::AffineQuantize: round(val / (float)scale) + zp, clamped.
@@ -116,6 +132,14 @@ public static unsafe class QuantizeKernel
             return TfLiteStatus.Ok;
         },
     };
+
+    /// <summary>Product of the dims after the quantized dimension (elements per channel step).</summary>
+    internal static long PerChannelInner(int[] dims, int quantizedDimension)
+    {
+        long inner = 1;
+        for (int d = quantizedDimension + 1; d < dims.Length; d++) inner *= dims[d];
+        return inner;
+    }
 
     internal static int Load(TfLiteTensor t, long i) => t.Type switch
     {
@@ -152,7 +176,7 @@ public static unsafe class DequantizeKernel
             Ensure(input.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16 or TfLiteType.Float16);
             output.Type = TfLiteType.Float32;
             if (input.Type != TfLiteType.Float16)
-                EnsureMsg(input.Quantization.Affine is { Scale.Length: 1 }, "Per-channel DEQUANTIZE is not supported yet by the C# port.");
+                EnsureMsg(input.Quantization.Affine is { Scale.Length: >= 1 }, "DEQUANTIZE requires affine quantization.");
             return c.ResizeTensor(output, CopyDims(input));
         },
         Invoke = (c, n) =>
@@ -165,6 +189,19 @@ public static unsafe class DequantizeKernel
             {
                 Half* h = (Half*)input.Data;
                 for (long i = 0; i < count; i++) dst[i] = (float)h[i];
+                return TfLiteStatus.Ok;
+            }
+            if (input.Quantization.Affine is { Scale.Length: > 1 } pc)
+            {
+                // reference_ops::PerChannelDequantize: scale[c] * (val - zp[c]) in float.
+                long inner = QuantizeKernel.PerChannelInner(input.Dims, pc.QuantizedDimension);
+                int channels = pc.Scale.Length;
+                for (long i = 0; i < count; i++)
+                {
+                    int ch = (int)(i / inner % channels);
+                    int zpc = pc.ZeroPoint.Length == channels ? pc.ZeroPoint[ch] : pc.ZeroPoint[0];
+                    dst[i] = pc.Scale[ch] * (QuantizeKernel.Load(input, i) - zpc);
+                }
                 return TfLiteStatus.Ok;
             }
             // reference_ops::Dequantize: (float)(double scale * (val - zp))
@@ -1494,7 +1531,8 @@ internal static unsafe class QuantMean
     }
 
     /// <summary>Port of reference_ops::QuantizedMeanOrSum (compute_sum=false).</summary>
-    public static void Eval(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier, int outputShift)
+    public static void Eval(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier, int outputShift,
+        bool computeSum = false)
     {
         var (kMin, kMax) = QuantRange.Of(output.Type);
         long numOutputs = output.NumElements;
@@ -1532,11 +1570,15 @@ internal static unsafe class QuantMean
         long numElementsInAxis = 1;
         foreach (int a in axes) numElementsInAxis *= input.Dims[a];
         if (numElementsInAxis == 0) return;
-        int shift = 63 - System.Numerics.BitOperations.LeadingZeroCount((ulong)numElementsInAxis);
-        shift = Math.Min(shift, 32);
-        shift = Math.Min(shift, 31 + outputShift);
-        int mult = (int)(((long)outputMultiplier << shift) / numElementsInAxis);
-        int sh = outputShift - shift;
+        int mult = outputMultiplier, sh = outputShift;
+        if (!computeSum)
+        {
+            int shift = 63 - System.Numerics.BitOperations.LeadingZeroCount((ulong)numElementsInAxis);
+            shift = Math.Min(shift, 32);
+            shift = Math.Min(shift, 31 + outputShift);
+            mult = (int)(((long)outputMultiplier << shift) / numElementsInAxis);
+            sh = outputShift - shift;
+        }
         int inZp = input.Params.ZeroPoint, outZp = output.Params.ZeroPoint;
         for (long o = 0; o < numOutputs; o++)
         {
@@ -1544,6 +1586,64 @@ internal static unsafe class QuantMean
             int v = MultiplyByQuantizedMultiplier(shifted, mult, sh) + outZp;
             v = Math.Min(Math.Max(v, kMin), kMax);
             QuantizeKernel.Store(output, o, v);
+        }
+    }
+}
+
+/// <summary>Port of reference_ops::QuantizedReduceProd (int8/int16): each product step rescaled by
+/// input_scale / output_scale^(1/N) (GetQuantProdScaling).</summary>
+internal static unsafe class QuantProd
+{
+    [ThreadStatic] private static int[]? _temp;
+
+    public static (int Multiplier, int Shift) Prepare(TfLiteTensor input, TfLiteTensor output)
+    {
+        long inSize = input.NumElements, outSize = output.NumElements;
+        if (inSize == 0 || outSize == 0) return (0, 0);
+        int reduced = (int)(inSize / outSize);
+        double scaling = input.Params.Scale / Math.Pow(output.Params.Scale, 1.0 / reduced);
+        QuantizeMultiplier(scaling, out int m, out int sh);
+        return (m, sh);
+    }
+
+    public static void Eval(TfLiteTensor input, TfLiteTensor output, List<int> axes, int multiplier, int shift)
+    {
+        foreach (int d in input.Dims) if (d == 0) return;
+        var (kMin, kMax) = QuantRange.Of(output.Type);
+        long numOutputs = output.NumElements;
+        if (_temp == null || _temp.Length < numOutputs) _temp = new int[Math.Max(numOutputs, 1)];
+        var prod = _temp;
+        int rank = input.Dims.Length;
+        Span<long> st = stackalloc long[Math.Max(rank, 1)];
+        long acc = 1;
+        for (int d = rank - 1; d >= 0; d--)
+        {
+            if (axes.Contains(d)) { st[d] = 0; continue; }
+            st[d] = acc;
+            acc *= input.Dims[d];
+        }
+        Span<int> idx = stackalloc int[Math.Max(rank, 1)];
+        int zp = input.Params.ZeroPoint;
+        long total = input.NumElements, outIdx = 0;
+        for (long i = 0; i < total; i++)
+        {
+            int v = QuantizeKernel.Load(input, i) - zp;
+            bool first = true;
+            foreach (int a in axes) if (idx[a] != 0) { first = false; break; }
+            prod[outIdx] = first ? v : MultiplyByQuantizedMultiplier((long)prod[outIdx] * v, multiplier, shift);
+            for (int d = rank - 1; d >= 0; d--)
+            {
+                outIdx += st[d];
+                if (++idx[d] < input.Dims[d]) break;
+                outIdx -= st[d] * idx[d];
+                idx[d] = 0;
+            }
+        }
+        int outZp = output.Params.ZeroPoint;
+        for (long o = 0; o < numOutputs; o++)
+        {
+            int r = MultiplyByQuantizedMultiplier((long)prod[o], multiplier, shift) + outZp;
+            QuantizeKernel.Store(output, o, Math.Min(Math.Max(r, kMin), kMax));
         }
     }
 }

@@ -522,6 +522,17 @@ def _i16_arith_model():
     return tf.keras.Model(inp, [s, d, m, bc])
 
 
+def _q_sum_prod_model():
+    inp = tf.keras.Input((4, 5, 6), batch_size=2)
+    x = L.Dense(6)(inp)
+    s1 = L.Lambda(lambda t: tf.reduce_sum(t, axis=2))(x)
+    s2 = L.Lambda(lambda t: tf.reduce_sum(t, axis=[1, 3], keepdims=True))(x)
+    p1 = L.Lambda(lambda t: tf.reduce_prod(tf.sigmoid(t) + 0.5, axis=3))(x)
+    return tf.keras.Model(inp, [s1, s2, p1])
+
+
+qkeras("q_sum_prod", _q_sum_prod_model, (2, 4, 5, 6), float_io=True)
+qkeras("q_i16_sum_prod", _q_sum_prod_model, (2, 4, 5, 6), float_io=True, a16=True)
 qkeras("q_i16_arith", _i16_arith_model, (2, 4, 6, 8), float_io=True, a16=True)
 qkeras("q_i16_fc", seq((3, 40), L.Dense(24, activation="relu"), L.Dense(10)), (3, 40), float_io=True, a16=True)
 qkeras("q_i16_tanh", seq((3, 20), L.Dense(20, activation="tanh")), (3, 20), float_io=True, a16=True)
@@ -884,6 +895,25 @@ def _():
     m.output(o1, o2, o3, o4)
     ri = lambda *sh: RNG.integers(-32768, 32768, sh).astype(np.int16)
     return m.build(), [ri(2, 3, 8), ri(2, 3, 8), ri(1, 8)]
+
+@case("q_per_channel_quantize")
+def _():
+    m = hand_model()
+    x = m.input("x", [2, 3, 4], np.float32)
+    s1 = np.array([0.01, 0.02, 0.05], np.float32)
+    q1 = m.tensor("q1", [2, 3, 4], np.int8, quant=(s1, np.array([0, 3, -5]), 1))
+    s2 = np.array([0.004, 0.01, 0.03, 0.002], np.float32)
+    q2 = m.tensor("q2", [2, 3, 4], np.int16, quant=(s2, np.zeros(4, np.int64), 2))
+    d1 = m.tensor("d1", [2, 3, 4], np.float32)
+    w = m.const("w", RNG.integers(-127, 128, (4, 3)).astype(np.int8),
+                quant=(np.array([0.1, 0.2, 0.3, 0.05], np.float32), np.zeros(4, np.int64), 0))
+    d2 = m.tensor("d2", [4, 3], np.float32)
+    m.op("QUANTIZE", [x], [q1])
+    m.op("QUANTIZE", [x], [q2])
+    m.op("DEQUANTIZE", [q1], [d1])
+    m.op("DEQUANTIZE", [w], [d2])
+    m.output(q1, q2, d1, d2)
+    return m.build(), [randn(2, 3, 4)]
 
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")

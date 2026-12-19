@@ -71,12 +71,26 @@ public static unsafe class ReduceKernel
         data.Noop = false;
         if (input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16 && input.Quantization.Type != TfLiteQuantizationType.NoQuantization)
         {
-            EnsureMsg(type == ReduceType.Mean || type == ReduceType.Max || type == ReduceType.Min,
+            EnsureMsg(type is ReduceType.Mean or ReduceType.Sum or ReduceType.Max or ReduceType.Min or ReduceType.Prod,
                 $"Quantized {type} is not supported yet by the C# port.");
-            if (type == ReduceType.Mean)
+            if (type is ReduceType.Mean or ReduceType.Sum)
             {
                 var rd = (ReduceOpData)n.UserData!;
                 (rd.MeanMultiplier, rd.MeanShift) = QuantMean.Prepare(input, output);
+                if (input.Type == TfLiteType.Int16)
+                {
+                    EnsureEq(input.Params.ZeroPoint, 0);
+                    EnsureEq(output.Params.ZeroPoint, 0);
+                }
+            }
+            if (type == ReduceType.Prod)
+            {
+                EnsureMsg(input.Type is TfLiteType.Int8 or TfLiteType.Int16, $"Unsupported quantized data type: {input.Type.GetName()}");
+                if (input.Type == TfLiteType.Int16)
+                {
+                    EnsureEq(input.Params.ZeroPoint, 0);
+                    EnsureEq(output.Params.ZeroPoint, 0);
+                }
             }
         }
         if (!IsConstantOrPersistentTensor(axis))
@@ -102,11 +116,19 @@ public static unsafe class ReduceKernel
             if (s != TfLiteStatus.Ok) return s;
         }
         var resolved = ResolveAxis(axis, input.Dims.Length, ((ReduceOpData)n.UserData!).Axes);
-        if (type == ReduceType.Mean && input.Quantization.Type != TfLiteQuantizationType.NoQuantization &&
+        if (type is ReduceType.Mean or ReduceType.Sum && input.Quantization.Type != TfLiteQuantizationType.NoQuantization &&
             input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
         {
             var rd = (ReduceOpData)n.UserData!;
-            QuantMean.Eval(input, output, resolved, rd.MeanMultiplier, rd.MeanShift);
+            QuantMean.Eval(input, output, resolved, rd.MeanMultiplier, rd.MeanShift, computeSum: type == ReduceType.Sum);
+            return TfLiteStatus.Ok;
+        }
+        if (type == ReduceType.Prod && input.Quantization.Type != TfLiteQuantizationType.NoQuantization &&
+            input.Type is TfLiteType.Int8 or TfLiteType.Int16)
+        {
+            // Port note: the scaling depends on the reduced size, so it is recomputed per invoke (cheap).
+            var (m, sh) = QuantProd.Prepare(input, output);
+            QuantProd.Eval(input, output, resolved, m, sh);
             return TfLiteStatus.Ok;
         }
         switch (input.Type)

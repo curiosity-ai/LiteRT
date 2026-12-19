@@ -410,6 +410,20 @@ def _():
     return convert(f, [spec(1, 8, 8, 4)]), [randn(1, 8, 8, 4)]
 
 
+@case("gpu_noop_transforms")
+def _():
+    # remove_degenerate_upsampling / remove_identity_strided_slice / make_padding_from_concat targets: a same-size
+    # RESIZE_BILINEAR, a full STRIDED_SLICE and CONCATs with constant zeros (channel and width axes).
+    zc = np.zeros((1, 6, 6, 3), np.float32)
+    zw = np.zeros((1, 6, 2, 7), np.float32)
+    def f(x):
+        y = tf.compat.v1.image.resize_bilinear(x, (6, 6)) * 1.5
+        y = tf.strided_slice(y, [0, 0, 0, 0], [1, 6, 6, 4], [1, 1, 1, 1]) + 0.25
+        y = tf.concat([tf.constant(zc), tf.tanh(y)], axis=-1)
+        return tf.concat([tf.sigmoid(y), tf.constant(zw)], axis=2)
+    return convert(f, [spec(1, 6, 6, 4)]), [randn(1, 6, 6, 4)]
+
+
 @case("gather")
 def _():
     f = lambda x, i: tf.gather(x, i, axis=1)

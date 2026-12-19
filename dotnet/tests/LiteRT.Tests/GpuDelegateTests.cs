@@ -1,6 +1,7 @@
 // GPU delegate end to end (port of tflite/delegates/gpu on OpenCL): the delegated graph must reproduce upstream's
 // CPU outputs within float tolerance. Runs on any OpenCL device (pocl in containers); returns early without one.
 using LiteRT.Gpu;
+using LiteRT.Gpu.Tasks;
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
 using LiteRT.Schema.Tflite;
@@ -90,6 +91,24 @@ public class GpuDelegateTests(ITestOutputHelper output)
         using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).AddDelegate(gpu).Build();
         Assert.Equal(2, gpu.Operations.Count);
         Assert.Equal(4, RunGolden("pad_then_valid_conv", out _));
+    }
+
+    /// <summary>
+    /// remove_degenerate_upsampling drops the same-size RESIZE_BILINEAR; make_padding_from_concat turns both CONCATs
+    /// with constant zeros into PADs. Outputs match upstream.
+    /// </summary>
+    [Fact]
+    public void NoopRemovalAndPaddingFromConcat()
+    {
+        if (!HaveOpenCL()) return;
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "gpu_noop_transforms.tflite"));
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).AddDelegate(gpu).Build();
+        output.WriteLine(string.Join(", ", gpu.Operations));
+        Assert.Equal(6, gpu.Operations.Count);
+        Assert.Equal(2, gpu.Operations.Count(o => o == nameof(PadOperation)));
+        Assert.DoesNotContain(gpu.Operations, o => o.Contains("Concat") || o.Contains("Resize"));
+        Assert.Equal(7, RunGolden("gpu_noop_transforms", out _));
     }
 
     /// <summary>

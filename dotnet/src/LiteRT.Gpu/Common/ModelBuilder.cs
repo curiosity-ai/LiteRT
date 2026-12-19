@@ -490,7 +490,10 @@ public static class ModelBuilder
         // the general transformations the port implements.
         if (allowQuantOps) AddQuantAdjustments(graph);
         var outputs = new HashSet<int>(p.OutputTensors);
+        GraphTransformations.RemoveNoops(graph, outputs);
         GraphTransformations.RemoveIdentityReshape(graph, outputs);
+        GraphTransformations.RemoveIdentityStridedSlice(graph, outputs);
+        GraphTransformations.MakePaddingFromConcat(graph);
         GraphTransformations.MergePaddingWithConvolution(graph, outputs);
         foreach (int o in p.OutputTensors)
             if (!tensorToValue.ContainsKey(o)) throw new GpuDelegateException($"Partition output tensor {o} is not produced.");
@@ -638,12 +641,76 @@ internal sealed class HardSwishOperationParser : IOperationParser
 
 /// <summary>
 /// Ports of the numerically neutral transformations of transformations/model_transformations.cc
-/// (ApplyGeneralTransformations): remove_identity_reshape and merge_padding_with_convolution /
+/// (ApplyGeneralTransformations): remove_degenerate_upsampling, remove_single_input_add / _concat,
+/// remove_identity_reshape, remove_identity_strided_slice, make_padding_from_concat and merge_padding_with_convolution /
 /// merge_padding_with_depthwise_convolution. Port note: merge_padding_with_pooling is not applied: the port's
 /// pooling tasks skip out-of-image taps (TfLite's padded pooling), which differs from pooling explicit zeros.
 /// </summary>
 internal static class GraphTransformations
 {
+    /// <summary>
+    /// remove_degenerate_upsampling, remove_single_input_add, remove_single_input_concat (remove_noop.cc): a RESIZE whose
+    /// output shape equals its input shape, an ADD with one input and no constant operand, and a CONCAT with one input.
+    /// Port note: upstream's RemoveFollowingNode also handles nodes whose output is a partition output; the port skips
+    /// those (the value is bound to the TfLite output tensor).
+    /// </summary>
+    public static void RemoveNoops(GraphFloat32 graph, HashSet<int> partitionOutputs)
+    {
+        foreach (var node in graph.Nodes.ToArray())
+        {
+            if (node.Inputs.Count != 1 || node.Outputs.Count != 1) continue;
+            Value input = node.Inputs[0], output = node.Outputs[0];
+            bool noop = node.Type switch
+            {
+                OperationType.Resize => input.Shape.Equals(output.Shape),
+                OperationType.Add => node.Attributes is null or ElementwiseAttributes { Scalar: null, Linear: null },
+                OperationType.Concat => true,
+                _ => false,
+            };
+            if (!noop || input.ConstData != null || partitionOutputs.Contains(output.TensorIndex)) continue;
+            Bypass(graph, node, input, output);
+        }
+    }
+
+    /// <summary>remove_identity_strided_slice: a SLICE from 0 with stride 1 whose output shape equals its input shape.</summary>
+    public static void RemoveIdentityStridedSlice(GraphFloat32 graph, HashSet<int> partitionOutputs)
+    {
+        foreach (var node in graph.Nodes.ToArray())
+        {
+            if (node.Type != OperationType.Slice || node.Attributes is not SliceAttributes sa || node.Inputs.Count != 1) continue;
+            Value input = node.Inputs[0], output = node.Outputs[0];
+            if (!input.Shape.Equals(output.Shape) || sa.Starts.Any(x => x != 0) || sa.Strides.Any(x => x != 1)) continue;
+            if (input.ConstData != null || partitionOutputs.Contains(output.TensorIndex)) continue;
+            Bypass(graph, node, input, output);
+        }
+    }
+
+    /// <summary>
+    /// make_padding_from_concat (make_padding.cc): a two-input CONCAT along H, W or C where one input is a constant of
+    /// zeros becomes a zero PAD of the other input (leading padding when the zeros come first; trailing padding is
+    /// implicit in the output shape).
+    /// </summary>
+    public static void MakePaddingFromConcat(GraphFloat32 graph)
+    {
+        foreach (var node in graph.Nodes.ToArray())
+        {
+            if (node.Type != OperationType.Concat || node.Inputs.Count != 2 || node.Attributes is not ConcatAttributes ca) continue;
+            for (int i = 0; i < 2; i++)
+            {
+                var zeros = node.Inputs[i];
+                if (zeros.ConstData is not { } d || d.Any(x => x != 0)) continue;
+                if (node.Inputs[1 - i].ConstData != null || ca.Axis == 0) break; // upstream: DECLINED for the batch axis
+                var pad = new PadAttributes { Mode = PadMode.Zeros };
+                if (i == 0) pad.Before[ca.Axis] = Bhwc.Dim(zeros.Shape, ca.Axis);
+                zeros.Consumers.Remove(node);
+                node.Inputs.RemoveAt(i);
+                node.Type = OperationType.Pad;
+                node.Attributes = pad;
+                break;
+            }
+        }
+    }
+
     /// <summary>A RESHAPE whose output shape equals its input shape is removed; its consumers read the input.</summary>
     public static void RemoveIdentityReshape(GraphFloat32 graph, HashSet<int> partitionOutputs)
     {

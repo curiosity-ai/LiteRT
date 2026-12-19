@@ -505,9 +505,11 @@ Correctness work that can be validated here (pocl):
 - [x] Graph transformations (numerically neutral ones of ApplyGeneralTransformations): remove_identity_reshape and
       merge_padding_with_convolution / _depthwise_convolution (zero PAD on H / W folded into the convolution's
       padding). Golden `pad_then_valid_conv` + `ZeroPaddingMergesIntoConvolutions` (2 GPU operations remain)
+- [x] remove_degenerate_upsampling, remove_single_input_add / _concat, remove_identity_strided_slice and
+      make_padding_from_concat (`GraphTransformations`). Golden `gpu_noop_transforms` + `NoopRemovalAndPaddingFromConcat`
+      (same-size RESIZE dropped, two zero CONCATs become PADs)
 - [ ] Remaining transformations: merge_padding_with_pooling (the port's pooling skips out-of-image taps, which is
-      not the same as pooling explicit zeros), merge_convolution_with_mul / _add (change float rounding),
-      make_padding_from_concat, remove_degenerate_upsampling, remove_single_input_add / concat
+      not the same as pooling explicit zeros), merge_convolution_with_mul / _add (change float rounding)
 - [ ] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc). Today the host
       converts partition inputs / outputs
 - [ ] OpenCL `TensorBuffer` type for `CompiledModel` (device buffers bound to inputs / outputs without a host round

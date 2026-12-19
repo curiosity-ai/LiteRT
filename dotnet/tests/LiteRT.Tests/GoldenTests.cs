@@ -117,7 +117,14 @@ public class GoldenTests(ITestOutputHelper output)
         if (expected.Kind != 'f')
         {
             // Integer / bool outputs must be bit-exact.
-            Assert.True(expected.Data.AsSpan().SequenceEqual(act.Data), $"{name} output {index}: integer output mismatch");
+            if (!expected.Data.AsSpan().SequenceEqual(act.Data))
+            {
+                long first = -1, count = 0;
+                for (long i = 0; i < expected.Count; i++)
+                    if (expected.Get(i) != act.Get(i)) { count++; if (first < 0) first = i; }
+                Assert.Fail($"{name} output {index}: integer output mismatch ({count} elements; first at {first}: " +
+                            $"expected {expected.Get(first)}, got {act.Get(first)})");
+            }
             return;
         }
         double maxAbs = 0, maxRel = 0;

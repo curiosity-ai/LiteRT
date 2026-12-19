@@ -194,52 +194,192 @@ public static unsafe class QuantizeKernel
 
 public static unsafe class DequantizeKernel
 {
+    private sealed class OpData : IDisposable
+    {
+        public bool FloatDequantizedWeightsInitialized;
+        public sbyte* Unpacked; // int2 / int4 / uint4 inputs unpacked to int8 (allocated in Prepare)
+        public long UnpackedCapacity;
+        public void Dispose()
+        {
+            if (Unpacked != null) NativeMemory.AlignedFree(Unpacked);
+            Unpacked = null;
+            UnpackedCapacity = 0;
+        }
+    }
+
     public static TfLiteRegistration Register() => new()
     {
+        Init = (c, n, b) => new OpData(),
+        Free = (c, d) => (d as OpData)?.Dispose(),
         Prepare = (c, n) =>
         {
             EnsureEq(NumInputs(n), 1);
             EnsureEq(NumOutputs(n), 1);
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
-            Ensure(input.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16 or TfLiteType.Float16);
+            var d = (OpData)n.UserData!;
+            Ensure(input.Type is TfLiteType.Int2 or TfLiteType.Int4 or TfLiteType.UInt4 or TfLiteType.UInt8 or TfLiteType.Int8
+                or TfLiteType.Int16 or TfLiteType.Float16);
+            if (input.Quantization.Type == TfLiteQuantizationType.BlockwiseQuantizationV2)
+            {
+                Ensure(input.Type != TfLiteType.Float16);
+                PackedInt.ValidateBlockwiseV2(c, input, input.Quantization.BlockwiseV2);
+            }
+            else if (input.Quantization.Type is not (TfLiteQuantizationType.NoQuantization or TfLiteQuantizationType.AffineQuantization))
+            {
+                throw new TfLiteException($"DEQUANTIZE does not support {input.Quantization.Type} quantization of its input.");
+            }
+            else if (input.Type == TfLiteType.Int16)
+            {
+                EnsureEq(input.Params.ZeroPoint, 0);
+            }
+            if (PackedInt.IsPacked(input.Type))
+            {
+                // Port note: upstream allocates the unpacked buffer per Eval; it is kept in OpData here.
+                long need = Math.Max(input.NumElements, 1);
+                if (need > d.UnpackedCapacity)
+                {
+                    d.Dispose();
+                    d.Unpacked = (sbyte*)NativeMemory.AlignedAlloc((nuint)need, 64);
+                    d.UnpackedCapacity = need;
+                }
+            }
             output.Type = TfLiteType.Float32;
-            if (input.Type != TfLiteType.Float16)
-                EnsureMsg(input.Quantization.Affine is { Scale.Length: >= 1 }, "DEQUANTIZE requires affine quantization.");
+            // A constant input is dequantized once into a persistent output.
+            if (IsConstantTensor(input)) output.AllocationType = TfLiteAllocationType.ArenaRwPersistent;
+            d.FloatDequantizedWeightsInitialized = false;
             return c.ResizeTensor(output, CopyDims(input));
         },
         Invoke = (c, n) =>
         {
+            var d = (OpData)n.UserData!;
             var input = GetInput(c, n, 0);
-            var output = GetOutput(c, n, 0);
-            long count = input.NumElements;
-            float* dst = (float*)output.Data;
-            if (input.Type == TfLiteType.Float16)
-            {
-                Half* h = (Half*)input.Data;
-                for (long i = 0; i < count; i++) dst[i] = (float)h[i];
-                return TfLiteStatus.Ok;
-            }
-            if (input.Quantization.Affine is { Scale.Length: > 1 } pc)
-            {
-                // reference_ops::PerChannelDequantize: scale[c] * (val - zp[c]) in float.
-                long inner = QuantizeKernel.PerChannelInner(input.Dims, pc.QuantizedDimension);
-                int channels = pc.Scale.Length;
-                for (long i = 0; i < count; i++)
-                {
-                    int ch = (int)(i / inner % channels);
-                    int zpc = pc.ZeroPoint.Length == channels ? pc.ZeroPoint[ch] : pc.ZeroPoint[0];
-                    dst[i] = pc.Scale[ch] * (QuantizeKernel.Load(input, i) - zpc);
-                }
-                return TfLiteStatus.Ok;
-            }
-            // reference_ops::Dequantize: (float)(double scale * (val - zp))
-            double scale = input.Params.Scale;
-            int zp = input.Params.ZeroPoint;
-            for (long i = 0; i < count; i++) dst[i] = (float)(scale * (QuantizeKernel.Load(input, i) - zp));
+            if (IsConstantTensor(input) && d.FloatDequantizedWeightsInitialized) return TfLiteStatus.Ok;
+            DequantizeImpl(c, input, GetOutput(c, n, 0), d.Unpacked);
+            if (IsConstantTensor(input)) d.FloatDequantizedWeightsInitialized = true;
             return TfLiteStatus.Ok;
         },
     };
+
+    private static void DequantizeImpl(TfLiteContext c, TfLiteTensor input, TfLiteTensor output, sbyte* unpacked)
+    {
+        long count = input.NumElements;
+        float* dst = (float*)output.Data;
+        if (input.Quantization.Type == TfLiteQuantizationType.BlockwiseQuantizationV2)
+        {
+            BlockwiseDequantize(c, input, output, unpacked);
+            return;
+        }
+        if (input.Type == TfLiteType.Float16)
+        {
+            Half* h = (Half*)input.Data;
+            for (long i = 0; i < count; i++) dst[i] = (float)h[i];
+            return;
+        }
+        // Sub-byte values are unpacked to int8 and then dequantized as int8.
+        sbyte* q8 = (sbyte*)input.Data;
+        bool packed = PackedInt.IsPacked(input.Type);
+        if (packed)
+        {
+            PackedInt.Unpack(input, unpacked);
+            q8 = unpacked;
+        }
+        if (input.Quantization.Affine is { Scale.Length: > 1 } pc)
+        {
+            // reference_ops::PerChannelDequantize: scale[c] * (val - zp[c]) in float.
+            long inner = QuantizeKernel.PerChannelInner(input.Dims, pc.QuantizedDimension);
+            int channels = pc.Scale.Length;
+            for (long i = 0; i < count; i++)
+            {
+                int ch = (int)(i / inner % channels);
+                int zpc = pc.ZeroPoint.Length == channels ? pc.ZeroPoint[ch] : pc.ZeroPoint[0];
+                int v = packed ? q8[i] : QuantizeKernel.Load(input, i);
+                dst[i] = pc.Scale[ch] * (v - zpc);
+            }
+            return;
+        }
+        // reference_ops::Dequantize: (float)(double scale * (val - zp))
+        double scale = input.Params.Scale;
+        int zp = input.Params.ZeroPoint;
+        if (packed)
+            for (long i = 0; i < count; i++) dst[i] = (float)(scale * (q8[i] - zp));
+        else
+            for (long i = 0; i < count; i++) dst[i] = (float)(scale * (QuantizeKernel.Load(input, i) - zp));
+    }
+
+    /// <summary>Port of dequantize.h BlockwiseDequantizeImpl.</summary>
+    private static void BlockwiseDequantize(TfLiteContext c, TfLiteTensor input, TfLiteTensor output, sbyte* unpacked)
+    {
+        var p = input.Quantization.BlockwiseV2!;
+        PackedInt.ValidateBlockwiseV2(c, input, p);
+        PackedInt.ValidateBlockwiseV2Buffers(c, input, p);
+        int rank = input.Dims.Length;
+        long flat = input.NumElements;
+        if (flat == 0) return;
+        Ensure(output.Data != null);
+        sbyte* q8 = (sbyte*)input.Data;
+        if (PackedInt.IsPacked(input.Type))
+        {
+            PackedInt.Unpack(input, unpacked);
+            q8 = unpacked;
+        }
+        else Ensure(input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16);
+        var scaleT = c.GetTensor(p.Scale);
+        var zpT = p.ZeroPoint != TfLiteConstants.OptionalTensor ? c.GetTensor(p.ZeroPoint) : null;
+        Span<long> ss = stackalloc long[Math.Max(rank, 1)];
+        Span<long> zs = stackalloc long[Math.Max(rank, 1)];
+        Span<int> coords = stackalloc int[Math.Max(rank, 1)];
+        Span<int> blockCoords = stackalloc int[Math.Max(rank, 1)];
+        coords.Clear();
+        blockCoords.Clear();
+        Strides(scaleT, rank, ss);
+        Strides(zpT, rank, zs);
+        long si = 0, zi = 0;
+        float* o = (float*)output.Data;
+        var type = input.Type;
+        for (long i = 0; i < flat; i++)
+        {
+            float qv = type switch
+            {
+                TfLiteType.UInt8 => ((byte*)input.Data)[i],
+                TfLiteType.Int16 => ((short*)input.Data)[i],
+                _ => q8[i],
+            };
+            float zpv = zpT != null ? PackedInt.ParamAsFloat(zpT, zi) : 0f;
+            o[i] = PackedInt.ParamAsFloat(scaleT, si) * (qv - zpv);
+            for (int dd = rank - 1; dd >= 0; dd--)
+            {
+                int block = p.BlockShape[dd];
+                if (++coords[dd] < input.Dims[dd])
+                {
+                    if (coords[dd] % block == 0)
+                    {
+                        blockCoords[dd]++;
+                        si += ss[dd];
+                        zi += zs[dd];
+                    }
+                    break;
+                }
+                si -= blockCoords[dd] * ss[dd];
+                zi -= blockCoords[dd] * zs[dd];
+                coords[dd] = 0;
+                blockCoords[dd] = 0;
+            }
+        }
+    }
+
+    private static void Strides(TfLiteTensor? t, int rank, Span<long> s)
+    {
+        s.Clear();
+        if (t == null) return;
+        long stride = 1;
+        for (int d = rank - 1; d >= 0; d--)
+        {
+            int extent = t.Dims[d];
+            s[d] = extent == 1 ? 0 : stride;
+            stride *= extent;
+        }
+    }
 }
 
 // ------------------------------------------------------------------- ADD / SUB / MUL (int8, uint8)
@@ -833,6 +973,13 @@ internal static unsafe class QuantFullyConnected
             QuantizeMultiplier(real, out int m, out int e);
             Array.Fill(mult, m);
             Array.Fill(shift, e);
+            // FullyConnectedInt8 (kReference) also rescales with a double scale (uint8 uses the multiplier).
+            data.FloatScale = null;
+            if (!u8)
+            {
+                data.FloatScale = new double[units];
+                Array.Fill(data.FloatScale, (double)input.Params.Scale * (double)filter.Params.Scale / (double)output.Params.Scale);
+            }
         }
         CalculateActivationRangeQuantized(p.Activation, output, out data.ActMin, out data.ActMax);
         if (data.PackedSource != (nint)filter.Data || data.UInt8 != u8)

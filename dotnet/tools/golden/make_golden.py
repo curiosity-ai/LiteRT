@@ -1743,6 +1743,221 @@ def _():
     return convert_keras_drq(m, fp16=True), [randn(1, 8, 8, 3)]
 
 
+
+def _fc_opts(act=None, asym=False, keep=False):
+    from ai_edge_litert import schema_py_generated as fb
+    o = fb.FullyConnectedOptionsT()
+    if act is not None:
+        o.fusedActivationFunction = getattr(fb.ActivationFunctionType, act)
+    o.asymmetricQuantizeInputs, o.keepNumDims = asym, keep
+    return o
+
+
+@case("q_dequantize_subbyte")
+def _():
+    # DEQUANTIZE of constant int4 / uint4 / int2 tensors: per-tensor, per-channel, odd element counts.
+    m = hand_model()
+    outs = []
+    specs = [("INT4", (-8, 8), (5, 7), (0.05, 0)), ("INT4", (-8, 8), (6, 9), (RNG.random(6) * 0.1 + 0.01, [0] * 6, 0)),
+             ("UINT4", (0, 16), (3, 5), (0.1, 7)), ("INT2", (-2, 2), (4, 7), (RNG.random(7) * 0.2 + 0.05, [0] * 7, 1)),
+             ("INT2", (-2, 2), (3, 3), (0.25, 1))]
+    for i, (tt, (lo, hi), shape, q) in enumerate(specs):
+        w = m.packed_const(f"w{i}", RNG.integers(lo, hi, shape), tt, quant=q)
+        o = m.tensor(f"o{i}", shape, np.float32)
+        m.op("DEQUANTIZE", [w], [o])
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), []
+
+
+@case("q_dequantize_blockwise")
+def _():
+    # N-D BlockwiseQuantization (block_shape): int4 / uint4 / int2 / int8 / int16 values, float / fp16 / bf16
+    # scales, broadcast extents, int8 / float (fractional) zero points, partial trailing blocks.
+    m = hand_model()
+    outs = []
+    def blocks(shape, bs):
+        return tuple(-(-a // b) for a, b in zip(shape, bs))
+    shape = (6, 40)
+    for i, (tt, rng, bs, sdt, zp) in enumerate([
+            ("INT4", (-8, 8), (1, 16), np.float32, None),
+            ("UINT4", (0, 16), (2, 32), np.float16, "int8"),
+            ("INT2", (-2, 2), (3, 8), np.float32, "float"),
+            (np.int8, (-128, 128), (6, 10), np.float32, "bcast"),
+            (np.int16, (-3000, 3000), (1, 40), np.float32, None)]):
+        nb = blocks(shape, bs)
+        sc = m.const(f"s{i}", (RNG.random(nb) * 0.1 + 0.01).astype(sdt))
+        zpi = -1
+        if zp == "int8":
+            zpi = m.const(f"z{i}", RNG.integers(0, 9, nb).astype(np.int8))
+        elif zp == "float":
+            zpi = m.const(f"z{i}", np.full(nb, -0.5, np.float32))
+        elif zp == "bcast":
+            zpi = m.const(f"z{i}", RNG.integers(-5, 5, (nb[0], 1)).astype(np.int8))
+        q = m.blockwise(sc, zpi, block_shape=bs)
+        vals = RNG.integers(*rng, shape)
+        if isinstance(tt, str):
+            w = m.packed_const(f"w{i}", vals, tt, quant=q)
+        else:
+            w = m.const(f"w{i}", vals.astype(tt))
+            m.tensors[w].quantization = q
+        o = m.tensor(f"o{i}", shape, np.float32)
+        m.op("DEQUANTIZE", [w], [o])
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), []
+
+
+@case("fc_int4_hybrid")
+def _():
+    # Hybrid FULLY_CONNECTED with int4 / int2 weights: the optimized 4-bit kernel (EvalHybridDense4Bit,
+    # per-tensor and per-channel scales) and the unpack-to-int8 EvalHybrid path (odd input size, int2).
+    m = hand_model()
+    outs = []
+    x64 = m.input("x64", [3, 64], np.float32)
+    x33 = m.input("x33", [2, 33], np.float32)
+    for i, (x, k, tt, per_channel, act, asym, bias) in enumerate([
+            (x64, 64, "INT4", False, None, False, False), (x64, 64, "INT4", True, "RELU", False, True),
+            (x33, 33, "INT4", True, None, True, True), (x64, 64, "INT2", True, "RELU6", False, True)]):
+        units = 10
+        lo, hi = (-8, 8) if tt == "INT4" else (-2, 2)
+        q = (RNG.random(units) * 0.05 + 0.01, [0] * units, 0) if per_channel else (0.03, 0)
+        w = m.packed_const(f"w{i}", RNG.integers(lo, hi, (units, k)), tt, quant=q)
+        b = m.const(f"b{i}", randn(units)) if bias else -1
+        o = m.tensor(f"o{i}", [x == x64 and 3 or 2, units], np.float32)
+        m.op("FULLY_CONNECTED", [x, w, b], [o], "FullyConnectedOptions", _fc_opts(act, asym))
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(3, 64), randn(2, 33)]
+
+
+@case("fc_int4_blockwise")
+def _():
+    # Int4 filter with BlockwiseQuantization (block_size, fp16 scales): EvalBlockwise4Bit.
+    m = hand_model()
+    x = m.input("x", [4, 128], np.float32)
+    outs = []
+    for i, (bsz, act, bias) in enumerate([(32, None, False), (64, "RELU", True)]):
+        units = 12
+        sc = m.const(f"s{i}", (RNG.random((units, 128 // bsz)) * 0.05 + 0.005).astype(np.float16))
+        w = m.packed_const(f"w{i}", RNG.integers(-8, 8, (units, 128)), "INT4", quant=m.blockwise(sc, block_size=bsz))
+        b = m.const(f"b{i}", randn(units)) if bias else -1
+        o = m.tensor(f"o{i}", [4, units], np.float32)
+        m.op("FULLY_CONNECTED", [x, w, b], [o], "FullyConnectedOptions", _fc_opts(act))
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(4, 128)]
+
+
+@case("fc_blockwise_v2_drq")
+def _():
+    # N-D blockwise filters with dynamic-range (float32 / float16) input: symmetric and asymmetric input
+    # quantization, int4 / uint4 / int2 / int8 / int16 weights, unit blocks, partial depth blocks.
+    m = hand_model()
+    x = m.input("x", [3, 50], np.float32)
+    xh = m.input("xh", [2, 50], np.float16)
+    outs = []
+    units = 9
+    for i, (inp, tt, rng, bs, zp, asym, act, bias) in enumerate([
+            (x, "INT4", (-8, 8), (1, 16), None, False, None, False),
+            (x, "UINT4", (0, 16), (3, 25), "int8", True, "RELU", True),
+            (x, "INT2", (-2, 2), (9, 8), "float", False, "RELU6", True),
+            (x, np.int8, (-127, 128), (1, 50), None, True, None, True),
+            (x, np.int16, (-500, 500), (2, 7), None, False, "RELU_N1_TO_1", False),
+            (xh, "INT4", (-8, 8), (1, 32), None, False, None, True)]):
+        nb = (-(-units // bs[0]), -(-50 // bs[1]))
+        sc = m.const(f"s{i}", (RNG.random(nb) * 0.05 + 0.005).astype(np.float32))
+        zpi = -1
+        if zp == "int8":
+            zpi = m.const(f"z{i}", RNG.integers(0, 15, nb).astype(np.int8))
+        elif zp == "float":
+            zpi = m.const(f"z{i}", np.full(nb, -0.5, np.float32))
+        q = m.blockwise(sc, zpi, block_shape=bs)
+        vals = RNG.integers(*rng, (units, 50))
+        if isinstance(tt, str):
+            w = m.packed_const(f"w{i}", vals, tt, quant=q)
+        else:
+            w = m.const(f"w{i}", vals.astype(tt))
+            m.tensors[w].quantization = q
+        half = inp == xh
+        b = m.const(f"b{i}", randn(units).astype(np.float16 if half else np.float32)) if bias else -1
+        o = m.tensor(f"o{i}", [2 if half else 3, units], np.float16 if half else np.float32)
+        m.op("FULLY_CONNECTED", [inp, w, b], [o], "FullyConnectedOptions", _fc_opts(act, asym))
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(3, 50), randn(2, 50).astype(np.float16)]
+
+
+@case("q_fc_blockwise_v2_srq")
+def _():
+    # N-D blockwise filters with static-range int8 input: int8 output (int32 bias, per-tensor / per-channel
+    # bias scales) and float32 / float16 output.
+    m = hand_model()
+    sx, zx = 0.04, -3
+    x = m.input("x", [4, 40], np.int8, quant=(sx, zx))
+    outs = []
+    units = 7
+    for i, (tt, rng, bs, zp, out, act, bias) in enumerate([
+            ("INT4", (-8, 8), (1, 8), None, "int8", None, "pt"),
+            ("INT2", (-2, 2), (7, 16), "float", "int8", "RELU", "pc"),
+            (np.int8, (-127, 128), (1, 40), "int8", "int8", "RELU6", None),
+            ("UINT4", (0, 16), (2, 20), "int8", "float32", None, "f"),
+            ("INT4", (-8, 8), (1, 10), None, "float16", "RELU", "f32")]):
+        nb = (-(-units // bs[0]), -(-40 // bs[1]))
+        sc = m.const(f"s{i}", (RNG.random(nb) * 0.02 + 0.005).astype(np.float32))
+        zpi = -1
+        if zp == "int8":
+            zpi = m.const(f"z{i}", RNG.integers(0, 4, nb).astype(np.int8))
+        elif zp == "float":
+            zpi = m.const(f"z{i}", np.full(nb, -0.5, np.float32))
+        q = m.blockwise(sc, zpi, block_shape=bs)
+        vals = RNG.integers(*rng, (units, 40))
+        if isinstance(tt, str):
+            w = m.packed_const(f"w{i}", vals, tt, quant=q)
+        else:
+            w = m.const(f"w{i}", vals.astype(tt))
+            m.tensors[w].quantization = q
+        if bias == "pt":
+            b = m.const(f"b{i}", RNG.integers(-2000, 2000, units).astype(np.int32), quant=(0.0007, 0))
+        elif bias == "pc":
+            b = m.const(f"b{i}", RNG.integers(-2000, 2000, units).astype(np.int32),
+                        quant=(RNG.random(units) * 0.001 + 0.0002, [0] * units, 0))
+        elif bias == "f":
+            b = m.const(f"b{i}", randn(units))
+        elif bias == "f32":
+            b = m.const(f"b{i}", randn(units))
+        else:
+            b = -1
+        if out == "int8":
+            o = m.tensor(f"o{i}", [4, units], np.int8, quant=(0.08, 2))
+        else:
+            o = m.tensor(f"o{i}", [4, units], np.float32 if out == "float32" else np.float16)
+        m.op("FULLY_CONNECTED", [x, w, b], [o], "FullyConnectedOptions", _fc_opts(act))
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [RNG.integers(-128, 128, (4, 40)).astype(np.int8)]
+
+
+@case("q_fc_int4_int8")
+def _():
+    # int8 FULLY_CONNECTED with int4 / int2 weights (unpacked to int8, then the integer kernel).
+    m = hand_model()
+    x = m.input("x", [3, 24], np.int8, quant=(0.05, 4))
+    outs = []
+    for i, (tt, lo, hi, per_channel) in enumerate([("INT4", -8, 8, False), ("INT4", -8, 8, True), ("INT2", -2, 2, True)]):
+        units = 6
+        q = (RNG.random(units) * 0.1 + 0.02, [0] * units, 0) if per_channel else (0.07, 0)
+        w = m.packed_const(f"w{i}", RNG.integers(lo, hi, (units, 24)), tt, quant=q)
+        bs = (0.05 * np.asarray(q[0])).astype(np.float32)
+        b = m.const(f"b{i}", RNG.integers(-300, 300, units).astype(np.int32),
+                    quant=(bs, [0] * units, 0) if per_channel else (float(bs), 0))
+        o = m.tensor(f"o{i}", [3, units], np.int8, quant=(0.2, -5))
+        m.op("FULLY_CONNECTED", [x, w, b], [o], "FullyConnectedOptions", _fc_opts("RELU" if i == 1 else None))
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [RNG.integers(-128, 128, (3, 24)).astype(np.int8)]
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None

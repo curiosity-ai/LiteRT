@@ -87,6 +87,36 @@ class HandModel:
         value = np.asarray(value, dtype=dtype)
         return self._tensor(name, value.shape, value.dtype, data=value, quant=quant)
 
+    def packed_const(self, name, values, ttype, quant=None):
+        """Constant of a sub-byte type ("INT4", "UINT4", "INT2"), packed low bits first. `quant` is
+        (scale, zero_point[, dim]) or a ready QuantizationParametersT."""
+        values = np.asarray(values)
+        bits = 2 if ttype == "INT2" else 4
+        per = 8 // bits
+        flat = (values.astype(np.int64).ravel() & ((1 << bits) - 1)).astype(np.uint8)
+        flat = np.concatenate([flat, np.zeros((-len(flat)) % per, np.uint8)])
+        packed = np.zeros(len(flat) // per, np.uint8)
+        for j in range(per):
+            packed |= flat[j::per] << (bits * j)
+        t = self._tensor(name, values.shape, np.uint8, data=packed,
+                         quant=quant if isinstance(quant, tuple) else None)
+        self.tensors[t].type = getattr(fb.TensorType, ttype)
+        if quant is not None and not isinstance(quant, tuple):
+            self.tensors[t].quantization = quant
+        return t
+
+    @staticmethod
+    def blockwise(scales, zero_points=-1, block_size=0, block_shape=None):
+        """QuantizationParametersT with BlockwiseQuantization details (block_shape -> the N-D form)."""
+        q = fb.QuantizationParametersT()
+        q.detailsType = fb.QuantizationDetails.BlockwiseQuantization
+        d = fb.BlockwiseQuantizationT()
+        d.scales, d.zeroPoints, d.blockSize = scales, zero_points, block_size
+        if block_shape is not None:
+            d.blockShape = list(block_shape)
+        q.details = d
+        return q
+
     def tensor(self, name, shape, dtype, quant=None, variable=False, data=None):
         return self._tensor(name, shape, dtype, quant=quant, variable=variable, data=data)
 

@@ -65,6 +65,8 @@ public enum TfLiteQuantizationType
     NoQuantization = 0,
     AffineQuantization = 1,
     BlockwiseQuantization = 2,
+    MultiAxisQuantization = 3,
+    BlockwiseQuantizationV2 = 4,
 }
 
 /// <summary>Port of <c>TfLiteInPlaceOp</c> flags.</summary>

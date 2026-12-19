@@ -63,19 +63,61 @@ public sealed unsafe class InterpreterBuilder
         }
     }
 
-    private TfLiteQuantization ParseQuantization(QuantizationParameters q, int[] dims)
+    private static void ValidateQuantTensorIndex(int index, string name, bool optional, int numTensors)
+    {
+        if (optional && index == -1) return;
+        if (index < 0 || index >= numTensors)
+            throw new TfLiteException($"MultiAxisQuantization {name} tensor index must be in range [0, {numTensors}){(optional ? ", or -1 if optional" : "")}. Was {index}.");
+    }
+
+    private TfLiteQuantization ParseQuantization(QuantizationParameters q, int[] dims, int numTensors)
     {
         var result = new TfLiteQuantization { Type = TfLiteQuantizationType.NoQuantization };
         if (q.IsNull) return result;
+        if (q.DetailsType == QuantizationDetailsType.MultiAxisQuantization)
+        {
+            var m = q.DetailsAsMultiAxisQuantization;
+            if (m.IsNull || !m.HasQuantizedDimensions) throw new TfLiteException("Invalid MultiAxisQuantization parameters.");
+            ValidateQuantTensorIndex(m.Scales, "scales", false, numTensors);
+            ValidateQuantTensorIndex(m.ZeroPoints, "zero_points", true, numTensors);
+            if (m.BlockSize < 0) throw new TfLiteException($"MultiAxisQuantization block_size must be non-negative. Was {m.BlockSize}.");
+            var qds = m.QuantizedDimensions;
+            if (qds.Length == 0) throw new TfLiteException("MultiAxisQuantization must have at least one quantized dimension.");
+            for (int i = 0; i < qds.Length; i++)
+                if (qds[i] < 0 || (dims.Length > 0 && qds[i] >= dims.Length))
+                    throw new TfLiteException($"MultiAxisQuantization quantized_dimensions must be in range [0, {dims.Length}). Value {qds[i]} at index {i} is invalid.");
+            result.Type = TfLiteQuantizationType.MultiAxisQuantization;
+            result.Params = new TfLiteMultiAxisQuantization { Scales = m.Scales, ZeroPoints = m.ZeroPoints, BlockSize = m.BlockSize, QuantizedDimensions = qds.ToArray() };
+            return result;
+        }
         if (q.DetailsType == QuantizationDetailsType.BlockwiseQuantization)
         {
             var b = q.DetailsAsBlockwiseQuantization;
+            if (b.IsNull) throw new TfLiteException("Blockwise quantization details are missing.");
+            // `block_shape` supersedes `block_size` and must have one entry per dimension.
+            var bsh = b.BlockShape;
+            if (b.HasBlockShape && bsh.Length > 0)
+            {
+                if (dims.Length > 0 && bsh.Length != dims.Length)
+                    throw new TfLiteException($"BlockwiseQuantization block_shape must have one entry per dimension. Expected {dims.Length} entries, got {bsh.Length}.");
+                for (int i = 0; i < bsh.Length; i++)
+                    if (bsh[i] <= 0)
+                        throw new TfLiteException($"BlockwiseQuantization block_shape entries must be positive. Value {bsh[i]} at index {i} is invalid.");
+                result.Type = TfLiteQuantizationType.BlockwiseQuantizationV2;
+                result.Params = new TfLiteBlockwiseQuantizationV2
+                {
+                    Scale = b.Scales, ZeroPoint = b.ZeroPoints, BlockSize = b.BlockSize,
+                    QuantizedDimension = q.QuantizedDimension, BlockShape = bsh.ToArray(),
+                };
+                return result;
+            }
             result.Type = TfLiteQuantizationType.BlockwiseQuantization;
-            result.Params = new TfLiteBlockwiseQuantization { Scale = b.Scales, ZeroPoint = b.ZeroPoints, BlockSize = b.BlockSize };
+            result.Params = new TfLiteBlockwiseQuantization
+            {
+                Scale = b.Scales, ZeroPoint = b.ZeroPoints, BlockSize = b.BlockSize, QuantizedDimension = q.QuantizedDimension,
+            };
             return result;
         }
-        if (q.DetailsType == QuantizationDetailsType.MultiAxisQuantization)
-            throw new TfLiteException("MultiAxisQuantization is not supported yet by the C# port.");
         var scale = q.Scale;
         if (scale.Length == 0) return result;
         if (!q.HasZeroPoint) throw new TfLiteException("Quantization parameters has non-null scale but null zero_point.");
@@ -149,7 +191,7 @@ public sealed unsafe class InterpreterBuilder
             var t = tensors[i];
             int[] dims = t.Shape.ToArray();
             var type = TfLiteTypeExtensions.FromSchema(t.Type);
-            var quant = ParseQuantization(t.Quantization, dims);
+            var quant = ParseQuantization(t.Quantization, dims, tensors.Length);
             string? name = t.Name;
 
             byte* bufferPtr = null;

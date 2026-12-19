@@ -25,6 +25,26 @@ public sealed class TfLiteBlockwiseQuantization
     public int Scale;
     public int ZeroPoint = -1;
     public int BlockSize;
+    public int QuantizedDimension;
+}
+
+/// <summary>Port of <c>TfLiteBlockwiseQuantizationV2</c> (N-D block shape).</summary>
+public sealed class TfLiteBlockwiseQuantizationV2
+{
+    public int Scale;
+    public int ZeroPoint = -1;
+    public int BlockSize;
+    public int QuantizedDimension;
+    public int[] BlockShape = [];
+}
+
+/// <summary>Port of <c>TfLiteMultiAxisQuantization</c> (parsed; no builtin kernel consumes it).</summary>
+public sealed class TfLiteMultiAxisQuantization
+{
+    public int Scales;
+    public int ZeroPoints = -1;
+    public int BlockSize;
+    public int[] QuantizedDimensions = [];
 }
 
 /// <summary>Port of <c>TfLiteQuantization</c>.</summary>
@@ -34,6 +54,8 @@ public struct TfLiteQuantization
     /// <summary><see cref="TfLiteAffineQuantization"/> or <see cref="TfLiteBlockwiseQuantization"/>.</summary>
     public object? Params;
     public readonly TfLiteAffineQuantization? Affine => Params as TfLiteAffineQuantization;
+    public readonly TfLiteBlockwiseQuantization? Blockwise => Params as TfLiteBlockwiseQuantization;
+    public readonly TfLiteBlockwiseQuantizationV2? BlockwiseV2 => Params as TfLiteBlockwiseQuantizationV2;
 }
 
 /// <summary>Port of <c>TfLiteDimensionMetadata</c>.</summary>

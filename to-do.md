@@ -129,14 +129,23 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 ### 3b. Quantized (int8 / uint8 / int16) — bit-exact
 - [x] QUANTIZE (float→int8/uint8/int16, requantize), DEQUANTIZE (int8/uint8/int16/fp16)
 - [x] per-channel QUANTIZE (float→int8/uint8/int16) & DEQUANTIZE
-- [ ] blockwise / int4 / int2 DEQUANTIZE
+- [x] int4 / uint4 / int2 DEQUANTIZE (per-tensor, per-channel) and N-D blockwise DEQUANTIZE (BlockwiseQuantizationV2:
+      block_shape, broadcast extents, int / float zero points, fp16 / bf16 scales); constant inputs dequantized once
 - [x] ADD/SUB/MUL int8, uint8 (broadcast; vectorized same-shape int8 path)
 - [x] ADD/SUB/MUL int16 (general scale with left_shift 15; POT fixed-point path incl. broadcast SUB)
 - [x] FULLY_CONNECTED int8 (per-tensor and per-channel)
 - [x] FULLY_CONNECTED int16x8 (reference float-scale rounding, int32/int64 accumulators)
 - [x] int8 *per-channel* FULLY_CONNECTED: reference float-scale requantization (`FloatScaleEpilogue`), golden with biases
 - [x] FULLY_CONNECTED uint8 (uint8 / int16 output) on the VNNI GEMM (raw uint8 × (w − 128) + row-sum correction)
-- [ ] FULLY_CONNECTED int4/int2 weights, non-constant int8 weights, shuffled 4x16 weights
+- [x] FULLY_CONNECTED int4 / int2 weights: EvalHybridDense4Bit (constant int4, float input), EvalBlockwise4Bit
+      (fp16 block scales), N-D blockwise filters (EvalBlockwiseFilter: int2..int16 weights, SRQ int8 → int8 / f32 / f16
+      and DRQ f32 / f16, sym / asym), int8 / hybrid FC on unpacked int4 / int2; goldens `*fc_int4*`, `*blockwise*`
+- [x] int8 per-tensor FULLY_CONNECTED now rescales in double like FullyConnectedInt8 (kReference); the fixed-point
+      multiplier (= upstream optimized kernel) differed on exact ties
+- [ ] FULLY_CONNECTED non-constant int8 weights, shuffled 4x16 weights
+- [ ] int4 / int2 tensors in the other kernels that accept them upstream: CONV_2D / DEPTHWISE_CONV_2D (hybrid and
+      int8 filters), EMBEDDING_LOOKUP, GATHER, SLICE, CAST, CONCATENATION, UNPACK, TRANSPOSE, DYNAMIC_UPDATE_SLICE,
+      BATCH_MATMUL, QUANTIZE
 - [x] CONV_2D int8 per-channel (incl. grouped), DEPTHWISE_CONV_2D int8 per-channel
 - [x] CONV_2D / DEPTHWISE_CONV_2D int16x8 (reference loops; SIMD to do); int8 depthwise uses paired taps + vpdpwssd
 - [x] CONV_2D / DEPTHWISE_CONV_2D uint8 (VNNI GEMM with row-sum correction; paired depthwise, reference for multiplier > 1)
@@ -235,7 +244,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 929 passing.
+- `dotnet test` → 957 passing.
 
 ## Performance status (CPU)
 

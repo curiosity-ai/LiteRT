@@ -128,6 +128,18 @@ public static unsafe class Conv3DKernel
                         for (int ky = 0; ky < fh; ky++)
                         {
                             int iy = y0 + ky * p.DilationHeightFactor;
+                            float* rowDst = dst + ((kd * fh + ky) * fw) * inC;
+                            if ((uint)id >= (uint)inD || (uint)iy >= (uint)inH)
+                            {
+                                new Span<float>(rowDst, fw * inC).Clear();
+                                continue;
+                            }
+                            if (p.DilationWidthFactor == 1 && x0 >= 0 && x0 + fw <= inW)
+                            {
+                                // The whole filter row is in bounds: one contiguous run of fw * inC values.
+                                Buffer.MemoryCopy(input + (((long)id * inH + iy) * inW + x0) * inC, rowDst, (long)fw * inC * 4, (long)fw * inC * 4);
+                                continue;
+                            }
                             for (int kx = 0; kx < fw; kx++)
                             {
                                 int ix = x0 + kx * p.DilationWidthFactor;
@@ -147,8 +159,15 @@ public static unsafe class Conv3DTransposeKernel
     private sealed class OpData
     {
         public Padding3D Padding;
-        public float[] FilterT = []; // [fd, fh, fw, ic, oc]
+        // optimized_ops::Conv3DTranspose: filter [fd, fh, fw, oc, ic] packed as an [taps*oc, ic] GEMM operand.
+        public readonly Internal.Optimized.PackedMatrix Packed = new();
         public nint FilterSource;
+        public ScratchBuffer Col;
+        public void Dispose()
+        {
+            Packed.Dispose();
+            Col.Free();
+        }
     }
 
     private static TfLiteStatus ResizeOutput(TfLiteContext c, TfLiteNode n)
@@ -173,6 +192,7 @@ public static unsafe class Conv3DTransposeKernel
     public static TfLiteRegistration Register() => new()
     {
         Init = (c, n, b) => new OpData(),
+        Free = (c, d) => ((OpData)d!).Dispose(),
         Prepare = (c, n) =>
         {
             var p = (TfLiteConv3DParams)n.BuiltinData!;
@@ -222,68 +242,66 @@ public static unsafe class Conv3DTransposeKernel
             var input = GetInput(c, n, 2);
             var bias = GetOptionalInputTensor(c, n, 3);
             CalculateActivationRange(p.Activation, out float actMin, out float actMax);
-            Eval(p, d, input, filter, bias, output, actMin, actMax);
+            Eval(c, p, d, input, filter, bias, output, actMin, actMax);
             return TfLiteStatus.Ok;
         },
     };
 
-    /// <summary>reference_ops::Conv3DTranspose (scatter), filter transposed so the out-channel loop is contiguous.</summary>
-    private static void Eval(TfLiteConv3DParams p, OpData d, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias,
+    /// <summary>
+    /// Port of optimized_ops::Conv3DTranspose: col[in_voxel, (tap, oc)] = Σ_ic input · W (one GEMM per batch),
+    /// then Col2im3D scatter-adds every in-bounds tap into the output; bias and activation last.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static void Eval(TfLiteContext ctx, TfLiteConv3DParams p, OpData d, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias,
         TfLiteTensor output, float actMin, float actMax)
     {
         int batches = input.Dims[0], inD = input.Dims[1], inH = input.Dims[2], inW = input.Dims[3], ic = input.Dims[4];
         int fd = filter.Dims[0], fh = filter.Dims[1], fw = filter.Dims[2], oc = filter.Dims[3];
         int od = output.Dims[1], oh = output.Dims[2], ow = output.Dims[3];
         int taps = fd * fh * fw;
+        int n = taps * oc;
         if (d.FilterSource != (nint)filter.Data || !IsConstantTensor(filter))
         {
-            if (d.FilterT.Length != taps * ic * oc) d.FilterT = new float[taps * ic * oc];
-            float* f = (float*)filter.Data;
-            for (int t = 0; t < taps; t++)
-                for (int o = 0; o < oc; o++)
-                    for (int i = 0; i < ic; i++)
-                        d.FilterT[((long)t * ic + i) * oc + o] = f[((long)t * oc + o) * ic + i];
+            d.Packed.PackRowMajorNK((float*)filter.Data, n, ic, ic);
             d.FilterSource = (nint)filter.Data;
         }
         float* outp = (float*)output.Data;
         long total = output.NumElements;
-        new Span<float>(outp, (int)total).Clear();
-        float* x = (float*)input.Data;
-        fixed (float* ft = d.FilterT)
+        new Span<float>(outp, checked((int)total)).Clear();
+        long voxels = (long)inD * inH * inW;
+        float* col = d.Col.Get<float>(voxels * n);
+        for (int b = 0; b < batches; b++)
         {
-            for (int b = 0; b < batches; b++)
-                for (int zd = 0; zd < inD; zd++)
-                    for (int zy = 0; zy < inH; zy++)
-                        for (int zx = 0; zx < inW; zx++)
+            Internal.Optimized.Gemm.Run(checked((int)voxels), n, ic, (float*)input.Data + b * voxels * ic, ic, d.Packed, col, n, null,
+                float.NegativeInfinity, float.PositiveInfinity, ctx.CpuBackendContext);
+            float* ob = outp + (long)b * od * oh * ow * oc;
+            for (int zd = 0; zd < inD; zd++)
+                for (int zy = 0; zy < inH; zy++)
+                    for (int zx = 0; zx < inW; zx++)
+                    {
+                        int ox0 = zx * p.StrideWidth - d.Padding.Width;
+                        int oy0 = zy * p.StrideHeight - d.Padding.Height;
+                        int od0 = zd * p.StrideDepth - d.Padding.Depth;
+                        float* cr = col + (((long)zd * inH + zy) * inW + zx) * n;
+                        for (int kd = 0; kd < fd; kd++)
                         {
-                            int ox0 = zx * p.StrideWidth - d.Padding.Width;
-                            int oy0 = zy * p.StrideHeight - d.Padding.Height;
-                            int od0 = zd * p.StrideDepth - d.Padding.Depth;
-                            float* xin = x + ((((long)b * inD + zd) * inH + zy) * inW + zx) * ic;
-                            for (int kd = 0; kd < fd; kd++)
+                            int oz = od0 + p.DilationDepthFactor * kd;
+                            if ((uint)oz >= (uint)od) continue;
+                            for (int ky = 0; ky < fh; ky++)
                             {
-                                int oz = od0 + p.DilationDepthFactor * kd;
-                                if ((uint)oz >= (uint)od) continue;
-                                for (int ky = 0; ky < fh; ky++)
+                                int oy = oy0 + p.DilationHeightFactor * ky;
+                                if ((uint)oy >= (uint)oh) continue;
+                                for (int kx = 0; kx < fw; kx++)
                                 {
-                                    int oy = oy0 + p.DilationHeightFactor * ky;
-                                    if ((uint)oy >= (uint)oh) continue;
-                                    for (int kx = 0; kx < fw; kx++)
-                                    {
-                                        int oxx = ox0 + p.DilationWidthFactor * kx;
-                                        if ((uint)oxx >= (uint)ow) continue;
-                                        float* dst = outp + ((((long)b * od + oz) * oh + oy) * ow + oxx) * oc;
-                                        float* frow = ft + (long)((kd * fh + ky) * fw + kx) * ic * oc;
-                                        for (int i = 0; i < ic; i++)
-                                        {
-                                            float v = xin[i];
-                                            float* fr = frow + (long)i * oc;
-                                            for (int o = 0; o < oc; o++) dst[o] += v * fr[o];
-                                        }
-                                    }
+                                    int oxx = ox0 + p.DilationWidthFactor * kx;
+                                    if ((uint)oxx >= (uint)ow) continue;
+                                    var dst = new Span<float>(ob + (((long)oz * oh + oy) * ow + oxx) * oc, oc);
+                                    System.Numerics.Tensors.TensorPrimitives.Add(dst,
+                                        new ReadOnlySpan<float>(cr + ((kd * fh + ky) * fw + kx) * oc, oc), dst);
                                 }
                             }
                         }
+                    }
         }
         float* bp = bias != null ? (float*)bias.Data : null;
         for (long i = 0; i < total; i++)

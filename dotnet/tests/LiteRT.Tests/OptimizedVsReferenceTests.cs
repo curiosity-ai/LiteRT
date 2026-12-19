@@ -254,4 +254,43 @@ public unsafe class OptimizedVsReferenceTests
         NativeMemory.AlignedFree(input.Data);
         NativeMemory.AlignedFree(output.Data);
     }
+
+    [Theory]
+    [InlineData(1, 1, 7)]
+    [InlineData(210, 4, 54)]
+    [InlineData(37, 8, 100)]
+    [InlineData(16, 3, 1)]
+    [InlineData(33, 5, 17)]
+    [InlineData(300, 7, 64)]
+    public void FloatGemmNarrowMatchesWideAndNaive(int m, int n, int k)
+    {
+        var rng = new Random(m * 31 + n * 7 + k);
+        var a = new float[m * k];
+        var w = new float[n * k];
+        var bias = new float[n];
+        for (int i = 0; i < a.Length; i++) a[i] = (float)(rng.NextDouble() * 2 - 1);
+        for (int i = 0; i < w.Length; i++) w[i] = (float)(rng.NextDouble() * 2 - 1);
+        for (int i = 0; i < n; i++) bias[i] = (float)rng.NextDouble();
+        var narrow = new float[m * n];
+        var wide = new float[m * n];
+        using var packed = new LiteRT.Runtime.Kernels.Internal.Optimized.PackedMatrix();
+        using var ctx = new LiteRT.Runtime.CpuBackendContext { MaxNumThreads = 4 };
+        fixed (float* pa = a, pw = w, pb = bias, pn = narrow, pwd = wide)
+        {
+            packed.PackRowMajorNK(pw, n, k, k);
+            LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.Run(m, n, k, pa, k, packed, pn, n, pb, -0.5f, 3f, ctx);
+            LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.ForceWide = true;
+            try { LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.Run(m, n, k, pa, k, packed, pwd, n, pb, -0.5f, 3f, ctx); }
+            finally { LiteRT.Runtime.Kernels.Internal.Optimized.Gemm.ForceWide = false; }
+        }
+        for (int i = 0; i < m; i++)
+            for (int j = 0; j < n; j++)
+            {
+                double r = bias[j];
+                for (int kk = 0; kk < k; kk++) r += (double)a[i * k + kk] * w[j * k + kk];
+                float expect = (float)Math.Min(Math.Max(r, -0.5), 3.0);
+                Assert.True(MathF.Abs(narrow[i * n + j] - expect) <= 1e-4f, $"narrow {i},{j}: {narrow[i * n + j]} vs {expect}");
+                Assert.True(MathF.Abs(wide[i * n + j] - narrow[i * n + j]) <= 1e-5f, $"wide {i},{j}");
+            }
+    }
 }

@@ -35,11 +35,19 @@ public static unsafe partial class TransposeConvKernel
     private sealed class OpData
     {
         public TfLitePaddingValues Padding;
-        public float[]? FilterT;
-        public nint FilterSource;
         public int[]? Mult, Shift;
         public int ActMin, ActMax;
         public int[] Scratch = [];
+        // optimized_ops::TransposeConvV2: HWOI weights packed as an [fh*fw*oc, ic] GEMM operand, col2im scratch.
+        public Internal.Optimized.PackedMatrix? Packed;
+        public nint PackedSource;
+        public ScratchBuffer Col, Hwoi;
+        public void Dispose()
+        {
+            Packed?.Dispose();
+            Col.Free();
+            Hwoi.Free();
+        }
     }
 
     private static int[] OutShape(TfLiteTensor shapeT) => ShapeHelpers.ReadInts(shapeT);
@@ -47,6 +55,7 @@ public static unsafe partial class TransposeConvKernel
     public static TfLiteRegistration Register() => new()
     {
         Init = (c, n, b) => new OpData(),
+        Free = (c, d) => (d as OpData)?.Dispose(),
         Prepare = (c, n) =>
         {
             bool hasBias = n.Inputs.Length == 4 && n.Inputs[3] >= 0;
@@ -104,62 +113,10 @@ public static unsafe partial class TransposeConvKernel
                 EvalInt8(data, input, weights, bias, output, p);
                 return TfLiteStatus.Ok;
             }
-            // Transposed filter [fh, fw, inC, outC] so the scatter inner loop is contiguous over outC.
-            if (data.FilterT == null || data.FilterSource != (nint)weights.Data || !IsConstantTensor(weights))
-            {
-                data.FilterT = new float[weights.NumElements];
-                float* w = (float*)weights.Data;
-                for (int oc = 0; oc < outC; oc++)
-                    for (int y = 0; y < fh; y++)
-                        for (int x = 0; x < fw; x++)
-                            for (int ic = 0; ic < inC; ic++)
-                                data.FilterT[((y * fw + x) * inC + ic) * outC + oc] = w[((oc * fh + y) * fw + x) * inC + ic];
-                data.FilterSource = (nint)weights.Data;
-            }
             int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2];
             float* o = (float*)output.Data;
-            float* i0 = (float*)input.Data;
-            new Span<float>(o, (int)output.NumElements).Clear();
-            fixed (float* ft = data.FilterT)
-            {
-                // reference_ops::TransposeConv: scatter each input value through the filter.
-                for (int b = 0; b < batches; b++)
-                    for (int iy = 0; iy < inH; iy++)
-                        for (int ix = 0; ix < inW; ix++)
-                        {
-                            int oy0 = iy * p.StrideHeight - data.Padding.Height;
-                            int ox0 = ix * p.StrideWidth - data.Padding.Width;
-                            float* ip = i0 + (((long)b * inH + iy) * inW + ix) * inC;
-                            for (int y = 0; y < fh; y++)
-                            {
-                                int oy = oy0 + y;
-                                if ((uint)oy >= (uint)outH) continue;
-                                for (int x = 0; x < fw; x++)
-                                {
-                                    int ox = ox0 + x;
-                                    if ((uint)ox >= (uint)outW) continue;
-                                    float* op = o + (((long)b * outH + oy) * outW + ox) * outC;
-                                    for (int ic = 0; ic < inC; ic++)
-                                    {
-                                        float v = ip[ic];
-                                        float* fr = ft + ((y * fw + x) * inC + ic) * outC;
-                                        int k = 0;
-                                        if (Vector.IsHardwareAccelerated)
-                                        {
-                                            var vv = new Vector<float>(v);
-                                            for (; k <= outC - Vector<float>.Count; k += Vector<float>.Count)
-                                            {
-                                                var acc = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<Vector<float>>(op + k);
-                                                acc += vv * System.Runtime.CompilerServices.Unsafe.ReadUnaligned<Vector<float>>(fr + k);
-                                                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(op + k, acc);
-                                            }
-                                        }
-                                        for (; k < outC; k++) op[k] += v * fr[k];
-                                    }
-                                }
-                            }
-                        }
-            }
+            TransposeConvV2(c, data, (float*)input.Data, (float*)weights.Data, IsConstantTensor(weights), o, batches, inH, inW, inC,
+                outH, outW, outC, fh, fw, p);
             CalculateActivationRange(p.Activation, out float min, out float max);
             long total = output.NumElements;
             float* bd = bias != null ? (float*)bias.Data : null;
@@ -175,6 +132,57 @@ public static unsafe partial class TransposeConvKernel
 
 public static unsafe partial class TransposeConvKernel
 {
+    /// <summary>
+    /// Port of optimized_ops::TransposeConvV2 (float): col[in_pixel, (y, x, oc)] = Σ_ic input · W_hwoi, one GEMM
+    /// per batch, then Col2im scatter-adds each in-bounds tap into the output.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static void TransposeConvV2(TfLiteContext c, OpData d, float* input, float* weights, bool constWeights, float* output,
+        int batches, int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, TfLiteTransposeConvParams p)
+    {
+        int taps = fh * fw;
+        int n = taps * outC;
+        d.Packed ??= new Internal.Optimized.PackedMatrix();
+        if (d.PackedSource != (nint)weights || !constWeights)
+        {
+            // OHWI -> HWOI rows of inC values.
+            float* hwoi = d.Hwoi.Get<float>((long)n * inC);
+            for (int oc = 0; oc < outC; oc++)
+                for (int t = 0; t < taps; t++)
+                    new ReadOnlySpan<float>(weights + ((long)oc * taps + t) * inC, inC).CopyTo(new Span<float>(hwoi + ((long)t * outC + oc) * inC, inC));
+            d.Packed.PackRowMajorNK(hwoi, n, inC, inC);
+            d.PackedSource = (nint)weights;
+        }
+        long rows = (long)inH * inW;
+        float* col = d.Col.Get<float>(rows * n);
+        new Span<float>(output, checked((int)((long)batches * outH * outW * outC))).Clear();
+        for (int b = 0; b < batches; b++)
+        {
+            Internal.Optimized.Gemm.Run((int)rows, n, inC, input + (long)b * rows * inC, inC, d.Packed, col, n, null,
+                float.NegativeInfinity, float.PositiveInfinity, c.CpuBackendContext);
+            float* ob = output + (long)b * outH * outW * outC;
+            for (int iy = 0; iy < inH; iy++)
+                for (int ix = 0; ix < inW; ix++)
+                {
+                    int oy0 = iy * p.StrideHeight - d.Padding.Height;
+                    int ox0 = ix * p.StrideWidth - d.Padding.Width;
+                    float* cr = col + ((long)iy * inW + ix) * n;
+                    for (int y = 0; y < fh; y++)
+                    {
+                        int oy = oy0 + y;
+                        if ((uint)oy >= (uint)outH) continue;
+                        for (int x = 0; x < fw; x++)
+                        {
+                            int ox = ox0 + x;
+                            if ((uint)ox >= (uint)outW) continue;
+                            var dst = new Span<float>(ob + ((long)oy * outW + ox) * outC, outC);
+                            System.Numerics.Tensors.TensorPrimitives.Add(dst, new ReadOnlySpan<float>(cr + (y * fw + x) * outC, outC), dst);
+                        }
+                    }
+                }
+        }
+    }
+
     /// <summary>reference_integer_ops::TransposeConv (int8, per-channel): int32 scatter, then requantize.</summary>
     private static void EvalInt8(OpData d, TfLiteTensor input, TfLiteTensor weights, TfLiteTensor? bias, TfLiteTensor output,
         TfLiteTransposeConvParams p)

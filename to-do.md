@@ -195,6 +195,11 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       float depthwise multiplier > 1 (AVX2 gather path; 9 -> 3.7 us). Remaining slower-than-builtin cases are
       tiny models dominated by per-op overhead, AudioSpectrogram (complex FFT where upstream uses a real FFT),
       uint8 depthwise with multiplier > 1 (scalar), and small-channel int16 conv (scalar dots of < 16 values).
+- [x] float TRANSPOSE_CONV and CONV_3D_TRANSPOSE as optimized_ops::TransposeConvV2 / Conv3DTranspose (HWOI-packed
+      GEMM + col2im instead of the reference scatter), CONV_3D im2col copies whole in-bounds filter rows, float GEMM
+      narrow-N kernel (N <= 8: 16 x 8 Vector256 tile instead of a mostly empty 8 x 32 one; `FloatGemmNarrowMatchesWideAndNaive`).
+      Conv3D + Conv3DTranspose model (8x16x16x16): 7.0 -> 1.64 ms at T=1 (builtin 2.0, XNNPACK 2.6), 1.23 ms at T=4;
+      transpose-conv decoder (32x32x64 -> 128x128x16): 2.2 ms vs 4.0 builtin / 2.6 XNNPACK at T=1
 - [x] Real uint8 model: upstream's `mobilenet_v1_1.0_224_quant.tflite` is bit-exact with BUILTIN_REF;
       6.6 ms vs 11.7 (builtin) / 11.9 (XNNPACK) at T=1, 1.7 ms vs 12.0 / 2.9 at T=4
 - [x] int8 / uint8 SOFTMAX: reference fixed-point exp tabulated per input difference in Prepare (bit-exact,

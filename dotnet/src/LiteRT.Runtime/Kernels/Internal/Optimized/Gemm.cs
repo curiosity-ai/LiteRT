@@ -7,6 +7,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace LiteRT.Runtime.Kernels.Internal.Optimized;
 
@@ -98,6 +99,11 @@ public static unsafe class Gemm
         float* bias, float actMin, float actMax, CpuBackendContext? ctx)
     {
         if (m == 0 || n == 0) return;
+        if (n <= 8 && NR >= 8 && Fma.IsSupported && !ForceWide)
+        {
+            RunNarrow(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx);
+            return;
+        }
         var args = new Args
         {
             M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax,
@@ -117,6 +123,135 @@ public static unsafe class Gemm
         int tasks = (int)Math.Min(totalTiles, threads * 4L);
         var task = new TilesTask { A = args };
         ctx!.ExecuteRanges(tasks, totalTiles, ref task);
+    }
+
+    /// <summary>Tests: always use the wide micro-kernels.</summary>
+    [ThreadStatic] internal static bool ForceWide;
+
+    private static readonly int NarrowRows = Use512 ? 16 : 8;
+
+    /// <summary>
+    /// N ≤ 8 (one packed panel, zero padded): the wide tiles would waste most of their lanes, so rows are
+    /// processed <see cref="NarrowRows"/> at a time against one 8-wide panel row per k (same per-output FMA order).
+    /// </summary>
+    private static void RunNarrow(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
+        float* bias, float actMin, float actMax, CpuBackendContext? ctx)
+    {
+        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax };
+        int blocks = (m + NarrowRows - 1) / NarrowRows;
+        int threads = ctx?.EffectiveNumThreads ?? 1;
+        if (threads <= 1 || 2L * m * n * k < (1 << 17) || blocks == 1)
+        {
+            NarrowBlocks(in args, 0, blocks);
+            return;
+        }
+        var task = new NarrowTask { A = args };
+        ctx!.ExecuteRanges((int)Math.Min(blocks, threads * 4L), blocks, ref task);
+    }
+
+    private struct NarrowTask : IRangeTask
+    {
+        public Args A;
+        public void Run(long start, long end) => NarrowBlocks(in A, start, end);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void NarrowBlocks(in Args g, long start, long end)
+    {
+        int nr = NR, rowsPer = NarrowRows, n = g.N, k = g.K, lda = g.Lda;
+        float* bv = stackalloc float[8];
+        for (int j = 0; j < 8; j++) bv[j] = g.Bias != null && j < n ? g.Bias[j] : 0f;
+        var bias = Vector256.Load(bv);
+        var lo = Vector256.Create(g.ActMin);
+        var hi = Vector256.Create(g.ActMax);
+        float* tmp = stackalloc float[8];
+        for (long blk = start; blk < end; blk++)
+        {
+            int m0 = (int)blk * rowsPer;
+            int rows = Math.Min(rowsPer, g.M - m0);
+            float* a0 = g.A + (long)m0 * lda;
+            if (rows == 16)
+            {
+                Vector256<float> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
+                Vector256<float> c8 = default, c9 = default, c10 = default, c11 = default, c12 = default, c13 = default, c14 = default, c15 = default;
+                float* b = g.W;
+                for (int kk = 0; kk < k; kk++, b += nr)
+                {
+                    var w = Vector256.Load(b);
+                    float* ak = a0 + kk;
+                    c0 = Fma.MultiplyAdd(Vector256.Create(ak[0]), w, c0);
+                    c1 = Fma.MultiplyAdd(Vector256.Create(ak[lda]), w, c1);
+                    c2 = Fma.MultiplyAdd(Vector256.Create(ak[2 * lda]), w, c2);
+                    c3 = Fma.MultiplyAdd(Vector256.Create(ak[3 * lda]), w, c3);
+                    c4 = Fma.MultiplyAdd(Vector256.Create(ak[4 * lda]), w, c4);
+                    c5 = Fma.MultiplyAdd(Vector256.Create(ak[5 * lda]), w, c5);
+                    c6 = Fma.MultiplyAdd(Vector256.Create(ak[6 * lda]), w, c6);
+                    c7 = Fma.MultiplyAdd(Vector256.Create(ak[7 * lda]), w, c7);
+                    c8 = Fma.MultiplyAdd(Vector256.Create(ak[8 * lda]), w, c8);
+                    c9 = Fma.MultiplyAdd(Vector256.Create(ak[9 * lda]), w, c9);
+                    c10 = Fma.MultiplyAdd(Vector256.Create(ak[10 * lda]), w, c10);
+                    c11 = Fma.MultiplyAdd(Vector256.Create(ak[11 * lda]), w, c11);
+                    c12 = Fma.MultiplyAdd(Vector256.Create(ak[12 * lda]), w, c12);
+                    c13 = Fma.MultiplyAdd(Vector256.Create(ak[13 * lda]), w, c13);
+                    c14 = Fma.MultiplyAdd(Vector256.Create(ak[14 * lda]), w, c14);
+                    c15 = Fma.MultiplyAdd(Vector256.Create(ak[15 * lda]), w, c15);
+                }
+                float* cr = g.C + (long)m0 * g.Ldc;
+                NarrowStore(c0, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c1, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c2, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c3, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c4, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c5, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c6, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c7, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c8, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c9, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c10, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c11, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c12, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c13, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c14, bias, lo, hi, cr, n, tmp); cr += g.Ldc;
+                NarrowStore(c15, bias, lo, hi, cr, n, tmp);
+                continue;
+            }
+            // Fewer rows (or the 8-row AVX2 form): two rows at a time.
+            int r = 0;
+            for (; r + 2 <= rows; r += 2)
+            {
+                Vector256<float> c0 = default, c1 = default;
+                float* b = g.W;
+                float* ar = a0 + (long)r * lda;
+                for (int kk = 0; kk < k; kk++, b += nr)
+                {
+                    var w = Vector256.Load(b);
+                    c0 = Fma.MultiplyAdd(Vector256.Create(ar[kk]), w, c0);
+                    c1 = Fma.MultiplyAdd(Vector256.Create(ar[lda + kk]), w, c1);
+                }
+                NarrowStore(c0, bias, lo, hi, g.C + (long)(m0 + r) * g.Ldc, n, tmp);
+                NarrowStore(c1, bias, lo, hi, g.C + (long)(m0 + r + 1) * g.Ldc, n, tmp);
+            }
+            for (; r < rows; r++)
+            {
+                Vector256<float> c0 = default;
+                float* b = g.W;
+                float* ar = a0 + (long)r * lda;
+                for (int kk = 0; kk < k; kk++, b += nr) c0 = Fma.MultiplyAdd(Vector256.Create(ar[kk]), Vector256.Load(b), c0);
+                NarrowStore(c0, bias, lo, hi, g.C + (long)(m0 + r) * g.Ldc, n, tmp);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void NarrowStore(Vector256<float> acc, Vector256<float> bias, Vector256<float> lo, Vector256<float> hi, float* dst, int n,
+        float* tmp)
+    {
+        var v = acc + bias;
+        v = Vector256.ConditionalSelect(Vector256.LessThan(v, lo), lo, v);
+        v = Vector256.ConditionalSelect(Vector256.LessThan(hi, v), hi, v);
+        if (n == 8) { v.Store(dst); return; }
+        v.Store(tmp);
+        for (int j = 0; j < n; j++) dst[j] = tmp[j];
     }
 
     private struct TilesTask : IRangeTask

@@ -533,40 +533,38 @@ Keras applications with random weights in float (`f_`), dynamic-range (`h_`) and
 
 | Model | XNNPACK T=1 | C# T=1 | XNNPACK T=4 | C# T=4 |
 |---|---|---|---|---|
-| mobilenet_v2 | 5.04 | **5.70** | 2.30 | **2.41** |
-| mobilenet_v2_int8 | 2.70 | **2.97** | 1.27 | **1.57** |
-| transformer | 6.02 | **6.29** | 2.82 | **4.11** |
-| transformer_int8 | 9.76 | **4.00** | 12.11 | **3.84** |
-| q_mobilenet_v1_u8 | 9.10 | **3.81** | 3.09 | **1.84** |
-| f_convnext_tiny | 26.14 | **15.22** | 5.72 | **4.13** |
-| f_densenet121 | 4.36 | **4.17** | 2.85 | **3.07** |
-| f_efficientnet_b0 | 2.18 | **2.51** | 1.58 | **1.70** |
-| f_mobilenet_v3_small | 0.31 | **0.38** | 0.36 | **0.40** |
-| f_nasnet_mobile | 28.21 | **21.74** | 14.45 | **11.66** |
-| f_resnet50 | 18.58 | **9.35** | 3.46 | **3.46** |
-| h_convnext_tiny | 37.76 | **2.93** | 12.91 | **2.55** |
-| h_densenet121 | 1.19 | **1.31** | 1.69 | **1.47** |
-| h_efficientnet_b0 | 1.97 | **1.85** | 1.91 | **1.81** |
-| h_mobilenet_v3_small | 0.30 | **0.32** | 0.34 | **0.41** |
-| h_nasnet_mobile | 20.11 | **18.29** | 13.47 | **15.43** |
-| h_resnet50 | 1.87 | **1.60** | 1.20 | **1.20** |
-| q_convnext_tiny | 39.22 | **2.38** | 15.51 | **1.67** |
-| q_densenet121 | 1.01 | **0.99** | 1.22 | **0.85** |
-| q_efficientnet_b0 | 0.98 | **1.26** | 0.92 | **1.09** |
-| q_mobilenet_v3_small | 0.71 | **0.27** | 1.13 | **0.27** |
-| q_nasnet_mobile | 69.03 | **10.72** | 38.38 | **8.72** |
-| q_resnet50 | 1.54 | **1.30** | 0.89 | **0.82** |
+| mobilenet_v2 | 4.85 | **5.06** | 2.01 | **2.31** |
+| mobilenet_v2_int8 | 2.74 | **3.04** | 1.16 | **1.47** |
+| transformer | 5.92 | **6.11** | 2.76 | **3.26** |
+| transformer_int8 | 9.70 | **4.07** | 10.43 | **3.91** |
+| q_mobilenet_v1_u8 | 8.99 | **3.83** | 2.83 | **1.82** |
+| f_convnext_tiny | 22.99 | **10.38** | 6.24 | **4.50** |
+| f_densenet121 | 4.29 | **4.05** | 2.50 | **2.99** |
+| f_efficientnet_b0 | 2.60 | **2.33** | 1.57 | **1.68** |
+| f_mobilenet_v3_small | 0.30 | **0.37** | 0.37 | **0.35** |
+| f_nasnet_mobile | 27.30 | **16.36** | 12.38 | **9.50** |
+| f_resnet50 | 8.62 | **8.64** | 3.11 | **3.08** |
+| h_convnext_tiny | 35.96 | **2.71** | 9.98 | **2.38** |
+| h_densenet121 | 1.17 | **1.33** | 1.82 | **1.45** |
+| h_efficientnet_b0 | 1.92 | **1.85** | 1.97 | **1.84** |
+| h_mobilenet_v3_small | 0.30 | **0.31** | 0.32 | **0.42** |
+| h_nasnet_mobile | 19.04 | **14.96** | 12.23 | **14.82** |
+| h_resnet50 | 1.71 | **1.56** | 1.08 | **1.29** |
+| q_convnext_tiny | 38.39 | **2.34** | 14.61 | **1.71** |
+| q_densenet121 | 1.00 | **1.02** | 1.17 | **0.97** |
+| q_efficientnet_b0 | 0.97 | **1.21** | 0.78 | **1.05** |
+| q_mobilenet_v3_small | 0.71 | **0.28** | 0.96 | **0.28** |
+| q_nasnet_mobile | 67.97 | **9.42** | 36.97 | **8.12** |
+| q_resnet50 | 1.53 | **1.37** | 0.87 | **0.84** |
 
 Against upstream's builtin kernels (`BUILTIN_WITHOUT_DEFAULT_DELEGATES`, the kernels being ported) the port is faster
-on all 23 models at 1 and 4 threads. Against XNNPACK it is faster or within 5% on 16 of 23 models at T=1 and 14 of 23
-at T=4. Remaining gaps:
-- float transformer at T=4: was 1.45x before BATCH_MATMUL / TRANSPOSE threading (now ~1.07x).
-- mobilenet_v2_int8 (1.09x / 1.23x) and q_efficientnet_b0 (1.27x / 1.18x): single layers measured alone are at or
-  ahead of XNNPACK for depthwise (112x112x32: 197 vs 239 us) and the stem conv (211 vs 301 us), but behind on
-  low-K / small-N 1x1 convolutions (56x56 144 -> 24: 66 vs 38 us; the AMX path pads K = 144 to 192), and the
-  int8 GEMM scales worse to 4 threads on those shapes.
-- small float / hybrid models (mobilenet_v3_small, 0.3-0.4 ms; 1.06-1.21x): per-op overhead; within the host's noise.
-- float EfficientNet / DenseNet / MobileNetV2 (1.05-1.15x).
+on all 23 models at 1 and 4 threads. Against XNNPACK it is faster or within 5% on 19 of 23 models at T=1 and 14 of 23
+at T=4 (T=4 readings on this shared 4-core host vary by 10-15% between runs). Remaining gaps:
+- q_efficientnet_b0 (1.24x / 1.35x) and mobilenet_v2_int8 (1.10x / 1.26x): small-N / low-K int8 1x1 GEMMs on the AMX
+  path (single layers 1.4-1.6x XNNPACK, worse at T=4) and the int8 depthwise rows.
+- hybrid models at T=4 (h_mobilenet_v3_small 1.28x, h_nasnet_mobile 1.21x, h_resnet50 1.20x) and h_densenet121 T=1 1.14x.
+- float densenet121 / mobilenet_v2 / transformer at T=4 (1.14-1.19x): thread scaling of small ops.
+- f_mobilenet_v3_small T=1 (0.3 ms, 1.23x): per-op overhead.
 
 Recent int8 work: requantization folded into one 64-bit rounding shift (`Requantize.Params`), masked partial-panel
 epilogue, 8x32 VNNI tile, A rows (flip / im2col) built inside the GEMM tiles, paired-tap int8 depthwise

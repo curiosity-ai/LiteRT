@@ -99,7 +99,7 @@ public static unsafe class DepthwiseConvKernel
         var output = GetOutput(context, node, 0);
         if (input.Type == TfLiteType.Float32 && filter.Type != TfLiteType.Float32)
         {
-            HybridDepthwise.Eval(p, data.Padding, data.DepthMultiplier, input, filter, bias, output, data.Hybrid!);
+            HybridDepthwise.Eval(p, data.Padding, data.DepthMultiplier, input, filter, bias, output, data.Hybrid!, context.CpuBackendContext);
             return TfLiteStatus.Ok;
         }
         if (input.Type == TfLiteType.Int16)

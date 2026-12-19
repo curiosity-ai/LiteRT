@@ -285,6 +285,11 @@ internal static unsafe class HybridConv
         public long ImageCapacity;
         public byte* Col;
         public long ColCapacity;
+        /// <summary>Grouped convolution with one input and one output channel per group: the filter transposed to the
+        /// depthwise layout [fh, fw, C], run by the vectorized hybrid depthwise kernel.</summary>
+        public sbyte[]? DepthwiseWeights;
+        public nint DepthwiseSource;
+        public HybridDepthwise.Data? Depthwise;
 
         public void Dispose()
         {
@@ -339,6 +344,12 @@ internal static unsafe class HybridConv
     {
         if (d.Groups != 1)
         {
+            if (d.Groups == input.Dims[3] && filter.Dims[3] == 1 && filter.Dims[0] == d.Groups && Avx512BW.IsSupported &&
+                !HybridDepthwise.ForceReference && !ForceGroupedReference)
+            {
+                EvalDepthwiseLike(c, p, pad, input, filter, bias, output, d);
+                return;
+            }
             EvalGroupedReference(p, pad, input, filter, bias, output, d);
             return;
         }
@@ -434,6 +445,37 @@ internal static unsafe class HybridConv
         }
     }
 
+    /// <summary>Tests: run grouped hybrid convolutions on the reference loop (per thread).</summary>
+    [ThreadStatic] internal static bool ForceGroupedReference;
+
+    /// <summary>
+    /// Grouped convolution with one input and one output channel per group is a depthwise convolution: the same
+    /// integer tap sums (exact), and the reference's float order (acc · per_channel_scale) · input_scale + bias.
+    /// </summary>
+    private static void EvalDepthwiseLike(TfLiteContext c, TfLiteConvParams p, TfLitePaddingValues pad, TfLiteTensor input,
+        TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output, Data d)
+    {
+        int ch = filter.Dims[0], fh = filter.Dims[1], fw = filter.Dims[2], taps = fh * fw;
+        bool constant = IsConstantTensor(filter);
+        if (d.DepthwiseWeights == null || d.DepthwiseSource != (nint)filter.Data || !constant)
+        {
+            d.DepthwiseWeights ??= new sbyte[taps * ch];
+            sbyte* src = (sbyte*)filter.Data;
+            for (int o = 0; o < ch; o++)
+                for (int t = 0; t < taps; t++) d.DepthwiseWeights[(long)t * ch + o] = src[(long)o * taps + t];
+            d.DepthwiseSource = (nint)filter.Data;
+            d.Depthwise = new HybridDepthwise.Data();
+        }
+        var dp = new TfLiteDepthwiseConvParams
+        {
+            Padding = p.Padding, StrideWidth = p.StrideWidth, StrideHeight = p.StrideHeight, DepthMultiplier = 1,
+            Activation = p.Activation, DilationWidthFactor = p.DilationWidthFactor, DilationHeightFactor = p.DilationHeightFactor,
+        };
+        fixed (sbyte* w = d.DepthwiseWeights)
+            HybridDepthwise.EvalCore(dp, pad, 1, input, w, constant, fh, fw, d.Gemm.PerChannelScale!, bias, output, d.Depthwise!,
+                c.CpuBackendContext, scaleChannelFirst: true);
+    }
+
     /// <summary>reference_ops::HybridConvPerChannel (used upstream for grouped hybrid convolutions).</summary>
     private static void EvalGroupedReference(TfLiteConvParams p, TfLitePaddingValues pad, TfLiteTensor input, TfLiteTensor filter,
         TfLiteTensor? bias, TfLiteTensor output, Data d)
@@ -515,7 +557,8 @@ internal static unsafe class HybridDepthwise
     /// </summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static void EvalVec(TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, byte* q, int zp, float sf, float[] pcs, float* bias,
-        float* outB, Data d, int inH, int inW, int c, int fh, int fw, int outH, int outW, float actMin, float actMax)
+        float* outB, Data d, int inH, int inW, int c, int fh, int fw, int outH, int outW, float actMin, float actMax,
+        CpuBackendContext? ctx, bool scaleChannelFirst)
     {
         var off = Vector512.Create(-128 - zp);
         var vsf = Vector512.Create(sf);
@@ -567,68 +610,105 @@ internal static unsafe class HybridDepthwise
                             Avx512BW.PermuteVar32x16x2(x0, InterleaveIdx, x1).AsInt32().Store(dst + ch);
                         }
                     }
-                long step = (long)sw * cp;
-                // Channel group outermost: one group's input rows (fh x wp x 64 bytes) stay in L1 across output rows.
-                for (int c0 = 0; c0 < c; c0 += 16)
+                var task = new DwTask
                 {
-                    int cl = Math.Min(16, c - c0);
-                    var vps = Vector512.Load(ps + c0);
-                    var vb = Vector512.Load(bp + c0);
-                    for (int oy = 0; oy < outH; oy++)
+                    InPairs = inPairs, FPairs = fpairs, Ps = ps, Bp = bp, Out = outB, C = c, Cp = cp, Fh = fh, Pairs = pairs,
+                    OutH = outH, OutW = outW, InH = inH, Wp = wp, Sw = sw, Sh = p.StrideHeight, Dh = p.DilationHeightFactor,
+                    PadH = pad.Height, Dxw = dxw, Sf = sf, ActMin = actMin, ActMax = actMax, ScaleChannelFirst = scaleChannelFirst,
+                };
+                int blocks = (c + 15) / 16;
+                int threads = ctx?.EffectiveNumThreads ?? 1;
+                long work = (long)outH * outW * c * fh * fw;
+                if (threads <= 1 || blocks == 1 || work < 1 << 16) task.Run(0, blocks);
+                else ctx!.ExecuteRanges(Math.Min(blocks, threads), blocks, ref task);
+            }
+        }
+    }
+
+    /// <summary>The per-channel-block part of <see cref="EvalVec"/> (blocks of 16 channels split across threads).</summary>
+    private struct DwTask : IRangeTask
+    {
+        public int* InPairs, FPairs;
+        public float* Ps, Bp, Out;
+        public int C, Cp, Fh, Pairs, OutH, OutW, InH, Wp, Sw, Sh, Dh, PadH;
+        public long Dxw;
+        public float Sf, ActMin, ActMax;
+        public bool ScaleChannelFirst;
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        public readonly void Run(long start, long end)
+        {
+            int* inPairs = InPairs, fpairs = FPairs;
+            float* ps = Ps, bp = Bp, outB = Out;
+            int c = C, cp = Cp, fh = Fh, pairs = Pairs, outH = OutH, outW = OutW, inH = InH, wp = Wp, sw = Sw, sh = Sh, dh = Dh, padH = PadH;
+            long dxw = Dxw, step = (long)sw * cp;
+            bool chFirst = ScaleChannelFirst;
+            var vsf = Vector512.Create(Sf);
+            var vmin = Vector512.Create(ActMin);
+            var vmax = Vector512.Create(ActMax);
+            // Channel group outermost: one group's input rows (fh x wp x 64 bytes) stay in L1 across output rows.
+            for (int c0 = (int)start * 16; c0 < c && c0 < end * 16; c0 += 16)
+            {
+                int cl = Math.Min(16, c - c0);
+                var vps = Vector512.Load(ps + c0);
+                var vb = Vector512.Load(bp + c0);
+                for (int oy = 0; oy < outH; oy++)
+                {
+                    int iy0 = oy * sh - padH;
+                    int ox = 0;
+                    for (; ox + 4 <= outW; ox += 4)
                     {
-                        int iy0 = oy * p.StrideHeight - pad.Height;
-                        int ox = 0;
-                        for (; ox + 4 <= outW; ox += 4)
+                        Vector512<int> a0 = default, a1 = default, a2 = default, a3 = default;
+                        for (int ky = 0; ky < fh; ky++)
                         {
-                            Vector512<int> a0 = default, a1 = default, a2 = default, a3 = default;
-                            for (int ky = 0; ky < fh; ky++)
+                            int iy = iy0 + ky * dh;
+                            if ((uint)iy >= (uint)inH) continue;
+                            int* row = inPairs + ((long)iy * wp + ox * sw) * cp + c0;
+                            int* fp = fpairs + (long)ky * pairs * cp + c0;
+                            for (int pi = 0; pi < pairs; pi++)
                             {
-                                int iy = iy0 + ky * p.DilationHeightFactor;
-                                if ((uint)iy >= (uint)inH) continue;
-                                int* row = inPairs + ((long)iy * wp + ox * sw) * cp + c0;
-                                int* fp = fpairs + (long)ky * pairs * cp + c0;
-                                for (int pi = 0; pi < pairs; pi++)
-                                {
-                                    var f = Vector512.Load(fp + (long)pi * cp).AsInt16();
-                                    int* r = row + 2L * pi * dxw;
-                                    a0 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r).AsInt16(), f);
-                                    a1 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r + step).AsInt16(), f);
-                                    a2 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r + 2 * step).AsInt16(), f);
-                                    a3 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r + 3 * step).AsInt16(), f);
-                                }
+                                var f = Vector512.Load(fp + (long)pi * cp).AsInt16();
+                                int* r = row + 2L * pi * dxw;
+                                a0 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r).AsInt16(), f);
+                                a1 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r + step).AsInt16(), f);
+                                a2 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r + 2 * step).AsInt16(), f);
+                                a3 += Avx512BW.MultiplyAddAdjacent(Vector512.Load(r + 3 * step).AsInt16(), f);
                             }
-                            float* o = outB + ((long)oy * outW + ox) * c + c0;
-                            StoreHybrid(o, a0, vsf, vps, vb, vmin, vmax, cl);
-                            StoreHybrid(o + c, a1, vsf, vps, vb, vmin, vmax, cl);
-                            StoreHybrid(o + 2 * c, a2, vsf, vps, vb, vmin, vmax, cl);
-                            StoreHybrid(o + 3 * c, a3, vsf, vps, vb, vmin, vmax, cl);
                         }
-                        for (; ox < outW; ox++)
+                        float* o = outB + ((long)oy * outW + ox) * c + c0;
+                        StoreHybrid(o, a0, vsf, vps, vb, vmin, vmax, cl, chFirst);
+                        StoreHybrid(o + c, a1, vsf, vps, vb, vmin, vmax, cl, chFirst);
+                        StoreHybrid(o + 2 * c, a2, vsf, vps, vb, vmin, vmax, cl, chFirst);
+                        StoreHybrid(o + 3 * c, a3, vsf, vps, vb, vmin, vmax, cl, chFirst);
+                    }
+                    for (; ox < outW; ox++)
+                    {
+                        var acc = Vector512<int>.Zero;
+                        for (int ky = 0; ky < fh; ky++)
                         {
-                            var acc = Vector512<int>.Zero;
-                            for (int ky = 0; ky < fh; ky++)
-                            {
-                                int iy = iy0 + ky * p.DilationHeightFactor;
-                                if ((uint)iy >= (uint)inH) continue;
-                                int* row = inPairs + ((long)iy * wp + ox * sw) * cp + c0;
-                                int* fp = fpairs + (long)ky * pairs * cp + c0;
-                                for (int pi = 0; pi < pairs; pi++)
-                                    acc += Avx512BW.MultiplyAddAdjacent(Vector512.Load(row + 2L * pi * dxw).AsInt16(), Vector512.Load(fp + (long)pi * cp).AsInt16());
-                            }
-                            StoreHybrid(outB + ((long)oy * outW + ox) * c + c0, acc, vsf, vps, vb, vmin, vmax, cl);
+                            int iy = iy0 + ky * dh;
+                            if ((uint)iy >= (uint)inH) continue;
+                            int* row = inPairs + ((long)iy * wp + ox * sw) * cp + c0;
+                            int* fp = fpairs + (long)ky * pairs * cp + c0;
+                            for (int pi = 0; pi < pairs; pi++)
+                                acc += Avx512BW.MultiplyAddAdjacent(Vector512.Load(row + 2L * pi * dxw).AsInt16(), Vector512.Load(fp + (long)pi * cp).AsInt16());
                         }
+                        StoreHybrid(outB + ((long)oy * outW + ox) * c + c0, acc, vsf, vps, vb, vmin, vmax, cl, chFirst);
                     }
                 }
             }
         }
     }
 
-    /// <summary>(acc · input_scale) · per_channel_scale + bias, clamped (the optimized kernel's float order).</summary>
+    /// <summary>Scaled accumulator + bias, clamped (float order per <paramref name="channelScaleFirst"/>).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void StoreHybrid(float* o, Vector512<int> acc, Vector512<float> sf, Vector512<float> pcs, Vector512<float> bias,
-        Vector512<float> vmin, Vector512<float> vmax, int cl)
+        Vector512<float> vmin, Vector512<float> vmax, int cl, bool channelScaleFirst)
     {
-        var v = Vector512.ConvertToSingle(acc) * sf * pcs + bias;
+        // Depthwise (optimized DepthwiseConvHybridPerChannel): (acc · sf) · pcs; grouped conv (reference
+        // HybridConvPerChannel): (acc · pcs) · sf.
+        var a = Vector512.ConvertToSingle(acc);
+        var v = (channelScaleFirst ? a * pcs * sf : a * sf * pcs) + bias;
         v = Vector512.Min(Vector512.Max(v, vmin), vmax);
         if (cl == 16) v.Store(o);
         else Avx512F.MaskStore(o, DepthwiseConvKernel.PartialMask(cl), v);
@@ -702,37 +782,45 @@ internal static unsafe class HybridDepthwise
     }
 
     public static void Eval(TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int depthMultiplier, TfLiteTensor input,
-        TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output, Data d)
+        TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output, Data d, CpuBackendContext? ctx = null) =>
+        EvalCore(p, pad, depthMultiplier, input, (sbyte*)filter.Data, IsConstantTensor(filter), filter.Dims[1], filter.Dims[2],
+            filter.Quantization.Affine!.Scale, bias, output, d, ctx, scaleChannelFirst: false);
+
+    /// <summary>
+    /// The kernel on weights <paramref name="w"/> in depthwise layout [fh, fw, outC]; <paramref name="scaleChannelFirst"/>
+    /// selects the float order of the grouped-convolution reference (HybridConvPerChannel) for CONV_2D callers.
+    /// </summary>
+    internal static void EvalCore(TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int depthMultiplier, TfLiteTensor input,
+        sbyte* w, bool constWeights, int fh, int fw, float[] pcs, TfLiteTensor? bias, TfLiteTensor output, Data d,
+        CpuBackendContext? ctx, bool scaleChannelFirst)
     {
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
-        int fh = filter.Dims[1], fw = filter.Dims[2];
         int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
-        float[] pcs = filter.Quantization.Affine!.Scale;
-        if (d.FilterSource != (nint)filter.Data || !IsConstantTensor(filter))
+        if (d.FilterSource != (nint)w || !constWeights)
         {
             int taps = fh * fw;
             if (d.Filter32.Length != taps * outC) d.Filter32 = new int[taps * outC];
-            for (int i = 0; i < taps * outC; i++) d.Filter32[i] = ((sbyte*)filter.Data)[i];
+            for (int i = 0; i < taps * outC; i++) d.Filter32[i] = w[i];
             int outCp = (outC + 15) & ~15;
             d.OutCp = outCp;
             d.Filter16 = new int[taps * outCp];
             for (int t = 0; t < taps; t++)
                 for (int ch = 0; ch < outC; ch++)
-                    d.Filter16[t * outCp + ch] = (ushort)(short)((sbyte*)filter.Data)[(long)t * outC + ch];
+                    d.Filter16[t * outCp + ch] = (ushort)(short)w[(long)t * outC + ch];
             int pairs = (fw + 1) / 2;
             d.FilterPairs = new int[fh * pairs * outCp];
             for (int y = 0; y < fh; y++)
                 for (int pi = 0; pi < pairs; pi++)
                     for (int ch = 0; ch < outC; ch++)
                     {
-                        int f0 = ((sbyte*)filter.Data)[((long)y * fw + 2 * pi) * outC + ch];
-                        int f1 = 2 * pi + 1 < fw ? ((sbyte*)filter.Data)[((long)y * fw + 2 * pi + 1) * outC + ch] : 0;
+                        int f0 = w[((long)y * fw + 2 * pi) * outC + ch];
+                        int f1 = 2 * pi + 1 < fw ? w[((long)y * fw + 2 * pi + 1) * outC + ch] : 0;
                         d.FilterPairs[((long)y * pairs + pi) * outCp + ch] = (ushort)(short)f0 | ((ushort)(short)f1 << 16);
                     }
             d.PcsP = new float[outCp];
             pcs.CopyTo(d.PcsP, 0);
             d.BiasP = new float[outCp];
-            d.FilterSource = (nint)filter.Data;
+            d.FilterSource = (nint)w;
         }
         int imageSize = inH * inW * inC;
         if (d.Input32.Length < inH * inW * outC) d.Input32 = new int[inH * inW * outC];
@@ -756,7 +844,7 @@ internal static unsafe class HybridDepthwise
                     Array.Clear(d.BiasP);
                     if (biasP != null) new ReadOnlySpan<float>(biasP, outC).CopyTo(d.BiasP);
                     EvalVec(p, pad, qp, zp, sf, d.PcsP, null, (float*)output.Data + (long)b * outH * outW * outC, d, inH, inW, outC, fh, fw,
-                        outH, outW, actMin, actMax);
+                        outH, outW, actMin, actMax, ctx, scaleChannelFirst);
                     continue;
                 }
                 for (int px = 0; px < inH * inW; px++)

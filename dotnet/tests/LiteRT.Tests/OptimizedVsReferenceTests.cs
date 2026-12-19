@@ -56,6 +56,57 @@ public unsafe class OptimizedVsReferenceTests
         return t;
     }
 
+    /// <summary>Grouped hybrid CONV_2D with one channel per group on the depthwise kernel == reference loop, bit for bit.</summary>
+    [Theory]
+    [InlineData(7, 7, 96, 1, 1, 1)]
+    [InlineData(3, 3, 40, 2, 1, 4)]
+    [InlineData(5, 5, 17, 1, 2, 4)]
+    public void HybridGroupedConvDepthwiseMatchesReference(int fh, int fw, int c, int stride, int dilation, int threads)
+    {
+        if (!System.Runtime.Intrinsics.X86.Avx512BW.IsSupported) return;
+        var rng = new Random(fh * 100 + c);
+        int h = 13, w = 21;
+        var input = NewTensor(TfLiteType.Float32, [1, h, w, c], 4);
+        var filter = NewTensor(TfLiteType.Int8, [c, fh, fw, 1], 1);
+        var bias = NewTensor(TfLiteType.Float32, [c], 4);
+        var scales = new float[c];
+        for (int i = 0; i < c; i++) scales[i] = (float)(0.001 + rng.NextDouble() * 0.05);
+        filter.Quantization = new TfLiteQuantization
+        {
+            Type = TfLiteQuantizationType.AffineQuantization,
+            Params = new TfLiteAffineQuantization { Scale = scales, ZeroPoint = new int[c], QuantizedDimension = 0 },
+        };
+        for (int i = 0; i < h * w * c; i++) ((float*)input.Data)[i] = (float)(rng.NextDouble() * 4 - 1.5);
+        for (int i = 0; i < fh * fw * c; i++) ((sbyte*)filter.Data)[i] = (sbyte)rng.Next(-127, 128);
+        for (int i = 0; i < c; i++) ((float*)bias.Data)[i] = (float)(rng.NextDouble() - 0.5);
+        var p = new TfLiteConvParams
+        {
+            Padding = TfLitePadding.Same, StrideHeight = stride, StrideWidth = stride,
+            DilationHeightFactor = dilation, DilationWidthFactor = dilation, Activation = TfLiteFusedActivation.Relu6,
+        };
+        var pad = PaddingUtil.ComputePaddingHeightWidth(stride, stride, dilation, dilation, h, w, fh, fw, TfLitePadding.Same,
+            out int outH, out int outW);
+        var outVec = NewTensor(TfLiteType.Float32, [1, outH, outW, c], 4);
+        var outRef = NewTensor(TfLiteType.Float32, [1, outH, outW, c], 4);
+        using var cpu = new CpuBackendContext { MaxNumThreads = threads };
+        using var sg = new Subgraph(new DefaultErrorReporter(), [], cpu, 0);
+        using (var d = new HybridConv.Data())
+        {
+            HybridConv.Prepare(filter, c, d);
+            HybridConv.Eval(sg.Context, p, pad, input, filter, bias, outVec, d);
+        }
+        HybridConv.ForceGroupedReference = true;
+        try
+        {
+            using var d = new HybridConv.Data();
+            HybridConv.Prepare(filter, c, d);
+            HybridConv.Eval(sg.Context, p, pad, input, filter, bias, outRef, d);
+        }
+        finally { HybridConv.ForceGroupedReference = false; }
+        Assert.Equal(new ReadOnlySpan<float>(outRef.Data, outH * outW * c).ToArray(), new ReadOnlySpan<float>(outVec.Data, outH * outW * c).ToArray());
+        foreach (var t in new[] { input, filter, bias, outVec, outRef }) NativeMemory.AlignedFree(t.Data);
+    }
+
     [Theory]
     [InlineData(7, 7, 32, 2, 1)]
     [InlineData(5, 5, 11, 1, 1)]

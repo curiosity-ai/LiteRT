@@ -321,6 +321,10 @@ CPU: closing the XNNPACK gap (in progress)
       slices of every row, and the following depthwise read them from other cores). MobileNetV2 T=4 in-order 3.0 ->
       2.26 ms; interleaved T=4 vs XNNPACK: mobilenet_v2 2.49 vs 1.98 (was 3.37 vs 2.13), f_resnet50 3.38 vs 3.32,
       f_densenet121 2.98 vs 2.84, transformer 3.76 vs 3.01
+- [x] Grouped hybrid CONV_2D with one input / output channel per group (ConvNeXt's 7x7 depthwise layers) runs on
+      the vectorized hybrid depthwise kernel (filter transposed once; the reference's (acc · pcs) · sf float order,
+      bit-identical: `HybridGroupedConvDepthwiseMatchesReference`) instead of the serial reference loop; the hybrid
+      depthwise kernel splits channel blocks across threads. h_convnext_tiny T=1 18.6 -> 2.9 ms (XNNPACK 37.3)
 - Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
   f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
   mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7
@@ -457,7 +461,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1497 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1500 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

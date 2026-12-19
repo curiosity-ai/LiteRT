@@ -49,7 +49,11 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] Sparse FULLY_CONNECTED kernels (float random / 1x4, int8 1x16; `FullyConnectedSparse.cs`, bit-exact scalar order)
 - [x] String tensors (`string_util`): `StringUtil` / `DynamicBuffer`; string paths of RESHAPE, SQUEEZE, GATHER,
   GATHER_ND, TILE, SLICE, STRIDED_SLICE, FILL, EQUAL / NOT_EQUAL (golden `string_*`)
-- [~] External buffers / buffers beyond 2 GB (`Buffer.offset/size` handled; `external_buffer` not)
+- [x] External buffers / buffers beyond 2 GB: `Buffer.offset/size`; schema v3d `ExternalBuffer` / `ExternalBufferGroup`
+      (the builder records `Subgraph.ExternalTensorBufferIds` like upstream; `CompiledModel` maps each group file
+      relative to the model directory and binds the slices as kTfLiteMmapRo before allocation, as
+      RestoreExternalWeightsForCpu; slices bounds-checked). `tools/golden/externalize_weights.py`, tests
+      `ExternalWeightsAreBound`, `MissingExternalWeightFileIsReported`
 - [x] Profiler hooks: `Profiler` / `ProfileEventType` (core/api/profiler.h), `SubgraphAwareProfiler`, scoped "Invoke" /
       "AllocateTensors" / per-operator events in `Subgraph`, `Interpreter.SetProfiler`, `ProfileBuffer` + `BufferedProfiler`
       (profiling/), `EventSourceProfiler` ("LiteRT" EventSource); allocation-free while profiling; the benchmark tool's
@@ -318,7 +322,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1425 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1427 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

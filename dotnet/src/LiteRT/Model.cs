@@ -60,7 +60,11 @@ public sealed class Model : IDisposable
     /// <summary>Upstream <c>kDefaultSignatureKey</c>.</summary>
     public const string DefaultSignatureKey = "<placeholder signature>";
 
-    public static Model CreateFromFile(string path) => new(FlatBufferModel.VerifyAndBuildFromFile(path));
+    public static Model CreateFromFile(string path) =>
+        new(FlatBufferModel.VerifyAndBuildFromFile(path)) { Directory = Path.GetDirectoryName(Path.GetFullPath(path)) };
+
+    /// <summary>Directory of the model file (upstream <c>model_directory_</c>): relative external weight paths resolve against it.</summary>
+    public string? Directory { get; private init; }
     public static Model CreateFromBuffer(ReadOnlySpan<byte> buffer) => new(FlatBufferModel.VerifyAndBuildFromBuffer(buffer));
 
     public IReadOnlyList<Signature> Signatures => _signatures;

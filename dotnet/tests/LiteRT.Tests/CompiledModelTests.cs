@@ -338,4 +338,44 @@ public class CompiledModelTests
         var output = interpreter.OutputTensor(0).AsSpan<float>();
         for (int i = 0; i < outputSize; i++) Assert.True(MathF.Abs(output[i] - expected[i]) <= 1e-4f * MathF.Max(1, MathF.Abs(expected[i])));
     }
+
+    private static string TestData(string rel) => Path.Combine(AppContext.BaseDirectory, "testdata", rel);
+
+    /// <summary>
+    /// e2e_cnn with every constant moved to an external weight file (tools/golden/externalize_weights.py): the
+    /// weights are mapped and bound before allocation, so the outputs equal upstream's for the original model.
+    /// </summary>
+    [Fact]
+    public void ExternalWeightsAreBound()
+    {
+        var io = Npz.Load(Golden("e2e_cnn.npz"));
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(TestData("external_weights/e2e_cnn_ext.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        Assert.NotEmpty(compiled.Interpreter.PrimarySubgraph.ExternalTensorBufferIds);
+        var inputs = compiled.CreateInputBuffers();
+        var outputs = compiled.CreateOutputBuffers();
+        inputs[0].Write<byte>(io["input_0"].Data);
+        compiled.Run(inputs, outputs);
+        var expected = io["output_0"].AsFloat();
+        var actual = outputs[0].ToArray<float>();
+        for (int k = 0; k < expected.Length; k++) Assert.True(Math.Abs(expected[k] - actual[k]) < 1e-4, $"[{k}]: {expected[k]} vs {actual[k]}");
+        foreach (var b in inputs.Concat(outputs)) b.Dispose();
+    }
+
+    [Fact]
+    public void MissingExternalWeightFileIsReported()
+    {
+        string dir = Directory.CreateTempSubdirectory("litert_ext").FullName;
+        try
+        {
+            string path = Path.Combine(dir, "e2e_cnn_ext.tflite");
+            File.Copy(TestData("external_weights/e2e_cnn_ext.tflite"), path);
+            using var env = Environment.Create();
+            using var model = Model.CreateFromFile(path);
+            var e = Assert.Throws<LiteRtException>(() => CompiledModel.Create(env, model));
+            Assert.Equal(LiteRtStatus.ErrorFileIO, e.Status);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
 }

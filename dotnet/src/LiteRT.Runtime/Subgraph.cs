@@ -219,10 +219,18 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         return new TfLiteQuantizationParams { Scale = a.Scale[0], ZeroPoint = a.ZeroPoint.Length > 0 ? a.ZeroPoint[0] : 0 };
     }
 
+    /// <summary>
+    /// Port of <c>tensor_external_buffer_ids_</c> / <c>GetExternalTensorBufferIdentifiers</c>: tensor index → id of the
+    /// <c>ExternalBuffer</c> that holds its constant data (bound by LiteRT's CompiledModel; see ExternalWeightLoader).
+    /// </summary>
+    public Dictionary<int, uint> ExternalTensorBufferIds { get; } = [];
+
     /// <summary>Port of <c>SetTensorParametersReadOnly</c>.</summary>
     public void SetTensorParametersReadOnly(int tensorIndex, TfLiteType type, string? name, int[] dims,
-        TfLiteQuantization quantization, byte* buffer, long bytes, object? allocation, TfLiteSparsity? sparsity = null)
+        TfLiteQuantization quantization, byte* buffer, long bytes, object? allocation, TfLiteSparsity? sparsity = null,
+        uint externalBufferId = 0)
     {
+        if (externalBufferId != 0) ExternalTensorBufferIds[tensorIndex] = externalBufferId;
         if (_state == State.InvokableAndImmutable)
             throw new TfLiteException("SetTensorParametersReadOnly is disallowed when graph is immutable.");
         if (type != TfLiteType.String && type != TfLiteType.Resource && type != TfLiteType.Variant && sparsity == null)
@@ -251,8 +259,9 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
 
     /// <summary>Port of <c>SetTensorParametersReadWrite</c>.</summary>
     public void SetTensorParametersReadWrite(int tensorIndex, TfLiteType type, string? name, int[] dims,
-        TfLiteQuantization quantization, bool isVariable = false, int[]? dimsSignature = null)
+        TfLiteQuantization quantization, bool isVariable = false, int[]? dimsSignature = null, uint externalBufferId = 0)
     {
+        if (externalBufferId != 0) ExternalTensorBufferIds[tensorIndex] = externalBufferId;
         if (_state == State.InvokableAndImmutable)
             throw new TfLiteException("SetTensorParametersReadWrite is disallowed when graph is immutable.");
         long required = 0;

@@ -18,6 +18,7 @@ public sealed unsafe class CompiledModel : IDisposable
     // Per (subgraph, tensor index): the memory currently bound as a custom allocation.
     private readonly Dictionary<(Subgraph, int), (nint Ptr, long Bytes)> _bound = [];
     private readonly Dictionary<(Subgraph, int), (nint Ptr, long Capacity)> _staging = [];
+    private readonly ExternalWeightLoader? _externalWeights;
 
     private CompiledModel(Model model, Options options)
     {
@@ -31,6 +32,18 @@ public sealed unsafe class CompiledModel : IDisposable
                 resolver.AddCustom(k.OpName, CustomOpDispatcher.Create(k), k.OpVersion, k.OpVersion);
             _interpreter = new InterpreterBuilder(model.FlatBuffer, resolver, _errors)
                 .SetNumThreads(options.Cpu.NumThreads).Build();
+            // Constants stored in external weight files are bound before the first AllocateTensors.
+            try
+            {
+                _externalWeights = ExternalWeightLoader.Create(model);
+                _externalWeights?.Bind(_interpreter);
+            }
+            catch
+            {
+                _externalWeights?.Dispose();
+                _interpreter.Dispose();
+                throw;
+            }
         }
         catch (TfLiteException e)
         {
@@ -296,6 +309,7 @@ public sealed unsafe class CompiledModel : IDisposable
     public void Dispose()
     {
         _interpreter.Dispose();
+        _externalWeights?.Dispose();
         foreach (var p in _staging.Values) if (p.Ptr != 0) System.Runtime.InteropServices.NativeMemory.AlignedFree((void*)p.Ptr);
         _staging.Clear();
     }

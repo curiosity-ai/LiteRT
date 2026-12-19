@@ -229,7 +229,7 @@ public sealed unsafe class InterpreterBuilder
             }
             else
             {
-                subgraph.SetTensorParametersReadWrite(i, type, name, dims, quant, t.IsVariable, dimsSignature);
+                subgraph.SetTensorParametersReadWrite(i, type, name, dims, quant, t.IsVariable, dimsSignature, t.ExternalBuffer);
             }
         }
     }

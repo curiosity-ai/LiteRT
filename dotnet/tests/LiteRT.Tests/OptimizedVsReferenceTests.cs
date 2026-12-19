@@ -173,4 +173,40 @@ public unsafe class OptimizedVsReferenceTests
             foreach (var t in new[] { input, filter, bias, outVec, outRef }) NativeMemory.AlignedFree(t.Data);
         }
     }
+
+    [Fact]
+    public void AffineQuantizeInt8VectorMatchesScalar()
+    {
+        var rng = new Random(5);
+        const int n = 4096;
+        float* src = (float*)NativeMemory.AlignedAlloc(n * 4, 64);
+        sbyte* dst = (sbyte*)NativeMemory.AlignedAlloc(n, 64);
+        try
+        {
+            foreach (float scale in new[] { 0.1f, 0.0039215686f, 1f, 3e-5f })
+                foreach (int zp in new[] { 0, -128, 17, 127 })
+                {
+                    for (int i = 0; i < n; i++)
+                        src[i] = (i % 7) switch
+                        {
+                            0 => (rng.Next(-600, 600) + 0.5f) * scale, // ties
+                            1 => float.NaN,
+                            2 => (rng.Next(2) == 0 ? -1 : 1) * 3e38f,
+                            3 => MathF.BitIncrement((rng.Next(-300, 300) + 0.5f) * scale),
+                            _ => (float)(rng.NextDouble() * 400 - 200) * scale,
+                        };
+                    long done = QuantizeKernel.AffineQuantizeInt8Vec(src, dst, n, scale, zp, -128, 127);
+                    for (long i = 0; i < done; i++)
+                    {
+                        int v = (int)QuantizationUtil.TfLiteRound(src[i] / scale) + zp;
+                        Assert.Equal((sbyte)Math.Min(Math.Max(v, -128), 127), dst[i]);
+                    }
+                }
+        }
+        finally
+        {
+            NativeMemory.AlignedFree(src);
+            NativeMemory.AlignedFree(dst);
+        }
+    }
 }

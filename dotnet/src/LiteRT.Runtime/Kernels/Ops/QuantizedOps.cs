@@ -115,7 +115,8 @@ public static unsafe class QuantizeKernel
                 // reference_ops::AffineQuantize: round(val / (float)scale) + zp, clamped.
                 float scale = (float)(double)output.Params.Scale;
                 float* src = (float*)input.Data;
-                for (long i = 0; i < count; i++)
+                long i0 = output.Type == TfLiteType.Int8 ? AffineQuantizeInt8Vec(src, (sbyte*)output.Data, count, scale, zp, min, max) : 0;
+                for (long i = i0; i < count; i++)
                 {
                     int v = (int)TfLiteRound(src[i] / scale) + zp;
                     Store(output, i, Math.Min(Math.Max(v, min), max));
@@ -132,6 +133,34 @@ public static unsafe class QuantizeKernel
             return TfLiteStatus.Ok;
         },
     };
+
+    /// <summary>
+    /// Vectorized reference_ops::AffineQuantize to int8 for the leading multiple of 16 elements; returns how
+    /// many were done. Same ops lane-wise as the scalar loop: IEEE division, round half away from zero
+    /// (trunc, then ±1 when |frac| ≥ 0.5), saturating float→int conversion like the scalar (int) cast,
+    /// wrapping + zp, clamp.
+    /// </summary>
+    internal static long AffineQuantizeInt8Vec(float* src, sbyte* dst, long count, float scale, int zp, int min, int max)
+    {
+        if (!Avx512F.IsSupported) return 0;
+        var vs = Vector512.Create(scale);
+        var vzp = Vector512.Create(zp);
+        var vmin = Vector512.Create(min);
+        var vmax = Vector512.Create(max);
+        var half = Vector512.Create(0.5f);
+        long i = 0;
+        for (; i <= count - 16; i += 16)
+        {
+            var x = Vector512.Load(src + i) / vs;
+            var t = Vector512.Truncate(x);
+            var adj = Vector512.ConditionalSelect(Vector512.GreaterThanOrEqual(Vector512.Abs(x - t), half),
+                Vector512.CopySign(Vector512<float>.One, x), Vector512<float>.Zero);
+            var v = Vector512.ConvertToInt32(t + adj) + vzp;
+            v = Vector512.Min(Vector512.Max(v, vmin), vmax);
+            Avx512F.ConvertToVector128SByte(v).Store(dst + i);
+        }
+        return i;
+    }
 
     /// <summary>Product of the dims after the quantized dimension (elements per channel step).</summary>
     internal static long PerChannelInner(int[] dims, int quantizedDimension)
@@ -326,13 +355,14 @@ internal static unsafe partial class QuantArith
             (Vector512.Create(shift > 0 ? shift : 0), Vector512.Create(shift > 0 ? 0 : -shift));
         var (ols, ors) = Sh(p.OutputShift);
         var om = Vector512.Create(p.OutputMultiplier);
+        var qo = Requantize.Prepare(om, ols, ors);
         if (op == Op.Mul)
         {
             for (; i <= n - 16; i += 16)
             {
                 var x = Avx512F.ConvertToVector512Int32(Vector128.Load(a + i)) + off1;
                 var y = Avx512F.ConvertToVector512Int32(Vector128.Load(b + i)) + off2;
-                var r = Requantize.Apply(x * y, om, ols, ors) + outOff;
+                var r = Requantize.Apply(x * y, in qo) + outOff;
                 Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
             }
         }
@@ -344,15 +374,17 @@ internal static unsafe partial class QuantArith
             var m1 = Vector512.Create(p.Input1Multiplier);
             var m2 = Vector512.Create(p.Input2Multiplier);
             var vlsh = Vector512.Create((uint)p.LeftShift);
+            var q1 = Requantize.Prepare(m1, l1, r1);
+            var q2 = Requantize.Prepare(m2, l2, r2);
             for (; i <= n - 16; i += 16)
             {
                 var x = Avx512F.ShiftLeftLogicalVariable(Avx512F.ConvertToVector512Int32(Vector128.Load(a + i)) + off1, vlsh);
                 var y = Avx512F.ShiftLeftLogicalVariable(Avx512F.ConvertToVector512Int32(Vector128.Load(b + i)) + off2, vlsh);
-                var sx = Requantize.Apply(x, m1, l1, r1);
-                var sy = Requantize.Apply(y, m2, l2, r2);
+                var sx = Requantize.Apply(x, in q1);
+                var sy = Requantize.Apply(y, in q2);
                 var sum = op == Op.Add ? sx + sy : sx - sy;
                 if (op == Op.SquaredDiff) sum *= sum;
-                var r = Requantize.Apply(sum, om, ols, ors) + outOff;
+                var r = Requantize.Apply(sum, in qo) + outOff;
                 Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(r, mn), mx));
             }
         }

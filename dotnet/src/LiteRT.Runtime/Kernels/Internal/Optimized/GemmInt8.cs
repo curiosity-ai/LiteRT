@@ -306,40 +306,44 @@ public static unsafe class GemmInt8
     private static void TileVnni(int rows, int kp, byte* a, int lda, sbyte* b, int* acc)
     {
         int kg = kp >> 2;
-        if (rows == MR)
+        // Rows past the end alias the last row (results discarded by the epilogue), so the weight
+        // panel is streamed once per tile however few rows there are.
+        int last = rows - 1;
+        byte* a0 = a, a1 = a + (long)Math.Min(1, last) * lda, a2 = a + (long)Math.Min(2, last) * lda, a3 = a + (long)Math.Min(3, last) * lda;
+        if (rows <= 4)
         {
-            Vector512<int> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
-            byte* a0 = a, a1 = a + lda, a2 = a + 2 * lda, a3 = a + 3 * lda, a4 = a + 4 * lda, a5 = a + 5 * lda, a6 = a + 6 * lda, a7 = a + 7 * lda;
+            Vector512<int> d0 = default, d1 = default, d2 = default, d3 = default;
             for (int q = 0; q < kg; q++)
             {
                 var bv = Vector512.Load(b).AsSByte();
                 b += 64;
                 int o = q * 4;
-                c0 = AvxVnni.V512.MultiplyWideningAndAdd(c0, Vector512.Create(Unsafe.ReadUnaligned<int>(a0 + o)).AsByte(), bv);
-                c1 = AvxVnni.V512.MultiplyWideningAndAdd(c1, Vector512.Create(Unsafe.ReadUnaligned<int>(a1 + o)).AsByte(), bv);
-                c2 = AvxVnni.V512.MultiplyWideningAndAdd(c2, Vector512.Create(Unsafe.ReadUnaligned<int>(a2 + o)).AsByte(), bv);
-                c3 = AvxVnni.V512.MultiplyWideningAndAdd(c3, Vector512.Create(Unsafe.ReadUnaligned<int>(a3 + o)).AsByte(), bv);
-                c4 = AvxVnni.V512.MultiplyWideningAndAdd(c4, Vector512.Create(Unsafe.ReadUnaligned<int>(a4 + o)).AsByte(), bv);
-                c5 = AvxVnni.V512.MultiplyWideningAndAdd(c5, Vector512.Create(Unsafe.ReadUnaligned<int>(a5 + o)).AsByte(), bv);
-                c6 = AvxVnni.V512.MultiplyWideningAndAdd(c6, Vector512.Create(Unsafe.ReadUnaligned<int>(a6 + o)).AsByte(), bv);
-                c7 = AvxVnni.V512.MultiplyWideningAndAdd(c7, Vector512.Create(Unsafe.ReadUnaligned<int>(a7 + o)).AsByte(), bv);
+                d0 = AvxVnni.V512.MultiplyWideningAndAdd(d0, Vector512.Create(Unsafe.ReadUnaligned<int>(a0 + o)).AsByte(), bv);
+                d1 = AvxVnni.V512.MultiplyWideningAndAdd(d1, Vector512.Create(Unsafe.ReadUnaligned<int>(a1 + o)).AsByte(), bv);
+                d2 = AvxVnni.V512.MultiplyWideningAndAdd(d2, Vector512.Create(Unsafe.ReadUnaligned<int>(a2 + o)).AsByte(), bv);
+                d3 = AvxVnni.V512.MultiplyWideningAndAdd(d3, Vector512.Create(Unsafe.ReadUnaligned<int>(a3 + o)).AsByte(), bv);
             }
-            c0.Store(acc); c1.Store(acc + 16); c2.Store(acc + 32); c3.Store(acc + 48);
-            c4.Store(acc + 64); c5.Store(acc + 80); c6.Store(acc + 96); c7.Store(acc + 112);
+            d0.Store(acc); d1.Store(acc + 16); d2.Store(acc + 32); d3.Store(acc + 48);
             return;
         }
-        for (int r = 0; r < rows; r++)
+        Vector512<int> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
+        byte* a4 = a + 4L * lda, a5 = a + (long)Math.Min(5, last) * lda, a6 = a + (long)Math.Min(6, last) * lda, a7 = a + (long)Math.Min(7, last) * lda;
+        for (int q = 0; q < kg; q++)
         {
-            Vector512<int> cr = default;
-            byte* ar = a + (long)r * lda;
-            sbyte* bb = b;
-            for (int q = 0; q < kg; q++)
-            {
-                cr = AvxVnni.V512.MultiplyWideningAndAdd(cr, Vector512.Create(Unsafe.ReadUnaligned<int>(ar + q * 4)).AsByte(), Vector512.Load(bb));
-                bb += 64;
-            }
-            cr.Store(acc + r * 16);
+            var bv = Vector512.Load(b).AsSByte();
+            b += 64;
+            int o = q * 4;
+            c0 = AvxVnni.V512.MultiplyWideningAndAdd(c0, Vector512.Create(Unsafe.ReadUnaligned<int>(a0 + o)).AsByte(), bv);
+            c1 = AvxVnni.V512.MultiplyWideningAndAdd(c1, Vector512.Create(Unsafe.ReadUnaligned<int>(a1 + o)).AsByte(), bv);
+            c2 = AvxVnni.V512.MultiplyWideningAndAdd(c2, Vector512.Create(Unsafe.ReadUnaligned<int>(a2 + o)).AsByte(), bv);
+            c3 = AvxVnni.V512.MultiplyWideningAndAdd(c3, Vector512.Create(Unsafe.ReadUnaligned<int>(a3 + o)).AsByte(), bv);
+            c4 = AvxVnni.V512.MultiplyWideningAndAdd(c4, Vector512.Create(Unsafe.ReadUnaligned<int>(a4 + o)).AsByte(), bv);
+            c5 = AvxVnni.V512.MultiplyWideningAndAdd(c5, Vector512.Create(Unsafe.ReadUnaligned<int>(a5 + o)).AsByte(), bv);
+            c6 = AvxVnni.V512.MultiplyWideningAndAdd(c6, Vector512.Create(Unsafe.ReadUnaligned<int>(a6 + o)).AsByte(), bv);
+            c7 = AvxVnni.V512.MultiplyWideningAndAdd(c7, Vector512.Create(Unsafe.ReadUnaligned<int>(a7 + o)).AsByte(), bv);
         }
+        c0.Store(acc); c1.Store(acc + 16); c2.Store(acc + 32); c3.Store(acc + 48);
+        c4.Store(acc + 64); c5.Store(acc + 80); c6.Store(acc + 96); c7.Store(acc + 112);
     }
 
     private static void TileScalar(int rows, int kp, byte* a, int lda, sbyte* b, int* acc)

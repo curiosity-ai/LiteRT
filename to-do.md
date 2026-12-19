@@ -21,7 +21,10 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] CI-style script `dotnet/build.sh` (install SDK if missing, build, test)
 - [x] `tools/LiteRT.BenchmarkModel`: port of `benchmark_model` (latency, arena size,
       managed allocations per invoke, per-op-type profile)
-- [ ] BenchmarkDotNet micro-benchmarks per kernel
+- [x] BenchmarkDotNet micro-benchmarks (`tools/LiteRT.Benchmarks`): float GEMM (incl. the narrow-N kernel), int8 GEMM,
+      exact int16 x int8 dot, and single-thread Invoke of golden models; runs in process (BenchmarkDotNet 0.15 does not
+      recognize .NET 11 for out-of-process jobs). Sapphire Rapids, 1 thread: float GEMM 128x1024x256 in 413 us
+      (~81 GMAC/s), int8 GEMM same shape 146 us (~230 GMAC/s)
 
 ## Phase 1 — Core runtime (port of `tflite/core`)
 

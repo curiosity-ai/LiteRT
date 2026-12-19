@@ -40,6 +40,7 @@ dotnet/
   tools/gen_schema.py          schema.fbs -> C# reader generator
   tools/golden/make_golden.py  builds test models (TF) and records upstream outputs (ai-edge-litert)
   tools/LiteRT.BenchmarkModel/ port of benchmark_model (latency, arena, allocations, per-op profile)
+  tools/LiteRT.Benchmarks/     BenchmarkDotNet kernel micro-benchmarks (in-process)
 ```
 
 Upstream ↔ port mapping (keep names recognisable so diffs are reviewable):

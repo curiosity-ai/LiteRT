@@ -238,9 +238,13 @@ public unsafe class OptimizedVsReferenceTests
     [InlineData(12, 13, 48, 1, 2, TfLitePadding.Same)]
     [InlineData(9, 21, 7, 1, 1, TfLitePadding.Valid)]
     [InlineData(25, 25, 96, 2, 1, TfLitePadding.Same)]
-    public void FloatDepthwiseMatchesReference(int h, int w, int c, int stride, int dilation, TfLitePadding padding)
+    [InlineData(19, 23, 32, 1, 1, TfLitePadding.Same, 5)]
+    [InlineData(18, 27, 40, 2, 1, TfLitePadding.Same, 5)]
+    [InlineData(14, 20, 48, 1, 2, TfLitePadding.Valid, 5)]
+    [InlineData(16, 16, 24, 1, 1, TfLitePadding.Same, 7)]
+    public void FloatDepthwiseMatchesReference(int h, int w, int c, int stride, int dilation, TfLitePadding padding, int k = 3)
     {
-        const int fh = 3, fw = 3;
+        int fh = k, fw = k;
         var rng = new Random(h * 100 + c + stride);
         var input = NewTensor(TfLiteType.Float32, [1, h, w, c], 4);
         var filter = NewTensor(TfLiteType.Float32, [1, fh, fw, c], 4);

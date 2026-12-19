@@ -188,6 +188,12 @@ public static unsafe class DepthwiseConvKernel
                 c3 = Row3x3(inB, fData, bData, oData + ((long)b * outH + oy) * outW * outC, iy0, inW, inC, outW, outC, sw, dh, dw, padW, lo512, hi512);
                 if (c3 == outC) continue;
             }
+            else if (dm == 1 && v512 && Avx512F.IsSupported && outC >= 16)
+            {
+                c3 = RowAny(inB, fData, bData, oData + ((long)b * outH + oy) * outW * outC, iy0, kyStart, kyEnd, inW, inC, fw, outW, outC,
+                    sw, dh, dw, padW, lo512, hi512);
+                if (c3 == outC) continue;
+            }
             for (int ox = 0; ox < outW; ox++)
             {
                 float* dst = oData + (((long)b * outH + oy) * outW + ox) * outC;
@@ -428,6 +434,67 @@ public static unsafe class DepthwiseConvKernel
                     }
                 }
                 acc += bias;
+                Clamp(acc, lo, hi).Store(dstRow + (long)ox * outC + c);
+            }
+        }
+        return c;
+    }
+
+    /// <summary>
+    /// Depthwise row for any filter size (filter rows [kyStart, kyEnd) inside the image): for each 16-channel block,
+    /// outputs whose taps are all inside the row four at a time with independent FMA chains, the rest one at a time.
+    /// Returns the channels processed (a multiple of 16).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int RowAny(float* inB, float* fData, float* bData, float* dstRow, int iy0, int kyStart, int kyEnd, int inW, int inC,
+        int fw, int outW, int outC, int sw, int dh, int dw, int padW, Vector512<float> lo, Vector512<float> hi)
+    {
+        int c = 0;
+        long rowStride = (long)inW * inC, px = (long)sw * inC, dx = (long)dw * inC;
+        int span = (fw - 1) * dw;
+        int oxa = Math.Min(outW, (padW + sw - 1) / sw);
+        int lastX = inW - 1 - span + padW;
+        int oxb = lastX < 0 ? oxa : Math.Max(oxa, Math.Min(outW, lastX / sw + 1));
+        for (; c <= outC - 16; c += 16)
+        {
+            var bias = bData != null ? Vector512.Load(bData + c) : Vector512<float>.Zero;
+            float* inC0 = inB + c;
+            for (int ox = 0; ox < outW; ox++)
+            {
+                if (ox == oxa)
+                {
+                    for (; ox + 4 <= oxb; ox += 4)
+                    {
+                        var a0 = bias; var a1 = bias; var a2 = bias; var a3 = bias;
+                        long o = (long)(ox * sw - padW) * inC;
+                        for (int ky = kyStart; ky < kyEnd; ky++)
+                        {
+                            float* xr = inC0 + (long)(iy0 + dh * ky) * rowStride + o;
+                            float* fr = fData + (long)ky * fw * outC + c;
+                            for (int kx = 0; kx < fw; kx++)
+                                Tap(xr + kx * dx, px, Vector512.Load(fr + (long)kx * outC), ref a0, ref a1, ref a2, ref a3);
+                        }
+                        float* d = dstRow + (long)ox * outC + c;
+                        Clamp(a0, lo, hi).Store(d);
+                        Clamp(a1, lo, hi).Store(d + outC);
+                        Clamp(a2, lo, hi).Store(d + 2 * outC);
+                        Clamp(a3, lo, hi).Store(d + 3 * outC);
+                    }
+                    if (ox >= outW) break;
+                }
+                int ix0 = ox * sw - padW;
+                var acc = bias;
+                for (int ky = kyStart; ky < kyEnd; ky++)
+                {
+                    float* xr = inC0 + (long)(iy0 + dh * ky) * rowStride;
+                    float* fr = fData + (long)ky * fw * outC + c;
+                    for (int kx = 0; kx < fw; kx++)
+                    {
+                        int ix = ix0 + dw * kx;
+                        if ((uint)ix >= (uint)inW) continue;
+                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(xr + (long)ix * inC), Vector512.Load(fr + (long)kx * outC), acc);
+                    }
+                }
                 Clamp(acc, lo, hi).Store(dstRow + (long)ox * outC + c);
             }
         }

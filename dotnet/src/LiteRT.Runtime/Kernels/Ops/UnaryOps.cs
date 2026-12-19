@@ -71,67 +71,26 @@ public static unsafe class UnaryKernels
     };
 
     public static TfLiteRegistration RegisterExp() => Float<ExpF>("EXP");
-    public static TfLiteRegistration RegisterLog() => Float<LogF>("LOG");
-    public static TfLiteRegistration RegisterSqrt() => Float<SqrtF>("SQRT");
-    private static sbyte RsqrtInt8(RsqrtData d, int raw)
-    {
-        const int kShift = 20;
-        int value = raw - d.InputOffset;
-        if (value <= 0) return sbyte.MaxValue; // value < 0 is rejected before lookup
-        Internal.FixedPoint.GetInvSqrtQuantizedMultiplierExp(value, -1, out int invMult, out int invShift);
-        int data = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(1, invMult, invShift + kShift);
-        int outv = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(data, d.Multiplier, d.Shift - kShift) + d.OutputOffset;
-        return (sbyte)Math.Min(Math.Max(outv, sbyte.MinValue), sbyte.MaxValue);
-    }
+    public static TfLiteRegistration RegisterLog() => Quantizable<LogF>(QuantUnary.Op.Log, "LOG");
+    public static TfLiteRegistration RegisterSqrt() => Quantizable<SqrtF>(QuantUnary.Op.Sqrt, "SQRT");
 
-    private sealed class RsqrtData { public int Multiplier, Shift, InputOffset, OutputOffset; public bool Quantized; public byte[] Lut = new byte[256]; }
-
-    /// <summary>elementwise.cc RSQRT: float, or int8 via GetInvSqrtQuantizedMultiplierExp (RsqrtEvalQuantizedInt8).</summary>
-    public static TfLiteRegistration RegisterRsqrt() => new()
+    /// <summary>A float kernel whose int8 / quantized int16 inputs go to <see cref="QuantUnary"/>.</summary>
+    private static TfLiteRegistration Quantizable<TOp>(QuantUnary.Op op, string name) where TOp : IUnaryOp<float> => new()
     {
-        Init = (c, n, b) => new RsqrtData(),
-        Prepare = (c, n) =>
-        {
-            var s = Prepare(c, n);
-            var input = GetInput(c, n, 0);
-            var output = GetOutput(c, n, 0);
-            var d = (RsqrtData)n.UserData!;
-            d.Quantized = input.Type == TfLiteType.Int8;
-            if (d.Quantized)
-            {
-                EnsureEq((int)input.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
-                EnsureEq((int)output.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
-                d.InputOffset = input.Quantization.Affine!.ZeroPoint[0];
-                d.OutputOffset = output.Quantization.Affine!.ZeroPoint[0];
-                float inScale = input.Quantization.Affine.Scale[0], outScale = output.Quantization.Affine.Scale[0];
-                double scale = 1.0 / (Math.Sqrt((double)inScale) * (double)outScale);
-                Internal.QuantizationUtil.QuantizeMultiplier(scale, out d.Multiplier, out d.Shift);
-                // Tabulate RsqrtEvalQuantizedInt8's per-element function (inputs below the zero point are rejected in Eval).
-                for (int raw = sbyte.MinValue; raw <= sbyte.MaxValue; raw++)
-                    d.Lut[(byte)(sbyte)raw] = (byte)RsqrtInt8(d, raw);
-            }
-            return s;
-        },
+        Init = (c, n, b) => new QuantUnary.Data(),
+        Prepare = (c, n) => QuantUnary.Prepare(c, n, op),
         Invoke = (c, n) =>
         {
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
-            var d = (RsqrtData)n.UserData!;
-            if (!d.Quantized)
-            {
-                if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "RSQRT");
-                Elementwise.Unary<float, RsqrtF>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext);
-                return TfLiteStatus.Ok;
-            }
-            sbyte* src = (sbyte*)input.Data;
-            long cnt = input.NumElements;
-            sbyte minIn = sbyte.MaxValue;
-            for (long i = 0; i < cnt; i++) if (src[i] < minIn) minIn = src[i];
-            EnsureMsg(cnt == 0 || minIn >= d.InputOffset, "Rsqrt is only defined for positive values");
-            QuantActivations.ApplyLut(d.Lut, input, output);
+            if (input.Type != TfLiteType.Float32) return QuantUnary.Eval(c, n, op);
+            Elementwise.Unary<float, TOp>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext);
             return TfLiteStatus.Ok;
         },
     };
+    /// <summary>elementwise.cc RSQRT: float, int8 (GetInvSqrtQuantizedMultiplierExp) or int16 (LUT).</summary>
+    public static TfLiteRegistration RegisterRsqrt() => Quantizable<RsqrtF>(QuantUnary.Op.Rsqrt, "RSQRT");
+
     public static TfLiteRegistration RegisterSquare() => Float<SquareF>("SQUARE");
     public static TfLiteRegistration RegisterSin() => Float<SinF>("SIN");
     public static TfLiteRegistration RegisterCos() => Float<CosF>("COS");
@@ -141,7 +100,8 @@ public static unsafe class UnaryKernels
 
     public static TfLiteRegistration RegisterAbs() => new()
     {
-        Prepare = Prepare,
+        Init = (c, n, b) => new QuantUnary.Data(),
+        Prepare = (c, n) => QuantUnary.Prepare(c, n, QuantUnary.Op.Abs),
         Invoke = (c, n) =>
         {
             var input = GetInput(c, n, 0);
@@ -150,6 +110,7 @@ public static unsafe class UnaryKernels
             {
                 case TfLiteType.Float32: Elementwise.Unary<float, AbsF>(input.AsReadOnlySpan<float>(), output.AsSpan<float>()); break;
                 case TfLiteType.Int32: Elementwise.Unary<int, AbsI>(input.AsReadOnlySpan<int>(), output.AsSpan<int>()); break;
+                case TfLiteType.Int8 or TfLiteType.Int16: return QuantUnary.Eval(c, n, QuantUnary.Op.Abs);
                 default: return UnsupportedType(input.Type, "ABS");
             }
             return TfLiteStatus.Ok;

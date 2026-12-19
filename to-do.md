@@ -168,7 +168,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] uint8 concat with rescaling (ConcatenationWithScaling); int8 equal-params and int16 zero-point checks as upstream
 - [x] BATCH_MATMUL int8/int16 (reference loops), SQUARED_DIFFERENCE int8, RSQRT int8
       (GetInvSqrtQuantizedMultiplierExp); int8 attention block golden (LayerNorm + MHA + GELU MLP) is bit-exact
-- [ ] Vectorize int8 BATCH_MATMUL (VNNI GEMM); int16 RSQRT / LOG LUTs, int8 LOG / SQRT / ABS
+- [x] int16 RSQRT / LOG LUTs (float LUTPopulate<int16_t>), int8 / int16 LOG / SQRT / ABS; golden `q_unary_quant`
+- [ ] Vectorize int8 BATCH_MATMUL (VNNI GEMM)
 - [x] Hybrid FULLY_CONNECTED (EvalHybridDense, sym/asym inputs, per-channel), CONV_2D (EvalHybrid +
       EvalHybridPerChannel) and DEPTHWISE_CONV_2D (EvalHybridPerChannel) on the VNNI int8 GEMM; fp16 weights golden
 - [x] Grouped hybrid CONV_2D (reference HybridConvPerChannel)
@@ -259,7 +260,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1025 passing.
+- `dotnet test` → 1029 passing.
 
 ## Performance status (CPU)
 

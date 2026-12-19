@@ -2269,6 +2269,38 @@ def _():
                        RNG.integers(0, 256, (5, 20)).astype(np.uint8)]
 
 
+@case("q_unary_quant")
+def _():
+    # int8 / int16 ABS (with and without rescale, int16 unquantized), LOG, SQRT, RSQRT (int16 LUT).
+    m = hand_model()
+    x8 = m.input("x8", [4, 16], np.int8, quant=(0.05, -3))
+    p8 = m.input("p8", [4, 16], np.int8, quant=(0.03, -128))
+    x16 = m.input("x16", [4, 16], np.int16, quant=(0.001, 0))
+    p16 = m.input("p16", [4, 16], np.int16, quant=(0.0004, 0))
+    r16 = m.input("r16", [4, 16], np.int16)
+    outs = []
+
+    def un(op, x, dtype, q):
+        o = m.tensor(f"o{len(outs)}", [4, 16], dtype, quant=q)
+        m.op(op, [x], [o])
+        outs.append(o)
+    un("ABS", x8, np.int8, (0.05, -3))
+    un("ABS", x8, np.int8, (0.04, -100))
+    un("ABS", x16, np.int16, (0.001, 0))
+    un("ABS", x16, np.int16, (0.0013, 0))
+    un("ABS", r16, np.int16, None)
+    un("LOG", p8, np.int8, (0.05, 60))
+    un("LOG", p16, np.int16, (0.0003, 0))
+    un("SQRT", p8, np.int8, (0.015, -128))
+    un("SQRT", p16, np.int16, (0.0002, 0))
+    un("RSQRT", p8, np.int8, (0.1, -128))
+    un("RSQRT", p16, np.int16, (0.002, 0))
+    m.output(*outs)
+    r = lambda lo, hi, dt: RNG.integers(lo, hi, (4, 16)).astype(dt)
+    return m.build(), [r(-128, 128, np.int8), r(-128, 128, np.int8), r(-32768, 32768, np.int16), r(0, 32768, np.int16),
+                       r(-32768, 32768, np.int16)]
+
+
 @case("q_int4_data_ops")
 def _():
     # Non-constant int4 / uint4 tensors (QUANTIZE outputs) through the element-moving kernels and CAST.

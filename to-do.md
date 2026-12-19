@@ -555,8 +555,14 @@ Correctness work that can be validated here (pocl):
 - [x] remove_degenerate_upsampling, remove_single_input_add / _concat, remove_identity_strided_slice and
       make_padding_from_concat (`GraphTransformations`). Golden `gpu_noop_transforms` + `NoopRemovalAndPaddingFromConcat`
       (same-size RESIZE dropped, two zero CONCATs become PADs)
-- [ ] Remaining transformations: merge_padding_with_pooling (the port's pooling skips out-of-image taps, which is
-      not the same as pooling explicit zeros), merge_convolution_with_mul / _add (change float rounding)
+- [x] merge_convolution_with_mul / _add, merge_add_with_convolution, merge_mul_with_convolution (fuse_mul_to_conv.cc,
+      fuse_add_to_conv.cc) for CONVOLUTION_2D, DEPTHWISE_CONVOLUTION and FULLY_CONNECTED, in upstream's order and
+      conditions (ADD before a convolution only when it reads no out-of-image element). Port notes: not for
+      CONVOLUTION_TRANSPOSED; MUL before a grouped convolution is skipped (upstream indexes the multiplier by the
+      per-group channel). Hand-built golden `gpu_conv_fusions` + `ConvolutionsAbsorbMulAndAdd` (11 nodes -> 5 GPU ops)
+- [ ] merge_padding_with_pooling: not applied. Upstream's GPU pooling skips out-of-image taps, so merging an explicit
+      zero PAD changes results against TfLite's PAD + pooling (average pooling, or max pooling of negative values);
+      the port keeps the PAD (results match the CPU)
 - [x] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc): the host copies flat
       BHWC floats into a device buffer and `bhwc_to_slices` / `slices_to_bhwc` kernels reorder them
       (`InferenceContext.ConverterSource`); non-float32 tensors are still widened / quantized on the host

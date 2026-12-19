@@ -135,6 +135,22 @@ public class GpuDelegateTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// fuse_mul_to_conv / fuse_add_to_conv: the five MUL / ADD nodes fold into the convolutions, depthwise and FC
+    /// (5 GPU operations for 11 nodes); outputs match upstream within float tolerance.
+    /// </summary>
+    [Fact]
+    public void ConvolutionsAbsorbMulAndAdd()
+    {
+        if (!HaveOpenCL()) return;
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "gpu_conv_fusions.tflite"));
+        using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true });
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).AddDelegate(gpu).Build();
+        output.WriteLine(string.Join(", ", gpu.Operations));
+        Assert.Equal(5, gpu.Operations.Count);
+        Assert.Equal(11, RunGolden("gpu_conv_fusions", out _));
+    }
+
+    /// <summary>
     /// max_delegated_partitions: two GPU regions split by REVERSE_V2. With 1 only the larger region (4 nodes) is
     /// delegated; with 2 both are, as two delegate kernels around the CPU node. Outputs match upstream either way.
     /// </summary>

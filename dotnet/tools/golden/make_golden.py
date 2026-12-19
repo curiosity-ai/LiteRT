@@ -424,6 +424,53 @@ def _():
     return convert(f, [spec(1, 6, 6, 4)]), [randn(1, 6, 6, 4)]
 
 
+@case("gpu_conv_fusions")
+def _():
+    # GPU fuse_mul_to_conv / fuse_add_to_conv targets, built by hand (the converter folds constant MUL / ADD into
+    # convolutions itself): CONV -> MUL[c] -> ADD[c]; MUL[c] -> CONV; ADD[c] -> VALID CONV; DEPTHWISE -> MUL(scalar);
+    # FULLY_CONNECTED -> ADD[c]. Each runtime value has one consumer.
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [1, 8, 8, 6], np.float32)
+    def conv(name, inp, out_c, k, cin, padding=fb.Padding.SAME):
+        w = m.const(name + "_w", RNG.standard_normal((out_c, k, k, cin)).astype(np.float32) * 0.3)
+        b = m.const(name + "_b", RNG.standard_normal(out_c).astype(np.float32) * 0.1)
+        hw = 8 if padding == fb.Padding.SAME else 8 - k + 1
+        o = m.tensor(name, [1, hw, hw, out_c], np.float32)
+        opt = fb.Conv2DOptionsT(); opt.padding, opt.strideW, opt.strideH = padding, 1, 1
+        opt.dilationWFactor = opt.dilationHFactor = 1
+        m.op("CONV_2D", [inp, w, b], [o], "Conv2DOptions", opt)
+        return o
+    def eltwise(op, name, inp, shape, c):
+        cst = m.const(name + "_c", (RNG.standard_normal(c).astype(np.float32) * 0.5 + (1.0 if op == "MUL" else 0.0)) if c > 1
+                      else np.array([1.7], np.float32))
+        o = m.tensor(name, shape, np.float32)
+        m.op(op, [inp, cst], [o], "MulOptions" if op == "MUL" else "AddOptions", fb.MulOptionsT() if op == "MUL" else fb.AddOptionsT())
+        return o
+    c1 = conv("c1", x, 7, 3, 6)
+    c1m = eltwise("MUL", "c1m", c1, [1, 8, 8, 7], 7)
+    c1a = eltwise("ADD", "c1a", c1m, [1, 8, 8, 7], 7)
+    xm = eltwise("MUL", "xm", x, [1, 8, 8, 6], 6)
+    c2 = conv("c2", xm, 5, 3, 6)
+    xa = eltwise("ADD", "xa", x, [1, 8, 8, 6], 6)
+    c3 = conv("c3", xa, 4, 3, 6, padding=fb.Padding.VALID)
+    dw_w = m.const("dw_w", RNG.standard_normal((1, 3, 3, 12)).astype(np.float32) * 0.3)
+    dw_b = m.const("dw_b", RNG.standard_normal(12).astype(np.float32) * 0.1)
+    d = m.tensor("d", [1, 8, 8, 12], np.float32)
+    dopt = fb.DepthwiseConv2DOptionsT(); dopt.padding, dopt.strideW, dopt.strideH, dopt.depthMultiplier = fb.Padding.SAME, 1, 1, 2
+    dopt.dilationWFactor = dopt.dilationHFactor = 1
+    m.op("DEPTHWISE_CONV_2D", [x, dw_w, dw_b], [d], "DepthwiseConv2DOptions", dopt)
+    dm = eltwise("MUL", "dm", d, [1, 8, 8, 12], 1)
+    f = m.input("f", [3, 10], np.float32)
+    fw = m.const("fw", RNG.standard_normal((6, 10)).astype(np.float32) * 0.3)
+    fbias = m.const("fbias", RNG.standard_normal(6).astype(np.float32) * 0.1)
+    fo = m.tensor("fo", [3, 6], np.float32)
+    m.op("FULLY_CONNECTED", [f, fw, fbias], [fo], "FullyConnectedOptions", fb.FullyConnectedOptionsT())
+    fa = eltwise("ADD", "fa", fo, [3, 6], 6)
+    m.output(c1a, c2, c3, dm, fa)
+    return m.build(), [randn(1, 8, 8, 6), randn(3, 10)]
+
+
 @case("gather")
 def _():
     f = lambda x, i: tf.gather(x, i, axis=1)

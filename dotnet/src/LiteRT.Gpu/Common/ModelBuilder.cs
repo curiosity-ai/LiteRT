@@ -522,6 +522,7 @@ public static class ModelBuilder
         GraphTransformations.RemoveIdentityStridedSlice(graph, outputs);
         GraphTransformations.MakePaddingFromConcat(graph);
         GraphTransformations.MergePaddingWithConvolution(graph, outputs);
+        GraphTransformations.MergeConvolutionWithMulAdd(graph, outputs);
         foreach (int o in p.OutputTensors)
             if (!tensorToValue.ContainsKey(o)) throw new GpuDelegateException($"Partition output tensor {o} is not produced.");
         return graph;
@@ -779,6 +780,165 @@ internal static class GraphTransformations
                     continue;
             }
             Bypass(graph, node, input, output);
+        }
+    }
+
+    /// <summary>
+    /// fuse_mul_to_conv.cc / fuse_add_to_conv.cc, in upstream's order: merge_convolution_with_mul,
+    /// merge_convolution_with_add, merge_add_with_convolution, merge_mul_with_convolution. A MUL / ADD by a scalar or
+    /// per-channel constant directly after (or, for MUL, before; for ADD before, only a CONVOLUTION_2D that reads no
+    /// out-of-image element) a CONVOLUTION_2D, DEPTHWISE_CONVOLUTION or FULLY_CONNECTED folds into its weights / bias.
+    /// These change float rounding slightly (like upstream). Port note: CONVOLUTION_TRANSPOSED is not fused.
+    /// </summary>
+    public static void MergeConvolutionWithMulAdd(GraphFloat32 graph, HashSet<int> partitionOutputs)
+    {
+        static bool IsConv(Node n) => n.Type is OperationType.Convolution2D or OperationType.DepthwiseConvolution or OperationType.FullyConnected
+                                      && n.Inputs.Count == 1 && n.Outputs.Count == 1;
+        static bool IsConstOp(Node n, OperationType t, out ElementwiseAttributes a)
+        {
+            a = null!;
+            if (n.Type != t || n.Inputs.Count != 1 || n.Outputs.Count != 1 || n.Attributes is not ElementwiseAttributes e) return false;
+            if (e.Scalar == null && e.Linear == null) return false;
+            a = e;
+            return true;
+        }
+        // value -> its single consumer, when the value is not a partition output.
+        Node? Single(Value v) => v.Consumers.Count == 1 && !partitionOutputs.Contains(v.TensorIndex) ? v.Consumers[0] : null;
+        foreach (var (t, after) in new[] { (OperationType.Mul, true), (OperationType.Add, true), (OperationType.Add, false), (OperationType.Mul, false) })
+        {
+            foreach (var conv in graph.Nodes.ToArray())
+            {
+                if (!graph.Nodes.Contains(conv) || !IsConv(conv)) continue;
+                if (after)
+                {
+                    var mid = conv.Outputs[0];
+                    if (Single(mid) is not { } op || !IsConstOp(op, t, out var ea)) continue;
+                    if (t == OperationType.Mul) FuseMulAfter(conv, ea); else FuseAddAfter(conv, ea);
+                    // RemoveFollowingNode: the convolution produces the op's output.
+                    var outV = op.Outputs[0];
+                    graph.RemoveNode(op);
+                    conv.Outputs[0] = outV;
+                    outV.Producer = conv;
+                    mid.Producer = null;
+                }
+                else
+                {
+                    var mid = conv.Inputs[0];
+                    if (mid.Producer is not { } op || Single(mid) != conv || !IsConstOp(op, t, out var ea)) continue;
+                    if (op.Inputs[0].ConstData != null) continue;
+                    if (t == OperationType.Add && !(conv.Attributes is Convolution2DAttributes ca && ca.Groups == 1 && ReadsInsideOnly(ca, mid.Shape, conv.Outputs[0].Shape)))
+                        continue;
+                    // Port note: upstream's FuseMultiplyWithConvolution2D indexes the multiplier by the per-group input
+                    // channel, which is only right for ungrouped convolutions; the port skips grouped ones.
+                    if (t == OperationType.Mul && conv.Attributes is Convolution2DAttributes { Groups: not 1 }) continue;
+                    if (t == OperationType.Mul) FuseMulBefore(conv, ea); else FuseAddBefore((Convolution2DAttributes)conv.Attributes!, ea);
+                    // RemovePrecedingNode: the convolution reads the op's input.
+                    var x = op.Inputs[0];
+                    graph.RemoveNode(op);
+                    conv.Inputs[0] = x;
+                    x.Consumers.Add(conv);
+                    mid.Consumers.Clear();
+                }
+            }
+        }
+    }
+
+    private static bool ReadsInsideOnly(Convolution2DAttributes a, BHWC input, BHWC output) =>
+        a.PadTop == 0 && a.PadLeft == 0
+        && (output.H - 1) * a.StrideH + a.DilationH * (a.KH - 1) + 1 <= input.H
+        && (output.W - 1) * a.StrideW + a.DilationW * (a.KW - 1) + 1 <= input.W;
+
+    private static float Param(ElementwiseAttributes e, int i) => e.Linear != null ? e.Linear[i] : e.Scalar!.Value;
+
+    /// <summary>FuseConvolution2DWithMultiply / FuseDepthwiseConvolution2DWithMultiply / FuseFullyConnectedWithMultiply.</summary>
+    private static void FuseMulAfter(Node conv, ElementwiseAttributes m)
+    {
+        switch (conv.Attributes)
+        {
+            case Convolution2DAttributes a:
+            {
+                int per = a.KH * a.KW * a.I;
+                for (int d = 0; d < a.O; d++)
+                {
+                    float f = Param(m, d);
+                    for (int j = 0; j < per; j++) a.Weights[d * per + j] *= f;
+                    if (a.Bias != null) a.Bias[d] *= f;
+                }
+                break;
+            }
+            case DepthwiseConvolution2DAttributes a:
+            {
+                int oc = a.Channels * a.DepthMultiplier;
+                for (int t = 0; t < a.KH * a.KW; t++)
+                    for (int d = 0; d < oc; d++) a.Weights[t * oc + d] *= Param(m, d);
+                if (a.Bias != null) for (int d = 0; d < oc; d++) a.Bias[d] *= Param(m, d);
+                break;
+            }
+            case FullyConnectedAttributes a:
+                for (int d = 0; d < a.N; d++)
+                {
+                    float f = Param(m, d);
+                    for (int s = 0; s < a.K; s++) a.Weights[d * a.K + s] *= f;
+                    if (a.Bias != null) a.Bias[d] *= f;
+                }
+                break;
+        }
+    }
+
+    /// <summary>FuseMultiplyWithConvolution2D / FuseMultiplyWithDepthwiseConvolution2D / FuseMultiplyWithFullyConnected.</summary>
+    private static void FuseMulBefore(Node conv, ElementwiseAttributes m)
+    {
+        switch (conv.Attributes)
+        {
+            case Convolution2DAttributes a:
+                for (int i = 0; i < a.Weights.Length; i++) a.Weights[i] *= Param(m, i % a.I);
+                break;
+            case DepthwiseConvolution2DAttributes a:
+            {
+                int oc = a.Channels * a.DepthMultiplier;
+                for (int i = 0; i < a.Weights.Length; i++) a.Weights[i] *= Param(m, i % oc / a.DepthMultiplier);
+                break;
+            }
+            case FullyConnectedAttributes a:
+                for (int i = 0; i < a.Weights.Length; i++) a.Weights[i] *= Param(m, i % a.K);
+                break;
+        }
+    }
+
+    /// <summary>FuseBiasWithAddAttributes.</summary>
+    private static void FuseAddAfter(Node conv, ElementwiseAttributes add)
+    {
+        int channels = conv.Attributes switch
+        {
+            Convolution2DAttributes a => a.O,
+            DepthwiseConvolution2DAttributes a => a.Channels * a.DepthMultiplier,
+            FullyConnectedAttributes a => a.N,
+            _ => 0,
+        };
+        float[] bias = conv.Attributes switch
+        {
+            Convolution2DAttributes a => a.Bias ??= new float[channels],
+            DepthwiseConvolution2DAttributes a => a.Bias ??= new float[channels],
+            FullyConnectedAttributes a => a.Bias ??= new float[channels],
+            _ => [],
+        };
+        for (int d = 0; d < channels; d++) bias[d] += Param(add, d);
+    }
+
+    /// <summary>FuseAddWithConvolution2D: bias[d] += Σ add[s] · w[d, ky, kx, s] (float sum in upstream's order).</summary>
+    private static void FuseAddBefore(Convolution2DAttributes a, ElementwiseAttributes add)
+    {
+        a.Bias ??= new float[a.O];
+        for (int d = 0; d < a.O; d++)
+        {
+            float sum = 0f;
+            for (int s = 0; s < a.I; s++)
+            {
+                float v = Param(add, s);
+                for (int ky = 0; ky < a.KH; ky++)
+                    for (int kx = 0; kx < a.KW; kx++) sum += v * a.Weights[((d * a.KH + ky) * a.KW + kx) * a.I + s];
+            }
+            a.Bias[d] += sum;
         }
     }
 

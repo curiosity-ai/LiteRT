@@ -332,6 +332,7 @@ public static unsafe class UnidirectionalSequenceLstmKernel
     {
         var d = (OpData)n.UserData!;
         var p = (TfLiteUnidirectionalSequenceLSTMParams)n.BuiltinData!;
+        EnsureMsg(!p.BasicKernel, "LSTM with kernel_type BASIC is not supported yet by the C# port.");
         if (n.Inputs.Length == 24) d.UseLayerNorm = GetOptionalInputTensor(c, n, LstmTensors.ForgetLayerNorm) != null;
         else if (n.Inputs.Length == 20) d.UseLayerNorm = false;
         else Fail($"The LSTM Full kernel expects 20 or 24 inputs. Got {n.Inputs.Length} inputs");
@@ -341,8 +342,11 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         var i2o = GetInput(c, n, LstmTensors.InputToOutputWeights);
         EnsureMsg(input.Type == TfLiteType.Float32 && i2o.Type == TfLiteType.Float32,
             "UNIDIRECTIONAL_SEQUENCE_LSTM: only the float kernel is ported to C# so far.");
-        int nBatch = p.TimeMajor ? input.Dims[1] : input.Dims[0];
-        int nInput = input.Dims[2];
+        // lstm.cc (LSTM op) takes one time step [batch, input]; the sequence op takes rank-3 input.
+        if (p.IsLstmOp) EnsureEq(input.Dims.Length, 2);
+        else EnsureEq(input.Dims.Length, 3);
+        int nBatch = input.Dims.Length == 2 ? input.Dims[0] : p.TimeMajor ? input.Dims[1] : input.Dims[0];
+        int nInput = input.Dims[^1];
         EnsureEq(i2o.Dims.Length, 2);
         int nCell = i2o.Dims[0];
         EnsureEq(i2o.Dims[1], nInput);
@@ -495,4 +499,144 @@ public static unsafe class UnidirectionalSequenceLstmKernel
             c.GetTensor(d.ScratchIndex), os, cs, output, nCell, nOutput, c.CpuBackendContext);
         return TfLiteStatus.Ok;
     }
+}
+
+/// <summary>Port of bidirectional_sequence_lstm.cc (float; no layer norm, as upstream).</summary>
+public static unsafe class BidirectionalSequenceLstmKernel
+{
+    private const int FwBase = 0, BwBase = 17; // weight index = base + LstmTensors.* (1..17)
+    private const int FwOutputState = 35, FwCellState = 36, BwOutputState = 37, BwCellState = 38;
+    private const int AuxInput = 39, FwAux = 40, BwAux = 44;
+
+    private sealed class OpData : IDisposable
+    {
+        public int FwScratch = -1, BwScratch = -1;
+        public readonly LstmEvalFloat.Cell Fw = new(), Bw = new();
+        public void Dispose() { Fw.Dispose(); Bw.Dispose(); }
+    }
+
+    private static float* Ptr(TfLiteTensor? t) => t == null ? null : (float*)t.Data;
+
+    /// <summary>Loads one direction's weights; returns (nCell, nOutput).</summary>
+    private static (int, int) Load(TfLiteContext c, TfLiteNode n, LstmEvalFloat.Cell w, int bas, int auxBase, bool useAux)
+    {
+        TfLiteTensor? Opt(int i) => GetOptionalInputTensor(c, n, bas + i);
+        var i2i = Opt(LstmTensors.InputToInputWeights);
+        w.UseCifg = i2i == null;
+        w.InputToInput.Update(i2i);
+        w.InputToForget.Update(GetInput(c, n, bas + LstmTensors.InputToForgetWeights));
+        w.InputToCell.Update(GetInput(c, n, bas + LstmTensors.InputToCellWeights));
+        var i2o = GetInput(c, n, bas + LstmTensors.InputToOutputWeights);
+        w.InputToOutput.Update(i2o);
+        w.RecurrentToInput.Update(Opt(LstmTensors.RecurrentToInputWeights));
+        w.RecurrentToForget.Update(GetInput(c, n, bas + LstmTensors.RecurrentToForgetWeights));
+        w.RecurrentToCell.Update(GetInput(c, n, bas + LstmTensors.RecurrentToCellWeights));
+        var r2o = GetInput(c, n, bas + LstmTensors.RecurrentToOutputWeights);
+        w.RecurrentToOutput.Update(r2o);
+        w.InDiag = w.FDiag = w.CDiag = w.ODiag = false;
+        w.CellToInput = Ptr(Opt(LstmTensors.CellToInputWeights));
+        w.CellToForget = Ptr(Opt(LstmTensors.CellToForgetWeights));
+        w.CellToOutput = Ptr(Opt(LstmTensors.CellToOutputWeights));
+        w.InputLn = w.ForgetLn = w.CellLn = w.OutputLn = null;
+        w.InputBias = Ptr(Opt(LstmTensors.InputGateBias));
+        w.ForgetBias = Ptr(GetInput(c, n, bas + LstmTensors.ForgetGateBias));
+        w.CellBias = Ptr(GetInput(c, n, bas + LstmTensors.CellGateBias));
+        w.OutputBias = Ptr(GetInput(c, n, bas + LstmTensors.OutputGateBias));
+        var proj = Opt(LstmTensors.ProjectionWeights);
+        w.HasProjection = proj != null;
+        w.Projection.Update(proj);
+        w.ProjectionBias = Ptr(Opt(LstmTensors.ProjectionBias));
+        w.HasAux = useAux;
+        if (useAux)
+        {
+            w.AuxToInput.Update(GetOptionalInputTensor(c, n, auxBase));
+            w.AuxToForget.Update(GetInput(c, n, auxBase + 1));
+            w.AuxToCell.Update(GetInput(c, n, auxBase + 2));
+            w.AuxToOutput.Update(GetInput(c, n, auxBase + 3));
+        }
+        return (i2o.Dims[0], r2o.Dims[1]);
+    }
+
+    public static TfLiteRegistration Register() => new()
+    {
+        Init = (c, n, b) => new OpData(),
+        Free = (c, d) => (d as OpData)?.Dispose(),
+        Prepare = (c, n) =>
+        {
+            var d = (OpData)n.UserData!;
+            var p = (TfLiteBidirectionalSequenceLSTMParams)n.BuiltinData!;
+            EnsureEq(n.Inputs.Length, 48);
+            EnsureEq(n.Outputs.Length, p.MergeOutputs ? 1 : 2);
+            var input = GetInput(c, n, 0);
+            EnsureEq(input.Dims.Length, 3);
+            var fwI2o = GetInput(c, n, FwBase + LstmTensors.InputToOutputWeights);
+            EnsureMsg(input.Type == TfLiteType.Float32 && fwI2o.Type == TfLiteType.Float32,
+                "BIDIRECTIONAL_SEQUENCE_LSTM: only the float kernel is ported to C# so far.");
+            bool tm = p.TimeMajor;
+            int maxTime = tm ? input.Dims[0] : input.Dims[1], nBatch = tm ? input.Dims[1] : input.Dims[0];
+            int nInput = input.Dims[2];
+            int fwCell = fwI2o.Dims[0];
+            EnsureEq(fwI2o.Dims[1], nInput);
+            int fwOut = GetInput(c, n, FwBase + LstmTensors.RecurrentToOutputWeights).Dims[1];
+            var bwI2o = GetInput(c, n, BwBase + LstmTensors.InputToOutputWeights);
+            int bwCell = bwI2o.Dims[0];
+            int bwOut = GetInput(c, n, BwBase + LstmTensors.RecurrentToOutputWeights).Dims[1];
+            var aux = GetOptionalInputTensor(c, n, AuxInput);
+            if (aux != null)
+            {
+                EnsureEq(aux.Dims[0], input.Dims[0]);
+                EnsureEq(aux.Dims[1], input.Dims[1]);
+            }
+            foreach (var (si, size) in new[] { (FwOutputState, fwOut), (FwCellState, fwCell), (BwOutputState, bwOut), (BwCellState, bwCell) })
+            {
+                var st = GetVariableInput(c, n, si);
+                EnsureEq(st.NumElements, (long)nBatch * size);
+            }
+            int fwOutSize = p.MergeOutputs ? fwOut + bwOut : fwOut;
+            var s = c.ResizeTensor(GetOutput(c, n, 0), [input.Dims[0], input.Dims[1], fwOutSize]);
+            if (s != TfLiteStatus.Ok) return s;
+            if (!p.MergeOutputs)
+            {
+                s = c.ResizeTensor(GetOutput(c, n, 1), [input.Dims[0], input.Dims[1], bwOut]);
+                if (s != TfLiteStatus.Ok) return s;
+            }
+            if (d.FwScratch < 0) { c.AddTensors(1, out d.FwScratch); c.AddTensors(1, out d.BwScratch); }
+            n.Temporaries = [d.FwScratch, d.BwScratch];
+            bool fwCifg = GetOptionalInputTensor(c, n, FwBase + LstmTensors.InputToInputWeights) == null;
+            bool bwCifg = GetOptionalInputTensor(c, n, BwBase + LstmTensors.InputToInputWeights) == null;
+            foreach (var (idx, cells, cifg) in new[] { (d.FwScratch, fwCell, fwCifg), (d.BwScratch, bwCell, bwCifg) })
+            {
+                var t = c.GetTensor(idx);
+                t.Type = TfLiteType.Float32;
+                t.AllocationType = TfLiteAllocationType.ArenaRw;
+                s = c.ResizeTensor(t, [nBatch, cells * (cifg ? 4 : 5) + 16]);
+                if (s != TfLiteStatus.Ok) return s;
+            }
+            return TfLiteStatus.Ok;
+        },
+        Invoke = (c, n) =>
+        {
+            var d = (OpData)n.UserData!;
+            var p = (TfLiteBidirectionalSequenceLSTMParams)n.BuiltinData!;
+            var input = GetInput(c, n, 0);
+            var aux = GetOptionalInputTensor(c, n, AuxInput);
+            bool useAux = GetOptionalInputTensor(c, n, FwAux + 1) != null;
+            // Non-stacking mode: an aux input without aux weights is the backward cell's input.
+            bool nonStacking = !useAux && aux != null;
+            var bwInput = nonStacking ? aux! : input;
+            var realAux = nonStacking ? null : aux;
+            var (fwCell, fwOut) = Load(c, n, d.Fw, FwBase, FwAux, useAux);
+            var (bwCell, bwOut) = Load(c, n, d.Bw, BwBase, BwAux, useAux);
+            var fwOutput = GetOutput(c, n, 0);
+            var bwOutput = p.MergeOutputs ? fwOutput : GetOutput(c, n, 1);
+            int bwOffset = p.MergeOutputs ? fwOut : 0;
+            LstmEvalFloat.Eval(d.Fw, input, realAux, p.Activation, p.CellClip, p.ProjClip, forwardSequence: true, p.TimeMajor, 0,
+                c.GetTensor(d.FwScratch), GetVariableInput(c, n, FwOutputState), GetVariableInput(c, n, FwCellState), fwOutput,
+                fwCell, fwOut, c.CpuBackendContext);
+            LstmEvalFloat.Eval(d.Bw, bwInput, realAux, p.Activation, p.CellClip, p.ProjClip, forwardSequence: false, p.TimeMajor, bwOffset,
+                c.GetTensor(d.BwScratch), GetVariableInput(c, n, BwOutputState), GetVariableInput(c, n, BwCellState), bwOutput,
+                bwCell, bwOut, c.CpuBackendContext);
+            return TfLiteStatus.Ok;
+        },
+    };
 }

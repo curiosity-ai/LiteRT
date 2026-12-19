@@ -109,6 +109,8 @@ public sealed partial class BuiltinOpResolver
         add(BuiltinOperator.ReduceWindow, ReduceWindowKernel.Register());
 #pragma warning restore CS0618
         add(BuiltinOperator.UnidirectionalSequenceLstm, UnidirectionalSequenceLstmKernel.Register());
+        add(BuiltinOperator.Lstm, UnidirectionalSequenceLstmKernel.Register());
+        add(BuiltinOperator.BidirectionalSequenceLstm, BidirectionalSequenceLstmKernel.Register());
         add(BuiltinOperator.If, IfKernel.Register());
         add(BuiltinOperator.While, WhileKernel.Register());
         add(BuiltinOperator.CallOnce, CallOnceKernel.Register());

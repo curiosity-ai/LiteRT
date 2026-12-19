@@ -128,6 +128,12 @@ public sealed class TfLiteBidirectionalSequenceRNNParams
     public TfLiteFusedActivation Activation;
 }
 public sealed class TfLiteSVDFParams { public int Rank; public TfLiteFusedActivation Activation; public bool AsymmetricQuantizeInputs; }
+public sealed class TfLiteBidirectionalSequenceLSTMParams
+{
+    public TfLiteFusedActivation Activation;
+    public float CellClip, ProjClip;
+    public bool MergeOutputs, TimeMajor, AsymmetricQuantizeInputs;
+}
 public sealed class TfLiteRandomParams { public long Seed, Seed2; }
 public sealed class TfLiteUniqueParams { public TfLiteType IndexOutType = TfLiteType.Int32; }
 public sealed class TfLiteIfParams { public int ThenSubgraphIndex, ElseSubgraphIndex; }
@@ -139,4 +145,6 @@ public sealed class TfLiteUnidirectionalSequenceLSTMParams
     public TfLiteFusedActivation Activation;
     public float CellClip, ProjClip;
     public bool TimeMajor, AsymmetricQuantizeInputs, DiagonalRecurrentTensors;
+    /// <summary>Port note: the (non-sequence) LSTM op is parsed into these params; BASIC is its legacy kernel type.</summary>
+    public bool IsLstmOp, BasicKernel;
 }

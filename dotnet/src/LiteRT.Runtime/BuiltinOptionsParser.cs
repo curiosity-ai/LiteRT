@@ -442,6 +442,33 @@ public static class BuiltinOptionsParser
                 }
                 return p;
             }
+            case BuiltinOperator.BidirectionalSequenceLstm:
+            {
+                var p = new TfLiteBidirectionalSequenceLSTMParams { TimeMajor = true };
+                var o = op.BuiltinOptionsAsBidirectionalSequenceLSTMOptions;
+                if (!o.IsNull)
+                {
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.CellClip = o.CellClip; p.ProjClip = o.ProjClip;
+                    p.MergeOutputs = o.MergeOutputs; p.TimeMajor = o.TimeMajor;
+                    p.AsymmetricQuantizeInputs = o.AsymmetricQuantizeInputs;
+                }
+                return p;
+            }
+            case BuiltinOperator.Lstm:
+            {
+                var p = new TfLiteUnidirectionalSequenceLSTMParams { IsLstmOp = true, TimeMajor = true };
+                var o = op.BuiltinOptionsAsLSTMOptions;
+                if (!o.IsNull)
+                {
+                    p.Activation = ConvertActivation(o.FusedActivationFunction);
+                    p.CellClip = o.CellClip;
+                    p.ProjClip = o.ProjClip;
+                    p.BasicKernel = o.KernelType == LSTMKernelType.Basic;
+                    p.AsymmetricQuantizeInputs = o.AsymmetricQuantizeInputs;
+                }
+                return p;
+            }
             case BuiltinOperator.ReverseSequence:
             {
                 var p = new TfLiteReverseSequenceParams();

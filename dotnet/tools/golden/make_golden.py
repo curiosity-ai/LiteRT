@@ -1004,6 +1004,93 @@ def _():
     m.output(*outs)
     return m.build(), [randn(2, 6)]
 
+def _lstm_inputs(m, prefix, n_in, n_cell, n_out, batch, cifg=False, peephole=False, proj=False, proj_bias=False, ln=False):
+    """The 20 (or 24 with layer norm) LSTM inputs after the input tensor (lstm_shared.h order)."""
+    c = lambda name, *shape, scale=0.3: m.const(prefix + name, randn(*shape, scale=scale))
+    ins = [-1 if cifg else c("i2i", n_cell, n_in), c("i2f", n_cell, n_in), c("i2c", n_cell, n_in), c("i2o", n_cell, n_in),
+           -1 if cifg else c("r2i", n_cell, n_out), c("r2f", n_cell, n_out), c("r2c", n_cell, n_out), c("r2o", n_cell, n_out),
+           c("c2i", n_cell) if peephole and not cifg else -1, c("c2f", n_cell) if peephole else -1,
+           c("c2o", n_cell) if peephole else -1,
+           -1 if cifg else c("ib", n_cell, scale=0.1), c("fb", n_cell, scale=0.1), c("cb", n_cell, scale=0.1),
+           c("ob", n_cell, scale=0.1),
+           c("pw", n_out, n_cell) if proj else -1, c("pb", n_out, scale=0.1) if proj and proj_bias else -1,
+           m.tensor(prefix + "os", [batch, n_out], np.float32, variable=True),
+           m.tensor(prefix + "cs", [batch, n_cell], np.float32, variable=True)]
+    if ln:
+        ins += [-1 if cifg else m.const(prefix + "iln", 1 + randn(n_cell, scale=0.1)), m.const(prefix + "fln", 1 + randn(n_cell, scale=0.1)),
+                m.const(prefix + "cln", 1 + randn(n_cell, scale=0.1)), m.const(prefix + "oln", 1 + randn(n_cell, scale=0.1))]
+    return ins
+
+
+@case("lstm_variants")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["lstm_variants"] = 3
+    m = hand_model()
+    x2 = m.input("x2", [2, 5], np.float32)
+    x3 = m.input("x3", [3, 2, 5], np.float32)
+    outs = []
+    # LSTM op (single step): peephole + projection with bias, clipping.
+    o = m.tensor("o0", [2, 3], np.float32)
+    opt = fb.LSTMOptionsT(); opt.fusedActivationFunction = fb.ActivationFunctionType.TANH; opt.cellClip = 1.5; opt.projClip = 0.8
+    m.op("LSTM", [x2] + _lstm_inputs(m, "a", 5, 4, 3, 2, peephole=True, proj=True, proj_bias=True), [o], "LSTMOptions", opt)
+    outs.append(o)
+    # LSTM op: CIFG + layer norm (24 inputs).
+    o = m.tensor("o1", [2, 4], np.float32)
+    opt = fb.LSTMOptionsT(); opt.fusedActivationFunction = fb.ActivationFunctionType.TANH
+    m.op("LSTM", [x2] + _lstm_inputs(m, "b", 5, 4, 4, 2, cifg=True, ln=True), [o], "LSTMOptions", opt)
+    outs.append(o)
+    # Sequence LSTM, batch-major: CIFG + peephole + projection (no bias) + layer norm.
+    o = m.tensor("o2", [3, 2, 3], np.float32)
+    opt = fb.UnidirectionalSequenceLSTMOptionsT(); opt.fusedActivationFunction = fb.ActivationFunctionType.TANH
+    opt.timeMajor = False; opt.cellClip = 2.0
+    m.op("UNIDIRECTIONAL_SEQUENCE_LSTM", [x3] + _lstm_inputs(m, "c", 5, 6, 3, 3, cifg=True, peephole=True, proj=True, ln=True), [o],
+         "UnidirectionalSequenceLSTMOptions", opt)
+    outs.append(o)
+    # Sequence LSTM, time-major, full gates + layer norm, sigmoid-free relu activation.
+    o = m.tensor("o3", [3, 2, 4], np.float32)
+    opt = fb.UnidirectionalSequenceLSTMOptionsT(); opt.fusedActivationFunction = fb.ActivationFunctionType.RELU6
+    opt.timeMajor = True
+    m.op("UNIDIRECTIONAL_SEQUENCE_LSTM", [x3] + _lstm_inputs(m, "d", 5, 4, 4, 2, peephole=True, ln=True), [o],
+         "UnidirectionalSequenceLSTMOptions", opt)
+    outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(2, 5), randn(3, 2, 5)]
+
+@case("bidirectional_lstm")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["bidirectional_lstm"] = 2
+    m = hand_model()
+    x = m.input("x", [3, 2, 5], np.float32)
+    aux = m.input("aux", [3, 2, 5], np.float32)
+    outs = []
+    for i, (tm, merge, use_aux, aux_w, kw) in enumerate([
+            (True, True, False, False, dict(peephole=True)),
+            (False, False, False, False, dict(cifg=True, proj=True, proj_bias=True)),
+            (True, False, True, True, dict()),
+            (False, True, True, False, dict(cifg=True, peephole=True))]):
+        batch = 2 if tm else 3
+        fw = _lstm_inputs(m, f"f{i}", 5, 4, 3 if kw.get("proj") else 4, batch, **kw)
+        bw_in = 5
+        fo = 3 if kw.get("proj") else 4
+        bw = _lstm_inputs(m, f"b{i}", bw_in, 4, fo, batch, **kw)
+        states = [fw[17], fw[18], bw[17], bw[18]]
+        def aux_ws(prefix, n_cell):
+            if not aux_w:
+                return [-1] * 4
+            return [-1 if kw.get("cifg") else m.const(prefix + "a0", randn(n_cell, 5, scale=0.3))] + \
+                   [m.const(prefix + f"a{j}", randn(n_cell, 5, scale=0.3)) for j in (1, 2, 3)]
+        ins = [x] + fw[:17] + bw[:17] + states + [aux if use_aux else -1] + aux_ws(f"fa{i}", 4) + aux_ws(f"ba{i}", 4)
+        o1 = m.tensor(f"fo{i}", [3, 2, 2 * fo if merge else fo], np.float32)
+        res = [o1] if merge else [o1, m.tensor(f"bo{i}", [3, 2, fo], np.float32)]
+        opt = fb.BidirectionalSequenceLSTMOptionsT(); opt.timeMajor = tm; opt.mergeOutputs = merge
+        opt.fusedActivationFunction = fb.ActivationFunctionType.TANH; opt.cellClip = 3.0
+        m.op("BIDIRECTIONAL_SEQUENCE_LSTM", ins, res, "BidirectionalSequenceLSTMOptions", opt)
+        outs.extend(res)
+    m.output(*outs)
+    return m.build(), [randn(3, 2, 5), randn(3, 2, 5)]
+
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")
 def _():

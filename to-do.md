@@ -325,6 +325,10 @@ CPU: closing the XNNPACK gap (in progress)
       the vectorized hybrid depthwise kernel (filter transposed once; the reference's (acc · pcs) · sf float order,
       bit-identical: `HybridGroupedConvDepthwiseMatchesReference`) instead of the serial reference loop; the hybrid
       depthwise kernel splits channel blocks across threads. h_convnext_tiny T=1 18.6 -> 2.9 ms (XNNPACK 37.3)
+- [x] CONCATENATION splits outer rows across threads (same static row assignment as the surrounding ops; golden
+      `concat_channels_large`); float elementwise / broadcast threading threshold lowered 64K -> 16K elements
+      (DenseNet's per-channel BN MUL on 16x16x192 ran single-threaded). f_densenet121 T=4 ~1.0-1.1x XNNPACK
+      (within this host's noise; in-order the MULs still cost ~3x their isolated time from cross-core reads)
 - Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
   f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
   mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7

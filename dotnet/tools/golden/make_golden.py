@@ -324,6 +324,14 @@ def _():
     return convert(f, [spec(2, 3, 4), spec(2, 5, 4), spec(2, 1, 4)]), [randn(2, 3, 4), randn(2, 5, 4), randn(2, 1, 4)]
 
 
+@case("concat_channels_large")
+def _():
+    # >= 32 KB with many rows: exercises the threaded row split.
+    f = lambda a, b, c: tf.concat([a, b, c], axis=-1)
+    shapes = [(1, 16, 16, 40), (1, 16, 16, 8), (1, 16, 16, 3)]
+    return convert(f, [spec(*s) for s in shapes]), [randn(*s) for s in shapes]
+
+
 @case("pack")
 def _():
     f = lambda a, b: tf.stack([a, b], axis=1)

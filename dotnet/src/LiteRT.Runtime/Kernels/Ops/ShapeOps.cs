@@ -3,6 +3,7 @@
 // gather,pad,mirror_pad}.cc. Data movement is type-agnostic (byte copies by element size),
 // which reproduces upstream bit-for-bit for every element type.
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -731,6 +732,29 @@ public static unsafe class ConcatenationKernel
         long baseInner = 1;
         for (int i = axis + 1; i < rank; i++) baseInner *= output.Dims[i];
         byte* dst = output.Data;
+        int numIn = n.Inputs.Length;
+        int threads = c.CpuBackendContext?.EffectiveNumThreads ?? 1;
+        long totalBytes = output.NumElements * es;
+        if (outer > 1 && numIn <= 64 && (output.Type != TfLiteType.UInt8 || !NeedsRescale(c, n, output)))
+        {
+            // Port note: upstream copies serially; rows of the outer dimension are split across the CPU
+            // backend's threads (with the same static row assignment as the surrounding ops, which keeps each
+            // row in the cache of the core that produced it and will consume it). Same bytes either way.
+            byte** srcs = stackalloc byte*[numIn];
+            long* sizes = stackalloc long[numIn];
+            long rowBytes = 0;
+            for (int k = 0; k < numIn; k++)
+            {
+                var t = GetInput(c, n, k);
+                srcs[k] = t.Data;
+                sizes[k] = (t.Dims.Length == 0 ? 1 : t.Dims[axis]) * baseInner * es;
+                rowBytes += sizes[k];
+            }
+            var task = new ConcatTask { Srcs = srcs, Sizes = sizes, Count = numIn, Dst = dst, RowBytes = rowBytes };
+            if (threads > 1 && totalBytes >= 1 << 15 && outer >= threads) c.CpuBackendContext!.ExecuteRanges(threads, outer, ref task);
+            else task.Run(0, outer);
+            return TfLiteStatus.Ok;
+        }
         for (long o = 0; o < outer; o++)
         {
             for (int k = 0; k < n.Inputs.Length; k++)
@@ -755,6 +779,43 @@ public static unsafe class ConcatenationKernel
             }
         }
         return TfLiteStatus.Ok;
+    }
+
+    private static bool NeedsRescale(TfLiteContext c, TfLiteNode n, TfLiteTensor output)
+    {
+        for (int k = 0; k < n.Inputs.Length; k++)
+        {
+            var t = GetInput(c, n, k);
+            if (t.Params.ZeroPoint != output.Params.ZeroPoint || t.Params.Scale != output.Params.Scale) return true;
+        }
+        return false;
+    }
+
+    private struct ConcatTask : IRangeTask
+    {
+        public byte** Srcs;
+        public long* Sizes;
+        public int Count;
+        public byte* Dst;
+        public long RowBytes;
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        public readonly void Run(long start, long end)
+        {
+            byte** srcs = Srcs;
+            long* sizes = Sizes;
+            int count = Count;
+            byte* dst = Dst + start * RowBytes;
+            for (long o = start; o < end; o++)
+            {
+                for (int k = 0; k < count; k++)
+                {
+                    long sz = sizes[k];
+                    Buffer.MemoryCopy(srcs[k] + o * sz, dst, sz, sz);
+                    dst += sz;
+                }
+            }
+        }
     }
 }
 

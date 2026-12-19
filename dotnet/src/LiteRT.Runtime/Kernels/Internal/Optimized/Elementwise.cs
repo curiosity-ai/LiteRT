@@ -65,7 +65,8 @@ public readonly struct Clamp<T> where T : unmanaged, INumber<T>
 
 public static unsafe class Elementwise
 {
-    private const int ParallelThreshold = 1 << 16;
+    // Port note: tuned on 4 cores (fork-join costs ~2 us; below ~16K elements one thread is faster).
+    private const int ParallelThreshold = 1 << 14;
 
     /// <summary>Applies <typeparamref name="TOp"/> elementwise over identical shapes.</summary>
     public static void Unary<T, TOp>(ReadOnlySpan<T> input, Span<T> output, CpuBackendContext? ctx = null)

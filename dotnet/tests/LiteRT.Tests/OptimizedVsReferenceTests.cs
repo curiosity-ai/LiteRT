@@ -229,6 +229,57 @@ public unsafe class OptimizedVsReferenceTests
         }
     }
 
+    /// <summary>Float DEPTHWISE_CONV_2D (3x3 register-blocked rows, 4-wide stride-1 / stride-2 interior paths and the
+    /// generic loop) against reference_ops::DepthwiseConv evaluated directly.</summary>
+    [Theory]
+    [InlineData(19, 23, 32, 1, 1, TfLitePadding.Same)]
+    [InlineData(19, 23, 40, 2, 1, TfLitePadding.Same)]
+    [InlineData(17, 30, 16, 2, 1, TfLitePadding.Valid)]
+    [InlineData(12, 13, 48, 1, 2, TfLitePadding.Same)]
+    [InlineData(9, 21, 7, 1, 1, TfLitePadding.Valid)]
+    [InlineData(25, 25, 96, 2, 1, TfLitePadding.Same)]
+    public void FloatDepthwiseMatchesReference(int h, int w, int c, int stride, int dilation, TfLitePadding padding)
+    {
+        const int fh = 3, fw = 3;
+        var rng = new Random(h * 100 + c + stride);
+        var input = NewTensor(TfLiteType.Float32, [1, h, w, c], 4);
+        var filter = NewTensor(TfLiteType.Float32, [1, fh, fw, c], 4);
+        var bias = NewTensor(TfLiteType.Float32, [c], 4);
+        float* x = (float*)input.Data, f = (float*)filter.Data, b = (float*)bias.Data;
+        for (int i = 0; i < h * w * c; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+        for (int i = 0; i < fh * fw * c; i++) f[i] = (float)(rng.NextDouble() * 2 - 1);
+        for (int i = 0; i < c; i++) b[i] = (float)(rng.NextDouble() - 0.5);
+        var p = new TfLiteDepthwiseConvParams
+        {
+            Padding = padding, StrideHeight = stride, StrideWidth = stride, DepthMultiplier = 1,
+            Activation = TfLiteFusedActivation.Relu6, DilationHeightFactor = dilation, DilationWidthFactor = dilation,
+        };
+        var pad = PaddingUtil.ComputePaddingHeightWidth(stride, stride, dilation, dilation, h, w, fh, fw, padding, out int oh, out int ow);
+        var output = NewTensor(TfLiteType.Float32, [1, oh, ow, c], 4);
+        foreach (int threads in new[] { 1, 4 })
+        {
+            using var ctx = new CpuBackendContext { MaxNumThreads = threads };
+            DepthwiseConvKernel.DepthwiseConvFloat(input, filter, bias, output, p, pad, 1, 0f, 6f, ctx);
+            float* o = (float*)output.Data;
+            for (int oy = 0; oy < oh; oy++)
+                for (int ox = 0; ox < ow; ox++)
+                    for (int ch = 0; ch < c; ch++)
+                    {
+                        float sum = 0;
+                        for (int ky = 0; ky < fh; ky++)
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int iy = oy * stride - pad.Height + ky * dilation, ix = ox * stride - pad.Width + kx * dilation;
+                                if ((uint)iy < (uint)h && (uint)ix < (uint)w) sum += x[(iy * w + ix) * c + ch] * f[(ky * fw + kx) * c + ch];
+                            }
+                        float want = Math.Min(Math.Max(sum + b[ch], 0f), 6f);
+                        float got = o[(oy * ow + ox) * c + ch];
+                        Assert.True(MathF.Abs(want - got) <= 1e-5f * MathF.Max(1, MathF.Abs(want)), $"T{threads} ({oy},{ox},{ch}): {got} vs {want}");
+                    }
+        }
+        foreach (var t in new[] { input, filter, bias, output }) NativeMemory.AlignedFree(t.Data);
+    }
+
     /// <summary>Threaded TRANSPOSE (rows split across tasks) equals a direct index computation, for every
     /// rank-4 permutation and element sizes 1 and 4.</summary>
     [Theory]

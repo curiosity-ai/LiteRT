@@ -331,8 +331,71 @@ public static unsafe class DepthwiseConvKernel
             float* r1 = r0 + dh * rowStride;
             float* r2 = r1 + dh * rowStride;
             long dx = (long)dw * inC;
+            // Interior outputs (all 9 taps in the image): ox in [oxa, oxb).
+            int oxa = Math.Min(outW, (padW + sw - 1) / sw);
+            int oxb = Math.Max(oxa, Math.Min(outW, (inW - 1 - 2 * dw + padW) / sw + 1));
+            if (inW - 1 - 2 * dw + padW < 0) oxb = oxa;
             for (int ox = 0; ox < outW; ox++)
             {
+                if (ox == oxa)
+                {
+                    // Four outputs per step with independent FMA chains (one chain is latency-bound).
+                    long px = (long)sw * inC;
+                    if (sw == 1 && dw == 1)
+                    {
+                        // Stride 1: the 4 outputs read 6 input pixels per filter row; load each once.
+                        for (; ox + 4 <= oxb; ox += 4)
+                        {
+                            long o = (long)(ox - padW) * inC;
+                            var a0 = bias; var a1 = bias; var a2 = bias; var a3 = bias;
+                            Slide(r0 + o, inC, f0, f1, f2, ref a0, ref a1, ref a2, ref a3);
+                            Slide(r1 + o, inC, f3, f4, f5, ref a0, ref a1, ref a2, ref a3);
+                            Slide(r2 + o, inC, f6, f7, f8, ref a0, ref a1, ref a2, ref a3);
+                            float* d = dstRow + (long)ox * outC + c;
+                            Clamp(a0, lo, hi).Store(d);
+                            Clamp(a1, lo, hi).Store(d + outC);
+                            Clamp(a2, lo, hi).Store(d + 2 * outC);
+                            Clamp(a3, lo, hi).Store(d + 3 * outC);
+                        }
+                    }
+                    if (sw == 2 && dw == 1)
+                    {
+                        // Stride 2: the 4 outputs read 9 input pixels per filter row; load each once.
+                        for (; ox + 4 <= oxb; ox += 4)
+                        {
+                            long o = (long)(ox * 2 - padW) * inC;
+                            var a0 = bias; var a1 = bias; var a2 = bias; var a3 = bias;
+                            Slide2(r0 + o, inC, f0, f1, f2, ref a0, ref a1, ref a2, ref a3);
+                            Slide2(r1 + o, inC, f3, f4, f5, ref a0, ref a1, ref a2, ref a3);
+                            Slide2(r2 + o, inC, f6, f7, f8, ref a0, ref a1, ref a2, ref a3);
+                            float* d = dstRow + (long)ox * outC + c;
+                            Clamp(a0, lo, hi).Store(d);
+                            Clamp(a1, lo, hi).Store(d + outC);
+                            Clamp(a2, lo, hi).Store(d + 2 * outC);
+                            Clamp(a3, lo, hi).Store(d + 3 * outC);
+                        }
+                    }
+                    for (; ox + 4 <= oxb; ox += 4)
+                    {
+                        long o = (long)(ox * sw - padW) * inC;
+                        var a0 = bias; var a1 = bias; var a2 = bias; var a3 = bias;
+                        Tap(r0 + o, px, f0, ref a0, ref a1, ref a2, ref a3);
+                        Tap(r0 + o + dx, px, f1, ref a0, ref a1, ref a2, ref a3);
+                        Tap(r0 + o + 2 * dx, px, f2, ref a0, ref a1, ref a2, ref a3);
+                        Tap(r1 + o, px, f3, ref a0, ref a1, ref a2, ref a3);
+                        Tap(r1 + o + dx, px, f4, ref a0, ref a1, ref a2, ref a3);
+                        Tap(r1 + o + 2 * dx, px, f5, ref a0, ref a1, ref a2, ref a3);
+                        Tap(r2 + o, px, f6, ref a0, ref a1, ref a2, ref a3);
+                        Tap(r2 + o + dx, px, f7, ref a0, ref a1, ref a2, ref a3);
+                        Tap(r2 + o + 2 * dx, px, f8, ref a0, ref a1, ref a2, ref a3);
+                        float* d = dstRow + (long)ox * outC + c;
+                        Clamp(a0, lo, hi).Store(d);
+                        Clamp(a1, lo, hi).Store(d + outC);
+                        Clamp(a2, lo, hi).Store(d + 2 * outC);
+                        Clamp(a3, lo, hi).Store(d + 3 * outC);
+                    }
+                    if (ox >= outW) break;
+                }
                 int ix0 = ox * sw - padW;
                 Vector512<float> acc;
                 if (ix0 >= 0 && ix0 + 2 * dw < inW)
@@ -365,13 +428,57 @@ public static unsafe class DepthwiseConvKernel
                     }
                 }
                 acc += bias;
-                acc = Vector512.ConditionalSelect(Vector512.LessThan(acc, lo), lo, acc);
-                acc = Vector512.ConditionalSelect(Vector512.LessThan(hi, acc), hi, acc);
-                acc.Store(dstRow + (long)ox * outC + c);
+                Clamp(acc, lo, hi).Store(dstRow + (long)ox * outC + c);
             }
         }
         return c;
     }
+
+    /// <summary>One filter row (taps g0, g1, g2) of four stride-1 outputs: input pixels p[0..5] (stride inC).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Slide(float* p, long inC, Vector512<float> g0, Vector512<float> g1, Vector512<float> g2,
+        ref Vector512<float> a0, ref Vector512<float> a1, ref Vector512<float> a2, ref Vector512<float> a3)
+    {
+        var x0 = Vector512.Load(p); var x1 = Vector512.Load(p + inC); var x2 = Vector512.Load(p + 2 * inC);
+        var x3 = Vector512.Load(p + 3 * inC); var x4 = Vector512.Load(p + 4 * inC); var x5 = Vector512.Load(p + 5 * inC);
+        a0 = Vector512.FusedMultiplyAdd(x0, g0, a0); a1 = Vector512.FusedMultiplyAdd(x1, g0, a1);
+        a2 = Vector512.FusedMultiplyAdd(x2, g0, a2); a3 = Vector512.FusedMultiplyAdd(x3, g0, a3);
+        a0 = Vector512.FusedMultiplyAdd(x1, g1, a0); a1 = Vector512.FusedMultiplyAdd(x2, g1, a1);
+        a2 = Vector512.FusedMultiplyAdd(x3, g1, a2); a3 = Vector512.FusedMultiplyAdd(x4, g1, a3);
+        a0 = Vector512.FusedMultiplyAdd(x2, g2, a0); a1 = Vector512.FusedMultiplyAdd(x3, g2, a1);
+        a2 = Vector512.FusedMultiplyAdd(x4, g2, a2); a3 = Vector512.FusedMultiplyAdd(x5, g2, a3);
+    }
+
+    /// <summary>One filter row of four stride-2 outputs: input pixels p[0..8] (stride inC).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Slide2(float* p, long inC, Vector512<float> g0, Vector512<float> g1, Vector512<float> g2,
+        ref Vector512<float> a0, ref Vector512<float> a1, ref Vector512<float> a2, ref Vector512<float> a3)
+    {
+        var x0 = Vector512.Load(p); var x1 = Vector512.Load(p + inC); var x2 = Vector512.Load(p + 2 * inC);
+        a0 = Vector512.FusedMultiplyAdd(x0, g0, a0); a0 = Vector512.FusedMultiplyAdd(x1, g1, a0); a0 = Vector512.FusedMultiplyAdd(x2, g2, a0);
+        var x3 = Vector512.Load(p + 3 * inC); var x4 = Vector512.Load(p + 4 * inC);
+        a1 = Vector512.FusedMultiplyAdd(x2, g0, a1); a1 = Vector512.FusedMultiplyAdd(x3, g1, a1); a1 = Vector512.FusedMultiplyAdd(x4, g2, a1);
+        var x5 = Vector512.Load(p + 5 * inC); var x6 = Vector512.Load(p + 6 * inC);
+        a2 = Vector512.FusedMultiplyAdd(x4, g0, a2); a2 = Vector512.FusedMultiplyAdd(x5, g1, a2); a2 = Vector512.FusedMultiplyAdd(x6, g2, a2);
+        var x7 = Vector512.Load(p + 7 * inC); var x8 = Vector512.Load(p + 8 * inC);
+        a3 = Vector512.FusedMultiplyAdd(x6, g0, a3); a3 = Vector512.FusedMultiplyAdd(x7, g1, a3); a3 = Vector512.FusedMultiplyAdd(x8, g2, a3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Tap(float* p, long px, Vector512<float> f, ref Vector512<float> a0, ref Vector512<float> a1,
+        ref Vector512<float> a2, ref Vector512<float> a3)
+    {
+        a0 = Vector512.FusedMultiplyAdd(Vector512.Load(p), f, a0);
+        a1 = Vector512.FusedMultiplyAdd(Vector512.Load(p + px), f, a1);
+        a2 = Vector512.FusedMultiplyAdd(Vector512.Load(p + 2 * px), f, a2);
+        a3 = Vector512.FusedMultiplyAdd(Vector512.Load(p + 3 * px), f, a3);
+    }
+
+    /// <summary>min(max(x, lo), hi) with std::max / std::min semantics (NaN propagates): vmaxps(lo, x) returns x
+    /// unless lo &gt; x, vminps(hi, x) returns x unless hi &lt; x.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<float> Clamp(Vector512<float> x, Vector512<float> lo, Vector512<float> hi) =>
+        Avx512F.Min(hi, Avx512F.Max(lo, x));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float Scalar(float* inB, float* fData, float* bData, int ic, int oc, int iy0, int ix0, int kyStart, int kyEnd,

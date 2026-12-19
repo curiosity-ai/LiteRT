@@ -366,6 +366,12 @@ CPU: closing the XNNPACK gap (in progress)
 - [ ] AMX GEMM on small N / low K: still ~1.5x XNNPACK on those layers (and 2.5x at T=4); the kernel reloads A tiles
       for every panel pair and K pads to 64; the epilogue costs ~8 cycles per 16 outputs (XNNPACK packs 4 vectors
       with vpackssdw / vpacksswb)
+- [x] Float 3x3 depthwise rows: interior outputs four at a time with independent FMA chains starting from the bias
+      (one chain of 9 FMAs was latency-bound), stride 1 / 2 loading each input pixel once per filter row (6 / 9 loads
+      per row of 4 outputs instead of 12), clamp with vmaxps / vminps operand order that keeps std::max / std::min
+      NaN semantics. New `FloatDepthwiseMatchesReference` (no randomized test covered float depthwise before). Single
+      layers T=1 vs XNNPACK: 112x112x32 186 -> 141 us (129), 56x56x144 200 -> 149 us (134), 112x112x96 s2 251 -> 242
+      us (184; reads a 4.8 MB input)
 - [ ] XNNPACK arithmetic for the other int8 ops (MEAN, AVERAGE_POOL, LEAKY_RELU,
       TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
       XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)
@@ -502,7 +508,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1784 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1790 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

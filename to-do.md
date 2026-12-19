@@ -340,6 +340,13 @@ CPU: closing the XNNPACK gap (in progress)
       (`PackedMatrix.TailWidth`, 8 x 16 `Kernel8x16`), and N <= 8 packs 8 wide (XNNPACK's AVX-512 f32 GEMMs use
       16-wide panels); an N = 40 layer computed 64 columns. `ForceWide` now applies at pack time. Interleaved:
       mobilenet_v2 T=1 0.99x, f_efficientnet_b0 0.96x, transformer 1.04x / T=4 1.10x
+- [x] Worker pool: per-participant task ranges on separate cache lines (own range first, then stealing) instead of
+      a shared claim-flag array; fork-join with 16 no-op tasks ~3.5 -> ~2.9 us (4 tasks ~1.9 us). No measurable
+      end-to-end change on this host
+- Investigated, not adopted: splitting threaded GEMMs by weight panels when W > A + C (f_densenet121 T=4 slightly
+  worse), pinning workers to CPUs (inconclusive within noise). Measured: at T=4, MobileNetV2's layers cost ~1.9x their
+  isolated time in sequence (isolated sum 1.33 ms, in order 2.5 ms) and DenseNet121's convs 2.3x, from activations /
+  weights moving between cores and from L3; f_mobilenet_v3_small T=1 nodes ~2x (cold weights)
 - Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
   f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
   mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7

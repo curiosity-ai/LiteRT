@@ -101,7 +101,19 @@ internal sealed unsafe class WorkerPool : IDisposable
     private void* _state;
     private long _total;
     private int _taskCount;
-    private int[] _claimed = new int[64];
+    /// <summary>
+    /// Per-participant task ranges, one cache line each (a shared array of claim flags made every claim and every
+    /// steal scan bounce one line between cores): participant w owns [Next, End) and takes tasks by incrementing
+    /// its Next; idle participants steal by incrementing another's Next.
+    /// </summary>
+    private readonly Slot[] _slots;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 128)]
+    private struct Slot
+    {
+        [System.Runtime.InteropServices.FieldOffset(0)] public int Next;
+        [System.Runtime.InteropServices.FieldOffset(4)] public int End;
+    }
     private int _pending;
     private int _sleepers;
     private Exception? _error;
@@ -110,6 +122,7 @@ internal sealed unsafe class WorkerPool : IDisposable
     public WorkerPool(int size)
     {
         Size = size;
+        _slots = new Slot[size];
         _threads = new Thread[size - 1];
         for (int i = 0; i < _threads.Length; i++)
         {
@@ -128,8 +141,11 @@ internal sealed unsafe class WorkerPool : IDisposable
             _state = state;
             _total = total;
             _taskCount = taskCount;
-            if (_claimed.Length < taskCount) _claimed = new int[Math.Max(taskCount, 2 * _claimed.Length)];
-            else Array.Clear(_claimed, 0, taskCount);
+            for (int w = 0; w < Size; w++)
+            {
+                _slots[w].Next = (int)((long)taskCount * w / Size);
+                _slots[w].End = (int)((long)taskCount * (w + 1) / Size);
+            }
             _error = null;
             Volatile.Write(ref _pending, _threads.Length);
             Interlocked.Increment(ref _generation);
@@ -147,7 +163,7 @@ internal sealed unsafe class WorkerPool : IDisposable
     /// <summary>
     /// Runs this participant's share. Static assignment: participant w (0 = caller) runs tasks
     /// [w·count/Size, (w + 1)·count/Size), so consecutive ops that split rows the same way keep each row range on
-    /// the same core (its L2 already holds the previous op's output); then it helps with unclaimed tasks.
+    /// the same core (its L2 already holds the previous op's output); then it steals from the other ranges.
     /// </summary>
     private void Work(int participant)
     {
@@ -157,24 +173,24 @@ internal sealed unsafe class WorkerPool : IDisposable
         int count = _taskCount;
         try
         {
-            int t0 = (int)((long)count * participant / Size), t1 = (int)((long)count * (participant + 1) / Size);
-            for (int i = t0; i < t1; i++)
+            for (int q = 0; q < Size; q++)
             {
-                if (Interlocked.CompareExchange(ref _claimed[i], 1, 0) != 0) continue;
-                fn(state, total * i / count, total * (i + 1) / count);
-            }
-            // Steal what slower participants have not started yet.
-            for (int i = 0; i < count; i++)
-            {
-                if (Volatile.Read(ref _claimed[i]) != 0) continue;
-                if (Interlocked.CompareExchange(ref _claimed[i], 1, 0) != 0) continue;
-                fn(state, total * i / count, total * (i + 1) / count);
+                // Own range first, then the others' (in order after this participant).
+                int w = participant + q < Size ? participant + q : participant + q - Size;
+                ref Slot slot = ref _slots[w];
+                int end = slot.End;
+                while (Volatile.Read(ref slot.Next) < end)
+                {
+                    int i = Interlocked.Increment(ref slot.Next) - 1;
+                    if (i >= end) break;
+                    fn(state, total * i / count, total * (i + 1) / count);
+                }
             }
         }
         catch (Exception e)
         {
             Interlocked.CompareExchange(ref _error, e, null);
-            for (int i = 0; i < count; i++) Volatile.Write(ref _claimed[i], 1);
+            for (int w = 0; w < Size; w++) Volatile.Write(ref _slots[w].Next, _slots[w].End);
         }
     }
 

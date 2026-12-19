@@ -195,7 +195,12 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] HASHTABLE / _FIND / _IMPORT / _SIZE (static hashtable resource), HASHTABLE_LOOKUP, LSH_PROJECTION (farmhash
   Fingerprint64 port), SKIP_GRAM, EMBEDDING_LOOKUP_SPARSE
 - [x] StableHLO ops (ADD, MULTIPLY, MAXIMUM, MINIMUM, AND, SHIFT_LEFT, PAD, GATHER, SCATTER, REDUCE_WINDOW, RNG_BIT_GENERATOR, CASE, COMPOSITE). Goldens: `stablehlo_*`. REDUCE_WINDOW/SCATTER follow the reference index-walking kernels (not vectorized).
-- [ ] Float16 / BFloat16 tensor support where upstream supports it
+- [x] Float16 / BFloat16 kernels (`HalfOps.cs`): TANH, LOGISTIC (Eigen scalar_logistic_op rounding), SOFTMAX, GELU,
+      ADD, MUL, MAXIMUM / MINIMUM, ATAN2, SIN, COS, FLOOR, ROUND, NEG, comparisons, SUM (float accumulator),
+      QUANTIZE from f16, CAST to / from both formats (via float, RNE); data-movement ops (CONCATENATION, GATHER,
+      GATHER_ND, PAD / PADV2, REVERSE_V2, UNPACK) run the int16 kernels on the raw bits; int8 FULLY_CONNECTED with
+      float32 / float16 output. Goldens `half_ops`, `bf16_ops` (within one 16-bit ulp: upstream's Eigen packet
+      exp / tanh can differ from libm by a float ulp), `q_fc_int8_float`
 
 ## Phase 4 — LiteRT API & end-to-end CPU validation
 
@@ -260,7 +265,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1029 passing.
+- `dotnet test` → 1041 passing.
 
 ## Performance status (CPU)
 

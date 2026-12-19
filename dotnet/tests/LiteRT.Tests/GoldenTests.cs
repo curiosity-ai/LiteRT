@@ -100,6 +100,8 @@ public class GoldenTests(ITestOutputHelper output)
         Assert.True(maxDiff <= 1, $"{name} output {index}: differs from upstream optimized kernels by {maxDiff} > 1 LSB");
     }
 
+    private static readonly Dictionary<string, double> HalfCaseUlp = new() { ["half_ops"] = 1.0 / 1024, ["bf16_ops"] = 1.0 / 128 };
+
     private void Compare(string name, int index, NpyArray expected, TfLiteTensor actual)
     {
         if (expected.Kind == 'S')
@@ -124,6 +126,19 @@ public class GoldenTests(ITestOutputHelper output)
                     if (expected.Get(i) != act.Get(i)) { count++; if (first < 0) first = i; }
                 Assert.Fail($"{name} output {index}: integer output mismatch ({count} elements; first at {first}: " +
                             $"expected {expected.Get(first)}, got {act.Get(first)})");
+            }
+            return;
+        }
+        // 16-bit float cases (computed through half / bfloat16 and cast back to float): upstream's Eigen packet
+        // functions (exp, tanh, ...) may differ from libm by an ulp of float, which can flip the 16-bit rounding.
+        if (HalfCaseUlp.TryGetValue(name, out double ulp))
+        {
+            for (long i = 0; i < expected.Count; i++)
+            {
+                double e = expected.Get(i), a = act.Get(i);
+                if (double.IsNaN(e) && double.IsNaN(a)) continue;
+                double allowed = ulp * Math.Max(Math.Abs(e), 1e-3);
+                Assert.True(Math.Abs(e - a) <= allowed, $"{name} output {index}[{i}]: expected {e}, got {a} (more than one 16-bit ulp)");
             }
             return;
         }

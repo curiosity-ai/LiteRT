@@ -2301,6 +2301,110 @@ def _():
                        r(-32768, 32768, np.int16)]
 
 
+def _half_model(dt, ops):
+    """f32 inputs -> CAST to `dt` (FLOAT16 / BFLOAT16) -> op -> CAST back to f32 outputs."""
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    xa = m.input("xa", [3, 8], np.float32)
+    xb = m.input("xb", [3, 8], np.float32)
+
+    def to(t, name, shape):
+        h = m.tensor(name, shape, np.float16)
+        m.tensors[h].type = getattr(fb.TensorType, dt)
+        m.op("CAST", [t], [h])
+        return h
+    ha, hb = to(xa, "ha", [3, 8]), to(xb, "hb", [3, 8])
+    outs = []
+    for k, (op, ins, shape, extra) in enumerate(ops(m, ha, hb)):
+        o = m.tensor(f"h{k}", shape, np.float16)
+        m.tensors[o].type = getattr(fb.TensorType, dt) if extra.get("out", dt) == dt else extra["out"]
+        if "quant" in extra:
+            m.tensors[o].quantization = extra["quant"]
+        m.op(op, ins, [o], *extra.get("opts", ()))
+        if m.tensors[o].type != getattr(fb.TensorType, dt):
+            outs.append(o)
+            continue
+        f = m.tensor(f"f{k}", shape, np.float32)
+        m.op("CAST", [o], [f])
+        outs.append(f)
+    m.output(*outs)
+    return m.build(), [randn(3, 8, scale=2.0), randn(3, 8, scale=2.0)]
+
+
+def _half_common(m, a, b):
+    from ai_edge_litert import schema_py_generated as fb
+    ax = m.const("ax", np.array([1], np.int32))
+    pads = m.const("pads", np.array([[1, 0], [0, 2]], np.int32))
+    idx = m.const("idx", np.array([2, 0], np.int32))
+    idx_nd = m.const("idx_nd", np.array([[1, 3], [0, 0]], np.int32))
+    cat = fb.ConcatenationOptionsT(); cat.axis = 0
+    g = fb.GatherOptionsT(); g.axis = 0
+    up = fb.UnpackOptionsT(); up.num, up.axis = 3, 0
+    B = fb.TensorType.BOOL
+    return [
+        ("TANH", [a], [3, 8], {}), ("LOGISTIC", [a], [3, 8], {}), ("ATAN2", [a, b], [3, 8], {}),
+        ("FLOOR", [a], [3, 8], {}), ("ROUND", [a], [3, 8], {}), ("NEG", [a], [3, 8], {}),
+        ("MAXIMUM", [a, b], [3, 8], {}), ("MINIMUM", [a, b], [3, 8], {}),
+        ("LESS", [a, b], [3, 8], {"out": B}),
+        ("CONCATENATION", [a, b], [6, 8], {"opts": ("ConcatenationOptions", cat)}),
+        ("GATHER", [a, idx], [2, 8], {"opts": ("GatherOptions", g)}), ("GATHER_ND", [a, idx_nd], [2], {}),
+        ("PAD", [a, pads], [4, 10], {}), ("REVERSE_V2", [a, ax], [3, 8], {}),
+    ]
+
+
+@case("half_ops")
+def _():
+    # FLOAT16 kernels (computed in float, rounded to half like Eigen::half).
+    from ai_edge_litert import schema_py_generated as fb
+    def ops(m, a, b):
+        sm = fb.SoftmaxOptionsT(); sm.beta = 1.0
+        ge = fb.GeluOptionsT(); ge.approximate = False
+        ad = fb.AddOptionsT()
+        mu = fb.MulOptionsT()
+        rd = fb.ReducerOptionsT(); rd.keepDims = False
+        qp = fb.QuantizationParametersT(); qp.scale, qp.zeroPoint = [0.03], [3]
+        B = fb.TensorType.BOOL
+        return _half_common(m, a, b) + [
+            ("SOFTMAX", [a], [3, 8], {"opts": ("SoftmaxOptions", sm)}), ("GELU", [a], [3, 8], {"opts": ("GeluOptions", ge)}),
+            ("ADD", [a, b], [3, 8], {"opts": ("AddOptions", ad)}), ("MUL", [a, b], [3, 8], {"opts": ("MulOptions", mu)}),
+            ("SIN", [a], [3, 8], {}), ("COS", [a], [3, 8], {}),
+            ("NOT_EQUAL", [a, b], [3, 8], {"out": B}), ("LESS_EQUAL", [a, b], [3, 8], {"out": B}),
+            ("SUM", [a, m.const("sax", np.array([1], np.int32))], [3], {"opts": ("ReducerOptions", rd)}),
+            ("QUANTIZE", [a], [3, 8], {"out": fb.TensorType.INT8, "quant": qp}),
+        ]
+    return _half_model("FLOAT16", ops)
+
+
+@case("bf16_ops")
+def _():
+    # BFLOAT16 kernels.
+    return _half_model("BFLOAT16", _half_common)
+
+
+@case("q_fc_int8_float")
+def _():
+    # int8 FULLY_CONNECTED with float32 / float16 output (double rescale), per-tensor and per-channel, int4 weights.
+    m = hand_model()
+    x = m.input("x", [3, 20], np.int8, quant=(0.05, 4))
+    outs = []
+    for i, (per_channel, out_dt, bias_dt, act, int4) in enumerate([(False, np.float32, np.float32, None, False),
+                                                                   (True, np.float16, np.float16, "RELU", False),
+                                                                   (True, np.float32, None, "RELU6", True),
+                                                                   (False, np.float16, np.float32, None, False)]):
+        units = 6
+        q = (RNG.random(units) * 0.02 + 0.005, [0] * units, 0) if per_channel else (0.013, 0 if int4 else -2)
+        if int4:
+            w = m.packed_const(f"w{i}", RNG.integers(-8, 8, (units, 20)), "INT4", quant=q)
+        else:
+            w = m.const(f"w{i}", RNG.integers(-127, 128, (units, 20)).astype(np.int8), quant=q)
+        b = m.const(f"b{i}", randn(units).astype(bias_dt), np.dtype(bias_dt).type) if bias_dt is not None else -1
+        o = m.tensor(f"o{i}", [3, units], out_dt)
+        m.op("FULLY_CONNECTED", [x, w, b], [o], "FullyConnectedOptions", _fc_opts(act))
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [RNG.integers(-128, 128, (3, 20)).astype(np.int8)]
+
+
 @case("q_int4_data_ops")
 def _():
     # Non-constant int4 / uint4 tensors (QUANTIZE outputs) through the element-moving kernels and CAST.

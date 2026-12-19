@@ -468,7 +468,9 @@ public static unsafe class GatherScatterNdKernels
             long nIdx = idx.NumElements / Math.Max(k, 1);
             long slice = 1;
             for (int i = k; i < p.Dims.Length; i++) slice *= p.Dims[i];
-            long[] strides = ShapeHelpers.Strides(p.Dims);
+            Span<long> strides = stackalloc long[Math.Max(p.Dims.Length, 1)];
+            long st = 1;
+            for (int d = p.Dims.Length - 1; d >= 0; d--) { strides[d] = st; st *= p.Dims[d]; }
             for (long i = 0; i < nIdx; i++)
             {
                 long off = 0;

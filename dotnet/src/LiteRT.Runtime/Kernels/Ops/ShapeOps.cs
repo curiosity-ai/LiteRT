@@ -493,6 +493,7 @@ public static unsafe class CastKernel
     // static_cast semantics: float->int truncates toward zero; int->int wraps (two's complement).
     private static long AsLong(Val v) => v.Kind switch { 0 => (long)v.D, 1 => v.L, _ => unchecked((long)v.U) };
     private static double AsDouble(Val v) => v.Kind switch { 0 => v.D, 1 => v.L, _ => v.U };
+    private static float AsFloat(Val v) => v.Kind == 0 ? (float)v.D : v.Kind == 1 ? (float)v.L : (float)v.U;
     private static bool AsBool(Val v) => v.Kind switch { 0 => v.D != 0, 1 => v.L != 0, _ => v.U != 0 };
 
     private static void Write(TfLiteTensor t, long i, Val v)
@@ -503,7 +504,9 @@ public static unsafe class CastKernel
             {
                 case TfLiteType.Float32: ((float*)t.Data)[i] = v.Kind == 0 ? (float)v.D : v.Kind == 1 ? (float)v.L : (float)v.U; break;
                 case TfLiteType.Float64: ((double*)t.Data)[i] = AsDouble(v); break;
-                case TfLiteType.Float16: ((Half*)t.Data)[i] = (Half)AsDouble(v); break;
+                // copyCastToFloat16 / copyCastToBFloat16: static_cast<float> first, then round to the 16-bit format.
+                case TfLiteType.Float16: ((ushort*)t.Data)[i] = HalfUtil.FloatToF16(AsFloat(v)); break;
+                case TfLiteType.BFloat16: ((ushort*)t.Data)[i] = HalfUtil.FloatToBF16(AsFloat(v)); break;
                 case TfLiteType.Int8: ((sbyte*)t.Data)[i] = (sbyte)AsLong(v); break;
                 case TfLiteType.Int16: ((short*)t.Data)[i] = (short)AsLong(v); break;
                 case TfLiteType.Int32: ((int*)t.Data)[i] = (int)AsLong(v); break;

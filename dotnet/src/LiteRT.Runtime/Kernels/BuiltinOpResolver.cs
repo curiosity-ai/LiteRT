@@ -70,6 +70,42 @@ public sealed partial class BuiltinOpResolver : MutableOpResolver
         Add(BuiltinOperator.L2Pool2D, PoolingKernel.RegisterL2());
 
         RegisterShapeOps(Add);
+        RegisterHalfPaths(Add);
+    }
+
+    /// <summary>Gives the kernels that upstream instantiates for Eigen::half / Eigen::bfloat16 their 16-bit float paths.</summary>
+    private void RegisterHalfPaths(Action<BuiltinOperator, TfLiteRegistration> add)
+    {
+        void Int16(BuiltinOperator op) { if (FindOp(op, 1) is { } r) add(op, HalfDispatch.AsInt16(r)); }
+        void Half(BuiltinOperator op, Func<TfLiteContext, TfLiteNode, TfLiteStatus> prepare, Func<TfLiteContext, TfLiteNode, TfLiteStatus> eval)
+        {
+            if (FindOp(op, 1) is { } r) add(op, HalfDispatch.WithHalf(r, prepare, eval));
+        }
+        foreach (var op in new[] { BuiltinOperator.Concatenation, BuiltinOperator.Gather, BuiltinOperator.GatherNd, BuiltinOperator.Pad,
+                     BuiltinOperator.Padv2, BuiltinOperator.ReverseV2, BuiltinOperator.Unpack })
+            Int16(op);
+        Half(BuiltinOperator.Tanh, HalfKernels.PrepareUnary, HalfKernels.Tanh);
+        Half(BuiltinOperator.Logistic, HalfKernels.PrepareUnary, HalfKernels.Logistic);
+        Half(BuiltinOperator.Sin, HalfKernels.PrepareUnary, HalfKernels.Sin);
+        Half(BuiltinOperator.Cos, HalfKernels.PrepareUnary, HalfKernels.Cos);
+        Half(BuiltinOperator.Floor, HalfKernels.PrepareUnary, HalfKernels.Floor);
+        Half(BuiltinOperator.Round, HalfKernels.PrepareUnary, HalfKernels.Round);
+        Half(BuiltinOperator.Neg, HalfKernels.PrepareUnary, HalfKernels.Neg);
+        Half(BuiltinOperator.Gelu, HalfKernels.PrepareUnary, HalfKernels.Gelu);
+        Half(BuiltinOperator.Softmax, HalfKernels.PrepareUnary, HalfKernels.Softmax);
+        Half(BuiltinOperator.Add, HalfKernels.PrepareBinary, HalfKernels.Add);
+        Half(BuiltinOperator.Mul, HalfKernels.PrepareBinary, HalfKernels.Mul);
+        Half(BuiltinOperator.Maximum, HalfKernels.PrepareBinary, HalfKernels.Maximum);
+        Half(BuiltinOperator.Minimum, HalfKernels.PrepareBinary, HalfKernels.Minimum);
+        Half(BuiltinOperator.Atan2, HalfKernels.PrepareBinarySameShape, HalfKernels.Atan2);
+        Half(BuiltinOperator.Equal, HalfKernels.PrepareCompare, HalfKernels.Equal);
+        Half(BuiltinOperator.NotEqual, HalfKernels.PrepareCompare, HalfKernels.NotEqual);
+        Half(BuiltinOperator.Less, HalfKernels.PrepareCompare, HalfKernels.Less);
+        Half(BuiltinOperator.LessEqual, HalfKernels.PrepareCompare, HalfKernels.LessEqual);
+        Half(BuiltinOperator.Greater, HalfKernels.PrepareCompare, HalfKernels.Greater);
+        Half(BuiltinOperator.GreaterEqual, HalfKernels.PrepareCompare, HalfKernels.GreaterEqual);
+        Half(BuiltinOperator.Sum, HalfKernels.PrepareSum, HalfKernels.Sum);
+        if (FindOp(BuiltinOperator.Quantize, 1) is { } q) add(BuiltinOperator.Quantize, HalfDispatch.WidenHalfInput(q));
     }
 
     static partial void RegisterShapeOpsImpl(Action<BuiltinOperator, TfLiteRegistration> add);

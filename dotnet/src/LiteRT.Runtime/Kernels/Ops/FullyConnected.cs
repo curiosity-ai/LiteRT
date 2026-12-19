@@ -21,7 +21,7 @@ public static unsafe class FullyConnectedKernel
         public FullyConnected4Bit.Data? Op4Bit;
         public BlockwiseFullyConnected.Data? Blockwise;
         public SparseFullyConnected.Data? Sparse;
-        public bool Shuffled;
+        public bool Shuffled, Int8ToFloat;
         public int OutputMultiplier, OutputShift;
         // int2 / int4 filters outside the 4-bit kernels are unpacked to int8 (upstream unpacks per Eval).
         public TfLiteTensor? Unpacked;
@@ -107,6 +107,39 @@ public static unsafe class FullyConnectedKernel
         if (bias != null) EnsureEq(bias.NumElements, (long)filter.Dims[0]);
 
         data.Shuffled = false;
+        data.Int8ToFloat = false;
+        if (input.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16 && output.Type is TfLiteType.Float32 or TfLiteType.Float16)
+        {
+            EnsureMsg(filter.Sparsity == null, "FullyConnected with int8 input and float output does not support sparse filters.");
+            EnsureMsg(input.Type == TfLiteType.Int8 && filter.Type is TfLiteType.Int8 or TfLiteType.Int4 or TfLiteType.Int2,
+                "FULLY_CONNECTED with float output needs int8 input and int8 / int4 / int2 weights.");
+            if (bias != null) Ensure(bias.Type == output.Type || bias.Type == TfLiteType.Float32);
+            EnsureEq((int)input.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
+            var ia = input.Quantization.Affine;
+            Ensure(ia != null && ia.Scale.Length == 1 && input.Params.Scale > 0 && float.IsFinite(input.Params.Scale));
+            Ensure(ia!.ZeroPoint.Length <= 1);
+            EnsureEq((int)filter.Quantization.Type, (int)TfLiteQuantizationType.AffineQuantization);
+            var fa = filter.Quantization.Affine!;
+            if (fa.Scale.Length > 1)
+            {
+                EnsureEq(fa.QuantizedDimension, 0);
+                EnsureEq(fa.Scale.Length, filter.Dims[0]);
+                foreach (float sc in fa.Scale) Ensure(sc > 0 && float.IsFinite(sc));
+                EnsureMsg(VerifyQuantizationZeroPoint(filter, 0), "Unsupported filter quantization zero-point value.");
+            }
+            else
+            {
+                Ensure(fa.Scale[0] > 0 && float.IsFinite(fa.Scale[0]));
+                Ensure(fa.ZeroPoint.Length <= 1);
+            }
+            EnsureMsg(p.Activation is TfLiteFusedActivation.None or TfLiteFusedActivation.Relu or TfLiteFusedActivation.ReluN1To1
+                    or TfLiteFusedActivation.Relu6,
+                "FullyConnected with int8 input and float output only supports NONE, RELU, RELU_N1_TO_1 and RELU6 activations.");
+            if (PackedInt.IsPacked(filter.Type)) UnpackedFilter(filter, data);
+            else data.Unpacked = null;
+            data.Int8ToFloat = true;
+            return context.ResizeTensor(output, OutputShape(p, input, filter, batchSize));
+        }
         if (p.WeightsFormat == TfLiteFullyConnectedWeightsFormat.Shuffled4x16Int8 &&
             filter.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int4 or TfLiteType.Int2 or TfLiteType.Int16)
         {
@@ -122,8 +155,6 @@ public static unsafe class FullyConnectedKernel
         }
         if (filter.Sparsity != null)
         {
-            if (input.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16 && output.Type is TfLiteType.Float32 or TfLiteType.Float16)
-                throw new TfLiteException("FullyConnected with int8 input and float output does not support sparse filters.");
             EnsureMsg(!PackedInt.IsPacked(filter.Type), "Sparse int4 / int2 FULLY_CONNECTED filters are not supported.");
             data.Sparse = new SparseFullyConnected.Data();
             SparseFullyConnected.Prepare(context, p, input, filter, bias, output, numUnits, data.Sparse);
@@ -216,6 +247,39 @@ public static unsafe class FullyConnectedKernel
 
     private static void EnsureNotNull(TfLiteTensor t) => Ensure(t != null);
 
+    /// <summary>EvalQuantized, float32 / float16 output: int64 accumulation, double rescale, float activation.</summary>
+    private static void EvalInt8ToFloat(TfLiteFullyConnectedParams p, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias,
+        TfLiteTensor output)
+    {
+        var fa = filter.Quantization.Affine!;
+        bool perChannel = fa.Scale.Length > 1;
+        int filterZp = perChannel ? 0 : filter.Params.ZeroPoint;
+        int inputZp = input.Params.ZeroPoint;
+        double inputScale = input.Params.Scale;
+        int depth = filter.Dims[0], accum = filter.Dims[1];
+        long batches = output.NumElements / Math.Max(1, output.Dims[^1]);
+        CalculateActivationRange(p.Activation, out float actMin, out float actMax);
+        bool halfOut = output.Type == TfLiteType.Float16;
+        bool halfBias = bias != null && bias.Type == TfLiteType.Float16;
+        sbyte* x = (sbyte*)input.Data, w = (sbyte*)filter.Data;
+        for (long b = 0; b < batches; b++)
+        {
+            sbyte* row = x + b * accum;
+            for (int oc = 0; oc < depth; oc++)
+            {
+                sbyte* fr = w + (long)oc * accum;
+                long acc = 0;
+                for (int d = 0; d < accum; d++) acc += (long)(row[d] - inputZp) * (fr[d] - filterZp);
+                double value = acc * inputScale * (double)(perChannel ? fa.Scale[oc] : fa.Scale[0]);
+                if (bias != null) value += halfBias ? HalfUtil.F16ToFloat(((ushort*)bias.Data)[oc]) : ((float*)bias.Data)[oc];
+                float result = ActivationFunctionWithMinMax((float)value, actMin, actMax);
+                long oi = b * depth + oc;
+                if (halfOut) ((ushort*)output.Data)[oi] = HalfUtil.FloatToF16(result);
+                else ((float*)output.Data)[oi] = result;
+            }
+        }
+    }
+
     /// <summary>fully_connected.cc VerifyQuantizationZeroPoint.</summary>
     private static bool VerifyQuantizationZeroPoint(TfLiteTensor t, int expected)
     {
@@ -266,6 +330,12 @@ public static unsafe class FullyConnectedKernel
         if (data.Blockwise != null)
         {
             BlockwiseFullyConnected.Eval(context, p, input, filter, bias, output, data.Blockwise);
+            return TfLiteStatus.Ok;
+        }
+        if (data.Int8ToFloat)
+        {
+            if (data.Unpacked != null) filter = UnpackedFilter(filter, data);
+            EvalInt8ToFloat(p, input, filter, bias, output);
             return TfLiteStatus.Ok;
         }
         if (data.Shuffled)

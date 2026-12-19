@@ -2734,6 +2734,39 @@ def _():
     return m.build(), [i8(2, 3, 17, 37), i8(2, 3, 37, 21), i8(1, 3, 21, 37), i8(2, 1, 37, 17), i8(2, 3, 17, 37)]
 
 
+@case("delegate_chain")
+def _():
+    # Float ADD / MUL chain broken by RELU / TANH nodes: a delegate that claims only ADD and MUL gets several
+    # partitions (used by the delegate API tests; also a plain golden for the CPU kernels).
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [1, 4, 4, 8], np.float32)
+    c = m.const("c", randn(1, 4, 4, 8))
+
+    def binop(kind, a, b, name):
+        o = m.tensor(name, [1, 4, 4, 8], np.float32)
+        if kind == "ADD":
+            opt = fb.AddOptionsT(); m.op("ADD", [a, b], [o], "AddOptions", opt)
+        else:
+            opt = fb.MulOptionsT(); m.op("MUL", [a, b], [o], "MulOptions", opt)
+        return o
+
+    def unop(kind, a, name):
+        o = m.tensor(name, [1, 4, 4, 8], np.float32)
+        m.op(kind, [a], [o])
+        return o
+
+    y = binop("ADD", x, c, "y")
+    z = binop("MUL", y, x, "z")
+    r = unop("RELU", z, "r")
+    w = binop("ADD", r, y, "w")
+    t = unop("TANH", w, "t")
+    v = binop("MUL", t, z, "v")
+    u = binop("ADD", y, c, "u")
+    m.output(v, u)
+    return m.build(), [randn(1, 4, 4, 8)]
+
+
 @case("audio_custom_ops")
 def _():
     # Custom ops of the builtin resolver: AudioSpectrogram -> Mfcc, NumericVerify, aeq.hadamard_rotation.

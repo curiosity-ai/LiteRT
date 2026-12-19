@@ -7,6 +7,10 @@ public interface IGraphInfo
     int NumTensors { get; }
     TfLiteTensor Tensor(int index);
     int NumExecutionNodes { get; }
+    /// <summary>Number of nodes in the graph, including ones replaced by delegates (<c>num_total_nodes</c>).</summary>
+    int NumTotalNodes => NumExecutionNodes;
+    /// <summary>Original node index of execution-plan entry <paramref name="executionIndex"/> (<c>node_index</c>).</summary>
+    int NodeIndex(int executionIndex) => executionIndex;
     TfLiteNode Node(int executionIndex);
     TfLiteRegistration Registration(int executionIndex);
     IReadOnlyList<int> Inputs { get; }

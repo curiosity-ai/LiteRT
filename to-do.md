@@ -283,19 +283,35 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 
 ## Phase 5 — GPU (after CPU is complete)
 
-Upstream GPU path is ML Drift (`ml_drift_delegate/`, OpenCL / Metal / WebGPU /
-Vulkan). Plan:
+CPU status: complete. Every builtin and custom op of the builtin resolver is ported and validated against upstream
+(bit-exact for quantized kernels); the port beats upstream's builtin kernels on all benchmarked models. Open CPU
+items are optional: an AdvSimd SDOT int8 tile (needs ARM hardware to validate), a faster SSE-only int8 tile, and
+the remaining gap to XNNPACK on some int8 / dynamic-range models at 4 threads.
 
-- [ ] Survey `ml_drift_delegate` op set and kernel-generation model
-- [ ] Choose backend: candidates are Vulkan compute via Silk.NET (cross-vendor),
-      OpenCL via Silk.NET.OpenCL (closest to ML Drift's CL path), ILGPU
-      (C#-authored kernels, CUDA/OpenCL); decision doc in `dotnet/docs/gpu.md`
-- [ ] GPU `TensorBuffer` types + host↔device copies
-- [ ] Graph partitioning (delegate model: supported-node subsets → GPU, rest CPU)
-- [ ] Ops: elementwise, FC/BatchMatMul, Conv2D/DWConv, pooling, softmax,
-      reshape/transpose/concat, then the transformer set
-- [ ] Golden validation against CPU path (float tolerances) and upstream GPU where available
-- [ ] Performance pass
+Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue
+(`ml_drift_delegate/`). Its open-source predecessor `tflite/delegates/gpu` is here in full, with the same
+architecture (GraphFloat32 model builder, transformations, kernel-generating tasks, OpenCL runtime), so the port
+follows `tflite/delegates/gpu` with the OpenCL backend (`cl/`). OpenCL is reached by P/Invoke to the system
+`libOpenCL` (no extra dependency). Kernels are validated in CI-less containers with pocl (portable OpenCL on the
+CPU: `apt-get install pocl-opencl-icd`); GPU tests skip when no OpenCL device is present. Performance work needs
+a real GPU and is out of reach in this container.
+
+- [x] Delegate API in the runtime (prerequisite): `TfLiteDelegate` (Prepare, buffer-handle copy / free, flags),
+      `TfLiteDelegateParams`, `Interpreter.ModifyGraphWithDelegate` / `RemoveAllDelegates`, `InterpreterBuilder.AddDelegate`,
+      `Subgraph.ReplaceNodeSubsetsWithDelegateKernels`, undo / redo (resize of an immutable delegated graph),
+      `PreviewDelegatePartitioning`, delegate-only context functions, stale tensor copy-back
+      (`EnsureTensorDataIsReadable`), `GraphPartitioning.PartitionGraphIntoIndependentNodeSubsets` (port of
+      graph_info.cc). Tests: `GraphPartitionTests` (graph_info_test.cc cases), `DelegateTests` (CPU test delegate
+      with and without buffer handles on `delegate_chain`)
+- [ ] OpenCL bindings + wrappers (port of `delegates/gpu/cl`: device, context, command queue, buffer, program, kernel)
+- [ ] GPU graph: GraphFloat32 + model builder (operation parsers) + supported-op check (port of `common/model_builder`)
+- [ ] Tensor layout (BHWC, 4-channel slices) and host <-> device conversion (port of `common/convert`)
+- [ ] Tasks (OpenCL C generated per op): elementwise / activations, CONV_2D, DEPTHWISE_CONV_2D, FULLY_CONNECTED,
+      pooling, softmax, concat, reshape, mean, pad, resize, transpose, then the transformer set
+- [ ] InferenceContext (tensor allocation, kernel compilation, execution order) and the GPU delegate (options:
+      precision fp32 / fp16, inference priority), `CompiledModel` GPU accelerator, OpenCL `TensorBuffer` type
+- [ ] Golden validation against the CPU path (float tolerances) on pocl
+- [ ] Performance pass (needs a GPU)
 
 ## Phase 6 — Beyond the core
 
@@ -325,7 +341,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1427 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1450 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

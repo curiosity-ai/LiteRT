@@ -97,6 +97,11 @@ public sealed unsafe class TfLiteTensor
     public object? AllocationOwner;
     /// <summary>For resource/variant tensors (port of <c>data.data</c> holding an object).</summary>
     public object? ObjectData;
+    /// <summary>Delegate that produced this tensor (<c>tensor->delegate</c>), with its buffer handle and staleness.</summary>
+    public TfLiteDelegate? Delegate;
+    public int BufferHandle = TfLiteConstants.NullBufferHandle;
+    /// <summary>The CPU data is out of date with respect to the delegate buffer (<c>data_is_stale</c>).</summary>
+    public bool DataIsStale;
 
     private long _dynamicCapacity;
 
@@ -214,4 +219,6 @@ public sealed class TfLiteNode
     /// <summary>Custom op initial data (custom_options).</summary>
     public ReadOnlyMemory<byte> CustomInitialData;
     public bool MightHaveSideEffect;
+    /// <summary>The delegate that owns this node, for delegate kernel nodes (<c>node->delegate</c>).</summary>
+    public TfLiteDelegate? Delegate;
 }

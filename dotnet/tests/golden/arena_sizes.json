@@ -38,6 +38,7 @@
  "conv3d_transpose": 16128,
  "cos": 512,
  "cumsum": 192,
+ "delegate_chain": 2560,
  "densify_fc": 448,
  "depthwise_conv2d": 12800,
  "depthwise_conv2d_dilated": 10368,

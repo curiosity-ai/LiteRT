@@ -164,6 +164,8 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     int IGraphInfo.NumTensors => _tensors.Count;
     TfLiteTensor IGraphInfo.Tensor(int index) => _tensors[index];
     int IGraphInfo.NumExecutionNodes => _executionPlan.Count;
+    int IGraphInfo.NumTotalNodes => _nodes.Count;
+    int IGraphInfo.NodeIndex(int i) => _executionPlan[i];
     TfLiteNode IGraphInfo.Node(int i) => _nodes[_executionPlan[i]].node;
     TfLiteRegistration IGraphInfo.Registration(int i) => _nodes[_executionPlan[i]].reg;
 
@@ -372,6 +374,9 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
             ReportError("AllocateTensors() called on inconsistent model.");
             return TfLiteStatus.Error;
         }
+        // Restore delegation state if applicable.
+        var redo = RedoAllDelegates();
+        if (redo != TfLiteStatus.Ok) return redo;
         bool noReallocations = _state != State.Uninvokable && !HasDynamicTensorImpl(_tensors, _inputs);
         if (noReallocations)
         {
@@ -552,6 +557,11 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                     int ti = node.Inputs[i];
                     if (ti == TfLiteConstants.OptionalTensor) continue;
                     var t = _tensors[ti];
+                    if (t.Delegate != null && t.Delegate != node.Delegate && t.DataIsStale)
+                    {
+                        var rs = EnsureTensorDataIsReadable(ti);
+                        if (rs != TfLiteStatus.Ok) return rs;
+                    }
                     if (t.Data == null && t.Bytes > 0 && t.AllocationType != TfLiteAllocationType.NonCpu)
                     {
                         if (reg.BuiltinCode == BuiltinOperator.Reshape && i == 1 && t.Dims.Length != 1) continue;
@@ -675,7 +685,9 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     /// <summary>Port of <c>ResizeInputTensor</c>.</summary>
     public TfLiteStatus ResizeInputTensor(int tensorIndex, ReadOnlySpan<int> dims)
     {
-        if (_state == State.InvokableAndImmutable)
+        bool delegatesApplied = _delegatesApplied.Count > 0;
+        bool graphIsImmutable = _state == State.InvokableAndImmutable;
+        if (graphIsImmutable && !delegatesApplied)
         {
             ReportError("ResizeInputTensor is disallowed when graph is immutable.");
             return TfLiteStatus.Error;
@@ -683,6 +695,12 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         if (tensorIndex < 0 || tensorIndex >= _tensors.Count) return TfLiteStatus.Error;
         var t = _tensors[tensorIndex];
         if (t.Data != null && t.Dims.AsSpan().SequenceEqual(dims)) return TfLiteStatus.Ok;
+        if (graphIsImmutable)
+        {
+            // Undo delegation if it resulted in the graph being immutable.
+            var u = UndoAllDelegates();
+            if (u != TfLiteStatus.Ok) return u;
+        }
         _state = State.Uninvokable;
         return ResizeTensorImpl(t, dims.ToArray());
     }
@@ -787,6 +805,335 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         return TfLiteStatus.Ok;
     }
 
+    // ------------------------------------------------------------------ delegates
+    private readonly List<TfLiteDelegate> _delegatesApplied = [];
+    private List<int> _preDelegationExecutionPlan = [];
+    private bool _delegatesUndone;
+    private bool _delegateContext;
+
+    /// <summary>Delegates applied to this subgraph, in order (<c>delegates_applied_</c>).</summary>
+    public IReadOnlyList<TfLiteDelegate> DelegatesApplied => _delegatesApplied;
+    public bool HasDelegates => _delegatesApplied.Count > 0;
+
+    /// <summary>Upstream <c>DisableDelegateClustering</c> / <c>DisableDelegateNodeFusion</c> (InterpreterOptions).</summary>
+    public bool DisableDelegateClustering { get; set; }
+    public bool DisableDelegateNodeFusion { get; set; }
+
+    /// <summary>Port of <c>IsFullyDelegated</c>.</summary>
+    public bool IsFullyDelegated
+    {
+        get
+        {
+            foreach (int n in _executionPlan)
+                if (_nodes[n].node.Delegate == null) return false;
+            return true;
+        }
+    }
+
+    private void RequireDelegateContext(string fn)
+    {
+        // Port of the ForbiddenContextFunction stubs: delegate-only functions outside a delegate's Prepare.
+        if (!_delegateContext) throw new TfLiteException($"The function {fn} is forbidden if not calling in delegate.");
+    }
+
+    /// <summary><c>context->GetExecutionPlan</c> (delegate context): a copy of the node indices in execution order.</summary>
+    internal int[] GetExecutionPlanForDelegate()
+    {
+        RequireDelegateContext("GetExecutionPlan");
+        return _executionPlan.ToArray();
+    }
+
+    internal (TfLiteNode node, TfLiteRegistration registration) GetNodeAndRegistrationForDelegate(int nodeIndex)
+    {
+        if (nodeIndex < 0 || nodeIndex >= _nodes.Count) throw new TfLiteException($"Node index {nodeIndex} out of range.");
+        return _nodes[nodeIndex];
+    }
+
+    private TfLiteStatus PartitionGraph(IReadOnlyList<int> nodesToReplace, List<NodeSubset> subsets)
+    {
+        // Tensor preservation requires node fusion to be disabled.
+        bool disableFusion = PreserveAllTensors || DisableDelegateNodeFusion;
+        return GraphPartitioning.PartitionGraphIntoIndependentNodeSubsets(this, nodesToReplace, subsets,
+            greedily: !DisableDelegateClustering, controlEdges: null, disableNodeFusion: disableFusion);
+    }
+
+    /// <summary>Port of <c>ReplaceNodeSubsetsWithDelegateKernels</c>.</summary>
+    internal TfLiteStatus ReplaceNodeSubsetsWithDelegateKernels(TfLiteRegistration registration, IReadOnlyList<int> nodesToReplace,
+        TfLiteDelegate @delegate)
+    {
+        RequireDelegateContext("ReplaceNodeSubsetsWithDelegateKernels");
+        // Annotate the registration as DELEGATE op.
+        registration = registration.Clone();
+        registration.BuiltinCode = BuiltinOperator.Delegate;
+        if (nodesToReplace.Count == 0) return TfLiteStatus.Ok;
+        var subsets = new List<NodeSubset>();
+        if (PartitionGraph(nodesToReplace, subsets) == TfLiteStatus.Error) return TfLiteStatus.Error;
+        _executionPlan = [];
+        foreach (var subset in subsets)
+        {
+            switch (subset.Type)
+            {
+                case NodeSubset.SubsetType.TfNonPartition:
+                    _executionPlan.AddRange(subset.Nodes);
+                    break;
+                case NodeSubset.SubsetType.TfPartition:
+                {
+                    var p = new TfLiteDelegateParams
+                    {
+                        Delegate = @delegate, NodesToReplace = subset.Nodes.ToArray(),
+                        InputTensors = subset.InputTensors.ToArray(), OutputTensors = subset.OutputTensors.ToArray(),
+                    };
+                    // Port note: upstream passes the TfLiteDelegateParams to the kernel's init as its buffer; here the
+                    // kernel reads them from node.BuiltinData (set before Init runs).
+                    int nodeIndex;
+                    try
+                    {
+                        nodeIndex = AddDelegateNode(p, registration);
+                    }
+                    catch (TfLiteException e)
+                    {
+                        ReportError(e.Message);
+                        return TfLiteStatus.Error;
+                    }
+                    foreach (int ti in subset.OutputTensors)
+                    {
+                        var t = _tensors[ti];
+                        if (t.Delegate != null && t.Delegate != @delegate)
+                        {
+                            ReportError($"Tensor {ti} is already owned by another delegate.");
+                            return TfLiteStatus.Error;
+                        }
+                        t.Delegate = @delegate;
+                    }
+                    _nodes[nodeIndex].node.Delegate = @delegate;
+                    break;
+                }
+                default:
+                    return TfLiteStatus.Error;
+            }
+        }
+        return TfLiteStatus.Ok;
+    }
+
+    private int AddDelegateNode(TfLiteDelegateParams p, TfLiteRegistration registration)
+    {
+        // AddNodeWithParameters with the subset's inputs / outputs and the params as builtin data. The node is
+        // appended to the node list; ReplaceNodeSubsetsWithDelegateKernels has already reset the execution plan,
+        // and AddNodeWithParameters appends the new node to it in subset order.
+        bool wasImmutable = _state == State.InvokableAndImmutable;
+        if (wasImmutable) _state = State.Uninvokable;
+        var node = new TfLiteNode { Inputs = p.InputTensors, Outputs = p.OutputTensors, BuiltinData = p };
+        if (registration.Init != null) node.UserData = registration.Init(_context, node, default);
+        int index = _nodes.Count;
+        _nodes.Add((node, registration));
+        _executionPlan.Add(index);
+        _state = State.Uninvokable;
+        return index;
+    }
+
+    /// <summary>Port of <c>PreviewDelegatePartitioning</c>: the delegate params each claimed subset would get.</summary>
+    internal TfLiteStatus PreviewDelegatePartitioning(IReadOnlyList<int> nodesToReplace, out List<TfLiteDelegateParams> partitions)
+    {
+        RequireDelegateContext("PreviewDelegatePartitioning");
+        partitions = [];
+        if (nodesToReplace.Count == 0) return TfLiteStatus.Ok;
+        var subsets = new List<NodeSubset>();
+        if (PartitionGraph(nodesToReplace, subsets) == TfLiteStatus.Error) return TfLiteStatus.Error;
+        foreach (var subset in subsets)
+            if (subset.Type == NodeSubset.SubsetType.TfPartition)
+                partitions.Add(new TfLiteDelegateParams
+                {
+                    Delegate = null!, NodesToReplace = subset.Nodes.ToArray(),
+                    InputTensors = subset.InputTensors.ToArray(), OutputTensors = subset.OutputTensors.ToArray(),
+                });
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Port of <c>EnsureTensorDataIsReadable</c>: copies a stale delegate buffer back to CPU memory.</summary>
+    public TfLiteStatus EnsureTensorDataIsReadable(int tensorIndex)
+    {
+        if (tensorIndex < 0 || tensorIndex >= _tensors.Count) return TfLiteStatus.Error;
+        var t = _tensors[tensorIndex];
+        if (!t.DataIsStale) return TfLiteStatus.Ok;
+        if (t.Delegate == null || t.BufferHandle == TfLiteConstants.NullBufferHandle) return TfLiteStatus.Error;
+        var s = t.Delegate.CopyFromBufferHandle(_context, t.BufferHandle, t);
+        t.DataIsStale = false;
+        return s;
+    }
+
+    /// <summary>Port of <c>ModifyGraphWithDelegate</c>.</summary>
+    public TfLiteStatus ModifyGraphWithDelegate(TfLiteDelegate? @delegate)
+    {
+        var profiler = _profiler;
+        uint h = profiler?.BeginEvent("ModifyGraphWithDelegate", Profiling.ProfileEventType.Default, 0) ?? 0;
+        try { return ModifyGraphWithDelegateImpl(@delegate); }
+        catch (TfLiteException e)
+        {
+            ReportError(e.Message);
+            return TfLiteStatus.Error;
+        }
+        finally { profiler?.EndEvent(h); }
+    }
+
+    private TfLiteStatus ResetDelegationIfNotOk(TfLiteStatus status)
+    {
+        if (status == TfLiteStatus.Ok) return TfLiteStatus.Ok;
+        var r = RemoveAllDelegates();
+        if (r != TfLiteStatus.Ok) return r;
+        ReportError("Restored original execution plan after delegate application failure.");
+        return TfLiteStatus.DelegateError;
+    }
+
+    private TfLiteStatus ModifyGraphWithDelegateImpl(TfLiteDelegate? @delegate)
+    {
+        if (@delegate == null)
+        {
+            ReportError("Null delegate.");
+            return TfLiteStatus.DelegateError;
+        }
+        // STEP 1: verify & prepare the graph for delegation.
+        var st = RedoAllDelegates();
+        if (st != TfLiteStatus.Ok) return st;
+        bool supportsDynamic = (@delegate.Flags & TfLiteDelegateFlags.AllowDynamicTensors) != 0;
+        bool hintFully = (@delegate.Flags & TfLiteDelegateFlags.HintFullyDelegatedToSingleDelegate) != 0;
+        var preState = _state;
+        if (_state == State.InvokableAndImmutable)
+        {
+            _state = State.Uninvokable;
+        }
+        else if (!supportsDynamic && !hintFully)
+        {
+            int lastPrepared = 0;
+            st = PrepareOpsStartingAt(0, _executionPlan, ref lastPrepared);
+            if (st != TfLiteStatus.Ok) return st;
+            if (_hasDynamicTensors)
+            {
+                st = EnsureMemoryAllocations();
+                if (st != TfLiteStatus.Ok) return st;
+                ReportError("Attempting to use a delegate that only supports static-sized tensors with a graph that has dynamic-sized tensors.");
+                return TfLiteStatus.ApplicationError;
+            }
+        }
+        if (_delegatesApplied.Count == 0) _preDelegationExecutionPlan = [.. _executionPlan];
+
+        // STEP 2: the delegate replaces applicable nodes with delegate kernels.
+        _delegateContext = true;
+        TfLiteStatus status;
+        try { status = @delegate.Prepare(_context); }
+        catch (TfLiteException e)
+        {
+            ReportError(e.Message);
+            status = TfLiteStatus.DelegateError;
+        }
+        finally { _delegateContext = false; }
+        st = ResetDelegationIfNotOk(status);
+        if (st != TfLiteStatus.Ok) return st;
+        if (hintFully && !IsFullyDelegated)
+        {
+            ReportError("Hint fully delegated to single delegate is set, but the graph is not fully delegated.");
+            return TfLiteStatus.ApplicationError;
+        }
+
+        // STEP 3: leave the graph consistent for the delegate & previous state.
+        if (!supportsDynamic)
+        {
+            if (!hintFully)
+            {
+                _state = State.Uninvokable;
+                st = ResetDelegationIfNotOk(EnsureMemoryAllocations());
+                if (st != TfLiteStatus.Ok) return st;
+            }
+            _state = State.InvokableAndImmutable;
+        }
+        else if (preState == State.InvokableAndImmutable)
+        {
+            int lastPrepared = 0;
+            st = ResetDelegationIfNotOk(PrepareOpsStartingAt(0, _executionPlan, ref lastPrepared));
+            if (st != TfLiteStatus.Ok) return st;
+            if (_hasDynamicTensors)
+            {
+                RemoveAllDelegates();
+                ReportError("Cannot allow dynamic tensors due to previous delegation, resetting to original execution plan.");
+                return TfLiteStatus.ApplicationError;
+            }
+            st = ResetDelegationIfNotOk(EnsureMemoryAllocations());
+            if (st != TfLiteStatus.Ok) return st;
+            _state = State.InvokableAndImmutable;
+        }
+        else if (preState == State.Invokable)
+        {
+            st = ResetDelegationIfNotOk(EnsureMemoryAllocations());
+            if (st != TfLiteStatus.Ok) return st;
+        }
+        _delegatesApplied.Add(@delegate);
+        return status;
+    }
+
+    /// <summary>Port of <c>EnsureMemoryAllocations</c>.</summary>
+    private TfLiteStatus EnsureMemoryAllocations()
+    {
+        if (_memoryPlanner != null)
+        {
+            _state = State.Uninvokable;
+            _memoryPlanner.PlanAllocations();
+        }
+        var s = AllocateTensorsImpl();
+        if (s != TfLiteStatus.Ok) return s;
+        return _state == State.Invokable ? TfLiteStatus.Ok : TfLiteStatus.Error;
+    }
+
+    /// <summary>Port of <c>UndoAllDelegates</c>: restores the pre-delegation execution plan.</summary>
+    public TfLiteStatus UndoAllDelegates()
+    {
+        if (_preDelegationExecutionPlan.Count == 0) return TfLiteStatus.Ok;
+        foreach (int n in _executionPlan)
+        {
+            var (node, reg) = _nodes[n];
+            if (node.Delegate == null) continue;
+            reg.Free?.Invoke(_context, node.UserData);
+            node.UserData = null;
+        }
+        _executionPlan = _preDelegationExecutionPlan;
+        _preDelegationExecutionPlan = [];
+        // Port note: upstream also undoes FP16GraphPartitionHelper's fp16 -> fp32 input remapping here; the port's
+        // delegates do not remap node inputs.
+        foreach (var t in _tensors)
+        {
+            if (t.Delegate == null) continue;
+            if (t.BufferHandle != TfLiteConstants.NullBufferHandle) t.Delegate.FreeBufferHandle(_context, ref t.BufferHandle);
+            t.Delegate = null;
+            t.DataIsStale = false;
+        }
+        _state = State.Uninvokable;
+        _delegatesUndone = true;
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Port of <c>RedoAllDelegates</c>.</summary>
+    public TfLiteStatus RedoAllDelegates()
+    {
+        if (!_delegatesUndone) return TfLiteStatus.Ok;
+        _delegatesUndone = false;
+        var toApply = _delegatesApplied.ToList();
+        _delegatesApplied.Clear();
+        foreach (var d in toApply)
+        {
+            var s = ModifyGraphWithDelegateImpl(d);
+            if (s != TfLiteStatus.Ok) return s;
+        }
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Port of <c>RemoveAllDelegates</c>.</summary>
+    public TfLiteStatus RemoveAllDelegates()
+    {
+        var s = UndoAllDelegates();
+        if (s != TfLiteStatus.Ok) return s;
+        _delegatesApplied.Clear();
+        _delegatesUndone = false;
+        return EnsureMemoryAllocations();
+    }
+
     public (long arena, long persistentArena) GetMemoryAllocInfo() => _memoryPlanner?.GetAllocInfo() ?? (0, 0);
 
     /// <summary>Marks a fully-built subgraph as inconsistent (e.g. builder error).</summary>
@@ -798,7 +1145,12 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         _disposed = true;
         foreach (var (node, reg) in _nodes)
             reg.Free?.Invoke(_context, node.UserData);
-        foreach (var t in _tensors) t.FreeData();
+        foreach (var t in _tensors)
+        {
+            if (t.Delegate != null && t.BufferHandle != TfLiteConstants.NullBufferHandle)
+                t.Delegate.FreeBufferHandle(_context, ref t.BufferHandle);
+            t.FreeData();
+        }
         _memoryPlanner?.Dispose();
     }
 }

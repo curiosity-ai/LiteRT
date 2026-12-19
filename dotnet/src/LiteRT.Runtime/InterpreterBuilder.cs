@@ -275,6 +275,15 @@ public sealed unsafe class InterpreterBuilder
     }
 
     /// <summary>Port of <c>InterpreterBuilder::operator()</c>.</summary>
+    private readonly List<TfLiteDelegate> _delegates = [];
+
+    /// <summary>Port of <c>InterpreterBuilder::AddDelegate</c>: applied in order when the interpreter is built.</summary>
+    public InterpreterBuilder AddDelegate(TfLiteDelegate @delegate)
+    {
+        _delegates.Add(@delegate);
+        return this;
+    }
+
     public Interpreter Build()
     {
         var model = _model.Model;
@@ -308,6 +317,18 @@ public sealed unsafe class InterpreterBuilder
             }
             interpreter.SetSignatureDefs(ParseSignatureDefs(model));
             interpreter.Model = _model;
+            // InterpreterBuilder::ApplyDelegates (user delegates added with AddDelegate, in order).
+            foreach (var d in _delegates)
+            {
+                var ds = interpreter.ModifyGraphWithDelegate(d);
+                if (ds != TfLiteStatus.Ok)
+                {
+                    // A delegate error leaves the interpreter usable on CPU (upstream returns kTfLiteDelegateError
+                    // from the builder but keeps the interpreter).
+                    if (ds == TfLiteStatus.DelegateError) continue;
+                    throw new TfLiteException($"Failed to apply delegate ({ds}).", ds);
+                }
+            }
         }
         catch
         {

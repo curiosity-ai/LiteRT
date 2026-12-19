@@ -105,6 +105,8 @@ public static class TfLiteConstants
 {
     /// <summary><c>kTfLiteOptionalTensor</c></summary>
     public const int OptionalTensor = -1;
+    /// <summary><c>kTfLiteNullBufferHandle</c></summary>
+    public const int NullBufferHandle = -1;
     /// <summary><c>kTfLiteMaxSharableOpInputs</c></summary>
     public const int MaxSharableOpInputs = 3;
     /// <summary><c>kDefaultTensorAlignment</c> / <c>kDefaultArenaAlignment</c></summary>

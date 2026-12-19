@@ -37,6 +37,23 @@ public sealed class TfLiteContext
     /// <summary><c>context->allow_fp32_relax_to_fp16</c>.</summary>
     public bool AllowFp32RelaxToFp16 { get; internal set; }
 
+    // ---- delegate context (valid only inside TfLiteDelegate.Prepare, like upstream's SwitchToDelegateContext) ----
+
+    /// <summary><c>context->GetExecutionPlan</c>: node indices in execution order (a copy).</summary>
+    public int[] GetExecutionPlan() => _subgraph.GetExecutionPlanForDelegate();
+
+    /// <summary><c>context->GetNodeAndRegistration</c>.</summary>
+    public (TfLiteNode Node, TfLiteRegistration Registration) GetNodeAndRegistration(int nodeIndex) =>
+        _subgraph.GetNodeAndRegistrationForDelegate(nodeIndex);
+
+    /// <summary><c>context->ReplaceNodeSubsetsWithDelegateKernels</c>.</summary>
+    public TfLiteStatus ReplaceNodeSubsetsWithDelegateKernels(TfLiteRegistration registration, IReadOnlyList<int> nodesToReplace,
+        TfLiteDelegate @delegate) => _subgraph.ReplaceNodeSubsetsWithDelegateKernels(registration, nodesToReplace, @delegate);
+
+    /// <summary><c>context->PreviewDelegatePartitioning</c>.</summary>
+    public TfLiteStatus PreviewDelegatePartitioning(IReadOnlyList<int> nodesToReplace, out List<TfLiteDelegateParams> partitions) =>
+        _subgraph.PreviewDelegatePartitioning(nodesToReplace, out partitions);
+
     /// <summary>Access to sibling subgraphs (control-flow ops).</summary>
     public IReadOnlyList<Subgraph> Subgraphs => _subgraph.Subgraphs;
 }

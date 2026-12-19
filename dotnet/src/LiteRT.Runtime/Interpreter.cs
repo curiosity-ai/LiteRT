@@ -72,7 +72,78 @@ public sealed class Interpreter : IDisposable
     public TfLiteStatus Invoke()
     {
         var s = PrimarySubgraph.Invoke();
+        if (s == TfLiteStatus.Ok && !AllowBufferHandleOutput)
+        {
+            var outputs = PrimarySubgraph.Outputs;
+            for (int i = 0; i < outputs.Count; i++)
+            {
+                int o = outputs[i];
+                if (o == TfLiteConstants.OptionalTensor) continue;
+                s = PrimarySubgraph.EnsureTensorDataIsReadable(o);
+                if (s != TfLiteStatus.Ok) return s;
+            }
+        }
         return s;
+    }
+
+    // ---- Delegates (port of Interpreter::ModifyGraphWithDelegate and the buffer-handle API) ----
+
+    /// <summary>When false (default), Invoke copies delegate-owned outputs back to CPU memory.</summary>
+    public bool AllowBufferHandleOutput { get; set; }
+
+    /// <summary>Port of <c>Interpreter::ModifyGraphWithDelegate</c>: applies the delegate to every subgraph.</summary>
+    public TfLiteStatus ModifyGraphWithDelegate(TfLiteDelegate @delegate)
+    {
+        var status = TfLiteStatus.Ok;
+        foreach (var sg in _subgraphs)
+        {
+            status = sg.ModifyGraphWithDelegate(@delegate);
+            if (status != TfLiteStatus.Ok) break;
+        }
+        // Delegate-specific errors can be recovered from by restoring the interpreter to its original state.
+        if (status == TfLiteStatus.DelegateError)
+        {
+            var r = RemoveAllDelegates();
+            if (r != TfLiteStatus.Ok) return r;
+        }
+        return status;
+    }
+
+    /// <summary>Port of <c>Interpreter::RemoveAllDelegates</c>.</summary>
+    public TfLiteStatus RemoveAllDelegates()
+    {
+        foreach (var sg in _subgraphs)
+        {
+            var s = sg.RemoveAllDelegates();
+            if (s != TfLiteStatus.Ok) return s;
+        }
+        return TfLiteStatus.Ok;
+    }
+
+    public TfLiteStatus EnsureTensorDataIsReadable(int tensorIndex) => PrimarySubgraph.EnsureTensorDataIsReadable(tensorIndex);
+
+    /// <summary>Port of <c>Interpreter::SetBufferHandle</c>.</summary>
+    public TfLiteStatus SetBufferHandle(int tensorIndex, int bufferHandle, TfLiteDelegate @delegate)
+    {
+        if (tensorIndex < 0 || tensorIndex >= PrimarySubgraph.Tensors.Count) return TfLiteStatus.Error;
+        var t = PrimarySubgraph.Tensor(tensorIndex);
+        if (t.Delegate != null && t.Delegate != @delegate)
+        {
+            _errorReporter.Report("Setting buffer handle for a tensor that belongs to another delegate.");
+            return TfLiteStatus.Error;
+        }
+        t.Delegate = @delegate;
+        if (t.BufferHandle != TfLiteConstants.NullBufferHandle && t.BufferHandle != bufferHandle)
+            @delegate.FreeBufferHandle(PrimarySubgraph.Context, ref t.BufferHandle);
+        t.BufferHandle = bufferHandle;
+        return TfLiteStatus.Ok;
+    }
+
+    /// <summary>Port of <c>Interpreter::GetBufferHandle</c>.</summary>
+    public (int BufferHandle, TfLiteDelegate? Delegate) GetBufferHandle(int tensorIndex)
+    {
+        var t = PrimarySubgraph.Tensor(tensorIndex);
+        return (t.BufferHandle, t.Delegate);
     }
 
     public TfLiteStatus ResizeInputTensor(int tensorIndex, ReadOnlySpan<int> dims) => PrimarySubgraph.ResizeInputTensor(tensorIndex, dims);
@@ -163,5 +234,18 @@ public sealed class SignatureRunner
     }
 
     public TfLiteStatus AllocateTensors() => _subgraph.AllocateTensors();
-    public TfLiteStatus Invoke() => _subgraph.Invoke();
+
+    /// <summary>Port of <c>SignatureRunner::Invoke</c>: outputs are made CPU-readable unless buffer handles are allowed.</summary>
+    public TfLiteStatus Invoke()
+    {
+        var s = _subgraph.Invoke();
+        if (s != TfLiteStatus.Ok) return s;
+        var outputs = _def.Outputs;
+        for (int i = 0; i < outputs.Count; i++)
+        {
+            s = _subgraph.EnsureTensorDataIsReadable(outputs[i].TensorIndex);
+            if (s != TfLiteStatus.Ok) return s;
+        }
+        return s;
+    }
 }

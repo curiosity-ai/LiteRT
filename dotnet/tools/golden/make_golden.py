@@ -122,6 +122,10 @@ def emit(out_dir, name, model_bytes, inputs, arg_names=None):
         outputs = run_reference(model_bytes, inputs, invokes=INVOKES.get(name, 1))
     if INVOKES.get(name, 1) != 1:
         arrays["invokes"] = np.array(INVOKES[name], np.int32)
+    # String tensors come back as object arrays of bytes; store them as fixed-width bytes ('|S<n>') so the
+    # archive needs no pickle (the C# reader strips the NUL padding, so test strings avoid trailing NULs).
+    outputs = [y.astype("S") if y.dtype == object else y for y in outputs]
+    arrays = {k: (v.astype("S") if v.dtype == object else v) for k, v in arrays.items()}
     with open(os.path.join(out_dir, name + ".tflite"), "wb") as f:
         f.write(model_bytes)
     arrays.update({f"output_{i}": y for i, y in enumerate(outputs)})
@@ -1207,6 +1211,149 @@ def _resource_model():
 def _():
     INVOKES["resource_variable"] = 3
     return _resource_model(), [randn(2, 3)]
+
+
+# ---------------------------------------------------------------- string tensors and hashtables
+def strs(*words):
+    return np.array([w.encode() for w in words], dtype="S")
+
+
+def sspec(*shape):
+    return tf.TensorSpec(shape, tf.string)
+
+
+@case("string_gather")
+def _():
+    return convert(lambda s, i: tf.gather(s, i), [sspec(6), spec(4, dtype=tf.int32)]), \
+        [strs("a", "", "hello", "world", "\u00e9t\u00e9", "zz"), np.array([4, 0, 2, 1], np.int32)]
+
+
+@case("string_reshape")
+def _():
+    return convert(lambda s: tf.expand_dims(tf.reshape(s, [2, 3]), 0), [sspec(6)]), \
+        [strs("one", "two", "three", "four", "five", "six")]
+
+
+@case("string_compare")
+def _():
+    def f(a, b):
+        return tf.equal(a, b), tf.not_equal(a, b), tf.equal(a, tf.constant("same"))
+    return convert(f, [sspec(5), sspec(5)]), [strs("same", "x", "", "abc", "ab"), strs("same", "y", "", "abd", "abc")]
+
+
+@case("string_tile_slice")
+def _():
+    def f(s):
+        t = tf.tile(s, [2, 2])
+        return t, tf.slice(t, [1, 1], [2, 3]), t[::2, 1:]
+    return convert(f, [sspec(2, 3)]), [np.array([[b"a", b"bb", b"ccc"], [b"dddd", b"", b"f"]], dtype="S")]
+
+
+@case("string_gather_nd")
+def _():
+    return convert(lambda s, i: tf.gather_nd(s, i), [sspec(3, 2), spec(4, 2, dtype=tf.int32)]), \
+        [np.array([[b"r0c0", b"r0c1"], [b"r1c0", b"r1c1"], [b"r2c0", b""]], dtype="S"),
+         np.array([[2, 1], [0, 0], [1, 1], [2, 0]], np.int32)]
+
+
+@case("string_fill")
+def _():
+    return convert(lambda d, v: tf.fill(d, v), [spec(2, dtype=tf.int32), sspec()]), \
+        [np.array([2, 3], np.int32), np.array(b"fill me", dtype="S")]
+
+
+class _TableModule(tf.Module):
+    def __init__(self):
+        super().__init__()
+        self.s2i = tf.lookup.StaticHashTable(tf.lookup.KeyValueTensorInitializer(
+            tf.constant(["cat", "dog", "", "bird"]), tf.constant([1, 2, 3, 4], tf.int64)), -1)
+        self.i2s = tf.lookup.StaticHashTable(tf.lookup.KeyValueTensorInitializer(
+            tf.constant([10, 20, 30], tf.int64), tf.constant(["ten", "twenty", "thirty"])), "none")
+
+    @tf.function(input_signature=[sspec(5), tf.TensorSpec([4], tf.int64)])
+    def f(self, words, ids):
+        return self.s2i.lookup(words), self.i2s.lookup(ids), self.s2i.size()
+
+
+@case("hashtable")
+def _():
+    global LAST_ARG_NAMES
+    m = _TableModule()
+    LAST_ARG_NAMES = ["words", "ids"]
+    conv = tf.lite.TFLiteConverter.from_concrete_functions([m.f.get_concrete_function()], m)
+    return conv.convert(), [strs("dog", "fish", "", "cat", "bird"), np.array([20, 5, 10, 30], np.int64)]
+
+
+@case("hashtable_lookup")
+def _():
+    from hand_model import STRING
+    m = hand_model()
+    lookup = m.input("lookup", [6], np.int32)
+    keys = m.const("keys", np.array([-3, 2, 7, 11], np.int32))
+    svals = m.const("svals", [b"minus three", b"two", b"", b"eleven"], STRING)
+    fvals = m.const("fvals", randn(4, 3))
+    out_s, hits_s = m.tensor("out_s", [6], STRING), m.tensor("hits_s", [6], np.uint8)
+    out_f, hits_f = m.tensor("out_f", [6, 3], np.float32), m.tensor("hits_f", [6], np.uint8)
+    m.op("HASHTABLE_LOOKUP", [lookup, keys, svals], [out_s, hits_s])
+    m.op("HASHTABLE_LOOKUP", [lookup, keys, fvals], [out_f, hits_f])
+    m.output(out_s, hits_s, out_f, hits_f)
+    return m.build(), [np.array([2, 5, 11, -3, 7, 100], np.int32)]
+
+
+@case("skip_gram")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    from hand_model import STRING
+    m = hand_model()
+    x = m.input("x", [1], STRING)
+    outs = []
+    for i, (ngram, skip, all_) in enumerate([(3, 1, True), (2, 2, False), (4, 0, True)]):
+        o = m.tensor(f"o{i}", [1], STRING)
+        opt = fb.SkipGramOptionsT()
+        opt.ngramSize, opt.maxSkipSize, opt.includeAllNgrams = ngram, skip, all_
+        m.op("SKIP_GRAM", [x], [o], "SkipGramOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [strs("the quick  brown\tfox jumps over")]
+
+
+@case("lsh_projection")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [5, 3], np.float32)
+    w = m.input("w", [5], np.float32)
+    hsh = m.const("hash", randn(4, 6))
+    outs = []
+    for i, (kind, weighted) in enumerate([(fb.LSHProjectionType.SPARSE, True), (fb.LSHProjectionType.DENSE, True),
+                                          (fb.LSHProjectionType.SPARSE, False), (fb.LSHProjectionType.DENSE, False)]):
+        o = m.tensor(f"o{i}", [4 if kind == fb.LSHProjectionType.SPARSE else 24], np.int32)
+        opt = fb.LSHProjectionOptionsT()
+        opt.type = kind
+        m.op("LSH_PROJECTION", [hsh, x, w] if weighted else [hsh, x], [o], "LSHProjectionOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(5, 3), np.abs(randn(5)) + 0.1]
+
+
+@case("embedding_lookup_sparse")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    ids = m.input("ids", [6], np.int32)
+    weights = m.input("weights", [6], np.float32)
+    indices = m.const("indices", np.array([[0, 0], [0, 1], [1, 0], [2, 0], [2, 1], [2, 2]], np.int32))
+    shape = m.const("shape", np.array([3, 3], np.int32))
+    value = m.const("value", randn(5, 2, 2))
+    outs = []
+    for i, comb in enumerate([fb.CombinerType.SUM, fb.CombinerType.MEAN, fb.CombinerType.SQRTN]):
+        o = m.tensor(f"o{i}", [3, 2, 2], np.float32)
+        opt = fb.EmbeddingLookupSparseOptionsT()
+        opt.combiner = comb
+        m.op("EMBEDDING_LOOKUP_SPARSE", [ids, indices, shape, weights, value], [o], "EmbeddingLookupSparseOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [np.array([4, 0, 2, 1, 1, 3], np.int32), np.abs(randn(6)) + 0.2]
 
 
 # ---------------------------------------------------------------- recurrent

@@ -20,6 +20,22 @@ _TYPES = {
 }
 
 
+STRING = "string"
+
+
+def string_buffer(strings):
+    """TFLite string tensor layout: int32 count, int32 offsets[count + 1], bytes."""
+    strings = [x if isinstance(x, bytes) else x.encode() for x in strings]
+    n = len(strings)
+    header = 4 * (n + 2)
+    offsets, pos = [], header
+    for x in strings:
+        offsets.append(pos)
+        pos += len(x)
+    offsets.append(pos)
+    return np.array([n] + offsets, np.int32).tobytes() + b"".join(strings)
+
+
 class HandModel:
     def __init__(self):
         self.tensors, self.buffers, self.ops, self.codes = [], [fb.BufferT()], [], []
@@ -29,11 +45,11 @@ class HandModel:
         t = fb.TensorT()
         t.name = name
         t.shape = list(shape)
-        t.type = _TYPES[np.dtype(dtype).type]
+        t.type = fb.TensorType.STRING if dtype is STRING else _TYPES[np.dtype(dtype).type]
         t.isVariable = variable
         if data is not None:
             b = fb.BufferT()
-            b.data = np.ascontiguousarray(data, dtype=dtype).tobytes()
+            b.data = string_buffer(list(np.ravel(data))) if dtype is STRING else np.ascontiguousarray(data, dtype=dtype).tobytes()
             self.buffers.append(b)
             t.buffer = len(self.buffers) - 1
         else:
@@ -55,6 +71,9 @@ class HandModel:
         return i
 
     def const(self, name, value, dtype=None, quant=None):
+        if dtype is STRING:
+            arr = np.asarray(value, dtype=object)
+            return self._tensor(name, arr.shape, STRING, data=arr)
         value = np.asarray(value, dtype=dtype)
         return self._tensor(name, value.shape, value.dtype, data=value, quant=quant)
 

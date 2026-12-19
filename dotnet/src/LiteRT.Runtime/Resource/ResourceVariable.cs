@@ -39,6 +39,8 @@ public sealed class InterpreterResources : IDisposable
     public Dictionary<int, ResourceVariable> Variables { get; } = [];
     /// <summary><c>resource::ResourceIDMap</c>: (container, shared_name) → id.</summary>
     public Dictionary<(string Container, string SharedName), int> ResourceIds { get; } = [];
+    /// <summary>Hashtable resources (upstream keeps them in the same ResourceMap, typed kHashTable).</summary>
+    public Dictionary<int, StaticHashtable> Hashtables { get; } = [];
     /// <summary><c>resource::InitializationStatusMap</c>: subgraph indices already run by CALL_ONCE.</summary>
     public HashSet<int> InitializedSubgraphs { get; } = [];
 

@@ -148,3 +148,21 @@ public sealed class TfLiteUnidirectionalSequenceLSTMParams
     /// <summary>Port note: the (non-sequence) LSTM op is parsed into these params; BASIC is its legacy kernel type.</summary>
     public bool IsLstmOp, BasicKernel;
 }
+
+/// <summary>Port of <c>TfLiteHashtableParams</c>.</summary>
+public sealed class TfLiteHashtableParams { public int TableId; public TfLiteType KeyDtype, ValueDtype; }
+
+/// <summary>Port of <c>TfLiteSkipGramParams</c>.</summary>
+public sealed class TfLiteSkipGramParams { public int NgramSize, MaxSkipSize; public bool IncludeAllNgrams; }
+
+/// <summary>Port of <c>TfLiteLSHProjectionType</c>.</summary>
+public enum TfLiteLshProjectionType { Unknown = 0, Sparse = 1, Dense = 2 }
+
+/// <summary>Port of <c>TfLiteLSHProjectionParams</c>.</summary>
+public sealed class TfLiteLSHProjectionParams { public TfLiteLshProjectionType Type; }
+
+/// <summary>Port of <c>TfLiteCombinerType</c>.</summary>
+public enum TfLiteCombinerType { Sum = 0, Mean = 1, Sqrtn = 2 }
+
+/// <summary>Port of <c>TfLiteEmbeddingLookupSparseParams</c>.</summary>
+public sealed class TfLiteEmbeddingLookupSparseParams { public TfLiteCombinerType Combiner; }

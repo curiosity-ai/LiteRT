@@ -43,7 +43,8 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] Control flow subgraphs (WHILE static/dynamic incl. read-only-input elision, IF static/dynamic, CALL_ONCE)
 - [ ] STABLEHLO_COMPOSITE; WHILE lazy preparation (`ShouldOptimizeMemoryForLargeTensors`)
 - [ ] Sparse tensors (DENSIFY, sparse FC)
-- [ ] String tensors (`string_util`)
+- [x] String tensors (`string_util`): `StringUtil` / `DynamicBuffer`; string paths of RESHAPE, SQUEEZE, GATHER,
+  GATHER_ND, TILE, SLICE, STRIDED_SLICE, FILL, EQUAL / NOT_EQUAL (golden `string_*`)
 - [~] External buffers / buffers beyond 2 GB (`Buffer.offset/size` handled; `external_buffer` not)
 - [ ] Profiler hooks (`tflite/profiling`) → `IProfiler` + EventSource
 - [x] Cancellation (`Interpreter.Cancel`)
@@ -160,7 +161,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [ ] LSTM BASIC kernel; int8x8_16 / int8x8_8 integer LSTM; hybrid bidirectional LSTM
 - [x] RNN, UNIDIRECTIONAL/BIDIRECTIONAL_SEQUENCE_RNN (incl. aux / non-stacking modes), SVDF (float); hybrid RNN, sequence RNN and SVDF
 - [ ] Hybrid BIDIRECTIONAL_SEQUENCE_RNN, integer (int8) SVDF
-- [ ] HASHTABLE*, LSH_PROJECTION, SKIP_GRAM, EMBEDDING_LOOKUP_SPARSE
+- [x] HASHTABLE / _FIND / _IMPORT / _SIZE (static hashtable resource), HASHTABLE_LOOKUP, LSH_PROJECTION (farmhash
+  Fingerprint64 port), SKIP_GRAM, EMBEDDING_LOOKUP_SPARSE
 - [ ] StableHLO ops (ADD, MULTIPLY, MAXIMUM, MINIMUM, AND, SHIFT_LEFT, PAD, GATHER, SCATTER, REDUCE_WINDOW, RNG_BIT_GENERATOR, CASE, COMPOSITE)
 - [ ] Float16 / BFloat16 tensor support where upstream supports it
 
@@ -227,7 +229,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 854 passing.
+- `dotnet test` → 890 passing.
 
 ## Performance status (CPU)
 
@@ -280,6 +282,12 @@ im2col-free 3x3 conv. Benchmarks need warm-up (tiered JIT): the tool runs 100 wa
 ## Known deviations from upstream
 
 (record every intentional deviation here)
+
+- String paths of the element-moving kernels (GATHER, GATHER_ND, TILE, SLICE, STRIDED_SLICE) run the numeric int32
+  kernel on an index map and then gather the strings in output order (upstream walks the indices with a
+  `DynamicBuffer` per kernel); string EQUAL / NOT_EQUAL intern strings to int32 ids. Same outputs, shared validation.
+- Hashtable resources live in their own map (`InterpreterResources.Hashtables`) instead of sharing the typed
+  `ResourceMap` with resource variables; ids from VAR_HANDLE and HASHTABLE options therefore cannot collide.
 
 - Optimized kernels are written against .NET SIMD rather than ported from
   ruy/Eigen/XNNPACK; results equal reference within tolerance (float) and

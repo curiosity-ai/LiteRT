@@ -56,6 +56,11 @@ public class GoldenTests(ITestOutputHelper output)
         {
             var t = interpreter.InputTensor(i);
             var arr = io[$"input_{i}"];
+            if (t.Type == TfLiteType.String)
+            {
+                StringUtil.WriteStrings(t, arr.Strings(), arr.Shape);
+                continue;
+            }
             Assert.Equal(t.Bytes, arr.Data.LongLength);
             arr.Data.CopyTo(t.AsBytes());
         }
@@ -97,6 +102,16 @@ public class GoldenTests(ITestOutputHelper output)
 
     private void Compare(string name, int index, NpyArray expected, TfLiteTensor actual)
     {
+        if (expected.Kind == 'S')
+        {
+            Assert.Equal(TfLiteType.String, actual.Type);
+            var want = expected.Strings();
+            var got = StringUtil.ReadStrings(actual);
+            Assert.Equal(want.Length, got.Length);
+            for (int i = 0; i < want.Length; i++)
+                Assert.True(want[i].AsSpan().SequenceEqual(got[i]), $"{name} output {index}[{i}]: string mismatch");
+            return;
+        }
         Assert.Equal(expected.Data.LongLength, actual.Bytes);
         var act = new NpyArray(expected.Dtype, expected.Shape, actual.AsBytes().ToArray());
         if (expected.Kind != 'f')

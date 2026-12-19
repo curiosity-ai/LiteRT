@@ -560,6 +560,34 @@ public static class BuiltinOptionsParser
                 if (!o.IsNull) { p.Seed = o.Seed; p.Seed2 = o.Seed2; }
                 return p;
             }
+            case BuiltinOperator.SkipGram:
+            {
+                var o = op.BuiltinOptionsAsSkipGramOptions;
+                return o.IsNull ? new TfLiteSkipGramParams()
+                    : new TfLiteSkipGramParams { NgramSize = o.NgramSize, MaxSkipSize = o.MaxSkipSize, IncludeAllNgrams = o.IncludeAllNgrams };
+            }
+            case BuiltinOperator.LshProjection:
+            {
+                var o = op.BuiltinOptionsAsLSHProjectionOptions;
+                return new TfLiteLSHProjectionParams { Type = o.IsNull ? TfLiteLshProjectionType.Unknown : (TfLiteLshProjectionType)o.Type };
+            }
+            case BuiltinOperator.EmbeddingLookupSparse:
+            {
+                var o = op.BuiltinOptionsAsEmbeddingLookupSparseOptions;
+                return new TfLiteEmbeddingLookupSparseParams { Combiner = o.IsNull ? TfLiteCombinerType.Sum : (TfLiteCombinerType)o.Combiner };
+            }
+            case BuiltinOperator.Hashtable:
+            {
+                var p = new TfLiteHashtableParams();
+                var o = op.BuiltinOptionsAsHashtableOptions;
+                if (!o.IsNull)
+                {
+                    p.TableId = o.TableId;
+                    p.KeyDtype = TfLiteTypeExtensions.FromSchema(o.KeyDtype);
+                    p.ValueDtype = TfLiteTypeExtensions.FromSchema(o.ValueDtype);
+                }
+                return p;
+            }
             case BuiltinOperator.Unique:
             {
                 var p = new TfLiteUniqueParams();

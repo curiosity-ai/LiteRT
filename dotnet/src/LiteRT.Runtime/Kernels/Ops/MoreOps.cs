@@ -456,7 +456,11 @@ public static unsafe class GatherScatterNdKernels
             output.Type = p.Type;
             return c.ResizeTensor(output, GatherNdShape(p, idx));
         },
-        Invoke = (c, n) =>
+        Invoke = (c, n) => StringOps.Dispatch(c, n, EvalGatherNd),
+    };
+
+    private static TfLiteStatus EvalGatherNd(TfLiteContext c, TfLiteNode n)
+    {
         {
             var p = GetInput(c, n, 0); var idx = GetInput(c, n, 1); var output = GetOutput(c, n, 0);
             int es = ShapeHelpers.ElementSize(p);
@@ -478,8 +482,8 @@ public static unsafe class GatherScatterNdKernels
                 Buffer.MemoryCopy(p.Data + off * es, output.Data + i * slice * es, slice * es, slice * es);
             }
             return TfLiteStatus.Ok;
-        },
-    };
+        }
+    }
 
     public static TfLiteRegistration RegisterScatterNd() => new()
     {

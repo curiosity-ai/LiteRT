@@ -11,6 +11,20 @@ public sealed record NpyArray(string Dtype, int[] Shape, byte[] Data)
     public char Kind => Dtype[1];
     public long Count => Shape.Aggregate(1L, (a, b) => a * b);
 
+    /// <summary>Fixed-width byte strings ('S' dtype) with numpy's NUL padding removed.</summary>
+    public byte[][] Strings()
+    {
+        int w = ElementSize;
+        var r = new byte[Count][];
+        for (long i = 0; i < Count; i++)
+        {
+            var s = Data.AsSpan((int)(i * w), w);
+            int len = s.IndexOf((byte)0);
+            r[i] = (len < 0 ? s : s[..len]).ToArray();
+        }
+        return r;
+    }
+
     public float[] AsFloat() => Kind == 'f' && ElementSize == 4 ? Cast<float>() : throw new InvalidOperationException(Dtype);
 
     public T[] Cast<T>() where T : unmanaged

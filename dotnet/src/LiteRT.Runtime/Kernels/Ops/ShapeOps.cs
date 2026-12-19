@@ -66,6 +66,8 @@ internal static unsafe class ShapeHelpers
     /// output PersistentRo, resizes it and evaluates immediately.</summary>
     public static TfLiteStatus FoldConstant(TfLiteContext c, TfLiteNode n, TfLiteTensor output, int[] shape, KernelInvokeFn eval, NoopOpData data)
     {
+        // String outputs are always dynamic (their size is only known once written): evaluated in Eval.
+        if (output.Type == TfLiteType.String) return c.ResizeTensor(output, shape);
         SetTensorToPersistentRo(output);
         var s = c.ResizeTensor(output, shape);
         if (s != TfLiteStatus.Ok) return s;
@@ -167,7 +169,7 @@ public static unsafe class ReshapeKernel
         var output = GetOutput(c, n, 0);
         // Port note: skip the int[] allocation when the shape is unchanged (the common per-invoke case
         // for runtime shape tensors); ResizeTensor would only reassign Dims here.
-        if (output.Data != null && output.Dims.AsSpan().SequenceEqual(shape) &&
+        if (output.Type != TfLiteType.String && output.Data != null && output.Dims.AsSpan().SequenceEqual(shape) &&
             Subgraph.BytesRequired(output.Type, shape) == output.Bytes)
             return TfLiteStatus.Ok;
         return c.ResizeTensor(output, shape.ToArray());
@@ -181,6 +183,12 @@ public static unsafe class ReshapeKernel
         data.OutputPtr = 0;
         var output = GetOutput(c, n, 0);
         var input = GetInput(c, n, 0);
+        // Always postpone sizing string tensors: their memory is only known once the content is.
+        if (output.Type == TfLiteType.String)
+        {
+            data.OutputShapeKnown = true;
+            return TfLiteStatus.Ok;
+        }
         var shape = n.Inputs.Length == 2 ? GetOptionalInputTensor(c, n, 1) : null;
         if (n.Inputs.Length == 1 || shape == null || IsConstantOrPersistentTensor(shape))
         {
@@ -221,6 +229,15 @@ public static unsafe class ReshapeKernel
                 if (s != TfLiteStatus.Ok) return s;
                 output.Data = keep;
             }
+        }
+        if (output.Type == TfLiteType.String)
+        {
+            // String tensors never get memory from ResizeOutput: same bytes as the input.
+            SetTensorToDynamic(output);
+            var s = ResizeOutput(c, n);
+            if (s != TfLiteStatus.Ok) return s;
+            StringOps.CopyBuffer(input, output);
+            return TfLiteStatus.Ok;
         }
         if (data.OutputPtr == (nint)output.Data) return TfLiteStatus.Ok;
         ShapeHelpers.CopyIfDifferent(input, output);
@@ -264,7 +281,10 @@ public static class SqueezeKernel
         },
         Invoke = (c, n) =>
         {
-            ShapeHelpers.CopyIfDifferent(GetInput(c, n, 0), GetOutput(c, n, 0));
+            var input = GetInput(c, n, 0);
+            // squeeze.cc: strings are copied one by one, which reproduces the whole buffer.
+            if (input.Type == TfLiteType.String) StringOps.CopyBuffer(input, GetOutput(c, n, 0));
+            else ShapeHelpers.CopyIfDifferent(input, GetOutput(c, n, 0));
             return TfLiteStatus.Ok;
         },
         InplaceOperator = TfLiteInPlaceOp.Input0Shared | TfLiteInPlaceOp.DataUnmodified,
@@ -513,6 +533,11 @@ public static unsafe class FillKernel
             {
                 var s = ResizeOutput(c, dims, output);
                 if (s != TfLiteStatus.Ok) return s;
+            }
+            if (value.Type == TfLiteType.String)
+            {
+                StringOps.Fill(value, output);
+                return TfLiteStatus.Ok;
             }
             int es = ShapeHelpers.ElementSize(output);
             long count = output.NumElements;
@@ -1012,7 +1037,7 @@ public static unsafe class TileKernel
             SetTensorToDynamic(output);
             return TfLiteStatus.Ok;
         },
-        Invoke = (c, n) => ((NoopOpData)n.UserData!).Noop ? TfLiteStatus.Ok : EvalImpl(c, n),
+        Invoke = (c, n) => ((NoopOpData)n.UserData!).Noop ? TfLiteStatus.Ok : StringOps.Dispatch(c, n, EvalImpl),
     };
 }
 
@@ -1261,7 +1286,11 @@ public static unsafe class SliceKernel
             Resolve(input, begin, size, out _, out int[] sz);
             return c.ResizeTensor(output, sz);
         },
-        Invoke = (c, n) =>
+        Invoke = (c, n) => StringOps.Dispatch(c, n, EvalSlice),
+    };
+
+    private static TfLiteStatus EvalSlice(TfLiteContext c, TfLiteNode n)
+    {
         {
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
@@ -1279,8 +1308,8 @@ public static unsafe class SliceKernel
             strides.Fill(1);
             StridedCopy(input, output, begin, size, strides[..begin.Length]);
             return TfLiteStatus.Ok;
-        },
-    };
+        }
+    }
 
     /// <summary>Copies the strided box starting at <paramref name="start"/> with <paramref name="counts"/>
     /// elements and <paramref name="steps"/> per axis, in row-major order.</summary>
@@ -1568,7 +1597,8 @@ public static unsafe class StridedSliceKernel
                 SetTensorToDynamic(output);
                 return TfLiteStatus.Ok;
             }
-            if (IsConstantOrPersistentTensor(input) && IsConstantOrPersistentTensor(begin) && IsConstantOrPersistentTensor(end))
+            if (input.Type != TfLiteType.String && IsConstantOrPersistentTensor(input) && IsConstantOrPersistentTensor(begin) &&
+                IsConstantOrPersistentTensor(end))
             {
                 SetTensorToPersistentRo(output);
                 var s = ResizeOutputTensor(c, n);
@@ -1578,7 +1608,7 @@ public static unsafe class StridedSliceKernel
             }
             return ResizeOutputTensor(c, n);
         },
-        Invoke = (c, n) => ((NoopOpData)n.UserData!).Noop ? TfLiteStatus.Ok : EvalImpl(c, n),
+        Invoke = (c, n) => ((NoopOpData)n.UserData!).Noop ? TfLiteStatus.Ok : StringOps.Dispatch(c, n, EvalImpl),
     };
 }
 
@@ -1589,7 +1619,7 @@ public static unsafe class GatherKernel
     {
         Init = (c, n, b) => new NoopOpData(),
         Prepare = Prepare,
-        Invoke = (c, n) => ((NoopOpData)n.UserData!).Noop ? TfLiteStatus.Ok : EvalImpl(c, n),
+        Invoke = (c, n) => ((NoopOpData)n.UserData!).Noop ? TfLiteStatus.Ok : StringOps.Dispatch(c, n, EvalImpl),
     };
 
     private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n)
@@ -1601,6 +1631,8 @@ public static unsafe class GatherKernel
         var positions = GetInput(c, n, 1);
         var output = GetOutput(c, n, 0);
         Ensure(positions.Type is TfLiteType.Int64 or TfLiteType.Int32 or TfLiteType.Int16);
+        // gather.cc: only 1D string inputs are supported.
+        if (input.Type == TfLiteType.String) EnsureEq(NumDimensions(input), 1);
         output.Type = input.Type;
         int axis = p.Axis;
         if (axis < 0) axis += input.Dims.Length;

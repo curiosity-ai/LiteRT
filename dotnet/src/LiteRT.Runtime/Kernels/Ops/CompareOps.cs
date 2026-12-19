@@ -106,6 +106,20 @@ public static unsafe class ComparisonKernel
         Invoke = (c, n) =>
         {
             var a = GetInput(c, n, 0);
+            if (a.Type == TfLiteType.String)
+            {
+                // comparisons.cc: strings support EQUAL / NOT_EQUAL only.
+                if (cmp is not (Cmp.Equal or Cmp.NotEqual)) return UnsupportedType(a.Type, cmp.ToString());
+                return StringOps.EvalComparison(c, n, (c2, n2) => Eval(c2, n2, cmp));
+            }
+            return Eval(c, n, cmp);
+        },
+    };
+
+    private static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n, Cmp cmp)
+    {
+        {
+            var a = GetInput(c, n, 0);
             var b = GetInput(c, n, 1);
             var o = GetOutput(c, n, 0);
             if (a.Type is TfLiteType.Int8 or TfLiteType.UInt8 && a.Quantization.Type != TfLiteQuantizationType.NoQuantization &&
@@ -126,8 +140,8 @@ public static unsafe class ComparisonKernel
                 default: return UnsupportedType(a.Type, cmp.ToString());
             }
             return TfLiteStatus.Ok;
-        },
-    };
+        }
+    }
 
     private static void Run<T>(TfLiteTensor a, TfLiteTensor b, TfLiteTensor o, Cmp cmp) where T : unmanaged, INumber<T>
     {

@@ -17,7 +17,7 @@ public class AllocationTests
     private static readonly string[] DynamicByNature =
     [
         "if_", "while_", "where_indices", "segment_sum", "unsorted_segment", "resource_variable",
-        "fill_range", "broadcast_args", "gather", "scatter_nd", "reverse_sequence", "floor_div_int32", "unique",
+        "fill_range", "broadcast_args", "gather", "scatter_nd", "reverse_sequence", "floor_div_int32", "unique", "string_", "hashtable", "skip_gram",
     ];
 
     public static IEnumerable<object[]> Models() =>
@@ -32,6 +32,18 @@ public class AllocationTests
         using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenDir, name + ".tflite"));
         using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).SetNumThreads(1).Build();
         Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+        // Feed the recorded golden inputs (index inputs must be in range) when their shapes match.
+        var npz = Path.Combine(GoldenDir, name + ".npz");
+        if (File.Exists(npz))
+        {
+            var io = Npz.Load(npz);
+            for (int i = 0; i < it.Inputs.Count; i++)
+            {
+                var t = it.InputTensor(i);
+                if (io.TryGetValue($"input_{i}", out var arr) && t.Type != TfLiteType.String && t.Bytes == arr.Data.LongLength)
+                    arr.Data.CopyTo(t.AsBytes());
+            }
+        }
         Assert.Equal(TfLiteStatus.Ok, it.Invoke());
         for (int i = 0; i < 50; i++) it.Invoke();
         // Take the best of a few rounds: tiered JIT can allocate once while it swaps in optimized code.

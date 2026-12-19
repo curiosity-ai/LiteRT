@@ -44,7 +44,76 @@ internal static unsafe class RnnUtil
     public static void EnsureFloatWeights(TfLiteTensor input, TfLiteTensor weights, string op)
     {
         EnsureTypesEq(input.Type, TfLiteType.Float32);
-        EnsureMsg(weights.Type == TfLiteType.Float32, $"Hybrid {op} (int8 weights) is not supported yet by the C# port.");
+        EnsureMsg(weights.Type is TfLiteType.Float32 or TfLiteType.Int8, $"{op}: {weights.Type.GetName()} weights are not supported.");
+    }
+
+    /// <summary>Int8 weights of one RNN cell plus quantization scratch (hybrid path).</summary>
+    public sealed class Hybrid
+    {
+        public LstmEvalHybrid.W Input, Aux, Recurrent;
+        public bool Asymmetric;
+        public byte[] Q = [];
+        public float[] Sf = [];
+        public int[] Zp = [];
+        public static Hybrid? For(TfLiteTensor w, TfLiteTensor? aux, TfLiteTensor r, bool asym) => w.Type != TfLiteType.Int8 ? null :
+            new Hybrid { Input = LstmEvalHybrid.Make(w), Aux = LstmEvalHybrid.Make(aux), Recurrent = LstmEvalHybrid.Make(r), Asymmetric = asym };
+    }
+
+    /// <summary>kernel_utils::RnnBatchStep (hybrid): bias, then each non-zero input quantized and multiplied in turn.</summary>
+    public static void BatchStepHybrid(Hybrid h, float* input, float* auxInput, float* bias, int inputSize, int auxInputSize, int numUnits,
+        int batchSize, int outputLeadingDim, TfLiteFusedActivation activation, float* hidden, float* output)
+    {
+        int maxLen = Math.Max(Math.Max(inputSize, auxInputSize), numUnits);
+        if (h.Q.Length < batchSize * maxLen) h.Q = new byte[batchSize * maxLen];
+        if (h.Sf.Length < batchSize) { h.Sf = new float[batchSize]; h.Zp = new int[batchSize]; }
+        fixed (byte* q = h.Q)
+        fixed (float* sf = h.Sf)
+        fixed (int* zp = h.Zp)
+        {
+            if (outputLeadingDim == numUnits)
+            {
+                for (int k = 0; k < batchSize; k++) new ReadOnlySpan<float>(bias, numUnits).CopyTo(new Span<float>(output + (long)k * numUnits, numUnits));
+                Accumulate(h.Input, input, batchSize, inputSize, numUnits, q, sf, zp, h.Asymmetric, output);
+                if (auxInput != null) Accumulate(h.Aux, auxInput, batchSize, auxInputSize, numUnits, q, sf, zp, h.Asymmetric, output);
+                Accumulate(h.Recurrent, hidden, batchSize, numUnits, numUnits, q, sf, zp, h.Asymmetric, output);
+                LstmEvalFloat.ApplyActivationToVector(output, numUnits * batchSize, activation, output);
+                new ReadOnlySpan<float>(output, numUnits * batchSize).CopyTo(new Span<float>(hidden, numUnits * batchSize));
+                return;
+            }
+            for (int k = 0; k < batchSize; k++)
+            {
+                float* o = output + (long)k * outputLeadingDim;
+                new ReadOnlySpan<float>(bias, numUnits).CopyTo(new Span<float>(o, numUnits));
+                Accumulate(h.Input, input + (long)k * inputSize, 1, inputSize, numUnits, q, sf, zp, h.Asymmetric, o);
+                if (auxInput != null)
+                    Accumulate(h.Aux, auxInput + (long)k * auxInputSize, 1, auxInputSize, numUnits, q, sf, zp, h.Asymmetric, o);
+                Accumulate(h.Recurrent, hidden + (long)k * numUnits, 1, numUnits, numUnits, q, sf, zp, h.Asymmetric, o);
+                LstmEvalFloat.ApplyActivationToVector(o, numUnits, activation, o);
+                new ReadOnlySpan<float>(o, numUnits).CopyTo(new Span<float>(hidden + (long)k * numUnits, numUnits));
+            }
+        }
+    }
+
+    /// <summary>Quantizes <paramref name="x"/> rows and accumulates W·q into <paramref name="output"/>.</summary>
+    public static void QuantizedMatVec(Hybrid h, in LstmEvalHybrid.W w, float* x, int batch, int size, int rows, float* output)
+    {
+        if (h.Q.Length < batch * size) h.Q = new byte[batch * size];
+        if (h.Sf.Length < batch) { h.Sf = new float[batch]; h.Zp = new int[batch]; }
+        fixed (byte* q = h.Q)
+        fixed (float* sf = h.Sf)
+        fixed (int* zp = h.Zp)
+        {
+            LstmEvalHybrid.Quantize(x, batch, size, q, sf, zp, h.Asymmetric);
+            LstmEvalHybrid.MatVec(w, rows, size, q, sf, zp, batch, output);
+        }
+    }
+
+    private static void Accumulate(in LstmEvalHybrid.W w, float* x, int batch, int size, int units, byte* q, float* sf, int* zp, bool asym,
+        float* output)
+    {
+        if (LstmEvalFloat.IsZeroVector(x, batch * size)) return;
+        LstmEvalHybrid.Quantize(x, batch, size, q, sf, zp, asym);
+        LstmEvalHybrid.MatVec(w, units, size, q, sf, zp, batch, output);
     }
 }
 
@@ -53,6 +122,7 @@ public static unsafe class RnnKernel
 {
     public static TfLiteRegistration Register() => new()
     {
+        Init = (c, n, b) => new RnnUtil.Hybrid[1],
         Prepare = (c, n) =>
         {
             EnsureEq(n.Inputs.Length, 5);
@@ -78,6 +148,14 @@ public static unsafe class RnnKernel
             var input = GetInput(c, n, 0); var w = GetInput(c, n, 1); var r = GetInput(c, n, 2);
             var bias = GetInput(c, n, 3); var hidden = GetVariableInput(c, n, 4); var output = GetOutput(c, n, 0);
             int batch = input.Dims[0], inSize = input.Dims[1], units = w.Dims[0];
+            var hy = (RnnUtil.Hybrid?[])n.UserData!;
+            if (w.Type == TfLiteType.Int8)
+            {
+                hy[0] ??= RnnUtil.Hybrid.For(w, null, r, p.AsymmetricQuantizeInputs);
+                RnnUtil.BatchStepHybrid(hy[0]!, (float*)input.Data, null, (float*)bias.Data, inSize, 0, units, batch, units, p.Activation,
+                    (float*)hidden.Data, (float*)output.Data);
+                return TfLiteStatus.Ok;
+            }
             RnnUtil.BatchStep((float*)input.Data, (float*)w.Data, null, null, (float*)r.Data, (float*)bias.Data, inSize, 0, units,
                 batch, units, p.Activation, (float*)hidden.Data, (float*)output.Data);
             return TfLiteStatus.Ok;
@@ -90,6 +168,7 @@ public static unsafe class UnidirectionalSequenceRnnKernel
 {
     public static TfLiteRegistration Register() => new()
     {
+        Init = (c, n, b) => new RnnUtil.Hybrid[1],
         Prepare = (c, n) =>
         {
             var p = (TfLiteSequenceRNNParams)n.BuiltinData!;
@@ -122,6 +201,21 @@ public static unsafe class UnidirectionalSequenceRnnKernel
             int inSize = input.Dims[2], units = w.Dims[0];
             float* x = (float*)input.Data, o = (float*)output.Data, h = (float*)hidden.Data;
             float* wp = (float*)w.Data, rp = (float*)r.Data, bp = (float*)bias.Data;
+            if (w.Type == TfLiteType.Int8)
+            {
+                var hy = (RnnUtil.Hybrid?[])n.UserData!;
+                var h0 = hy[0] ??= RnnUtil.Hybrid.For(w, null, r, p.AsymmetricQuantizeInputs)!;
+                if (p.TimeMajor)
+                    for (int s = 0; s < maxTime; s++)
+                        RnnUtil.BatchStepHybrid(h0, x + (long)s * inSize * batch, null, bp, inSize, 0, units, batch, units, p.Activation, h,
+                            o + (long)s * units * batch);
+                else
+                    for (int b = 0; b < batch; b++)
+                        for (int s = 0; s < maxTime; s++)
+                            RnnUtil.BatchStepHybrid(h0, x + (long)b * inSize * maxTime + (long)s * inSize, null, bp, inSize, 0, units, 1,
+                                units, p.Activation, h + (long)b * units, o + (long)b * units * maxTime + (long)s * units);
+                return TfLiteStatus.Ok;
+            }
             if (p.TimeMajor)
             {
                 for (int s = 0; s < maxTime; s++)
@@ -165,7 +259,8 @@ public static unsafe class BidirectionalSequenceRnnKernel
             EnsureTypesEq(input.Type, TfLiteType.Float32);
             EnsureTypesEq(fwW.Type, fwR.Type);
             EnsureTypesEq(bwW.Type, bwR.Type);
-            RnnUtil.EnsureFloatWeights(input, fwW, "BIDIRECTIONAL_SEQUENCE_RNN");
+            EnsureMsg(fwW.Type == TfLiteType.Float32 && bwW.Type == TfLiteType.Float32,
+                "Hybrid BIDIRECTIONAL_SEQUENCE_RNN is not supported yet by the C# port.");
             EnsureEq(NumDimensions(input), 3);
             bool tm = p.TimeMajor;
             int batch = tm ? input.Dims[1] : input.Dims[0], maxTime = tm ? input.Dims[0] : input.Dims[1];
@@ -272,7 +367,12 @@ public static unsafe class BidirectionalSequenceRnnKernel
 /// <summary>Port of svdf.cc + reference_ops::EvalFloatSVDF (float).</summary>
 public static unsafe class SvdfKernel
 {
-    private sealed class OpData { public float[] Scratch = []; }
+    private sealed class OpData
+    {
+        public float[] Scratch = [];
+        public RnnUtil.Hybrid? Hybrid;   // int8 weights_feature
+        public float[]? FloatWeightsTime; // dequantized int8 weights_time (computed once, as upstream)
+    }
 
     public static TfLiteRegistration Register() => new()
     {
@@ -284,8 +384,12 @@ public static unsafe class SvdfKernel
             EnsureEq(n.Inputs.Length, 5);
             var input = GetInput(c, n, 0); var wf = GetInput(c, n, 1); var wt = GetInput(c, n, 2);
             var bias = GetOptionalInputTensor(c, n, 3); var state = GetVariableInput(c, n, 4);
-            EnsureMsg(input.Type == TfLiteType.Float32 && wf.Type == TfLiteType.Float32 && wt.Type == TfLiteType.Float32,
-                "Hybrid / integer SVDF is not supported yet by the C# port.");
+            EnsureMsg(input.Type == TfLiteType.Float32 && wf.Type is TfLiteType.Float32 or TfLiteType.Int8 &&
+                      wt.Type is TfLiteType.Float32 or TfLiteType.Int8,
+                "Integer (int8 input) SVDF is not supported yet by the C# port.");
+            var od = (OpData)n.UserData!;
+            od.Hybrid = null;
+            od.FloatWeightsTime = null;
             int rank = p.Rank, batch = input.Dims[0], filters = wf.Dims[0];
             Ensure(rank != 0);
             EnsureEq(filters % rank, 0);
@@ -308,7 +412,15 @@ public static unsafe class SvdfKernel
             int units = filters / rank, memory = wt.Dims[1];
             var d = (OpData)n.UserData!;
             if (d.Scratch.Length < batch * filters) d.Scratch = new float[batch * filters];
-            float* st = (float*)state.Data, x = (float*)input.Data, w = (float*)wf.Data, t = (float*)wt.Data;
+            if (wt.Type == TfLiteType.Int8 && d.FloatWeightsTime == null)
+            {
+                d.FloatWeightsTime = new float[wt.NumElements];
+                for (int i = 0; i < d.FloatWeightsTime.Length; i++) d.FloatWeightsTime[i] = ((sbyte*)wt.Data)[i] * wt.Params.Scale;
+            }
+            if (wf.Type == TfLiteType.Int8) d.Hybrid ??= RnnUtil.Hybrid.For(wf, null, wf, p.AsymmetricQuantizeInputs);
+            fixed (float* fwt = d.FloatWeightsTime)
+            {
+            float* st = (float*)state.Data, x = (float*)input.Data, w = (float*)wf.Data, t = wt.Type == TfLiteType.Int8 ? fwt : (float*)wt.Data;
             float* o = (float*)output.Data;
             long stateSize = (long)batch * memory * filters;
             // Shift the state left by one (the oldest activation drops out).
@@ -316,10 +428,18 @@ public static unsafe class SvdfKernel
             fixed (float* scratch = d.Scratch)
             {
                 // scratch = weights_feature · input; written to the newest state slot of each filter.
-                for (int b = 0; b < batch; b++)
-                    for (int f = 0; f < filters; f++)
-                        scratch[b * filters + f] = TensorPrimitives.Dot(new ReadOnlySpan<float>(w + (long)f * inSize, inSize),
-                            new ReadOnlySpan<float>(x + (long)b * inSize, inSize));
+                if (d.Hybrid != null)
+                {
+                    // EvalHybridSVDF: quantize the input rows (if non-zero) and accumulate into a zeroed scratch.
+                    new Span<float>(scratch, batch * filters).Clear();
+                    if (!LstmEvalFloat.IsZeroVector(x, batch * inSize))
+                        RnnUtil.QuantizedMatVec(d.Hybrid, d.Hybrid.Input, x, batch, inSize, filters, scratch);
+                }
+                else
+                    for (int b = 0; b < batch; b++)
+                        for (int f = 0; f < filters; f++)
+                            scratch[b * filters + f] = TensorPrimitives.Dot(new ReadOnlySpan<float>(w + (long)f * inSize, inSize),
+                                new ReadOnlySpan<float>(x + (long)b * inSize, inSize));
                 for (int i = 0; i < batch * filters; i++) st[(long)i * memory + memory - 1] = scratch[i];
                 // ApplyTimeWeightsBiasAndActivation
                 for (int b = 0; b < batch; b++)
@@ -337,6 +457,7 @@ public static unsafe class SvdfKernel
                 for (int b = 0; b < batch; b++)
                     for (int u = 0; u < units; u++) o[b * units + u] += ((float*)bias.Data)[u];
             LstmEvalFloat.ApplyActivationToVector(o, batch * units, p.Activation, o);
+            }
             return TfLiteStatus.Ok;
         },
     };

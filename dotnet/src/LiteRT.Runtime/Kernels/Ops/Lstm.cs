@@ -742,7 +742,7 @@ internal static unsafe class LstmEvalHybrid
         return w;
     }
 
-    private static void Quantize(float* x, int nBatch, int n, byte* q, float* sf, int* zp, bool asym)
+    internal static void Quantize(float* x, int nBatch, int n, byte* q, float* sf, int* zp, bool asym)
     {
         for (int b = 0; b < nBatch; b++)
         {
@@ -752,7 +752,7 @@ internal static unsafe class LstmEvalHybrid
     }
 
     /// <summary>MatrixBatchVectorMultiplyAccumulate (hybrid, with matrix scale).</summary>
-    private static void MatVec(in W w, int rows, int cols, byte* q, float* sf, int* zp, int nBatch, float* result)
+    internal static void MatVec(in W w, int rows, int cols, byte* q, float* sf, int* zp, int nBatch, float* result)
     {
         for (int b = 0; b < nBatch; b++)
         {

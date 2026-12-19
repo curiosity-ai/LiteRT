@@ -935,6 +935,59 @@ def _():
     return m.build(), [randn(2, 5)]
 
 
+def _q8(m, name, *shape, scale=0.4):
+    w = randn(*shape, scale=scale)
+    s = float(np.abs(w).max() / 127)
+    return m.const(name, np.clip(np.round(w / s), -127, 127).astype(np.int8), quant=(s, 0))
+
+
+@case("hybrid_rnn")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["hybrid_rnn"] = 3
+    m = hand_model()
+    x = m.input("x", [2, 5], np.float32)
+    xs = m.input("xs", [3, 2, 5], np.float32)
+    outs = []
+    for i, asym in enumerate([False, True]):
+        h = m.tensor(f"h{i}", [2, 4], np.float32, variable=True)
+        o = m.tensor(f"o{i}", [2, 4], np.float32)
+        opt = fb.RNNOptionsT(); opt.fusedActivationFunction = fb.ActivationFunctionType.TANH; opt.asymmetricQuantizeInputs = asym
+        m.op("RNN", [x, _q8(m, f"w{i}", 4, 5), _q8(m, f"r{i}", 4, 4, scale=0.3), m.const(f"b{i}", randn(4, scale=0.2)), h], [o],
+             "RNNOptions", opt)
+        outs.append(o)
+    for i, tm in enumerate([True, False]):
+        h = m.tensor(f"sh{i}", [2 if tm else 3, 4], np.float32, variable=True)
+        o = m.tensor(f"so{i}", [3, 2, 4], np.float32)
+        opt = fb.SequenceRNNOptionsT(); opt.timeMajor = tm; opt.asymmetricQuantizeInputs = not tm
+        opt.fusedActivationFunction = fb.ActivationFunctionType.RELU
+        m.op("UNIDIRECTIONAL_SEQUENCE_RNN", [xs, _q8(m, f"sw{i}", 4, 5), _q8(m, f"sr{i}", 4, 4, scale=0.3),
+                                             m.const(f"sb{i}", randn(4, scale=0.2)), h], [o], "SequenceRNNOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(2, 5), randn(3, 2, 5)]
+
+
+@case("hybrid_svdf")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    INVOKES["hybrid_svdf"] = 4
+    m = hand_model()
+    x = m.input("x", [2, 6], np.float32)
+    outs = []
+    for i, (rank, units, memory, asym) in enumerate([(1, 4, 5, False), (2, 3, 4, True)]):
+        filters = rank * units
+        st = m.tensor(f"st{i}", [2, memory * filters], np.float32, variable=True)
+        o = m.tensor(f"o{i}", [2, units], np.float32)
+        opt = fb.SVDFOptionsT(); opt.rank = rank; opt.asymmetricQuantizeInputs = asym
+        opt.fusedActivationFunction = fb.ActivationFunctionType.RELU
+        m.op("SVDF", [x, _q8(m, f"wf{i}", filters, 6), _q8(m, f"wt{i}", filters, memory), m.const(f"b{i}", randn(units, scale=0.2)), st],
+             [o], "SVDFOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(2, 6)]
+
+
 @case("sequence_rnn")
 def _():
     from ai_edge_litert import schema_py_generated as fb

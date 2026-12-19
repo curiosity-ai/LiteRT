@@ -460,6 +460,15 @@ public static class BuiltinOptionsParser
                 if (!o.IsNull && o.HasBoundaries) p.Boundaries = o.Boundaries.ToArray();
                 return p;
             }
+            case BuiltinOperator.RandomUniform:
+            case BuiltinOperator.RandomStandardNormal:
+            case BuiltinOperator.Multinomial:
+            {
+                var p = new TfLiteRandomParams();
+                var o = op.BuiltinOptionsAsRandomOptions;
+                if (!o.IsNull) { p.Seed = o.Seed; p.Seed2 = o.Seed2; }
+                return p;
+            }
             case BuiltinOperator.Unique:
             {
                 var p = new TfLiteUniqueParams();

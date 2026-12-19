@@ -479,3 +479,429 @@ public static unsafe class Rfft2dKernel
         }
     }
 }
+
+// ------------------------------------------------------------------- NON_MAX_SUPPRESSION_V4 / V5
+/// <summary>Port of non_max_suppression.cc and reference_ops::NonMaxSuppression.</summary>
+public static unsafe class NonMaxSuppressionKernel
+{
+    private struct Candidate { public int Index; public float Score; public int SuppressBeginIndex; }
+
+    private sealed class OpData { public Candidate[] Heap = []; }
+
+    public static TfLiteRegistration Register() => new()
+    {
+        Init = (c, n, b) => new OpData(),
+        Prepare = (c, n) =>
+        {
+            int numInputs = NumInputs(n);
+            EnsureMsg(numInputs is 5 or 6, $"Found NMS op with invalid num inputs: {numInputs}");
+            bool soft = numInputs == 6;
+            var boxes = GetInput(c, n, 0);
+            EnsureTypesEq(boxes.Type, TfLiteType.Float32);
+            EnsureEq(NumDimensions(boxes), 2);
+            EnsureEq(boxes.Dims[1], 4);
+            var scores = GetInput(c, n, 1);
+            EnsureTypesEq(scores.Type, TfLiteType.Float32);
+            EnsureEq(NumDimensions(scores), 1);
+            EnsureEq(boxes.Dims[0], scores.Dims[0]);
+            var maxOut = GetInput(c, n, 2);
+            EnsureTypesEq(maxOut.Type, TfLiteType.Int32);
+            EnsureEq(NumDimensions(maxOut), 0);
+            bool maxConst = IsConstantOrPersistentTensor(maxOut);
+            int maxOutValue = 0;
+            if (maxConst)
+            {
+                maxOutValue = *(int*)maxOut.Data;
+                Ensure(maxOutValue >= 0);
+            }
+            for (int i = 3; i < numInputs; i++)
+            {
+                var t = GetInput(c, n, i);
+                EnsureTypesEq(t.Type, TfLiteType.Float32);
+                EnsureEq(NumDimensions(t), 0);
+            }
+            EnsureEq(NumOutputs(n), soft ? 3 : 2);
+            var selected = GetOutput(c, n, 0);
+            selected.Type = TfLiteType.Int32;
+            var num = GetOutput(c, n, soft ? 2 : 1);
+            num.Type = TfLiteType.Int32;
+            var s = c.ResizeTensor(num, []);
+            if (s != TfLiteStatus.Ok) return s;
+            TfLiteTensor? selScores = null;
+            if (soft)
+            {
+                selScores = GetOutput(c, n, 1);
+                selScores.Type = TfLiteType.Float32;
+            }
+            if (maxConst)
+            {
+                s = c.ResizeTensor(selected, [maxOutValue]);
+                if (s == TfLiteStatus.Ok && selScores != null) s = c.ResizeTensor(selScores, [maxOutValue]);
+                return s;
+            }
+            SetTensorToDynamic(selected);
+            if (selScores != null) SetTensorToDynamic(selScores);
+            return TfLiteStatus.Ok;
+        },
+        Invoke = (c, n) =>
+        {
+            bool soft = NumInputs(n) == 6;
+            var boxes = GetInput(c, n, 0);
+            var scores = GetInput(c, n, 1);
+            var maxOut = GetInput(c, n, 2);
+            int maxOutValue = *(int*)maxOut.Data;
+            Ensure(maxOutValue >= 0);
+            bool maxConst = IsConstantOrPersistentTensor(maxOut);
+            float iou = *(float*)GetInput(c, n, 3).Data;
+            float scoreThreshold = *(float*)GetInput(c, n, 4).Data;
+            float sigma = 0f;
+            if (soft)
+            {
+                sigma = *(float*)GetInput(c, n, 5).Data;
+                EnsureMsg(sigma >= 0, $"Invalid sigma value for soft NMS: {sigma}");
+            }
+            var selected = GetOutput(c, n, 0);
+            var selScores = soft ? GetOutput(c, n, 1) : null;
+            var num = GetOutput(c, n, soft ? 2 : 1);
+            if (!maxConst)
+            {
+                var s = c.ResizeTensorLike(selected, [maxOutValue]);
+                if (s == TfLiteStatus.Ok && selScores != null) s = c.ResizeTensorLike(selScores, [maxOutValue]);
+                if (s != TfLiteStatus.Ok) return s;
+            }
+            int* sel = (int*)selected.Data;
+            float* selS = selScores != null ? (float*)selScores.Data : null;
+            int* numSel = (int*)num.Data;
+            Nms((OpData)n.UserData!, (float*)boxes.Data, boxes.Dims[0], (float*)scores.Data, maxOutValue, iou, scoreThreshold, sigma,
+                sel, selS, numSel);
+            // ResetUnusedElementsToZeroes
+            for (int i = *numSel; i < maxOutValue; i++) sel[i] = 0;
+            if (selS != null) for (int i = *numSel; i < maxOutValue; i++) selS[i] = 0f;
+            return TfLiteStatus.Ok;
+        },
+    };
+
+    private static float Iou(float* boxes, int i, int j)
+    {
+        float* bi = boxes + 4 * i, bj = boxes + 4 * j;
+        float iyMin = MathF.Min(bi[0], bi[2]), iyMax = MathF.Max(bi[0], bi[2]);
+        float ixMin = MathF.Min(bi[1], bi[3]), ixMax = MathF.Max(bi[1], bi[3]);
+        float jyMin = MathF.Min(bj[0], bj[2]), jyMax = MathF.Max(bj[0], bj[2]);
+        float jxMin = MathF.Min(bj[1], bj[3]), jxMax = MathF.Max(bj[1], bj[3]);
+        float areaI = (iyMax - iyMin) * (ixMax - ixMin);
+        float areaJ = (jyMax - jyMin) * (jxMax - jxMin);
+        if (areaI <= 0 || areaJ <= 0) return 0f;
+        float inter = MathF.Max(MathF.Min(iyMax, jyMax) - MathF.Max(iyMin, jyMin), 0f) *
+                      MathF.Max(MathF.Min(ixMax, jxMax) - MathF.Max(ixMin, jxMin), 0f);
+        return inter / (areaI + areaJ - inter);
+    }
+
+    private static void Nms(OpData d, float* boxes, int numBoxes, float* scores, int maxOutputSize, float iouThreshold,
+        float scoreThreshold, float sigma, int* selected, float* selectedScores, int* numSelected)
+    {
+        if (d.Heap.Length < numBoxes + 1) d.Heap = new Candidate[numBoxes + 1];
+        var heap = d.Heap;
+        int size = 0;
+        for (int i = 0; i < numBoxes; i++)
+            if (scores[i] > scoreThreshold) Push(heap, ref size, new Candidate { Index = i, Score = scores[i] });
+        *numSelected = 0;
+        int numOutputs = Math.Min(size, maxOutputSize);
+        if (numOutputs == 0) return;
+        float scale = sigma > 0f ? -0.5f / sigma : 0f;
+        while (*numSelected < numOutputs && size > 0)
+        {
+            var next = Pop(heap, ref size);
+            float original = next.Score;
+            bool hard = false;
+            for (int j = *numSelected - 1; j >= next.SuppressBeginIndex; --j)
+            {
+                float iou = Iou(boxes, next.Index, selected[j]);
+                if (iou >= iouThreshold) { hard = true; break; }
+                if (sigma > 0f) next.Score *= MathF.Exp(scale * iou * iou);
+                if (next.Score <= scoreThreshold) break;
+            }
+            next.SuppressBeginIndex = *numSelected;
+            if (!hard)
+            {
+                if (next.Score == original)
+                {
+                    selected[*numSelected] = next.Index;
+                    if (selectedScores != null) selectedScores[*numSelected] = next.Score;
+                    ++*numSelected;
+                }
+                if (next.Score > scoreThreshold) Push(heap, ref size, next);
+            }
+        }
+    }
+
+    // Port note: std::priority_queue's order for equal scores depends on the heap algorithm; these are
+    // libstdc++'s __push_heap / __adjust_heap so ties resolve as in upstream builds.
+    private static bool Less(in Candidate a, in Candidate b) => a.Score < b.Score;
+
+    private static void Push(Candidate[] h, ref int size, Candidate value)
+    {
+        int hole = size++;
+        SiftUp(h, hole, 0, value);
+    }
+
+    private static void SiftUp(Candidate[] h, int hole, int top, Candidate value)
+    {
+        int parent = (hole - 1) / 2;
+        while (hole > top && Less(h[parent], value))
+        {
+            h[hole] = h[parent];
+            hole = parent;
+            parent = (hole - 1) / 2;
+        }
+        h[hole] = value;
+    }
+
+    private static Candidate Pop(Candidate[] h, ref int size)
+    {
+        var result = h[0];
+        int len = --size;
+        var value = h[len];
+        h[len] = result;
+        // __adjust_heap(first, 0, len, value)
+        int hole = 0, second = 0;
+        while (second < (len - 1) / 2)
+        {
+            second = 2 * (second + 1);
+            if (Less(h[second], h[second - 1])) second--;
+            h[hole] = h[second];
+            hole = second;
+        }
+        if ((len & 1) == 0 && second == (len - 2) / 2)
+        {
+            second = 2 * (second + 1);
+            h[hole] = h[second - 1];
+            hole = second - 1;
+        }
+        SiftUp(h, hole, 0, value);
+        return result;
+    }
+}
+
+// ------------------------------------------------------------------- RANDOM_UNIFORM / RANDOM_STANDARD_NORMAL / MULTINOMIAL
+/// <summary>Port of tsl::random::PhiloxRandom (Philox4x32-10) and random_distributions_utils.h.</summary>
+public struct PhiloxRandom
+{
+    private uint _c0, _c1, _c2, _c3, _k0, _k1;
+
+    public PhiloxRandom(ulong seedLo, ulong seedHi)
+    {
+        _k0 = (uint)seedLo; _k1 = (uint)(seedLo >> 32);
+        _c0 = 0; _c1 = 0; _c2 = (uint)seedHi; _c3 = (uint)(seedHi >> 32);
+    }
+
+    public void Skip(ulong count)
+    {
+        uint lo = (uint)count, hi = (uint)(count >> 32);
+        _c0 += lo;
+        if (_c0 < lo) ++hi;
+        _c1 += hi;
+        if (_c1 < hi && ++_c2 == 0) ++_c3;
+    }
+
+    /// <summary>Next 4 x uint32 (10 rounds), then advances the counter by one.</summary>
+    public (uint, uint, uint, uint) Next()
+    {
+        uint c0 = _c0, c1 = _c1, c2 = _c2, c3 = _c3, k0 = _k0, k1 = _k1;
+        for (int r = 0; r < 10; r++)
+        {
+            ulong p0 = 0xD2511F53UL * c0, p1 = 0xCD9E8D57UL * c2;
+            uint n0 = (uint)(p1 >> 32) ^ c1 ^ k0, n1 = (uint)p1, n2 = (uint)(p0 >> 32) ^ c3 ^ k1, n3 = (uint)p0;
+            c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+            if (r < 9) { k0 += 0x9E3779B9; k1 += 0xBB67AE85; }
+        }
+        if (++_c0 == 0 && ++_c1 == 0 && ++_c2 == 0) ++_c3;
+        return (c0, c1, c2, c3);
+    }
+
+    public static float Uint32ToFloat(uint x) => BitConverter.UInt32BitsToSingle((127u << 23) | (x & 0x7fffffu)) - 1.0f;
+
+    public static double Uint64ToDouble(uint x0, uint x1) =>
+        BitConverter.UInt64BitsToDouble((1023UL << 52) | ((ulong)(x0 & 0xfffffu) << 32) | x1) - 1.0;
+
+    public static void BoxMullerFloat(uint x0, uint x1, out float f0, out float f1)
+    {
+        const float epsilon = 1.0e-7f;
+        float u1 = Uint32ToFloat(x0);
+        if (u1 < epsilon) u1 = epsilon;
+        float v1 = (float)(2.0f * Math.PI * Uint32ToFloat(x1)); // M_PI is a double: computed in double
+        float u2 = MathF.Sqrt(-2.0f * MathF.Log(u1));
+        f0 = MathF.Sin(v1) * u2;
+        f1 = MathF.Cos(v1) * u2;
+    }
+}
+
+/// <summary>Port of random_ops.cc.</summary>
+public static unsafe class RandomKernels
+{
+    private enum Kind { Uniform, Normal, Multinomial }
+
+    private sealed class OpData { public PhiloxRandom Rng; public double[] Cdf = []; }
+
+    private static readonly object SeedLock = new();
+    private static Random? _seedGenerator;
+
+    private static void InitializeOpData(TfLiteNode n)
+    {
+        var p = (TfLiteRandomParams)n.BuiltinData!;
+        long seed = p.Seed, seed2 = p.Seed2;
+        if (seed == 0 && seed2 == 0)
+        {
+            // Port note: upstream draws both seeds from a process-wide std::mt19937_64 seeded by /dev/urandom.
+            lock (SeedLock)
+            {
+                _seedGenerator ??= new Random(System.Security.Cryptography.RandomNumberGenerator.GetInt32(int.MaxValue));
+                seed = _seedGenerator.NextInt64(); seed2 = _seedGenerator.NextInt64();
+            }
+        }
+        ((OpData)n.UserData!).Rng = new PhiloxRandom((ulong)seed, (ulong)seed2);
+    }
+
+    private static TfLiteRegistration Register(Kind kind) => new()
+    {
+        Init = (c, n, b) => new OpData(),
+        Prepare = (c, n) =>
+        {
+            var output = GetOutput(c, n, 0);
+            if (kind == Kind.Multinomial)
+            {
+                EnsureEq(NumInputs(n), 2);
+                EnsureEq(NumOutputs(n), 1);
+                var logits = GetInput(c, n, 0);
+                Ensure(logits.Type == TfLiteType.Float32);
+                var ns = GetInput(c, n, 1);
+                EnsureTypesEq(ns.Type, TfLiteType.Int32);
+                InitializeOpData(n);
+                if (!IsConstantOrPersistentTensor(logits) || !IsConstantOrPersistentTensor(ns))
+                {
+                    SetTensorToDynamic(output);
+                    return TfLiteStatus.Ok;
+                }
+                return c.ResizeTensor(output, [logits.Dims[0], *(int*)ns.Data]);
+            }
+            EnsureEq(NumInputs(n), 1);
+            EnsureEq(NumOutputs(n), 1);
+            var shape = GetInput(c, n, 0);
+            EnsureTypesEq(shape.Type, TfLiteType.Int32);
+            EnsureEq(NumDimensions(shape), 1);
+            InitializeOpData(n);
+            if (!IsConstantOrPersistentTensor(shape))
+            {
+                SetTensorToDynamic(output);
+                return TfLiteStatus.Ok;
+            }
+            return c.ResizeTensor(output, ShapeHelpers.ReadInts(shape));
+        },
+        Invoke = (c, n) =>
+        {
+            var d = (OpData)n.UserData!;
+            var output = GetOutput(c, n, 0);
+            if (kind == Kind.Multinomial) return EvalMultinomial(c, n, d, output);
+            if (IsDynamicTensor(output))
+            {
+                var s = c.ResizeTensor(output, ShapeHelpers.ReadInts(GetInput(c, n, 0)));
+                if (s != TfLiteStatus.Ok) return s;
+            }
+            if (output.Type != TfLiteType.Float32)
+                return UnsupportedType(output.Type, kind == Kind.Uniform ? "RandomUniform" : "RandomStandardNormal");
+            float* buf = (float*)output.Data;
+            long size = output.NumElements;
+            uint* sm = stackalloc uint[4];
+            for (long cur = 0; cur < size;)
+            {
+                var (s0, s1, s2, s3) = d.Rng.Next();
+                long net = Math.Min(4, size - cur);
+                if (kind == Kind.Uniform)
+                {
+                    sm[0] = s0; sm[1] = s1; sm[2] = s2; sm[3] = s3;
+                    for (int i = 0; i < net; i++) buf[cur + i] = PhiloxRandom.Uint32ToFloat(sm[i]);
+                }
+                else
+                {
+                    // Upstream writes pairs; an odd tail writes one element past the logical size, which the
+                    // port avoids by keeping the pair in locals.
+                    PhiloxRandom.BoxMullerFloat(s0, s1, out float a, out float b);
+                    buf[cur] = a;
+                    if (net > 1) buf[cur + 1] = b;
+                    if (net > 2)
+                    {
+                        PhiloxRandom.BoxMullerFloat(s2, s3, out a, out b);
+                        buf[cur + 2] = a;
+                        if (net > 3) buf[cur + 3] = b;
+                    }
+                }
+                cur += net;
+            }
+            return TfLiteStatus.Ok;
+        },
+    };
+
+    private static TfLiteStatus EvalMultinomial(TfLiteContext c, TfLiteNode n, OpData d, TfLiteTensor output)
+    {
+        var logitsT = GetInput(c, n, 0);
+        EnsureEq(NumDimensions(logitsT), 2);
+        int batch = logitsT.Dims[0], classes = logitsT.Dims[1];
+        Ensure(classes > 0);
+        var nsT = GetInput(c, n, 1);
+        EnsureEq(NumDimensions(nsT), 0);
+        int numSamples = *(int*)nsT.Data;
+        Ensure(numSamples >= 0);
+        if (IsDynamicTensor(output))
+        {
+            var s = c.ResizeTensorLike(output, [batch, numSamples]);
+            if (s != TfLiteStatus.Ok) return s;
+        }
+        if (output.Type is not (TfLiteType.Int32 or TfLiteType.Int64)) return UnsupportedType(output.Type, "Multinomial");
+        bool i64 = output.Type == TfLiteType.Int64;
+        // GenerateMultinomialNumbers
+        var rngCopy = d.Rng;
+        d.Rng.Skip((ulong)batch * (ulong)((numSamples + 3) / 4 * 4) * 2 * 256);
+        if (d.Cdf.Length < classes) d.Cdf = new double[classes];
+        var cdf = d.Cdf;
+        float* logits = (float*)logitsT.Data;
+        Span<uint> results = stackalloc uint[4];
+        int used = 4;
+        for (int b = 0; b < batch; b++)
+        {
+            float* row = logits + (long)b * classes;
+            float max = float.MinValue;
+            for (int i = 0; i < classes; i++) if (float.IsFinite(row[i])) max = Math.Max(max, row[i]);
+            double maxLogit = max;
+            double total = 0.0;
+            for (int i = 0; i < classes; i++)
+            {
+                if (float.IsFinite(row[i])) total += Math.Exp(row[i] - maxLogit);
+                cdf[i] = total;
+            }
+            for (int j = 0; j < numSamples; j++)
+            {
+                if (used == 4)
+                {
+                    var (r0, r1, r2, r3) = rngCopy.Next();
+                    results[0] = r0; results[1] = r1; results[2] = r2; results[3] = r3;
+                    used = 0;
+                }
+                double toFind = PhiloxRandom.Uint64ToDouble(results[used], results[used + 1]) * total;
+                used += 2;
+                // std::upper_bound: first element > toFind
+                int lo = 0, hi = classes;
+                while (lo < hi)
+                {
+                    int mid = (lo + hi) >> 1;
+                    if (toFind < cdf[mid]) hi = mid; else lo = mid + 1;
+                }
+                long oi = (long)b * numSamples + j;
+                if (i64) ((long*)output.Data)[oi] = lo; else ((int*)output.Data)[oi] = lo;
+            }
+        }
+        return TfLiteStatus.Ok;
+    }
+
+    public static TfLiteRegistration RegisterRandomUniform() => Register(Kind.Uniform);
+    public static TfLiteRegistration RegisterRandomStandardNormal() => Register(Kind.Normal);
+    public static TfLiteRegistration RegisterMultinomial() => Register(Kind.Multinomial);
+}

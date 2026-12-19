@@ -93,6 +93,11 @@ public sealed partial class BuiltinOpResolver
         add(BuiltinOperator.Imag, ComplexKernels.RegisterImag());
         add(BuiltinOperator.ComplexAbs, ComplexKernels.RegisterComplexAbs());
         add(BuiltinOperator.Rfft2D, Rfft2dKernel.Register());
+        add(BuiltinOperator.NonMaxSuppressionV4, NonMaxSuppressionKernel.Register());
+        add(BuiltinOperator.NonMaxSuppressionV5, NonMaxSuppressionKernel.Register());
+        add(BuiltinOperator.RandomUniform, RandomKernels.RegisterRandomUniform());
+        add(BuiltinOperator.RandomStandardNormal, RandomKernels.RegisterRandomStandardNormal());
+        add(BuiltinOperator.Multinomial, RandomKernels.RegisterMultinomial());
         add(BuiltinOperator.UnidirectionalSequenceLstm, UnidirectionalSequenceLstmKernel.Register());
         add(BuiltinOperator.If, IfKernel.Register());
         add(BuiltinOperator.While, WhileKernel.Register());

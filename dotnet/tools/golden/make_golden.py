@@ -752,6 +752,36 @@ def _():
         return tf.math.real(y), tf.math.imag(y), tf.math.abs(y)
     return convert(f, [spec(2, 6, 20)]), [randn(2, 6, 20)]
 
+@case("nms")
+def _():
+    def f(boxes, scores):
+        i4, n4 = tf.raw_ops.NonMaxSuppressionV4(boxes=boxes, scores=scores, max_output_size=6, iou_threshold=0.5,
+                                                score_threshold=0.1, pad_to_max_output_size=True)
+        i5, s5, n5 = tf.raw_ops.NonMaxSuppressionV5(boxes=boxes, scores=scores, max_output_size=7, iou_threshold=0.6,
+                                                    score_threshold=0.05, soft_nms_sigma=0.4, pad_to_max_output_size=True)
+        return i4, n4, i5, s5, n5
+    rng = np.random.default_rng(7)
+    c = rng.uniform(0, 1, (24, 2)).astype(np.float32)
+    wh = rng.uniform(0.05, 0.4, (24, 2)).astype(np.float32)
+    boxes = np.concatenate([c - wh / 2, c + wh / 2], axis=1)
+    boxes[3] = boxes[3][[2, 3, 0, 1]]  # flipped corners
+    scores = rng.uniform(0, 1, 24).astype(np.float32)
+    scores[[2, 9, 15]] = scores[5]  # ties
+    return convert(f, [spec(24, 4), spec(24)]), [boxes, scores]
+
+@case("random_ops")
+def _():
+    INVOKES["random_ops"] = 2  # stateful: the second invoke continues the Philox stream
+    def f(x, logits):
+        u = tf.random.uniform([3, 7], seed=11)
+        g = tf.random.normal([2, 5], seed=12)
+        m = tf.random.categorical(logits, 9, seed=13)
+        return x + u, g, m
+    tf.random.set_seed(5)
+    logits = np.log(np.array([[0.1, 0.6, 0.3], [0.5, 0.25, 0.25]], np.float32))
+    logits[1, 2] = -np.inf
+    return convert(f, [spec(3, 7), spec(2, 3)]), [randn(3, 7), logits]
+
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")
 def _():

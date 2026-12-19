@@ -1,0 +1,103 @@
+"""Builds small .tflite models directly with the schema object API, for ops the TF converter
+does not emit (StableHLO-legalization builtins, RNN/SVDF/LSTM variants, ...).
+
+    m = HandModel()
+    x = m.input("x", [2, 3], np.float32)
+    w = m.const("w", np.ones((3,), np.float32))
+    y = m.tensor("y", [2, 3], np.float32)
+    m.op("MUL", [x, w], [y], "MulOptions", fb.MulOptionsT())
+    m.output(y)
+    model_bytes = m.build()
+"""
+import flatbuffers
+import numpy as np
+from ai_edge_litert import schema_py_generated as fb
+
+_TYPES = {
+    np.float32: fb.TensorType.FLOAT32, np.float16: fb.TensorType.FLOAT16, np.int32: fb.TensorType.INT32,
+    np.int64: fb.TensorType.INT64, np.int8: fb.TensorType.INT8, np.uint8: fb.TensorType.UINT8,
+    np.int16: fb.TensorType.INT16, np.bool_: fb.TensorType.BOOL, np.float64: fb.TensorType.FLOAT64,
+}
+
+
+class HandModel:
+    def __init__(self):
+        self.tensors, self.buffers, self.ops, self.codes = [], [fb.BufferT()], [], []
+        self.inputs, self.outputs = [], []
+
+    def _tensor(self, name, shape, dtype, data=None, quant=None, variable=False):
+        t = fb.TensorT()
+        t.name = name
+        t.shape = list(shape)
+        t.type = _TYPES[np.dtype(dtype).type]
+        t.isVariable = variable
+        if data is not None:
+            b = fb.BufferT()
+            b.data = np.ascontiguousarray(data, dtype=dtype).tobytes()
+            self.buffers.append(b)
+            t.buffer = len(self.buffers) - 1
+        else:
+            t.buffer = 0
+        if quant is not None:
+            q = fb.QuantizationParametersT()
+            scale, zero_point = quant[:2]
+            q.scale = list(np.atleast_1d(scale).astype(np.float32))
+            q.zeroPoint = list(np.atleast_1d(zero_point).astype(np.int64))
+            if len(quant) > 2:
+                q.quantizedDimension = quant[2]
+            t.quantization = q
+        self.tensors.append(t)
+        return len(self.tensors) - 1
+
+    def input(self, name, shape, dtype, quant=None):
+        i = self._tensor(name, shape, dtype, quant=quant)
+        self.inputs.append(i)
+        return i
+
+    def const(self, name, value, dtype=None, quant=None):
+        value = np.asarray(value, dtype=dtype)
+        return self._tensor(name, value.shape, value.dtype, data=value, quant=quant)
+
+    def tensor(self, name, shape, dtype, quant=None, variable=False, data=None):
+        return self._tensor(name, shape, dtype, quant=quant, variable=variable, data=data)
+
+    def output(self, *idx):
+        self.outputs.extend(idx)
+
+    def op(self, name, inputs, outputs, options_type=None, options=None, options2_type=None, options2=None,
+           intermediates=None):
+        code = getattr(fb.BuiltinOperator, name)
+        if code not in self.codes:
+            self.codes.append(code)
+        o = fb.OperatorT()
+        o.opcodeIndex = self.codes.index(code)
+        o.inputs = list(inputs)
+        o.outputs = list(outputs)
+        if options_type is not None:
+            o.builtinOptionsType = getattr(fb.BuiltinOptions, options_type)
+            o.builtinOptions = options
+        if options2_type is not None:
+            o.builtinOptions2Type = getattr(fb.BuiltinOptions2, options2_type)
+            o.builtinOptions2 = options2
+        if intermediates:
+            o.intermediates = list(intermediates)
+        self.ops.append(o)
+
+    def build(self):
+        sg = fb.SubGraphT()
+        sg.tensors, sg.inputs, sg.outputs, sg.operators = self.tensors, self.inputs, self.outputs, self.ops
+        sg.name = "main"
+        m = fb.ModelT()
+        m.version = 3
+        m.description = "hand-built golden model"
+        codes = []
+        for c in self.codes:
+            oc = fb.OperatorCodeT()
+            oc.builtinCode = c
+            oc.deprecatedBuiltinCode = min(c, 127)
+            oc.version = 1
+            codes.append(oc)
+        m.operatorCodes, m.subgraphs, m.buffers = codes, [sg], self.buffers
+        b = flatbuffers.Builder(1024)
+        b.Finish(m.Pack(b), file_identifier=b"TFL3")
+        return bytes(b.Output())

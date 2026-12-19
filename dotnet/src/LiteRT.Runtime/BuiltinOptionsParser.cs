@@ -475,6 +475,15 @@ public static class BuiltinOptionsParser
                 }
                 return p;
             }
+#pragma warning disable CS0618 // deprecated in schema.fbs, still registered upstream
+            case BuiltinOperator.ReduceWindow:
+#pragma warning restore CS0618
+            {
+                var p = new TfLiteReduceWindowParams();
+                var o = op.BuiltinOptions2AsReduceWindowOptions;
+                if (!o.IsNull) p.ReduceFunction = (int)o.ReduceFunction;
+                return p;
+            }
             case BuiltinOperator.RandomUniform:
             case BuiltinOperator.RandomStandardNormal:
             case BuiltinOperator.Multinomial:

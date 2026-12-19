@@ -807,6 +807,49 @@ def _():
     m = tf.keras.Model(inp, [a, b])
     return convert_keras(m), [randn(1, 3, 4, 5, 3)]
 
+# ---------------------------------------------------------------- hand-built models (ops the converter does not emit)
+def hand_model():
+    from hand_model import HandModel
+    return HandModel()
+
+
+@case("dilate")
+def _():
+    m = hand_model()
+    x = m.input("x", [2, 3, 4], np.float32)
+    y = m.input("y", [3, 5], np.int8)
+    ox = m.tensor("ox", [3, 7, 4], np.float32)
+    oy = m.tensor("oy", [7, 13], np.int8)
+    m.op("DILATE", [x, m.const("d1", np.array([2, 3, 1], np.int32)), m.const("p1", np.array(-1.5, np.float32))], [ox])
+    m.op("DILATE", [y, m.const("d2", np.array([3, 3], np.int32)), m.const("p2", np.array(7, np.int8))], [oy])
+    m.output(ox, oy)
+    return m.build(), [randn(2, 3, 4), RNG.integers(-100, 100, (3, 5)).astype(np.int8)]
+
+@case("reduce_window")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [2, 7, 9, 3], np.float32)
+    y = m.input("y", [5, 6], np.int32)
+    outs = []
+    for i, (fn, win, st, dil, src, shape) in enumerate([
+            (fb.ReduceWindowFunction.ADD, [1, 3, 2, 1], [1, 2, 1, 1], [1, 1, 2, 1], x, [2, 3, 7, 3]),
+            (fb.ReduceWindowFunction.MAXIMUM, [2, 2, 3, 2], [1, 1, 2, 1], [1, 2, 1, 1], x, [1, 5, 4, 2]),
+            (fb.ReduceWindowFunction.MUL, [2, 3], [2, 1], [1, 1], y, [2, 4]),
+            (fb.ReduceWindowFunction.MINIMUM, [3, 2], [1, 2], [2, 1], y, [1, 3])]):
+        src_t = m.tensors[src]
+        o = m.tensor(f"o{i}", shape, np.float32 if src == x else np.int32)
+        opt = fb.ReduceWindowOptionsT()
+        opt.reduceFunction = fn
+        init = np.array(0 if fn == fb.ReduceWindowFunction.ADD else (1 if fn == fb.ReduceWindowFunction.MUL else
+                        (-1e30 if fn == fb.ReduceWindowFunction.MAXIMUM else 2**31 - 1)), np.float32 if src == x else np.int32)
+        m.op("REDUCE_WINDOW", [src, m.const(f"init{i}", init), m.const(f"w{i}", np.array(win, np.int64)),
+                               m.const(f"s{i}", np.array(st, np.int64)), m.const(f"d{i}", np.array(dil, np.int64))], [o],
+             options2_type="ReduceWindowOptions", options2=opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(2, 7, 9, 3), RNG.integers(-4, 5, (5, 6)).astype(np.int32)]
+
 # ---------------------------------------------------------------- control flow & resource variables
 @case("while_static")
 def _():

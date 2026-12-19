@@ -119,6 +119,7 @@ public sealed class TfLiteConv3DParams
     public int DilationWidthFactor = 1, DilationHeightFactor = 1, DilationDepthFactor = 1;
     public TfLiteFusedActivation Activation;
 }
+public sealed class TfLiteReduceWindowParams { public int ReduceFunction; }
 public sealed class TfLiteRandomParams { public long Seed, Seed2; }
 public sealed class TfLiteUniqueParams { public TfLiteType IndexOutType = TfLiteType.Int32; }
 public sealed class TfLiteIfParams { public int ThenSubgraphIndex, ElseSubgraphIndex; }

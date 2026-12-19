@@ -905,3 +905,206 @@ public static unsafe class RandomKernels
     public static TfLiteRegistration RegisterRandomStandardNormal() => Register(Kind.Normal);
     public static TfLiteRegistration RegisterMultinomial() => Register(Kind.Multinomial);
 }
+
+// ------------------------------------------------------------------- DILATE
+/// <summary>
+/// Port of dilate.cc. Port note: upstream's DilationRunner interleaves row copies with padding fills; the port
+/// fills the output with the padding value and then scatters input rows to their dilated positions (same bytes).
+/// </summary>
+public static unsafe class DilateKernel
+{
+    private static TfLiteStatus SetupOutput(TfLiteContext c, TfLiteTensor input, TfLiteTensor dilations, TfLiteTensor output)
+    {
+        int rank = input.Dims.Length;
+        Span<int> shape = stackalloc int[rank];
+        for (int i = 0; i < rank; i++) shape[i] = (input.Dims[i] - 1) * ((int*)dilations.Data)[i] + 1;
+        return c.ResizeTensorLike(output, shape);
+    }
+
+    public static TfLiteRegistration Register() => new()
+    {
+        Prepare = (c, n) =>
+        {
+            EnsureEq(NumInputs(n), 3);
+            EnsureEq(NumOutputs(n), 1);
+            var input = GetInput(c, n, 0); var dil = GetInput(c, n, 1); var pad = GetInput(c, n, 2); var output = GetOutput(c, n, 0);
+            Ensure(input.Dims.Length > 0);
+            EnsureTypesEq(input.Type, output.Type);
+            EnsureTypesEq(input.Type, pad.Type);
+            if (!IsConstantTensor(dil))
+            {
+                SetTensorToDynamic(output);
+                return TfLiteStatus.Ok;
+            }
+            return SetupOutput(c, input, dil, output);
+        },
+        Invoke = (c, n) =>
+        {
+            var input = GetInput(c, n, 0); var dil = GetInput(c, n, 1); var pad = GetInput(c, n, 2); var output = GetOutput(c, n, 0);
+            EnsureTypesEq(dil.Type, TfLiteType.Int32);
+            EnsureEq(dil.Dims.Length, 1);
+            int rank = input.Dims.Length;
+            EnsureEq(dil.Dims[0], rank);
+            int* d = (int*)dil.Data;
+            for (int i = 0; i < rank; i++) Ensure(d[i] >= 1);
+            if (!IsConstantTensor(dil))
+            {
+                var s = SetupOutput(c, input, dil, output);
+                if (s != TfLiteStatus.Ok) return s;
+            }
+            int es = input.Type.SizeOf();
+            long total = output.NumElements;
+            byte* o = output.Data;
+            for (long i = 0; i < total; i++) Buffer.MemoryCopy(pad.Data, o + i * es, es, es);
+            if (input.NumElements == 0) return TfLiteStatus.Ok;
+            Span<long> outStride = stackalloc long[rank];
+            long acc = 1;
+            for (int i = rank - 1; i >= 0; i--) { outStride[i] = acc; acc *= output.Dims[i]; }
+            int last = rank - 1;
+            int inner = input.Dims[last];
+            long rows = input.NumElements / inner;
+            Span<int> idx = stackalloc int[rank];
+            byte* src = input.Data;
+            for (long r = 0; r < rows; r++)
+            {
+                long off = 0;
+                for (int k = 0; k < last; k++) off += (long)idx[k] * d[k] * outStride[k];
+                if (d[last] == 1) Buffer.MemoryCopy(src, o + off * es, (long)inner * es, (long)inner * es);
+                else
+                    for (int j = 0; j < inner; j++) Buffer.MemoryCopy(src + (long)j * es, o + (off + (long)j * d[last]) * es, es, es);
+                src += (long)inner * es;
+                for (int k = last - 1; k >= 0; k--)
+                {
+                    if (++idx[k] < input.Dims[k]) break;
+                    idx[k] = 0;
+                }
+            }
+            return TfLiteStatus.Ok;
+        },
+    };
+}
+
+// ------------------------------------------------------------------- REDUCE_WINDOW
+/// <summary>Port of the REDUCE_WINDOW (TFLiteData) path of stablehlo_reduce_window.cc: no base dilation, no padding.</summary>
+public static unsafe class ReduceWindowKernel
+{
+    private const int MaxRank = 6; // kMaxReduceWindowRank
+
+    private sealed class OpData
+    {
+        public long[] InStrides = new long[MaxRank], ReduceStrides = new long[MaxRank], OffsetStrides = new long[MaxRank];
+        public long[] OutShape = new long[MaxRank], OutStrides = new long[MaxRank], Window = new long[MaxRank];
+        public int Rank;
+    }
+
+    public static TfLiteRegistration Register() => new()
+    {
+        Init = (c, n, b) => new OpData(),
+        Prepare = (c, n) =>
+        {
+            EnsureEq(NumInputs(n), 5);
+            EnsureEq(NumOutputs(n), 1);
+            var input = GetInput(c, n, 0); var init = GetInput(c, n, 1);
+            var shapeT = GetInput(c, n, 2); var stridesT = GetInput(c, n, 3); var dilT = GetInput(c, n, 4);
+            var output = GetOutput(c, n, 0);
+            Ensure(IsConstantTensor(shapeT));
+            Ensure(IsConstantTensor(stridesT));
+            Ensure(IsConstantTensor(dilT));
+            EnsureTypesEq(input.Type, output.Type);
+            EnsureTypesEq(input.Type, init.Type);
+            EnsureTypesEq(shapeT.Type, TfLiteType.Int64);
+            EnsureTypesEq(stridesT.Type, TfLiteType.Int64);
+            EnsureTypesEq(dilT.Type, TfLiteType.Int64);
+            int rank = input.Dims.Length;
+            Ensure(rank > 0 && rank <= MaxRank);
+            var d = (OpData)n.UserData!;
+            d.Rank = rank;
+            long* win = (long*)shapeT.Data, str = (long*)stridesT.Data, dil = (long*)dilT.Data;
+            // ReduceWindowData
+            d.InStrides[rank - 1] = 1;
+            for (int i = rank - 2; i >= 0; i--) d.InStrides[i] = input.Dims[i + 1] * d.InStrides[i + 1];
+            var outShape = new int[rank];
+            for (int i = 0; i < rank; i++)
+            {
+                d.Window[i] = win[i];
+                d.ReduceStrides[i] = dil[i] * d.InStrides[i];
+                d.OffsetStrides[i] = str[i] * d.InStrides[i];
+                long dilated = (win[i] - 1) * dil[i] + 1;
+                d.OutShape[i] = input.Dims[i] < dilated ? 0 : (input.Dims[i] - dilated) / str[i] + 1;
+                outShape[i] = checked((int)d.OutShape[i]);
+            }
+            d.OutStrides[rank - 1] = 1;
+            for (int i = rank - 2; i >= 0; i--) d.OutStrides[i] = d.OutShape[i + 1] * d.OutStrides[i + 1];
+            return c.ResizeTensor(output, outShape);
+        },
+        Invoke = (c, n) =>
+        {
+            var p = (TfLiteReduceWindowParams)n.BuiltinData!;
+            var input = GetInput(c, n, 0); var init = GetInput(c, n, 1); var output = GetOutput(c, n, 0);
+            var d = (OpData)n.UserData!;
+            int fn = p.ReduceFunction;
+            if (fn is < 1 or > 6) { c.ReportError("unsupported reduction body."); return TfLiteStatus.Error; }
+            switch (input.Type)
+            {
+                case TfLiteType.Bool:
+                case TfLiteType.Int8: Run<sbyte>(d, input, init, output, fn); break;
+                case TfLiteType.Int16: Run<short>(d, input, init, output, fn); break;
+                case TfLiteType.Int32: Run<int>(d, input, init, output, fn); break;
+                case TfLiteType.Int64: Run<long>(d, input, init, output, fn); break;
+                case TfLiteType.UInt8: Run<byte>(d, input, init, output, fn); break;
+                case TfLiteType.Float32: Run<float>(d, input, init, output, fn); break;
+                case TfLiteType.Float64: Run<double>(d, input, init, output, fn); break;
+                default: return UnsupportedType(input.Type, "REDUCE_WINDOW");
+            }
+            return TfLiteStatus.Ok;
+        },
+    };
+
+    private static T Apply<T>(int fn, T a, T b) where T : unmanaged, INumber<T> => fn switch
+    {
+        1 => a + b,
+        2 => a * b,
+        3 => a <= b ? a : b,
+        4 => a >= b ? a : b,
+        5 => (a != T.Zero && b != T.Zero) ? T.One : T.Zero, // std::logical_and, stored back into T
+        _ => (a != T.Zero || b != T.Zero) ? T.One : T.Zero,
+    };
+
+    private static void Run<T>(OpData d, TfLiteTensor input, TfLiteTensor init, TfLiteTensor output, int fn) where T : unmanaged, INumber<T>
+    {
+        T* x = (T*)input.Data;
+        T* o = (T*)output.Data;
+        T iv = *(T*)init.Data;
+        int rank = d.Rank;
+        long total = output.NumElements;
+        Span<long> oi = stackalloc long[rank];
+        Span<long> wi = stackalloc long[rank];
+        long windowSize = 1;
+        for (int i = 0; i < rank; i++) windowSize *= d.Window[i];
+        for (long e = 0; e < total; e++)
+        {
+            long baseOff = 0;
+            for (int i = 0; i < rank; i++) baseOff += oi[i] * d.OffsetStrides[i];
+            // StridedReduce: window elements in row-major order.
+            T acc = iv;
+            wi.Clear();
+            for (long w = 0; w < windowSize; w++)
+            {
+                long off = baseOff;
+                for (int i = 0; i < rank; i++) off += wi[i] * d.ReduceStrides[i];
+                acc = Apply(fn, acc, x[off]);
+                for (int i = rank - 1; i >= 0; i--)
+                {
+                    if (++wi[i] < d.Window[i]) break;
+                    wi[i] = 0;
+                }
+            }
+            o[e] = acc;
+            for (int i = rank - 1; i >= 0; i--)
+            {
+                if (++oi[i] < d.OutShape[i]) break;
+                oi[i] = 0;
+            }
+        }
+    }
+}

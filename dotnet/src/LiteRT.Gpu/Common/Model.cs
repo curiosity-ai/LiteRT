@@ -232,7 +232,8 @@ public sealed class Resize2DAttributes
 }
 
 /// <summary>BATCH_MATMUL options (adjoint flags).</summary>
-public sealed class MatMulAttributes { public bool AdjX, AdjY; }
+/// <summary>Rank2: both operands are rank 2 ([M, K] x [K, N] live in BHWC as (M,1,1,K), (K,1,1,N)).</summary>
+public sealed class MatMulAttributes { public bool AdjX, AdjY, Rank2; }
 
 /// <summary>Port helpers: TfLite dimension d of a rank-r tensor lives at BHWC position Positions(r)[d].</summary>
 public static class Bhwc

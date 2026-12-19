@@ -499,7 +499,9 @@ Correctness work that can be validated here (pocl):
 - [x] Parser gaps checked against upstream: STRIDED_SLICE with ellipsis / new-axis masks, GATHER with batch_dims or
       non-1-D indices and SELECT (v1) with a lower-rank condition are not delegated by upstream either
       (gpu_compatibility.cc), so they stay on the CPU in the port too
-- [ ] BATCH_MATMUL of two rank-2 runtime operands (upstream emits BATCHED_MATMUL; the port's task needs rank 3 / 4)
+- [x] BATCH_MATMUL of two rank-2 runtime operands (`MatMulAttributes.Rank2`: rows on the batch axis, adj_x / adj_y
+      honoured). Golden `batch_matmul_rank2` (hand-built) runs fully on the GPU. Port note: upstream lowers BATCHED_MATMUL
+      to a convolution with runtime weights; the port keeps its direct matmul task
 - [x] Graph transformations (numerically neutral ones of ApplyGeneralTransformations): remove_identity_reshape and
       merge_padding_with_convolution / _depthwise_convolution (zero PAD on H / W folded into the convolution's
       padding). Golden `pad_then_valid_conv` + `ZeroPaddingMergesIntoConvolutions` (2 GPU operations remain)

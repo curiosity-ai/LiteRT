@@ -314,7 +314,7 @@ internal sealed class Resize2DOperationParser(bool bilinear) : IOperationParser
     }
 }
 
-/// <summary>BatchedMatMulOperationParser (rank-3 / rank-4 operands of equal rank).</summary>
+/// <summary>BatchedMatMulOperationParser (rank-2 / 3 / 4 operands of equal rank).</summary>
 internal sealed class BatchedMatMulOperationParser : IOperationParser
 {
     public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg)
@@ -332,7 +332,7 @@ internal sealed class BatchedMatMulOperationParser : IOperationParser
             return;
         }
         int r = a.Dims.Length;
-        if (r < 3 || b.Dims.Length != r) throw new GpuDelegateException("BatchMatMul operands must both have rank 3 or 4.");
+        if (r < 2 || b.Dims.Length != r) throw new GpuDelegateException("BatchMatMul operands must both have rank 2, 3 or 4.");
         for (int d = 0; d < r - 2; d++)
             if (a.Dims[d] != b.Dims[d] && a.Dims[d] != 1 && b.Dims[d] != 1) throw new GpuDelegateException("BatchMatMul batch dimensions do not broadcast.");
     }
@@ -355,7 +355,8 @@ internal sealed class BatchedMatMulOperationParser : IOperationParser
             reader.AddOutputs(conv);
             return;
         }
-        var node = graph.NewNode(OperationType.BatchedMatMul, new MatMulAttributes { AdjX = p.AdjX, AdjY = p.AdjY });
+        var node = graph.NewNode(OperationType.BatchedMatMul,
+            new MatMulAttributes { AdjX = p.AdjX, AdjY = p.AdjY, Rank2 = reader.GetInputTensor(0).Dims.Length == 2 });
         reader.AddInput(node, 0);
         reader.AddInput(node, 1);
         reader.AddOutputs(node);

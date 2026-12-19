@@ -376,6 +376,27 @@ def _():
     return m.build(), [randn(2, 6, 8)]
 
 
+@case("batch_matmul_rank2")
+def _():
+    # BATCH_MATMUL of two runtime rank-2 operands, plain and with adj_x / adj_y. Built by hand (the converter lowers
+    # tf.matmul of rank-2 tensors to FULLY_CONNECTED).
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    a = m.input("a", [6, 8], np.float32)
+    b = m.input("b", [8, 5], np.float32)
+    at = m.input("at", [8, 6], np.float32)
+    bt = m.input("bt", [5, 8], np.float32)
+    o0 = m.tensor("o0", [6, 5], np.float32)
+    o1 = m.tensor("o1", [6, 5], np.float32)
+    m.op("BATCH_MATMUL", [a, b], [o0], "BatchMatMulOptions", fb.BatchMatMulOptionsT())
+    opt = fb.BatchMatMulOptionsT()
+    opt.adjX = True
+    opt.adjY = True
+    m.op("BATCH_MATMUL", [at, bt], [o1], "BatchMatMulOptions", opt)
+    m.output(o0, o1)
+    return m.build(), [randn(6, 8), randn(8, 5), randn(8, 6), randn(5, 8)]
+
+
 @case("gather")
 def _():
     f = lambda x, i: tf.gather(x, i, axis=1)

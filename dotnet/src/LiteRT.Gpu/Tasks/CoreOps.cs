@@ -463,6 +463,22 @@ public sealed class MatMulOperation : ChannelMapOperation
     public MatMulOperation(Node node) : base(node)
     {
         var a = (MatMulAttributes)node.Attributes!;
+        if (a.Rank2)
+        {
+            // Rank-2 operands: rows sit on the batch axis (port: Bhwc.Positions(2) = [B, C]).
+            string rA = a.AdjX ? "read_scalar(srcA, shA, k, 0, 0, o[0])" : "read_scalar(srcA, shA, o[0], 0, 0, k)";
+            string rB = a.AdjY ? "read_scalar(srcB, shB, o[3], 0, 0, k)" : "read_scalar(srcB, shB, k, 0, 0, o[3])";
+            string kd = a.AdjX ? "shA.w" : "chA";
+            Build("__global FLT4* srcA, int4 shA, int chA, __global FLT4* srcB, int4 shB, int chB,", $$"""
+                      FLT acc = INIT_FLT(0.0f);
+                      for (int k = 0; k < {{kd}}; k++) acc += {{rA}} * {{rB}};
+                      v = acc;
+                """);
+            AddTensor(node.Inputs[0]);
+            AddTensor(node.Inputs[1]);
+            AddOutput();
+            return;
+        }
         string readA = a.AdjX ? "read_scalar(srcA, shA, ab, ay, k, o[2])" : "read_scalar(srcA, shA, ab, ay, o[2], k)";
         string readB = a.AdjY ? "read_scalar(srcB, shB, bb, by, o[3], k)" : "read_scalar(srcB, shB, bb, by, k, o[3])";
         string kDim = a.AdjX ? "shA.x" : "chA";

@@ -35,8 +35,8 @@ public sealed unsafe class PackedInt8Matrix : IDisposable
     {
         N = n;
         K = k;
-        // AMX reads K in blocks of 64 and two panels per call: pad both (zeros contribute nothing).
-        Kp = AmxInt8.IsSupported ? (k + AmxInt8.KBlock - 1) & ~(AmxInt8.KBlock - 1) : (k + 3) & ~3;
+        // AMX reads K in blocks of 64 (or one block of K <= 64) and two panels at a time: pad both (zeros add nothing).
+        Kp = AmxInt8.IsSupported ? AmxInt8.PaddedK(k) : (k + 3) & ~3;
         int allocPanels = AmxInt8.IsSupported ? (Panels + 1) & ~1 : Panels;
         long needed = (long)allocPanels * Kp * Panel;
         if (needed > _capacity)
@@ -392,7 +392,7 @@ public static unsafe class GemmInt8
     {
         if (m == 0 || n == 0) return;
         var g = new Args { M = m, N = n, W = w.Data, Kp = w.Kp, Panels = w.Panels };
-        if (AmxInt8.IsSupported && (ForcedTile is TileKind.Auto or TileKind.Amx) && w.Kp % AmxInt8.KBlock == 0)
+        if (AmxInt8.IsSupported && (ForcedTile is TileKind.Auto or TileKind.Amx) && w.Kp == AmxInt8.PaddedK(w.K))
         {
             RunAmx(in g, in a, in epi, ctx);
             return;
@@ -418,12 +418,16 @@ public static unsafe class GemmInt8
         ctx!.ExecuteRanges(tasks, tiles, ref task);
     }
 
-    /// <summary>AMX path: 32 x 32 output blocks (two weight panels per kernel call).</summary>
+    /// <summary>Panel pairs per AMX kernel call (accumulators for 32 rows x 2·AmxPairs panels on the stack).</summary>
+    private const int AmxPairs = 4;
+
+    /// <summary>AMX path: blocks of 32 rows x up to 2·AmxPairs panels, one kernel call (one tile configuration) each.</summary>
     private static void RunAmx<TA, TEpi>(in Args g, in TA a, in TEpi epi, CpuBackendContext? ctx)
         where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
-        int rowBlocks = (g.M + AmxInt8.BlockRows - 1) / AmxInt8.BlockRows, pairs = (g.Panels + 1) / 2;
-        long blocks = (long)rowBlocks * pairs;
+        int rowBlocks = (g.M + AmxInt8.BlockRows - 1) / AmxInt8.BlockRows;
+        int chunks = ((g.Panels + 1) / 2 + AmxPairs - 1) / AmxPairs;
+        long blocks = (long)rowBlocks * chunks;
         int threads = ctx?.EffectiveNumThreads ?? 1;
         if (threads <= 1 || (long)g.M * g.N * g.Kp < (1 << 18) || blocks == 1)
         {
@@ -433,7 +437,7 @@ public static unsafe class GemmInt8
         int tasks = (int)Math.Min(blocks, threads * 4L);
         if (rowBlocks >= tasks)
         {
-            var rtask = new AmxRowBlocksTask<TA, TEpi> { G = g, A = a, E = epi, Pairs = pairs };
+            var rtask = new AmxRowBlocksTask<TA, TEpi> { G = g, A = a, E = epi, Chunks = chunks };
             ctx!.ExecuteRanges(tasks, rowBlocks, ref rtask);
             return;
         }
@@ -454,8 +458,8 @@ public static unsafe class GemmInt8
         public Args G;
         public TA A;
         public TEpi E;
-        public int Pairs;
-        public void Run(long start, long end) => RunAmxBlocks(in G, in A, in E, start * Pairs, end * Pairs);
+        public int Chunks;
+        public void Run(long start, long end) => RunAmxBlocks(in G, in A, in E, start * Chunks, end * Chunks);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -463,9 +467,10 @@ public static unsafe class GemmInt8
         where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
         if (start >= end) return;
-        const int Panel = PackedInt8Matrix.Panel;
-        int pairs = (g.Panels + 1) / 2;
-        int* acc = stackalloc int[2 * AmxInt8.BlockRows * Panel];
+        const int Panel = PackedInt8Matrix.Panel, PanelInts = AmxInt8.BlockRows * Panel;
+        int totalPairs = (g.Panels + 1) / 2;
+        int chunks = (totalPairs + AmxPairs - 1) / AmxPairs;
+        int* acc = stackalloc int[2 * AmxPairs * PanelInts];
         int* sums = stackalloc int[AmxInt8.BlockRows];
         byte* cfg = stackalloc byte[64];
         int* rs = epi.NeedsRowSums ? sums : null;
@@ -474,7 +479,7 @@ public static unsafe class GemmInt8
         byte* ap = null;
         for (long i = start; i < end; i++)
         {
-            int rb = (int)(i / pairs), pp = (int)(i % pairs);
+            int rb = (int)(i / chunks), ch = (int)(i % chunks);
             int m0 = rb * AmxInt8.BlockRows;
             int rows = Math.Min(AmxInt8.BlockRows, g.M - m0);
             if (rb != curRb)
@@ -485,13 +490,18 @@ public static unsafe class GemmInt8
             }
             if (rows != cfgRows)
             {
-                AmxInt8.Config(cfg, rows);
+                AmxInt8.Config(cfg, rows, Math.Min(g.Kp, AmxInt8.KBlock));
                 cfgRows = rows;
             }
-            int p = pp * 2, n0 = p * Panel;
-            AmxInt8.Run(cfg, rows, ap, lda, g.W + (long)p * g.Kp * Panel, g.Kp, acc);
-            epi.Apply(rows, Math.Min(Panel, g.N - n0), acc, m0, n0, rs);
-            if (p + 1 < g.Panels) epi.Apply(rows, Math.Min(Panel, g.N - n0 - Panel), acc + AmxInt8.BlockRows * Panel, m0, n0 + Panel, rs);
+            int pair0 = ch * AmxPairs, pairs = Math.Min(AmxPairs, totalPairs - pair0);
+            AmxInt8.Run(cfg, rows, ap, lda, g.W + (long)pair0 * 2 * g.Kp * Panel, g.Kp, pairs, acc);
+            for (int j = 0; j < 2 * pairs; j++)
+            {
+                int p = pair0 * 2 + j;
+                if (p >= g.Panels) break;
+                int n0 = p * Panel;
+                epi.Apply(rows, Math.Min(Panel, g.N - n0), acc + j * PanelInts, m0, n0, rs);
+            }
         }
     }
 

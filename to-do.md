@@ -312,6 +312,8 @@ CPU: closing the XNNPACK gap (in progress)
       (L1-resident rows). h_efficientnet_b0 depthwise total 856 -> ~360 us
 - [x] Float LOGISTIC (512-bit): vscalefps for pldexp_fast (exact in the unmasked domain), reciprocal estimate + Newton
       step for e / (1 + e), raw vminps; 221k elements 120 -> 75 us
+- [x] AMX kernel: several panel pairs per call (one tile configuration), K <= 64 as one partial K block (no padding
+      to 64: a 1x1 conv with 16 input channels no longer does 4x the work)
 - Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
   f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
   mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7
@@ -448,7 +450,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1491 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1494 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

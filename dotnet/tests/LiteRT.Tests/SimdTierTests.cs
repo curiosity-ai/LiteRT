@@ -162,6 +162,9 @@ public class AmxTests
     [InlineData(32, 32, 128, 1)]
     [InlineData(47, 100, 300, 1)]
     [InlineData(200, 96, 1152, 4)]
+    [InlineData(40, 300, 40, 1)]
+    [InlineData(70, 520, 200, 4)]
+    [InlineData(17, 16, 16, 1)]
     public unsafe void AmxGemmMatchesScalar(int m, int n, int k, int threads)
     {
         if (!GemmInt8.IsTileSupported(GemmInt8.TileKind.Amx)) return;

@@ -33,6 +33,7 @@ dotnet/
     Kernels/Internal/          ports of tflite/kernels/internal (shapes, padding,
                                quantization utils, math helpers)
     Kernels/Internal/Optimized/  SIMD GEMM, broadcasting elementwise engine
+  src/LiteRT.Gpu/              GPU delegate (port of tflite/delegates/gpu, OpenCL backend; Cl/ = cl/)
   src/LiteRT/                  public LiteRT API (port of litert/cc): Environment, Model,
                                Signature, CompiledModel, TensorBuffer, Options
   tests/LiteRT.Tests/          xUnit: golden tests vs. upstream, ported upstream unit tests, API tests
@@ -57,6 +58,7 @@ Upstream ↔ port mapping (keep names recognisable so diffs are reviewable):
 | `tflite/kernels/internal/optimized/*.h`          | `LiteRT.Runtime/Kernels/Internal/Optimized/` |
 | `tflite/kernels/internal/quantization_util.cc`, `common.h` | `Kernels/Internal/QuantizationUtil.cs` |
 | `litert/cc/litert_*.h`                           | `LiteRT/*.cs`                               |
+| `tflite/delegates/gpu/cl/*`                      | `LiteRT.Gpu/Cl/*.cs`                        |
 
 ## Build & test
 

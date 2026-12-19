@@ -303,7 +303,11 @@ a real GPU and is out of reach in this container.
       (`EnsureTensorDataIsReadable`), `GraphPartitioning.PartitionGraphIntoIndependentNodeSubsets` (port of
       graph_info.cc). Tests: `GraphPartitionTests` (graph_info_test.cc cases), `DelegateTests` (CPU test delegate
       with and without buffer handles on `delegate_chain`)
-- [ ] OpenCL bindings + wrappers (port of `delegates/gpu/cl`: device, context, command queue, buffer, program, kernel)
+- [x] OpenCL bindings + wrappers (`src/LiteRT.Gpu/Cl`, port of `delegates/gpu/cl`): `LibraryImport` bindings to the
+      system ICD loader (Linux / Android / Windows / macOS names), `ClDevice` (CreateDefaultGPUDevice; non-GPU
+      devices only when allowed), `ClContext`, `ClCommandQueue` (Dispatch with work-group counts, read / write),
+      `ClBuffer`, `ClProgram` (build log in errors), `ClKernel` (indexed / auto argument binding), `GpuEnvironment`.
+      Tests `GpuClTests` (pocl)
 - [ ] GPU graph: GraphFloat32 + model builder (operation parsers) + supported-op check (port of `common/model_builder`)
 - [ ] Tensor layout (BHWC, 4-channel slices) and host <-> device conversion (port of `common/convert`)
 - [ ] Tasks (OpenCL C generated per op): elementwise / activations, CONV_2D, DEPTHWISE_CONV_2D, FULLY_CONNECTED,
@@ -341,7 +345,7 @@ a real GPU and is out of reach in this container.
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1450 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1453 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

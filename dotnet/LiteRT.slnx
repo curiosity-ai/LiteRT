@@ -3,6 +3,7 @@
     <Project Path="src/LiteRT.Schema/LiteRT.Schema.csproj" />
     <Project Path="src/LiteRT.Runtime/LiteRT.Runtime.csproj" />
     <Project Path="src/LiteRT/LiteRT.csproj" />
+    <Project Path="src/LiteRT.Gpu/LiteRT.Gpu.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/LiteRT.BenchmarkModel/LiteRT.BenchmarkModel.csproj" />

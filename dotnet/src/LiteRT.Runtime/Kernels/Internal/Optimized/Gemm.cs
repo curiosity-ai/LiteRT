@@ -116,10 +116,14 @@ public static unsafe class Gemm
         };
         // Tile order: when A is small enough to stay cache resident, sweep panel-major so each packed
         // W panel is loaded once; otherwise sweep row-block-major so each A block is loaded once.
-        args.PanelMajor = (long)m * k * sizeof(float) <= (1 << 20);
         long totalTiles = (long)args.RowBlocks * args.Panels;
         long flops = 2L * m * n * k;
         int threads = ctx?.EffectiveNumThreads ?? 1;
+        // Multithreaded with enough row blocks: row-block-major tiles, so each worker's contiguous task range covers
+        // whole output rows. With the pool's static task assignment, the next op (which splits rows the same way)
+        // then finds its input rows in the same core's cache.
+        args.PanelMajor = (long)m * k * sizeof(float) <= (1 << 20) &&
+                          !(threads > 1 && flops >= (1 << 17) && args.RowBlocks >= threads * 4L);
         if (threads <= 1 || flops < (1 << 17) || totalTiles == 1)
         {
             RunTiles(in args, 0, totalTiles);

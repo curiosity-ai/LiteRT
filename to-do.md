@@ -315,6 +315,12 @@ CPU: closing the XNNPACK gap (in progress)
 - [x] AMX kernel: several panel pairs per call (one tile configuration), K <= 64 as one partial K block (no padding
       to 64: a 1x1 conv with 16 input channels no longer does 4x the work)
 - [x] Float GEMM narrow path for 8 < N <= 16 on 512-bit (the 32-wide panels wasted half of every FMA)
+- [x] Multithreaded cache locality: the worker pool assigns tasks statically (participant w runs tasks
+      [w·n/P, (w+1)·n/P), then steals unclaimed ones) and the float GEMM sweeps row-block-major when threaded, so an
+      op's output rows stay in the L2 of the core that consumes them next (the expand 1x1 conv used to write column
+      slices of every row, and the following depthwise read them from other cores). MobileNetV2 T=4 in-order 3.0 ->
+      2.26 ms; interleaved T=4 vs XNNPACK: mobilenet_v2 2.49 vs 1.98 (was 3.37 vs 2.13), f_resnet50 3.38 vs 3.32,
+      f_densenet121 2.98 vs 2.84, transformer 3.76 vs 3.01
 - Interleaved T=1 vs XNNPACK after these: h_efficientnet_b0 1.93 vs 1.99 ms, h_densenet121 1.39 vs 1.56,
   f_efficientnet_b0 2.44 vs 2.55, h_resnet50 1.69 vs 1.89; still behind: h_mobilenet_v3_small 0.60 vs 0.30,
   mobilenet_v2_int8 4.4 vs 2.7, q_resnet50 2.0 vs 1.7

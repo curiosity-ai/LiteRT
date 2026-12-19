@@ -93,7 +93,7 @@ internal sealed unsafe class WorkerPool : IDisposable
     private void* _state;
     private long _total;
     private int _taskCount;
-    private int _next;
+    private int[] _claimed = new int[64];
     private int _pending;
     private int _sleepers;
     private Exception? _error;
@@ -106,7 +106,7 @@ internal sealed unsafe class WorkerPool : IDisposable
         for (int i = 0; i < _threads.Length; i++)
         {
             _threads[i] = new Thread(WorkerLoop) { IsBackground = true, Name = $"LiteRT worker {i + 1}" };
-            _threads[i].Start();
+            _threads[i].Start(i + 1);
         }
     }
 
@@ -120,13 +120,14 @@ internal sealed unsafe class WorkerPool : IDisposable
             _state = state;
             _total = total;
             _taskCount = taskCount;
-            _next = -1;
+            if (_claimed.Length < taskCount) _claimed = new int[Math.Max(taskCount, 2 * _claimed.Length)];
+            else Array.Clear(_claimed, 0, taskCount);
             _error = null;
             Volatile.Write(ref _pending, _threads.Length);
             Interlocked.Increment(ref _generation);
             int sleepers = Volatile.Read(ref _sleepers);
             if (sleepers > 0) _wake.Release(sleepers);
-            Work();
+            Work(0);
             var sw = new SpinWait();
             while (Volatile.Read(ref _pending) > 0) sw.SpinOnce(-1);
             _fn = null;
@@ -135,7 +136,12 @@ internal sealed unsafe class WorkerPool : IDisposable
         }
     }
 
-    private void Work()
+    /// <summary>
+    /// Runs this participant's share. Static assignment: participant w (0 = caller) runs tasks
+    /// [w·count/Size, (w + 1)·count/Size), so consecutive ops that split rows the same way keep each row range on
+    /// the same core (its L2 already holds the previous op's output); then it helps with unclaimed tasks.
+    /// </summary>
+    private void Work(int participant)
     {
         var fn = _fn;
         void* state = _state;
@@ -143,18 +149,30 @@ internal sealed unsafe class WorkerPool : IDisposable
         int count = _taskCount;
         try
         {
-            int i;
-            while ((i = Interlocked.Increment(ref _next)) < count) fn(state, total * i / count, total * (i + 1) / count);
+            int t0 = (int)((long)count * participant / Size), t1 = (int)((long)count * (participant + 1) / Size);
+            for (int i = t0; i < t1; i++)
+            {
+                if (Interlocked.CompareExchange(ref _claimed[i], 1, 0) != 0) continue;
+                fn(state, total * i / count, total * (i + 1) / count);
+            }
+            // Steal what slower participants have not started yet.
+            for (int i = 0; i < count; i++)
+            {
+                if (Volatile.Read(ref _claimed[i]) != 0) continue;
+                if (Interlocked.CompareExchange(ref _claimed[i], 1, 0) != 0) continue;
+                fn(state, total * i / count, total * (i + 1) / count);
+            }
         }
         catch (Exception e)
         {
             Interlocked.CompareExchange(ref _error, e, null);
-            Volatile.Write(ref _next, count);
+            for (int i = 0; i < count; i++) Volatile.Write(ref _claimed[i], 1);
         }
     }
 
-    private void WorkerLoop()
+    private void WorkerLoop(object? id)
     {
+        int participant = (int)id!;
         int seen = 0;
         while (true)
         {
@@ -177,7 +195,7 @@ internal sealed unsafe class WorkerPool : IDisposable
             }
             if (_shutdown) return;
             seen = _generation;
-            Work();
+            Work(participant);
             Interlocked.Decrement(ref _pending);
         }
     }

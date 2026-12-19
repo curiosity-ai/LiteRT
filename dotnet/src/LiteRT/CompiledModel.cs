@@ -26,7 +26,10 @@ public sealed unsafe class CompiledModel : IDisposable
             throw new LiteRtException(LiteRtStatus.ErrorUnsupported, $"Accelerator {options.HardwareAccelerators} is not available yet; only CPU is supported.");
         try
         {
-            _interpreter = new InterpreterBuilder(model.FlatBuffer, new BuiltinOpResolver(), _errors)
+            var resolver = new BuiltinOpResolver();
+            foreach (var k in options.CustomOpKernels)
+                resolver.AddCustom(k.OpName, CustomOpDispatcher.Create(k), k.OpVersion, k.OpVersion);
+            _interpreter = new InterpreterBuilder(model.FlatBuffer, resolver, _errors)
                 .SetNumThreads(options.Cpu.NumThreads).Build();
         }
         catch (TfLiteException e)

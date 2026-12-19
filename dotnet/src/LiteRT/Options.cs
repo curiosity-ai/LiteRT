@@ -15,4 +15,11 @@ public sealed class Options
     public CpuOptions Cpu { get; } = new();
 
     public static Options Create() => new();
+
+    private readonly List<CustomOpKernel> _customOps = [];
+
+    /// <summary>Port of <c>Options::AddCustomOpKernel</c>.</summary>
+    public void AddCustomOpKernel(CustomOpKernel kernel) => _customOps.Add(kernel);
+
+    internal IReadOnlyList<CustomOpKernel> CustomOpKernels => _customOps;
 }

@@ -245,4 +245,63 @@ public class CompiledModelTests
         timeout.Dispose();
         foreach (var b in inputs.Concat(outputs)) b.Dispose();
     }
+
+    // Port of litert/cc/litert_custom_op_test.cc (MyCustomOpKernel: output = input0 + input1).
+    private sealed class MyCustomOpKernel : CustomOpKernel
+    {
+        public int Runs, Destroyed;
+        public override string OpName => "MyCustomOp";
+        public override int OpVersion => 1;
+        public override void Init(ReadOnlySpan<byte> initData) { }
+        public override void GetOutputLayouts(IReadOnlyList<Layout> inputLayouts, Layout[] outputLayouts)
+        {
+            if (!(inputLayouts.Count == 2 && outputLayouts.Length == 1))
+                throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Invalid number of arguments");
+            outputLayouts[0] = inputLayouts[0];
+        }
+        public override void Run(IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs)
+        {
+            long n = outputs[0].TensorType.Layout.NumElements;
+            var a = inputs[0].AsSpan<float>(); var b = inputs[1].AsSpan<float>(); var o = outputs[0].AsSpan<float>();
+            for (int i = 0; i < n; i++) o[i] = a[i] + b[i];
+            Runs++;
+        }
+        public override void Destroy() => Destroyed++;
+    }
+
+    [Theory]
+    [InlineData("simple_model_custom_op.tflite", 2)]
+    [InlineData("simple_model_custom_op_const_input.tflite", 1)]
+    public void CustomOpKernelRuns(string file, int numInputs)
+    {
+        using var env = Environment.Create();
+        var options = Options.Create();
+        var kernel = new MyCustomOpKernel();
+        options.AddCustomOpKernel(kernel);
+        using (var model = Model.CreateFromFile(Path.Combine(AppContext.BaseDirectory, "testdata", file)))
+        using (var compiled = CompiledModel.Create(env, model, options))
+        {
+            var inputs = compiled.CreateInputBuffers();
+            var outputs = compiled.CreateOutputBuffers();
+            Assert.Equal(numInputs, inputs.Length);
+            inputs[0].Write<float>([1, 2]);
+            if (numInputs == 2) inputs[1].Write<float>([10, 20]);
+            compiled.Run(inputs, outputs);
+            Assert.Equal([11f, 22f], outputs[0].ToArray<float>());
+            inputs[0].Write<float>([3, 4]);
+            compiled.Run(inputs, outputs);
+            Assert.Equal([13f, 24f], outputs[0].ToArray<float>());
+            Assert.Equal(2, kernel.Runs);
+            foreach (var b in inputs.Concat(outputs)) b.Dispose();
+        }
+        Assert.Equal(1, kernel.Destroyed);
+    }
+
+    [Fact]
+    public void CustomOpWithoutKernelFails()
+    {
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Path.Combine(AppContext.BaseDirectory, "testdata", "simple_model_custom_op.tflite"));
+        Assert.Throws<LiteRtException>(() => CompiledModel.Create(env, model));
+    }
 }

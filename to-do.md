@@ -211,7 +211,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       (managed host events, pollable sync-fence fds), buffer events, `RunAsync` (CPU: waits on input events, runs
       synchronously, reports output events)
 - [x] Signature-based run by index, key, and name-keyed maps
-- [ ] Custom op API (`litert_custom_op_kernel.h`)
+- [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /
+      Run / Destroy over host-memory views of the tensors); upstream's `litert_custom_op_test` models in `tests/testdata`
 - [~] End-to-end golden models: small CNN, MLP, attention block (float) done;
       MobileNetV2 int8, decoder LLM block, LSTM model to do
 - [~] Performance pass vs. upstream (see table below): float path done, quantized
@@ -273,7 +274,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1283 passing.
+- `dotnet test` → 1286 passing.
 
 ## Performance status (CPU)
 

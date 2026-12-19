@@ -194,7 +194,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       runtime weights every invoke (small batches now use a direct matrix-vector product; fp16-weight CNN 14 -> 3 us),
       float depthwise multiplier > 1 (AVX2 gather path; 9 -> 3.7 us). Remaining slower-than-builtin cases are
       tiny models dominated by per-op overhead, AudioSpectrogram (complex FFT where upstream uses a real FFT),
-      uint8 depthwise with multiplier > 1 (scalar), and small-channel int16 conv (scalar dots of < 16 values).
+      uint8 depthwise with multiplier > 1 (row-accumulated scalar, 35 -> 16 us; `UInt8DepthwiseMatchesReference`), and small-channel int16 conv (scalar dots of < 16 values).
 - [x] float TRANSPOSE_CONV and CONV_3D_TRANSPOSE as optimized_ops::TransposeConvV2 / Conv3DTranspose (HWOI-packed
       GEMM + col2im instead of the reference scatter), CONV_3D im2col copies whole in-bounds filter rows, float GEMM
       narrow-N kernel (N <= 8: 16 x 8 Vector256 tile instead of a mostly empty 8 x 32 one; `FloatGemmNarrowMatchesWideAndNaive`).

@@ -1448,6 +1448,9 @@ internal static unsafe class QuantConv
 // ------------------------------------------------------------------- DEPTHWISE_CONV_2D (int8)
 internal static unsafe partial class QuantDepthwise
 {
+    /// <summary>Tests: run the reference uint8 loop (per thread).</summary>
+    [ThreadStatic] internal static bool ForceReference;
+
     public sealed class Data
     {
         public int[] Multiplier = [], Shift = [], LeftShift = [], RightShift = [];
@@ -1505,11 +1508,51 @@ internal static unsafe partial class QuantDepthwise
     }
 
     /// <summary>Port of reference_ops::DepthwiseConv (uint8, per-tensor quantization).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void EvalUInt8Reference(byte* inp, byte* flt, int* bs, byte* outp, int batches, int inH, int inW, int inC,
         int fh, int fw, int outH, int outW, int outC, int dm, TfLiteDepthwiseConvParams p, TfLitePaddingValues pad,
         int inputOffset, int filterOffset, int outputOffset, Data data)
     {
         int mult = data.Multiplier[0], shift = data.Shift[0];
+        if (!ForceReference && outC <= 4096)
+        {
+            // Same integer sums per output channel, accumulated tap by tap over a row of outC int32 values
+            // (integer addition: identical to the reference order-by-tap sum).
+            int* acc = stackalloc int[outC];
+            for (int b = 0; b < batches; b++)
+                for (int oy = 0; oy < outH; oy++)
+                    for (int ox = 0; ox < outW; ox++)
+                    {
+                        int ix0 = ox * p.StrideWidth - pad.Width, iy0 = oy * p.StrideHeight - pad.Height;
+                        new Span<int>(acc, outC).Clear();
+                        for (int fy = 0; fy < fh; fy++)
+                        {
+                            int iy = iy0 + p.DilationHeightFactor * fy;
+                            if ((uint)iy >= (uint)inH) continue;
+                            for (int fx = 0; fx < fw; fx++)
+                            {
+                                int ix = ix0 + p.DilationWidthFactor * fx;
+                                if ((uint)ix >= (uint)inW) continue;
+                                byte* xr = inp + (((long)b * inH + iy) * inW + ix) * inC;
+                                byte* fr = flt + ((long)fy * fw + fx) * outC;
+                                for (int ic = 0, oc = 0; ic < inC; ic++)
+                                {
+                                    int iv = xr[ic] + inputOffset;
+                                    for (int m = 0; m < dm; m++, oc++) acc[oc] += (fr[oc] + filterOffset) * iv;
+                                }
+                            }
+                        }
+                        byte* o = outp + (((long)b * outH + oy) * outW + ox) * outC;
+                        for (int oc = 0; oc < outC; oc++)
+                        {
+                            int v = acc[oc];
+                            if (bs != null) v += bs[oc];
+                            v = MultiplyByQuantizedMultiplier(v, mult, shift) + outputOffset;
+                            o[oc] = (byte)Math.Min(Math.Max(v, data.ActMin), data.ActMax);
+                        }
+                    }
+            return;
+        }
         for (int b = 0; b < batches; b++)
             for (int oy = 0; oy < outH; oy++)
                 for (int ox = 0; ox < outW; ox++)

@@ -121,4 +121,23 @@ public class SimdTierTests
         var got = Run("q_transpose_conv", 4, seed);
         for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
     }
+
+    /// <summary>uint8 DEPTHWISE_CONV_2D (depth multiplier 2) equals the reference loop bit for bit.</summary>
+    [Fact]
+    public void UInt8DepthwiseMatchesReference()
+    {
+        if (!File.Exists(Path.Combine(GoldenTests.GoldenDir, "q_uint8_ops.tflite"))) return;
+        for (int seed = 1; seed <= 3; seed++)
+        {
+            byte[][] expected;
+            try
+            {
+                Runtime.Kernels.Ops.QuantDepthwise.ForceReference = true;
+                expected = Run("q_uint8_ops", 1, seed);
+            }
+            finally { Runtime.Kernels.Ops.QuantDepthwise.ForceReference = false; }
+            var got = Run("q_uint8_ops", 1, seed);
+            for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+        }
+    }
 }

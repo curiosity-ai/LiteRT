@@ -671,6 +671,33 @@ def _():
     return model, [x]
 
 
+@case("q_add_sub_residual")
+def _():
+    # int8 ADD / SUB (residual, ReLU-fused and channel-broadcast) with int8 output, compared exactly with XNNPACK's
+    # qs8-vadd arithmetic (output_xnnpack_*).
+    inp = tf.keras.Input((10, 10, 24), batch_size=1)
+    a = L.Conv2D(24, 1)(inp)
+    b = L.Conv2D(24, 3, padding="same")(inp)
+    x = L.Add()([a, b])
+    x = L.ReLU()(L.Add()([x, inp]))
+    x = L.Subtract()([x, a])
+    g = L.Conv2D(24, 10)(x)  # [1, 1, 1, 24]: channel-broadcast ADD below
+    x = L.Add()([x, g])
+    x = L.Conv2D(16, 1)(x)
+    m = tf.keras.Model(inp, x)
+    conv = tf.lite.TFLiteConverter.from_keras_model(m)
+    conv.optimizations = [tf.lite.Optimize.DEFAULT]
+    conv.representative_dataset = rep_data((1, 10, 10, 24))
+    conv.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS_INT8]
+    conv.inference_input_type = tf.int8
+    conv.inference_output_type = tf.int8
+    model = conv.convert()
+    d = litert.Interpreter(model_content=model).get_input_details()[0]
+    scale, zp = d["quantization"]
+    x = np.clip(np.round(randn(1, 10, 10, 24) / scale) + zp, -128, 127).astype(np.int8)
+    return model, [x]
+
+
 @case("q_e2e_cnn")
 def _():
     inp = tf.keras.Input((32, 32, 3), batch_size=1)

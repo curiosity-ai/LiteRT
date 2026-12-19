@@ -466,6 +466,12 @@ internal sealed class QuantArithParams
     public bool Fp32;
     /// <summary>XNNPACK's product_output_scale: (s1 · s2) / s_out in float.</summary>
     public float Fp32Scale;
+    /// <summary>
+    /// int8 ADD / SUB with XNNPACK's qs8-vadd arithmetic: out = clamp(((XBias + x·XMulA + y·XMulB) >> XShift) + zp)
+    /// on the raw int8 values (zero points folded into the bias). See <see cref="QuantArith.TrySetXnnAdd"/>.
+    /// </summary>
+    public bool XnnAdd;
+    public int XBias, XMulA, XMulB, XShift;
 }
 
 internal static unsafe partial class QuantArith
@@ -650,12 +656,24 @@ internal static unsafe partial class QuantArith
         public Requantize.Params Q1, Q2, Qo;
         public bool Fp32;
         public Vector512<float> Scale, Lo, Hi;
+        public bool XnnAdd;
+        public Vector512<int> XBias, XMulA, XMulB;
+        public Vector512<uint> XShift;
     }
 
     private static Int8Arith MakeInt8Arith(Op op, QuantArithParams p)
     {
         static Requantize.Params Q(int m, int shift) => Requantize.Prepare(Vector512.Create(m),
             Vector512.Create(shift > 0 ? shift : 0), Vector512.Create(shift > 0 ? 0 : -shift));
+        if (op is Op.Add or Op.Sub && p.XnnAdd)
+        {
+            return new Int8Arith
+            {
+                Op = op, XnnAdd = true, OutOff = Vector512.Create(p.OutputOffset), Mn = Vector512.Create(p.ActMin), Mx = Vector512.Create(p.ActMax),
+                XBias = Vector512.Create(p.XBias), XMulA = Vector512.Create(p.XMulA), XMulB = Vector512.Create(p.XMulB),
+                XShift = Vector512.Create((uint)p.XShift),
+            };
+        }
         if (op == Op.Mul && p.Fp32)
         {
             return new Int8Arith
@@ -735,6 +753,78 @@ internal static unsafe partial class QuantArith
             Requantize.StoreInt8(o + i, Requantize.StageFp32(x * y, Vector512<int>.Zero, scale, lo, hi, outOff));
         }
         return i;
+    }
+
+    /// <summary>XNNPACK qs8-vadd (see <see cref="QuantArithParams.XnnAdd"/>), 16 elements per step.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long AddInt8VecXnn(in Int8Arith k, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        var bias = k.XBias; var ma = k.XMulA; var mb = k.XMulB; var sh = k.XShift; var zp = k.OutOff; var mn = k.Mn; var mx = k.Mx;
+        long i = 0;
+        for (; i <= n - 16; i += 16)
+        {
+            var x = Avx512F.ConvertToVector512Int32(Vector128.Load(a + i));
+            var y = Avx512F.ConvertToVector512Int32(Vector128.Load(b + i));
+            var acc = bias + x * ma + y * mb;
+            var v = Avx512F.ShiftRightArithmeticVariable(acc, sh) + zp;
+            Requantize.StoreInt8(o + i, Vector512.Min(Vector512.Max(v, mn), mx));
+        }
+        return i;
+    }
+
+    /// <summary>AVX2 form of <see cref="AddInt8VecXnn"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long AddInt8VecXnn256(QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
+    {
+        var bias = Vector256.Create(p.XBias); var ma = Vector256.Create(p.XMulA); var mb = Vector256.Create(p.XMulB);
+        var sh = Vector256.Create((uint)p.XShift); var zp = Vector256.Create(p.OutputOffset);
+        var mn = Vector256.Create(p.ActMin); var mx = Vector256.Create(p.ActMax);
+        long i = 0;
+        for (; i <= n - 8; i += 8)
+        {
+            var acc = bias + Load8(a + i) * ma + Load8(b + i) * mb;
+            var v = Avx2.ShiftRightArithmeticVariable(acc, sh) + zp;
+            Requantize.StoreInt8x8(o + i, Vector256.Min(Vector256.Max(v, mn), mx));
+        }
+        return i;
+    }
+
+    /// <summary>Scalar qs8-vadd (xnn_qs8_vadd_minmax_ukernel__scalar_u1).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int XnnAddScalar(QuantArithParams p, int x, int y)
+    {
+        int v = ((p.XBias + x * p.XMulA + y * p.XMulB) >> p.XShift) + p.OutputOffset;
+        return Math.Min(Math.Max(v, p.ActMin), p.ActMax);
+    }
+
+    /// <summary>
+    /// Port of XNNPACK's <c>xnn_init_qs8_add_minmax_scalar_params</c> (SUB negates the second input's scale, as
+    /// XNNPACK's subtract operator does). Returns false (exact builtin arithmetic stays) for scale ratios XNNPACK
+    /// rejects (outside [2^-10, 2^8)), where the delegate would leave the op to the builtin kernel.
+    /// </summary>
+    public static bool TrySetXnnAdd(QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output, bool sub)
+    {
+        p.XnnAdd = false;
+        float aScale = in1.Params.Scale / output.Params.Scale;
+        float bScale = (sub ? -in2.Params.Scale : in2.Params.Scale) / output.Params.Scale;
+        float absA = MathF.Abs(aScale), absB = MathF.Abs(bScale);
+        const float lo = 1f / 1024, hi = 256f;
+        if (!(absA >= lo && absB >= lo && absA < hi && absB < hi)) return false;
+        float maxAbs = MathF.Max(absA, absB);
+        int exponent = (int)(BitConverter.SingleToUInt32Bits(maxAbs) >> 23) - 127;
+        int shift = 20 - exponent;
+        if (shift < 12 || shift > 30) return false;
+        static int Mult(float abs, int shift) =>
+            (int)MathF.Round(BitConverter.UInt32BitsToSingle(BitConverter.SingleToUInt32Bits(abs) + ((uint)shift << 23)), MidpointRounding.ToEven);
+        int ma = Mult(absA, shift), mb = Mult(absB, shift);
+        if (float.IsNegative(aScale)) ma = -ma;
+        if (float.IsNegative(bScale)) mb = -mb;
+        p.XBias = unchecked((1 << (shift - 1)) - ma * in1.Params.ZeroPoint - mb * in2.Params.ZeroPoint);
+        p.XMulA = ma;
+        p.XMulB = mb;
+        p.XShift = shift;
+        p.XnnAdd = true;
+        return true;
     }
 
     /// <summary>AVX2 form of <see cref="MulInt8VecFp32"/>.</summary>
@@ -825,6 +915,12 @@ internal static unsafe partial class QuantArith
     private static void EvalInt8Flat(in Int8Arith k, QuantArithParams p, sbyte* a, sbyte* b, sbyte* o, long n)
     {
         Op op = k.Op;
+        if (k.XnnAdd)
+        {
+            long j = Avx512F.IsSupported ? AddInt8VecXnn(in k, a, b, o, n) : Avx2.IsSupported ? AddInt8VecXnn256(p, a, b, o, n) : 0;
+            for (; j < n; j++) o[j] = (sbyte)XnnAddScalar(p, a[j], b[j]);
+            return;
+        }
         if (k.Fp32)
         {
             long j = Avx512BW.IsSupported ? MulInt8VecFp32(in k, a, b, o, n) : Avx2.IsSupported ? MulInt8VecFp32x256(p, a, b, o, n) : 0;
@@ -959,7 +1055,8 @@ internal static unsafe partial class QuantArith
             EnsureEq(p.Input2Offset, 0);
             EnsureEq(p.OutputOffset, 0);
         }
-        if (output.Type == TfLiteType.Int8 && (Requantize.IsSupported || Requantize.IsSupported256 || (op == Op.Mul && p.Fp32)))
+        if (output.Type == TfLiteType.Int8 && (Requantize.IsSupported || Requantize.IsSupported256 || (op == Op.Mul && p.Fp32) ||
+                                                (op is Op.Add or Op.Sub && p.XnnAdd)))
         {
             EvalInt8Broadcast(op, p, in1, in2, output, ctx);
             return;

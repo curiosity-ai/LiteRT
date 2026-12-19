@@ -171,7 +171,11 @@ public static class AddKernel
         var data = (BinaryOpData)n.UserData!;
         data.Quant = null;
         if (QuantRange.IsQuantized8(o.Type) || (o.Type == TfLiteType.Int16 && a.Quantization.Type != TfLiteQuantizationType.NoQuantization))
+        {
             data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteAddParams)n.BuiltinData!).Activation, ((TfLiteAddParams)n.BuiltinData!).PotScaleInt16);
+            // Port note: default int8 ADD uses XNNPACK's arithmetic (see InterpreterOptions.ExactRequantization).
+            if (o.Type == TfLiteType.Int8 && !c.CpuBackendContext.ExactRequantization) QuantArith.TrySetXnnAdd(data.Quant, a, b, o, sub: false);
+        }
         return s;
     }
 
@@ -211,7 +215,11 @@ public static class SubKernel
         var data = (BinaryOpData)n.UserData!;
         data.Quant = null;
         if (QuantRange.IsQuantized8(o.Type) || (o.Type == TfLiteType.Int16 && a.Quantization.Type != TfLiteQuantizationType.NoQuantization))
+        {
             data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteSubParams)n.BuiltinData!).Activation, ((TfLiteSubParams)n.BuiltinData!).PotScaleInt16);
+            // Port note: default int8 SUB uses XNNPACK's arithmetic (see InterpreterOptions.ExactRequantization).
+            if (o.Type == TfLiteType.Int8 && !c.CpuBackendContext.ExactRequantization) QuantArith.TrySetXnnAdd(data.Quant, a, b, o, sub: true);
+        }
         return s;
     }
 

@@ -344,7 +344,13 @@ CPU: closing the XNNPACK gap (in progress)
       (s1 · s2) / s_out in float; products formed with vpmullw / vpmulhw like XNNPACK's mul16 kernels, 32 per step;
       channel-broadcast rows in one loop). New golden `q_mul_swish_se` (EfficientNet's swish and squeeze-excite MULs,
       int8 output) matches XNNPACK exactly. q_efficientnet_b0 T=1 1.93 -> 1.23 ms (XNNPACK 1.05): MUL 648 -> ~200 us
-- [ ] XNNPACK arithmetic for the other int8 ops (ADD `qs8-vadd`, MEAN, AVERAGE_POOL, LEAKY_RELU,
+- [x] int8 ADD / SUB: XNNPACK's `qs8-vadd` integer scheme by default (port of `xnn_init_qs8_add_minmax_scalar_params`:
+      21-bit multipliers from the float scale ratios, zero points folded into a rounding bias, one arithmetic shift;
+      SUB negates the second scale like XNNPACK's subtract; ratios XNNPACK rejects keep the builtin path). New
+      golden `q_add_sub_residual` (residual, ReLU-fused, channel-broadcast ADD and SUB, int8 output) matches XNNPACK
+      exactly. On random inputs XNNPACK's and the builtin ADD agree (16k of 16k elements), so the gain is speed:
+      mobilenet_v2_int8 ADD 113 -> 34 us
+- [ ] XNNPACK arithmetic for the other int8 ops (MEAN, AVERAGE_POOL, LEAKY_RELU,
       TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
       XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
@@ -480,7 +486,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1770 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1775 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

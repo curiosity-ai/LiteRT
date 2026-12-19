@@ -123,7 +123,7 @@ public sealed class CumsumOperation : ChannelMapOperation
     }
 }
 
-/// <summary>GATHER with constant indices (batch_dims 0).</summary>
+/// <summary>GATHER (batch_dims 0) with constant or runtime int32 indices.</summary>
 public sealed class GatherOperation : ChannelMapOperation
 {
     public GatherOperation(Node node) : base(node)
@@ -134,18 +134,32 @@ public sealed class GatherOperation : ChannelMapOperation
         for (int d = 0; d < ri; d++) flat = new StringBuilder($"({flat}) * {a.IndexDims[d]} + t[{a.Axis + d}]");
         var coords = new List<string>();
         for (int d = 0; d < a.Axis; d++) coords.Add($"t[{d}]");
-        coords.Add("(int)idx[q]");
+        coords.Add("k");
         for (int d = a.Axis + 1; d < a.InRank; d++) coords.Add($"t[{d - 1 + ri}]");
-        Build("__global FLT4* src, int4 sshape, int schan, __global FLT* idx,", $"""
+        bool runtime = node.Inputs.Count == 2;
+        string index;
+        if (runtime)
+        {
+            var ic = new List<string>();
+            for (int d = 0; d < ri; d++) ic.Add($"t[{a.Axis + d}]");
+            index = $"(int){ReadTfl("idx", "ishape", ic)}";
+        }
+        else index = $"(int)idx[{flat}]";
+        // Port note: runtime indices are clamped to the axis (the CPU kernel reports out-of-range indices).
+        Build($"__global FLT4* src, int4 sshape, int schan, {(runtime ? "__global FLT4* idx, int4 ishape, int ichan" : "__global FLT* idx")},", $"""
                   {LinearIndex}
                   {Decompose(a.OutDims, "t")}
-                  int q = {flat};
+                  int k = clamp({index}, 0, {a.AxisSize - 1});
                   v = {ReadTfl("src", "sshape", coords)};
             """);
         AddTensor(node.Inputs[0]);
-        var f = new float[Math.Max(1, a.Indices.Length)];
-        for (int i = 0; i < a.Indices.Length; i++) f[i] = a.Indices[i];
-        ArgList.Add(new ConstBufferArg(f));
+        if (runtime) AddTensor(node.Inputs[1]);
+        else
+        {
+            var f = new float[Math.Max(1, a.Indices.Length)];
+            for (int i = 0; i < a.Indices.Length; i++) f[i] = a.Indices[i];
+            ArgList.Add(new ConstBufferArg(f));
+        }
         AddOutput();
     }
 }
@@ -242,6 +256,53 @@ public sealed class GroupedConvolutionOperation : ChannelMapOperation
         AddTensor(node.Inputs[0]);
         ArgList.Add(new ConstBufferArg(a.Weights));
         ArgList.Add(new ConstBufferArg(BiasOrZero(a.Bias, a.O)));
+        AddOutput();
+    }
+}
+
+/// <summary>SELECT / SELECT_V2: cond != 0 ? x : y, each operand broadcast (operands are rank-aligned by the parser).</summary>
+public sealed class SelectOperation : SimpleOperation
+{
+    public SelectOperation(Node node) : base(node)
+    {
+        Source = Prelude + $$"""
+            FLT4 read_bcast(__global FLT4* p, int4 sh, int c, int x, int y, int s, int b) {
+              int xx = sh.x == 1 ? 0 : x, yy = sh.y == 1 ? 0 : y, ss = sh.z == 1 ? 0 : s, bb = sh.w == 1 ? 0 : b;
+              FLT4 v = p[TIDX(xx, yy, ss, bb, sh.x, sh.y, sh.w)];
+              return c == 1 ? (FLT4)(v.x) : v;
+            }
+            __kernel void main_function(__global FLT4* cnd, int4 cshape, int cchan, __global FLT4* src0, int4 s0shape, int s0chan,
+                                        __global FLT4* src1, int4 s1shape, int s1chan, __global FLT4* dst, int4 dshape, int dchan) {
+            {{Head}}
+              FLT4 c = read_bcast(cnd, cshape, cchan, x, Y, S, b);
+              FLT4 a = read_bcast(src0, s0shape, s0chan, x, Y, S, b);
+              FLT4 e = read_bcast(src1, s1shape, s1chan, x, Y, S, b);
+              FLT4 r = (FLT4)(c.x != 0 ? a.x : e.x, c.y != 0 ? a.y : e.y, c.z != 0 ? a.z : e.z, c.w != 0 ? a.w : e.w);
+              {{Store}}
+            }
+            """;
+        for (int i = 0; i < 3; i++) AddTensor(node.Inputs[i]);
+        ArgList.Add(new TensorArg(node.Outputs[0]));
+        ArgList.Add(ShapeArg(Dst));
+        ArgList.Add(new IntArg(Dst.C));
+    }
+}
+
+/// <summary>ONE_HOT: on_value where the index equals the coordinate along the new axis, off_value elsewhere.</summary>
+public sealed class OneHotOperation : ChannelMapOperation
+{
+    public OneHotOperation(Node node) : base(node)
+    {
+        var a = (OneHotAttributes)node.Attributes!;
+        var coords = new List<string>();
+        for (int d = 0; d < a.OutDims.Length; d++) if (d != a.Axis) coords.Add($"t[{d}]");
+        Build("__global FLT4* src, int4 sshape, int schan,", $"""
+                  {LinearIndex}
+                  {Decompose(a.OutDims, "t")}
+                  int iv = (int){ReadTfl("src", "sshape", coords)};
+                  v = iv == t[{a.Axis}] ? INIT_FLT({F(a.On)}) : INIT_FLT({F(a.Off)});
+            """);
+        AddTensor(node.Inputs[0]);
         AddOutput();
     }
 }

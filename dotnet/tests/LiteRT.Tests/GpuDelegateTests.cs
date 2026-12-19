@@ -34,6 +34,11 @@ public class GpuDelegateTests(ITestOutputHelper output)
             if (io.TryGetValue($"input_{i}", out var arr) && it.InputTensor(i).Bytes == arr.Data.LongLength)
                 arr.Data.CopyTo(it.InputTensor(i).AsBytes());
         Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+        // The CPU rounds float16 runtime tensors to half precision between ops; the GPU keeps float32.
+        bool halfTensors = false;
+        foreach (var t in it.PrimarySubgraph.Tensors)
+            if (t is { Type: TfLiteType.Float16, AllocationType: not TfLiteAllocationType.MmapRo }) halfTensors = true;
+        float tol = halfTensors ? 2e-3f : 2e-4f;
         for (int o = 0; o < it.Outputs.Count; o++)
         {
             if (!io.TryGetValue($"output_{o}", out var exp) || exp.Kind != 'f' || exp.ElementSize != 4) continue;
@@ -41,7 +46,7 @@ public class GpuDelegateTests(ITestOutputHelper output)
             var actual = it.OutputTensor(o).AsSpan<float>();
             Assert.Equal(expected.Length, actual.Length);
             for (int k = 0; k < expected.Length; k++)
-                Assert.True(MathF.Abs(expected[k] - actual[k]) <= 2e-4f * MathF.Max(1, MathF.Abs(expected[k])),
+                Assert.True(MathF.Abs(expected[k] - actual[k]) <= tol * MathF.Max(1, MathF.Abs(expected[k])),
                     $"{name} output {o}[{k}]: {actual[k]} vs {expected[k]}");
         }
         return gpu.DelegatedNodes.Count;

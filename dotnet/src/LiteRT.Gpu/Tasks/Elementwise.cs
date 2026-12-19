@@ -87,6 +87,13 @@ public sealed class ElementwiseOperation : GpuOperation
     private static string OneInputCode(Node node) => node.Type switch
     {
         OperationType.Abs => "$0 = fabs($1);",
+        OperationType.Cast => node.Attributes switch
+        {
+            // cast.cc: float -> int32 truncates, anything -> bool is (x != 0); integer / bool values are exact floats.
+            LiteRT.Runtime.TfLiteType.Int32 => "$0 = trunc($1);",
+            LiteRT.Runtime.TfLiteType.Bool => Lanes("$1.{0} != INIT_FLT(0.0f)"),
+            _ => "$0 = $1;",
+        },
         OperationType.Ceil => "$0 = ceil($1);",
         OperationType.Copy => "$0 = $1;",
         OperationType.Cos => "$0 = cos($1);",
@@ -132,9 +139,20 @@ public sealed class ElementwiseOperation : GpuOperation
         return s + "f";
     }
 
+    /// <summary>Upstream's per-component form <c>$0.x = ...; $0.y = ...</c> ({0} = component).</summary>
+    private static string Lanes(string expr) =>
+        string.Concat("xyzw".Select(c => $"$0.{c} = {string.Format(expr, c)};\n"));
+
     /// <summary>GetTwoInputCode.</summary>
     private static string TwoInputCode(OperationType t) => t switch
     {
+        OperationType.Equal => Lanes("$1.{0} == $2.{0}"),
+        OperationType.NotEqual => Lanes("$1.{0} != $2.{0}"),
+        OperationType.Greater => Lanes("$1.{0} > $2.{0}"),
+        OperationType.GreaterEqual => Lanes("$1.{0} >= $2.{0}"),
+        OperationType.Less => Lanes("$1.{0} < $2.{0}"),
+        OperationType.LessEqual => Lanes("$1.{0} <= $2.{0}"),
+        OperationType.LogicalAnd => Lanes("($1.{0} != 0) && ($2.{0} != 0)"),
         OperationType.Add => "$0 = $1 + $2;",
         OperationType.Div => "$0 = $1 / $2;",
         OperationType.FloorDiv => "$0 = floor($1 / $2);",

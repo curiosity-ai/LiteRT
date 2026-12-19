@@ -23,6 +23,13 @@ public sealed class PackAttributes
 
 public sealed class SpaceDepthAttributes { public int BlockSize; }
 
+public sealed class OneHotAttributes
+{
+    public int Axis;
+    public int[] OutDims = [];
+    public float On = 1, Off;
+}
+
 public sealed class CumsumAttributes
 {
     /// <summary>BHWC position of the summed axis.</summary>
@@ -32,7 +39,7 @@ public sealed class CumsumAttributes
 
 public sealed class GatherAttributes
 {
-    public int Axis, InRank;
+    public int Axis, InRank, AxisSize;
     public int[] Indices = [], IndexDims = [], OutDims = [];
 }
 
@@ -269,19 +276,20 @@ internal sealed class CumsumOperationParser : IOperationParser
     }
 }
 
-/// <summary>GatherOperationParser (constant indices, batch_dims 0).</summary>
+/// <summary>GatherOperationParser (batch_dims 0).</summary>
 internal sealed class GatherOperationParser : IOperationParser
 {
     public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg)
     {
         ModelBuilder.CheckMaxSupportedOpVersion(reg, 3);
-        ParserUtil.RequireConstant(context, node, 1, "Gather indices");
         if (((TfLiteGatherParams)node.BuiltinData!).BatchDims != 0) throw new GpuDelegateException("Gather with batch_dims is not supported.");
-        var idx = ParserUtil.ReadInts(context.GetTensor(node.Inputs[1]));
+        var it = context.GetTensor(node.Inputs[1]);
+        if (it.Type != TfLiteType.Int32) throw new GpuDelegateException("Gather indices must be int32.");
         var input = context.GetTensor(node.Inputs[0]);
         var p = (TfLiteGatherParams)node.BuiltinData!;
         int axis = p.Axis < 0 ? p.Axis + input.Dims.Length : p.Axis;
-        foreach (int i in idx)
+        if (it.AllocationType != TfLiteAllocationType.MmapRo) return;
+        foreach (int i in ParserUtil.ReadInts(it))
             if (i < 0 || i >= input.Dims[axis]) throw new GpuDelegateException("Gather index out of range.");
     }
 
@@ -291,12 +299,14 @@ internal sealed class GatherOperationParser : IOperationParser
         var input = reader.GetInputTensor(0);
         var it = reader.GetInputTensor(1);
         int axis = p.Axis < 0 ? p.Axis + input.Dims.Length : p.Axis;
+        bool constant = it.AllocationType == TfLiteAllocationType.MmapRo;
         var node = graph.NewNode(OperationType.Gather, new GatherAttributes
         {
-            Axis = axis, InRank = input.Dims.Length, Indices = ParserUtil.ReadInts(it), IndexDims = (int[])it.Dims.Clone(),
-            OutDims = (int[])reader.GetOutputTensor(0).Dims.Clone(),
+            Axis = axis, InRank = input.Dims.Length, AxisSize = input.Dims[axis], IndexDims = (int[])it.Dims.Clone(),
+            Indices = constant ? ParserUtil.ReadInts(it) : [], OutDims = (int[])reader.GetOutputTensor(0).Dims.Clone(),
         });
         reader.AddInput(node, 0);
+        if (!constant) reader.AddInput(node, 1);
         reader.AddOutputs(node);
     }
 }
@@ -403,4 +413,60 @@ internal sealed class DequantizeOperationParser : IOperationParser
 
     public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader) =>
         reader.SetConstantOutput(0, ObjectReader.ReadFloats(reader.GetInputTensor(0)));
+}
+
+/// <summary>SelectOperationParser / SelectV2OperationParser (operands broadcast to the output's rank).</summary>
+internal sealed class SelectOperationParser(bool v2) : IOperationParser
+{
+    public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg)
+    {
+        ModelBuilder.CheckMaxSupportedOpVersion(reg, 2);
+        if (node.Inputs.Length != 3) throw new GpuDelegateException("Select expects three inputs.");
+        var o = context.GetTensor(node.Outputs[0]);
+        var os = BHWC.FromTensor(o);
+        for (int i = 0; i < 3; i++)
+        {
+            var t = context.GetTensor(node.Inputs[i]);
+            // SELECT (v1) broadcasts a rank-1 condition over the first dimension: not a trailing-aligned broadcast.
+            if (!v2 && i == 0 && t.Dims.Length != o.Dims.Length && t.NumElements != 1)
+                throw new GpuDelegateException("Select with a lower-rank condition is not supported.");
+            var s = BHWC.Aligned(t.Dims, o.Dims.Length);
+            if (t.NumElements == 1) continue;
+            if ((s.B != 1 && s.B != os.B) || (s.H != 1 && s.H != os.H) || (s.W != 1 && s.W != os.W) || (s.C != 1 && s.C != os.C))
+                throw new GpuDelegateException($"Unsupported broadcast {s} -> {os}.");
+        }
+    }
+
+    public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader)
+    {
+        var node = graph.NewNode(OperationType.Select);
+        int rank = reader.GetOutputTensor(0).Dims.Length;
+        for (int i = 0; i < 3; i++) reader.AddInputAligned(node, i, rank);
+        reader.AddOutputs(node);
+    }
+}
+
+/// <summary>OneHotOperationParser (runtime int32 indices; depth, on and off values constant).</summary>
+internal sealed class OneHotOperationParser : IOperationParser
+{
+    public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg)
+    {
+        ModelBuilder.CheckMaxSupportedOpVersion(reg, 1);
+        for (int i = 1; i <= 3; i++) ParserUtil.RequireConstant(context, node, i, "OneHot depth / on_value / off_value");
+        if (context.GetTensor(node.Outputs[0]).Type != TfLiteType.Float32 && context.GetTensor(node.Outputs[0]).Type != TfLiteType.Float16)
+            throw new GpuDelegateException("OneHot output must be float.");
+    }
+
+    public void Parse(TfLiteNode tfNode, TfLiteRegistration reg, GraphFloat32 graph, ObjectReader reader)
+    {
+        var outDims = reader.GetOutputTensor(0).Dims;
+        int axis = ((TfLiteOneHotParams)tfNode.BuiltinData!).Axis;
+        if (axis < 0) axis += outDims.Length;
+        var node = graph.NewNode(OperationType.OneHot, new OneHotAttributes
+        {
+            Axis = axis, OutDims = (int[])outDims.Clone(), On = reader.ConstantFloats(2)[0], Off = reader.ConstantFloats(3)[0],
+        });
+        reader.AddInput(node, 0);
+        reader.AddOutputs(node);
+    }
 }

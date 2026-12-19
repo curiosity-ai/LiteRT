@@ -15,9 +15,11 @@ public static class OperationSelector
         if (Extra.TryGetValue(node.Type, out var f)) return f(node);
         return node.Type switch
         {
-            OperationType.Abs or OperationType.Add or OperationType.Ceil or OperationType.Copy or OperationType.Cos or OperationType.Div
+            OperationType.Abs or OperationType.Add or OperationType.Cast or OperationType.Ceil or OperationType.Copy or OperationType.Cos or OperationType.Div
                 or OperationType.Elu or OperationType.Exp or OperationType.Floor or OperationType.FloorDiv
-                or OperationType.FloorMod or OperationType.Gelu or OperationType.Prelu
+                or OperationType.FloorMod or OperationType.Gelu or OperationType.Prelu or OperationType.Equal
+                or OperationType.NotEqual or OperationType.Greater or OperationType.GreaterEqual or OperationType.Less
+                or OperationType.LessEqual or OperationType.LogicalAnd
                 or OperationType.HardSwish or OperationType.Log or OperationType.Maximum or OperationType.Minimum
                 or OperationType.Mul or OperationType.Neg or OperationType.Pow or OperationType.Relu or OperationType.Rsqrt
                 or OperationType.Sigmoid or OperationType.Sign or OperationType.Sin or OperationType.Sqrt
@@ -33,6 +35,8 @@ public static class OperationSelector
             OperationType.Cumsum => new CumsumOperation(node),
             OperationType.Gather => new GatherOperation(node),
             OperationType.AddN => new AddNOperation(node),
+            OperationType.Select => new SelectOperation(node),
+            OperationType.OneHot => new OneHotOperation(node),
             OperationType.ConvolutionTransposed => new ConvolutionTransposedOperation(node),
             OperationType.DepthwiseConvolution => new DepthwiseConvolutionOperation(node),
             OperationType.FullyConnected => new FullyConnectedOperation(node),

@@ -18,6 +18,8 @@ public sealed unsafe class InferenceContext : IDisposable
     private readonly List<(GpuOperation Op, ClKernel Kernel)> _ops = [];
     private readonly Dictionary<string, ClProgram> _programs = [];
     private readonly List<(Value Value, int TensorIndex, float[] Staging)> _inputs = [], _outputs = [];
+    /// <summary>Host-order float copies of non-float32 partition inputs / outputs (bool, int32, float16).</summary>
+    private float[] _hostScratch = [];
 
     public InferenceContext(GpuEnvironment env, GraphFloat32 graph, IReadOnlyDictionary<int, Value> tensorToValue, int[] outputTensors)
     {
@@ -107,7 +109,7 @@ public sealed unsafe class InferenceContext : IDisposable
         foreach (var (v, ti, staging) in _inputs)
         {
             var t = context.GetTensor(ti);
-            ToDevice(t.AsSpan<float>(), v.Shape, staging);
+            ToDevice(HostFloats(t), v.Shape, staging);
             _buffers[v].Write<float>(_env.Queue, staging);
         }
         foreach (var (op, kernel) in _ops)
@@ -119,7 +121,51 @@ public sealed unsafe class InferenceContext : IDisposable
         foreach (var (v, ti, staging) in _outputs)
         {
             _buffers[v].Read<float>(_env.Queue, staging);
-            FromDevice(staging, v.Shape, context.GetTensor(ti).AsSpan<float>());
+            var t = context.GetTensor(ti);
+            if (t.Type == TfLiteType.Float32)
+            {
+                FromDevice(staging, v.Shape, t.AsSpan<float>());
+                continue;
+            }
+            var host = Scratch(t.NumElements);
+            FromDevice(staging, v.Shape, host);
+            StoreHost(host, t);
+        }
+    }
+
+    private Span<float> Scratch(long n)
+    {
+        if (_hostScratch.Length < n) _hostScratch = new float[n];
+        return _hostScratch.AsSpan(0, (int)n);
+    }
+
+    /// <summary>A tensor's elements as float: float32 in place, other device types converted (bool = 0 / 1).</summary>
+    private ReadOnlySpan<float> HostFloats(TfLiteTensor t)
+    {
+        if (t.Type == TfLiteType.Float32) return t.AsSpan<float>();
+        var h = Scratch(t.NumElements);
+        switch (t.Type)
+        {
+            case TfLiteType.Float16: { var src = t.AsSpan<Half>(); for (int i = 0; i < h.Length; i++) h[i] = (float)src[i]; break; }
+            case TfLiteType.Int32: { var src = t.AsSpan<int>(); for (int i = 0; i < h.Length; i++) h[i] = src[i]; break; }
+            case TfLiteType.Bool: { var src = t.AsBytes(); for (int i = 0; i < h.Length; i++) h[i] = src[i] != 0 ? 1 : 0; break; }
+            default: throw new GpuDelegateException($"Unsupported GPU tensor type {t.Type}.");
+        }
+        return h;
+    }
+
+    /// <summary>
+    /// Device floats back to a tensor of another type. Port note: the device keeps bool / int32 values as floats
+    /// (exact for integers up to 2^24); upstream uses typed device tensors for them.
+    /// </summary>
+    private static void StoreHost(ReadOnlySpan<float> h, TfLiteTensor t)
+    {
+        switch (t.Type)
+        {
+            case TfLiteType.Float16: { var d = t.AsSpan<Half>(); for (int i = 0; i < h.Length; i++) d[i] = (Half)h[i]; break; }
+            case TfLiteType.Int32: { var d = t.AsSpan<int>(); for (int i = 0; i < h.Length; i++) d[i] = (int)h[i]; break; }
+            case TfLiteType.Bool: { var d = t.AsBytes(); for (int i = 0; i < h.Length; i++) d[i] = h[i] != 0 ? (byte)1 : (byte)0; break; }
+            default: throw new GpuDelegateException($"Unsupported GPU tensor type {t.Type}.");
         }
     }
 

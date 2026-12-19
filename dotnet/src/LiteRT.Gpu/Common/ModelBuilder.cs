@@ -138,7 +138,7 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
 
     /// <summary>Constant types <see cref="ReadFloats"/> converts.</summary>
     public static bool IsReadableConstant(TfLiteTensor t) =>
-        t.Type is TfLiteType.Float32 or TfLiteType.Float16 or TfLiteType.Int32 or TfLiteType.Int8 or TfLiteType.UInt8
+        t.Type is TfLiteType.Float32 or TfLiteType.Float16 or TfLiteType.Int32 or TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Bool
         && t.Quantization.Params is null or TfLiteAffineQuantization;
 
     private static void Convert(TfLiteTensor t, byte* data, long n, float[] r)
@@ -148,6 +148,7 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
             case TfLiteType.Float32: new ReadOnlySpan<float>(data, (int)n).CopyTo(r); break;
             case TfLiteType.Float16: for (long i = 0; i < n; i++) r[i] = (float)((Half*)data)[i]; break;
             case TfLiteType.Int32: for (long i = 0; i < n; i++) r[i] = ((int*)data)[i]; break;
+            case TfLiteType.Bool: for (long i = 0; i < n; i++) r[i] = data[i] != 0 ? 1 : 0; break;
             case TfLiteType.Int8:
             case TfLiteType.UInt8:
             {
@@ -239,6 +240,17 @@ public static class ModelBuilder
         [BuiltinOperator.Abs] = () => new ElementwiseOperationParser(OperationType.Abs),
         [BuiltinOperator.Add] = () => new ElementwiseOperationParser(OperationType.Add),
         [BuiltinOperator.Ceil] = () => new ElementwiseOperationParser(OperationType.Ceil),
+        [BuiltinOperator.Cast] = () => new ElementwiseOperationParser(OperationType.Cast),
+        [BuiltinOperator.Equal] = () => new ElementwiseOperationParser(OperationType.Equal),
+        [BuiltinOperator.NotEqual] = () => new ElementwiseOperationParser(OperationType.NotEqual),
+        [BuiltinOperator.Greater] = () => new ElementwiseOperationParser(OperationType.Greater),
+        [BuiltinOperator.GreaterEqual] = () => new ElementwiseOperationParser(OperationType.GreaterEqual),
+        [BuiltinOperator.Less] = () => new ElementwiseOperationParser(OperationType.Less),
+        [BuiltinOperator.LessEqual] = () => new ElementwiseOperationParser(OperationType.LessEqual),
+        [BuiltinOperator.LogicalAnd] = () => new ElementwiseOperationParser(OperationType.LogicalAnd),
+        [BuiltinOperator.Select] = () => new SelectOperationParser(false),
+        [BuiltinOperator.SelectV2] = () => new SelectOperationParser(true),
+        [BuiltinOperator.OneHot] = () => new OneHotOperationParser(),
         [BuiltinOperator.Cos] = () => new ElementwiseOperationParser(OperationType.Cos),
         [BuiltinOperator.FloorDiv] = () => new ElementwiseOperationParser(OperationType.FloorDiv),
         [BuiltinOperator.FloorMod] = () => new ElementwiseOperationParser(OperationType.FloorMod),
@@ -332,29 +344,28 @@ public static class ModelBuilder
                 reason = $"Unsupported constant tensor type {t.Type}.";
                 return false;
             }
-            if (t.AllocationType != TfLiteAllocationType.MmapRo && t.Dims.Length > 4)
-            {
-                reason = "Tensors of rank > 4 are not supported.";
-                return false;
-            }
-            if (t.AllocationType != TfLiteAllocationType.MmapRo && t.Type != TfLiteType.Float32)
-            {
-                reason = $"OP is supported, but tensor type isn't matched: {t.Type}";
-                return false;
-            }
         }
-        foreach (int o in node.Outputs)
+        // GetOpsToReplace: allowed types of the non-constant (arena) tensors per op; rank >= 5 is never allowed.
+        List<TfLiteType> inTypes = [TfLiteType.Float32, TfLiteType.Float16], outTypes = [TfLiteType.Float32, TfLiteType.Float16];
+        var code = reg.BuiltinCode;
+        if (IsLogicalCode(code)) outTypes.Add(TfLiteType.Bool);
+        if (code == BuiltinOperator.Cast)
         {
-            if (context.GetTensor(o).Dims.Length > 4)
-            {
-                reason = "Tensors of rank > 4 are not supported.";
-                return false;
-            }
-            if (context.GetTensor(o).Type != TfLiteType.Float32)
-            {
-                reason = "Output tensor is not float32.";
-                return false;
-            }
+            inTypes.AddRange([TfLiteType.Bool, TfLiteType.Int32]);
+            outTypes.AddRange([TfLiteType.Int32, TfLiteType.Bool]);
+        }
+        if (code == BuiltinOperator.OneHot) inTypes.Add(TfLiteType.Int32);
+        if (code is BuiltinOperator.Select or BuiltinOperator.SelectV2) inTypes.Add(TfLiteType.Bool);
+        if (code == BuiltinOperator.LogicalAnd)
+        {
+            inTypes.Add(TfLiteType.Bool);
+            outTypes.Add(TfLiteType.Bool);
+        }
+        if (code == BuiltinOperator.Gather) inTypes.Add(TfLiteType.Int32);
+        if (!IsAllAllowedTensors(context, node.Inputs, inTypes) || !IsAllAllowedTensors(context, node.Outputs, outTypes))
+        {
+            reason = "OP is supported, but tensor type/shape isn't compatible.";
+            return false;
         }
         try
         {
@@ -366,6 +377,25 @@ public static class ModelBuilder
             reason = e.Message;
             return false;
         }
+    }
+
+    /// <summary>Port of <c>IsLogicalCode</c>.</summary>
+    internal static bool IsLogicalCode(BuiltinOperator code) => code is BuiltinOperator.Greater or BuiltinOperator.GreaterEqual
+        or BuiltinOperator.Less or BuiltinOperator.LessEqual or BuiltinOperator.Equal or BuiltinOperator.NotEqual;
+
+    /// <summary>Port of <c>IsAllAllowedTensors</c>.</summary>
+    private static bool IsAllAllowedTensors(TfLiteContext context, int[] tensors, List<TfLiteType> allowed)
+    {
+        foreach (int i in tensors)
+        {
+            if (i < 0) continue;
+            var t = context.GetTensor(i);
+            if (t.Dims.Length >= 5) return false;
+            // Port note: upstream checks kTfLiteArenaRw tensors only; the port checks every non-constant tensor, so
+            // string tensors (dynamically allocated) can never reach a GPU kernel.
+            if (t.AllocationType is not (TfLiteAllocationType.MmapRo or TfLiteAllocationType.PersistentRo) && !allowed.Contains(t.Type)) return false;
+        }
+        return true;
     }
 
     /// <summary>Port of <c>BuildModel</c>: the GraphFloat32 of one delegated partition.</summary>
@@ -388,14 +418,20 @@ public static class ModelBuilder
 /// <summary>Port of <c>ElementwiseOperationParser</c>.</summary>
 internal sealed class ElementwiseOperationParser(OperationType type) : IOperationParser
 {
-    private bool IsOneArgument => type is OperationType.Abs or OperationType.Ceil or OperationType.Copy or OperationType.Cos or OperationType.Elu
+    private bool IsOneArgument => type is OperationType.Abs or OperationType.Cast or OperationType.Ceil or OperationType.Copy or OperationType.Cos or OperationType.Elu
         or OperationType.Exp or OperationType.Floor or OperationType.Gelu or OperationType.Log or OperationType.Neg
         or OperationType.Rsqrt or OperationType.Sigmoid or OperationType.Sign or OperationType.Sin or OperationType.Sqrt
         or OperationType.Square or OperationType.Tanh;
 
     public void IsSupported(TfLiteContext context, TfLiteNode node, TfLiteRegistration reg)
     {
-        ModelBuilder.CheckMaxSupportedOpVersion(reg, type == OperationType.Mul ? 3 : 2);
+        ModelBuilder.CheckMaxSupportedOpVersion(reg, type switch
+        {
+            OperationType.Mul => 3,
+            OperationType.Equal or OperationType.NotEqual or OperationType.Greater or OperationType.GreaterEqual
+                or OperationType.Less or OperationType.LessEqual or OperationType.LogicalAnd or OperationType.Cast => 4,
+            _ => 2,
+        });
         if (!IsOneArgument)
         {
             if (node.Inputs.Length != 2) throw new GpuDelegateException("Applies only two input tensors");
@@ -435,6 +471,7 @@ internal sealed class ElementwiseOperationParser(OperationType type) : IOperatio
         {
             if (type == OperationType.Gelu && tfNode.BuiltinData is TfLiteGeluParams { Approximate: true })
                 node.Attributes = "approximate";
+            if (type == OperationType.Cast) node.Attributes = reader.GetOutputTensor(0).Type;
             reader.AddInput(node, 0);
         }
         else if (reader.HasInputsConstsOutputs(2, 0, 1))

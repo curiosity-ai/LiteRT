@@ -43,7 +43,8 @@ public sealed class GpuDelegateException(string message) : Exception(message);
 public enum OperationType
 {
     Unknown = 0,
-    Abs, Add, AddN, BatchedMatMul, Ceil, Concat, ConvolutionTransposed, Cumsum, DepthToSpace, FloorDiv, FloorMod, Gather,
+    Abs, Add, AddN, BatchedMatMul, Cast, Ceil, Concat, Equal, Greater, GreaterEqual, Less, LessEqual, LogicalAnd, NotEqual,
+    OneHot, Select, ConvolutionTransposed, Cumsum, DepthToSpace, FloorDiv, FloorMod, Gather,
     MirrorPad, Pack, Slice, SpaceToDepth, Tile, Convolution2D, Copy, Cos, DepthwiseConvolution, Div, Elu, Exp, Floor, FullyConnected,
     Gelu, HardSwish, Log, Maximum, Mean, Minimum, Mul, Neg, Pad, Pooling2D, Pow, Prelu, ReduceMaximum, ReduceMinimum,
     ReduceProduct, ReduceSum, Relu, Reshape, Resize, Rsqrt, Sigmoid, Sign, Sin, Softmax, Sqrt, Square, SquaredDiff, Sub,

@@ -324,8 +324,12 @@ a real GPU and is out of reach in this container.
       CONV_2D, CEIL / FLOOR_DIV / FLOOR_MOD, DEQUANTIZE of constants (outputs become constant values so fp16 /
       int8 weights feed conv / FC directly: GetOpsToReplace's quant_conversion_map), lower-rank broadcast
       operands (RESHAPE inserted before the node).
-      To do: comparisons / SELECT / LOGICAL_AND / CAST / ONE_HOT (bool and int32 tensors on the device),
-      QUANTIZE (fake quant), LSTM
+      Comparisons (EQUAL ... LESS_EQUAL), LOGICAL_AND, CAST, SELECT / SELECT_V2, ONE_HOT, GATHER with runtime
+      indices, with GetOpsToReplace's per-op allowed tensor types (float32 / float16 everywhere, bool / int32 only
+      where upstream allows them); bool / int32 / float16 partition inputs and outputs are converted on the host
+      (port note: the device keeps them as floats, exact for integers up to 2^24; the type check covers every
+      non-constant tensor, not just arena ones, so string tensors never reach the GPU).
+      To do: QUANTIZE (fake quant), LSTM, upstream's custom GPU ops
 - [x] Tensor layout: BUFFER storage of FLT4 channel slices, index ((s*H + y)*W + x)*B + b (upstream's BUFFER order);
       host-side BHWC <-> slice conversion (`InferenceContext.ToDevice` / `FromDevice`). Port note: kernels store
       zero in the padding lanes of the last slice, so reductions over slices stay exact
@@ -340,7 +344,8 @@ a real GPU and is out of reach in this container.
       (GetOpsToReplace: supported nodes -> PreviewDelegatePartitioning -> largest MaxDelegatedPartitions partitions;
       a delegate kernel per partition). To do: `CompiledModel` GPU accelerator, OpenCL `TensorBuffer` type, fp16
 - [~] Golden validation on pocl: `GpuDelegateTests` (delegate_chain fully delegated; every float golden model with
-      delegated nodes matches upstream's outputs within 2e-4 relative: 109 of 186 have nodes on the GPU, 97 fully,
+      delegated nodes matches upstream's outputs within 2e-4 relative, 2e-3 with float16 runtime tensors, which the CPU rounds between ops:
+      112 of 186 have nodes on the GPU (e2e_decoder 88 of 91 nodes),
       e2e_cnn / e2e_mlp / e2e_attention / fp16_weights_cnn included; hybrid models are excluded, the GPU runs their
       weights dequantized). Real networks (`ExtraFloatModelsMatchUpstreamWhereDelegated`, LITERT_EXTRA_GOLDEN_DIR):
       float ResNet50, DenseNet121, NASNet-Mobile and MobileNetV3-Small run fully on the GPU and match. ConvNeXt-Tiny

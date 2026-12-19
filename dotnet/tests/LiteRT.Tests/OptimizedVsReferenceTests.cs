@@ -116,7 +116,7 @@ public unsafe class OptimizedVsReferenceTests
     public void HybridDepthwiseVectorMatchesReference(int fh, int fw, int c, int stride, int dilation)
     {
         var rng = new Random(fh * 1000 + c);
-        int h = 19, w = 23;
+        int h = 37, w = 23;
         var input = NewTensor(TfLiteType.Float32, [1, h, w, c], 4);
         var filter = NewTensor(TfLiteType.Int8, [1, fh, fw, c], 1);
         var bias = NewTensor(TfLiteType.Float32, [c], 4);
@@ -141,6 +141,12 @@ public unsafe class OptimizedVsReferenceTests
         var outRef = NewTensor(TfLiteType.Float32, [1, outH, outW, c], 4);
         HybridDepthwise.Prepare(filter);
         HybridDepthwise.Eval(p, pad, 1, input, filter, bias, outVec, new HybridDepthwise.Data());
+        // Threaded (row split for the passes and the taps): the same floats as one thread.
+        var outVec4 = NewTensor(TfLiteType.Float32, [1, outH, outW, c], 4);
+        using (var ctx = new CpuBackendContext { MaxNumThreads = 4 })
+            HybridDepthwise.Eval(p, pad, 1, input, filter, bias, outVec4, new HybridDepthwise.Data(), ctx);
+        Assert.Equal(new ReadOnlySpan<float>(outVec.Data, outH * outW * c).ToArray(), new ReadOnlySpan<float>(outVec4.Data, outH * outW * c).ToArray());
+        NativeMemory.AlignedFree(outVec4.Data);
         HybridDepthwise.ForceReference = true;
         try { HybridDepthwise.Eval(p, pad, 1, input, filter, bias, outRef, new HybridDepthwise.Data()); }
         finally { HybridDepthwise.ForceReference = false; }

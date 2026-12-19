@@ -404,6 +404,10 @@ CPU: closing the XNNPACK gap (in progress)
       it split rows; a channel split made each core read most of its input from the others): T=4 q_mobilenet_v1_u8
       ~1.70 -> ~1.49 ms (0.52x XNNPACK), mobilenet_v2_int8 ~4% (1.16x, still behind), q_efficientnet_b0 /
       q_mobilenet_v3_small unchanged
+- [x] Hybrid depthwise: the int16 / pair passes over the input and the taps split by rows across threads (both
+      passes ran on the caller and the taps split channel blocks, so every core read rows the others wrote).
+      Interleaved T=4: h_nasnet_mobile 1.04-1.07x -> 0.88x, h_efficientnet_b0 0.97x -> 0.83x; h_mobilenet_v3_small
+      still 1.10x. HybridDepthwiseVectorMatchesReference also checks 4 threads == 1 thread bit for bit
 - Investigated, not adopted: int8 depthwise on small maps (6x6x672, 3x3x1152 with 5x5 filters): pixel-major across
   eight channel blocks (more vpdpwssd chains), channel-block groups outermost to keep the ring in L1, both no faster
   (~1 ns per vpdpwssd either way); these layers are already faster than XNNPACK's

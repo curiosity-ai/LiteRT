@@ -591,40 +591,22 @@ internal static unsafe class HybridDepthwise
         fixed (float* ps = pcs)
         fixed (float* bp = d.BiasP)
         {
-            short o16 = (short)(-128 - zp);
-            for (long px = 0; px < (long)inH * inW; px++)
-            {
-                byte* src = q + px * c;
-                short* dst = in16 + px * cp;
-                int ch = 0;
-                for (; ch <= c - 16; ch += 16)
-                    (Avx2.ConvertToVector256Int16(Vector128.Load(src + ch)) + Vector256.Create(o16)).Store(dst + ch);
-                for (; ch < c; ch++) dst[ch] = (short)(src[ch] + o16);
-                for (; ch < cp; ch++) dst[ch] = 0;
-            }
             // Pairs (x[ix], x[ix + dw]) built once per image over a row zero-padded left and right, so every output
             // column reads in-bounds pairs (a zero (q − zp) contributes nothing, as the reference skips the tap).
             int dw = p.DilationWidthFactor, sw = p.StrideWidth, padL = pad.Width;
             int wp = Math.Max(inW + padL, (outW - 1) * sw + (fw - 1) * dw + 1 + (pairs * 2 - fw) * dw);
             long pairsNeed = (long)inH * wp * cp + 16;
             if (d.InputPairs.Length < pairsNeed) d.InputPairs = new int[pairsNeed];
+            int threads = ctx?.EffectiveNumThreads ?? 1;
+            long work = (long)outH * outW * c * fh * fw;
+            bool parallel = threads > 1 && work >= 1 << 16;
             fixed (int* inPairs = d.InputPairs)
             {
-                for (int iy = 0; iy < inH; iy++)
-                    for (int xp = 0; xp < wp; xp++)
-                    {
-                        int ia = xp - padL, ib = ia + dw;
-                        bool va = (uint)ia < (uint)inW, vb = (uint)ib < (uint)inW;
-                        int* dst = inPairs + ((long)iy * wp + xp) * cp;
-                        short* a0 = in16 + ((long)iy * inW + ia) * cp;
-                        short* a1 = in16 + ((long)iy * inW + ib) * cp;
-                        for (int ch = 0; ch < cp; ch += 16)
-                        {
-                            var x0 = va ? Vector256.Load(a0 + ch).ToVector512Unsafe() : Vector512<short>.Zero;
-                            var x1 = vb ? Vector256.Load(a1 + ch).ToVector512Unsafe() : Vector512<short>.Zero;
-                            Avx512BW.PermuteVar32x16x2(x0, InterleaveIdx, x1).AsInt32().Store(dst + ch);
-                        }
-                    }
+                // Port note: both passes and the taps are split by rows across the backend's threads (each core builds
+                // and reads the rows next to the ones the previous row-split op wrote); results are per element.
+                var build = new PairRowsTask { Q = q, In16 = in16, InPairs = inPairs, C = c, Cp = cp, InW = inW, Wp = wp, PadL = padL, Dw = dw, O16 = (short)(-128 - zp) };
+                if (parallel && inH >= threads) ctx!.ExecuteRanges(threads, inH, ref build);
+                else build.Run(0, inH);
                 var task = new DwTask
                 {
                     InPairs = inPairs, FPairs = fpairs, Ps = ps, Bp = bp, Out = outB, C = c, Cp = cp, Fh = fh, Pairs = pairs,
@@ -632,11 +614,56 @@ internal static unsafe class HybridDepthwise
                     PadH = pad.Height, Dxw = dxw, Sf = sf, ActMin = actMin, ActMax = actMax, ScaleChannelFirst = scaleChannelFirst,
                 };
                 int blocks = (c + 15) / 16;
-                int threads = ctx?.EffectiveNumThreads ?? 1;
-                long work = (long)outH * outW * c * fh * fw;
-                if (threads <= 1 || blocks == 1 || work < 1 << 16) task.Run(0, blocks);
+                if (!parallel || (blocks == 1 && outH < threads)) task.Run(0, blocks);
+                else if (outH >= threads)
+                {
+                    task.RowSplit = true;
+                    ctx!.ExecuteRanges(threads, outH, ref task);
+                }
                 else ctx!.ExecuteRanges(Math.Min(blocks, threads), blocks, ref task);
             }
+        }
+    }
+
+    /// <summary>Input rows [start, end) of <see cref="EvalVec"/>'s two passes: (q − 128 − zp) as int16, then the x pairs.</summary>
+    private struct PairRowsTask : IRangeTask
+    {
+        public byte* Q;
+        public short* In16;
+        public int* InPairs;
+        public int C, Cp, InW, Wp, PadL, Dw;
+        public short O16;
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        public readonly void Run(long start, long end)
+        {
+            int c = C, cp = Cp, inW = InW, wp = Wp, padL = PadL, dw = Dw;
+            short o16 = O16;
+            for (long px = start * inW; px < end * inW; px++)
+            {
+                byte* src = Q + px * c;
+                short* dst = In16 + px * cp;
+                int ch = 0;
+                for (; ch <= c - 16; ch += 16)
+                    (Avx2.ConvertToVector256Int16(Vector128.Load(src + ch)) + Vector256.Create(o16)).Store(dst + ch);
+                for (; ch < c; ch++) dst[ch] = (short)(src[ch] + o16);
+                for (; ch < cp; ch++) dst[ch] = 0;
+            }
+            for (long iy = start; iy < end; iy++)
+                for (int xp = 0; xp < wp; xp++)
+                {
+                    int ia = xp - padL, ib = ia + dw;
+                    bool va = (uint)ia < (uint)inW, vb = (uint)ib < (uint)inW;
+                    int* dst = InPairs + (iy * wp + xp) * cp;
+                    short* a0 = In16 + (iy * inW + ia) * cp;
+                    short* a1 = In16 + (iy * inW + ib) * cp;
+                    for (int ch = 0; ch < cp; ch += 16)
+                    {
+                        var x0 = va ? Vector256.Load(a0 + ch).ToVector512Unsafe() : Vector512<short>.Zero;
+                        var x1 = vb ? Vector256.Load(a1 + ch).ToVector512Unsafe() : Vector512<short>.Zero;
+                        Avx512BW.PermuteVar32x16x2(x0, InterleaveIdx, x1).AsInt32().Store(dst + ch);
+                    }
+                }
         }
     }
 
@@ -649,9 +676,17 @@ internal static unsafe class HybridDepthwise
         public long Dxw;
         public float Sf, ActMin, ActMax;
         public bool ScaleChannelFirst;
+        /// <summary>Run's range is output rows (all channel blocks) instead of channel blocks (all rows).</summary>
+        public bool RowSplit;
+
+        public readonly void Run(long start, long end)
+        {
+            if (RowSplit) Blocks(0, (C + 15) / 16, (int)start, (int)end);
+            else Blocks(start, end, 0, OutH);
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        public readonly void Run(long start, long end)
+        private readonly void Blocks(long start, long end, int oyStart, int oyEnd)
         {
             int* inPairs = InPairs, fpairs = FPairs;
             float* ps = Ps, bp = Bp, outB = Out;
@@ -667,7 +702,7 @@ internal static unsafe class HybridDepthwise
                 int cl = Math.Min(16, c - c0);
                 var vps = Vector512.Load(ps + c0);
                 var vb = Vector512.Load(bp + c0);
-                for (int oy = 0; oy < outH; oy++)
+                for (int oy = oyStart; oy < oyEnd; oy++)
                 {
                     int iy0 = oy * sh - padH;
                     int ox = 0;

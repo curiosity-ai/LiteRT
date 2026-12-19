@@ -480,6 +480,86 @@ def _attention_block():
 
 
 qkeras("q_e2e_attention", _attention_block, (1, 8, 32), float_io=True, random_weights=True)
+
+
+def _mini_mobilenet_v2():
+    # MobileNetV2 op mix at toy size: stem conv, inverted residual blocks (1x1 expand / 3x3 depthwise / 1x1 project,
+    # ReLU6, residual adds), global pooling, classifier and softmax.
+    def block(x, expand, out, stride):
+        c = x.shape[-1]
+        y = L.ReLU(6.0)(L.Conv2D(c * expand, 1, use_bias=True)(x))
+        y = L.ReLU(6.0)(L.DepthwiseConv2D(3, strides=stride, padding="same")(y))
+        y = L.Conv2D(out, 1)(y)
+        return L.Add()([x, y]) if stride == 1 and c == out else y
+    inp = tf.keras.Input((32, 32, 3), batch_size=1)
+    x = L.ReLU(6.0)(L.Conv2D(16, 3, strides=2, padding="same")(inp))
+    x = block(x, 4, 16, 1)
+    x = block(x, 4, 24, 2)
+    x = block(x, 4, 24, 1)
+    x = block(x, 6, 32, 2)
+    x = L.GlobalAveragePooling2D()(x)
+    return tf.keras.Model(inp, L.Softmax()(L.Dense(10)(x)))
+
+
+qkeras("q_e2e_mobilenet_v2", _mini_mobilenet_v2, (1, 32, 32, 3), random_weights=True)
+
+
+def _decoder_block(vocab=64, seq=12, dim=32):
+    # Decoder-only LLM block: token embedding + learned positions, pre-norm causal self-attention, GELU MLP,
+    # final norm and vocabulary head with softmax.
+    tok = tf.keras.Input((seq,), batch_size=1, dtype=tf.int32)
+    x = L.Embedding(vocab, dim)(tok)
+    pos = tf.constant(np.arange(seq, dtype=np.int32)[None, :])
+    x = x + L.Embedding(seq, dim)(pos)
+    for _ in range(2):
+        y = L.LayerNormalization()(x)
+        y = L.MultiHeadAttention(num_heads=4, key_dim=8)(y, y, use_causal_mask=True)
+        x = L.Add()([x, y])
+        y = L.LayerNormalization()(x)
+        y = L.Dense(dim * 4, activation="gelu")(y)
+        x = L.Add()([x, L.Dense(dim)(y)])
+    x = L.LayerNormalization()(x)
+    return tf.keras.Model(tok, L.Softmax()(L.Dense(vocab)(x)))
+
+
+@case("e2e_decoder")
+def _():
+    m = _decoder_block()
+    for w in m.weights:
+        w.assign(RNG.standard_normal(w.shape).astype(np.float32) * 0.3)
+    return convert_keras(m), [RNG.integers(0, 64, (1, 12)).astype(np.int32)]
+
+
+@case("hybrid_e2e_decoder")
+def _():
+    return convert_keras_drq(_decoder_block()), [RNG.integers(0, 64, (1, 12)).astype(np.int32)]
+
+
+def _lstm_model():
+    # Sequence classifier: embedding -> stacked LSTMs (fused UNIDIRECTIONAL_SEQUENCE_LSTM) -> dense softmax.
+    import tf_keras
+    K = tf_keras.layers
+    return tf_keras.Sequential([tf_keras.Input((10,), batch_size=2, dtype="int32"), K.Embedding(50, 16),
+                                K.LSTM(24, return_sequences=True), K.LSTM(20), K.Dense(5, activation="softmax")])
+
+
+@case("e2e_lstm")
+def _():
+    import tf_keras
+    m = _lstm_model()
+    for w in m.weights:
+        w.assign(RNG.standard_normal(w.shape).astype(np.float32) * 0.4)
+    return tf.lite.TFLiteConverter.from_keras_model(m).convert(), [RNG.integers(0, 50, (2, 10)).astype(np.int32)]
+
+
+@case("hybrid_e2e_lstm")
+def _():
+    m = _lstm_model()
+    for w in m.weights:
+        w.assign(RNG.standard_normal(w.shape).astype(np.float32) * 0.4)
+    conv = tf.lite.TFLiteConverter.from_keras_model(m)
+    conv.optimizations = [tf.lite.Optimize.DEFAULT]
+    return conv.convert(), [RNG.integers(0, 50, (2, 10)).astype(np.int32)]
 @case("q_broadcast_binary")
 def _():
     def f(a, b, c, d):

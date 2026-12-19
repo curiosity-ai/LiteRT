@@ -249,8 +249,12 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] Signature-based run by index, key, and name-keyed maps
 - [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /
       Run / Destroy over host-memory views of the tensors); upstream's `litert_custom_op_test` models in `tests/testdata`
-- [~] End-to-end golden models: small CNN, MLP, attention block (float) done;
-      MobileNetV2 int8, decoder LLM block, LSTM model to do
+- [x] End-to-end golden models: small CNN, MLP, attention block (float / int8); MobileNetV2-style int8 network
+      (`q_e2e_mobilenet_v2`: inverted residuals, ReLU6, residual adds, pooling, softmax; bit-exact); decoder LLM block
+      (`e2e_decoder` / `hybrid_e2e_decoder`: token + position embeddings, causal multi-head attention, GELU MLP, LM head);
+      LSTM sequence model (`e2e_lstm` / `hybrid_e2e_lstm`: embedding, stacked fused LSTMs, softmax). Full-size Keras
+      applications (float / dynamic-range / int8) and upstream's uint8 MobileNetV1 are checked via
+      `LITERT_EXTRA_GOLDEN_DIR` (too large to commit)
 - [~] Performance pass vs. upstream (see table below): float path done, quantized
       path to do; multi-thread scaling on small ops still behind XNNPACK
 - [x] Memory pass: `ArenaParityTests` compares the port's arena with the size upstream commits
@@ -314,7 +318,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1399 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 1425 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

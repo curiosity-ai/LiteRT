@@ -133,7 +133,10 @@ internal static unsafe partial class QuantDepthwise
             double rowsPer = Math.Ceiling((double)totalRows / threads);
             double rowPath = (rowsPer + (ring - 1) / 3.0) / totalRows;
             double chanPath = Math.Ceiling((double)blocksTotal / threads) / blocksTotal;
-            if (blocksTotal >= 2 && chanPath < rowPath)
+            // Only when there are fewer rows than threads: the pointwise convolutions around a depthwise layer split
+            // rows, so a channel split makes every core read most of its input from the others' caches (measured at
+            // T=4: mobilenet_v2_int8 ~4%, q_mobilenet_v1_u8 ~12% slower than the row split despite its shorter path).
+            if (blocksTotal >= 2 && chanPath < rowPath && totalRows < threads)
             {
                 channelSplit = true;
                 tasks = Math.Min(threads, blocksTotal);

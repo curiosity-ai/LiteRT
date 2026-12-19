@@ -400,6 +400,10 @@ CPU: closing the XNNPACK gap (in progress)
   mobilenet_v2_int8 sum to 0.94 ms (below XNNPACK's whole model); the rest is running them in sequence (data moving
   between cores) and fork-join. Two tasks per thread for the channel-split int8 depthwise (to rebalance under VM
   scheduling noise) was slower and dropped
+- [x] int8 paired depthwise: channel split only when the map has fewer rows than threads (the pointwise convs around
+      it split rows; a channel split made each core read most of its input from the others): T=4 q_mobilenet_v1_u8
+      ~1.70 -> ~1.49 ms (0.52x XNNPACK), mobilenet_v2_int8 ~4% (1.16x, still behind), q_efficientnet_b0 /
+      q_mobilenet_v3_small unchanged
 - Investigated, not adopted: int8 depthwise on small maps (6x6x672, 3x3x1152 with 5x5 filters): pixel-major across
   eight channel blocks (more vpdpwssd chains), channel-block groups outermost to keep the ring in L1, both no faster
   (~1 ns per vpdpwssd either way); these layers are already faster than XNNPACK's

@@ -16,8 +16,10 @@ internal static unsafe partial class AmxInt8
     /// <summary>Output rows / columns of one kernel call (2 x 2 tiles of 16 x 16 int32).</summary>
     public const int BlockRows = 32, BlockCols = 32, KBlock = 64;
 
-    private static readonly delegate* unmanaged<byte*, byte*, long, sbyte*, long, int*, long, long, long, void> Kernel = Init();
-    private static readonly delegate* unmanaged<void> ReleaseFn = Kernel == null ? null : (delegate* unmanaged<void>)((byte*)Kernel + ReleaseOffset);
+    // SuppressGCTransition: the kernel is short, never blocks and never calls back into the runtime, so the
+    // managed / native transition (which cost about as much as a small block's TDPBUSDs) is skipped.
+    private static readonly delegate* unmanaged[SuppressGCTransition]<byte*, byte*, long, sbyte*, long, int*, long, long, long, void> Kernel = Init();
+    private static readonly delegate* unmanaged[SuppressGCTransition]<void> ReleaseFn = Kernel == null ? null : (delegate* unmanaged[SuppressGCTransition]<void>)((byte*)Kernel + ReleaseOffset);
 
     public static bool IsSupported => Kernel != null;
 
@@ -56,7 +58,7 @@ internal static unsafe partial class AmxInt8
     [LibraryImport("libc.so.6", EntryPoint = "mprotect")]
     private static partial int Mprotect(nint addr, nuint length, int prot);
 
-    private static delegate* unmanaged<byte*, byte*, long, sbyte*, long, int*, long, long, long, void> Init()
+    private static delegate* unmanaged[SuppressGCTransition]<byte*, byte*, long, sbyte*, long, int*, long, long, long, void> Init()
     {
         try
         {
@@ -73,7 +75,7 @@ internal static unsafe partial class AmxInt8
             if (mem == -1 || mem == 0) return null;
             Code.CopyTo(new Span<byte>((void*)mem, (int)size));
             if (Mprotect(mem, size, ProtRead | ProtExec) != 0) return null;
-            return (delegate* unmanaged<byte*, byte*, long, sbyte*, long, int*, long, long, long, void>)mem;
+            return (delegate* unmanaged[SuppressGCTransition]<byte*, byte*, long, sbyte*, long, int*, long, long, long, void>)mem;
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
         {

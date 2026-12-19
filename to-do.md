@@ -363,6 +363,10 @@ CPU: closing the XNNPACK gap (in progress)
       at the end (`amx_release` entry in `tools/amx/amx_gemm.s`), instead of both around every 32-row block; block
       epilogues run one block behind the AMX calls. Single 1x1 layers T=1: 56x56 144 -> 24 97 -> 61 us, 56x56
       24 -> 144 130 -> 112 us (XNNPACK 38 / 79)
+- [x] AMX kernel called through `delegate* unmanaged[SuppressGCTransition]` (the kernel never blocks or calls back):
+      the managed / native transition per 32-row block cost about as much as the block's TDPBUSDs. GEMM T=1:
+      3136x24x144 52 -> 35 us, 3136x144x24 157 -> 92 us, 12544x96x16 306 -> 173 us; mobilenet_v2_int8 vs XNNPACK
+      1.10x / 1.26x -> 1.02x / 1.07x
 - [ ] AMX GEMM on small N / low K: still ~1.5x XNNPACK on those layers (and 2.5x at T=4); the kernel reloads A tiles
       for every panel pair and K pads to 64; the epilogue costs ~8 cycles per 16 outputs (XNNPACK packs 4 vectors
       with vpackssdw / vpacksswb)

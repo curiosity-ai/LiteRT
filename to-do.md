@@ -285,8 +285,25 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 
 CPU status: complete. Every builtin and custom op of the builtin resolver is ported and validated against upstream
 (bit-exact for quantized kernels); the port beats upstream's builtin kernels on all benchmarked models. Open CPU
-items are optional: an AdvSimd SDOT int8 tile (needs ARM hardware to validate), a faster SSE-only int8 tile, and
-the remaining gap to XNNPACK on some int8 / dynamic-range models at 4 threads.
+items: the gap to XNNPACK on int8 / dynamic-range models (see "CPU: closing the XNNPACK gap" below), an AdvSimd
+SDOT int8 tile (needs ARM hardware to validate) and a faster SSE-only int8 tile.
+
+CPU: closing the XNNPACK gap (in progress)
+- [x] Hybrid CONV_2D im2col copies whole in-image filter rows (was one copy per tap: the 7x7x3 stem conv of
+      h_resnet50 went from 272 to 101 us) and 1x1 stride-1 convs without K padding read the quantized image directly
+- [x] Benchmarks interleave upstream and port runs (`bench_il.sh` in the scratch tools): back-to-back runs of the
+      same binary on this machine vary by up to 40%
+- [ ] AMX int8 GEMM. The benchmark machine (Xeon, Sapphire Rapids) has AMX-INT8, and upstream's XNNPACK runs AMX
+      kernels on it (`qs8-qc8w-gemm-16x64c4-avx512amx`, `qd8-f32-qc8w-gemm-16x64c4-avx512amx`); the port's VNNI
+      tiles already run near the VNNI peak, which is the remaining int8 / hybrid gap (interleaved T=1:
+      h_densenet121 2.1 vs 1.2 ms, mobilenet_v2_int8 4.2 vs 2.8, h_resnet50 2.5 vs 2.2). .NET 11 has no AMX
+      intrinsics, so the plan is a native micro-kernel: `tools/amx/amx_gemm.s` (32x32 output block: 2 A x 2 B tiles,
+      TDPBUSD; written and assembled) whose bytes `tools/amx/gen_amx.py` emits for an `AmxInt8` class that maps them
+      executable, requests AMX with arch_prctl(ARCH_REQ_XCOMP_PERM) on Linux x64, and is called through a function
+      pointer from `GemmInt8.Run` (weights packed with K padded to 64 and an even panel count; the existing panel
+      layout is already AMX's B layout; C tiles stored in the epilogues' acc[r*16 + j] layout, so all epilogues stay
+      unchanged and results stay bit-exact). Remaining: the C# side, randomized AMX-vs-reference tests, benchmarks
+- [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms) and int8 depthwise (bit-exact requantization cost)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue
 (`ml_drift_delegate/`). Its open-source predecessor `tflite/delegates/gpu` is here in full, with the same
@@ -339,8 +356,8 @@ a real GPU and is out of reach in this container.
       slice groups, pooling, softmax, channel-remapping concat / reshape / transpose / pad, reduce, resize,
       matmul), operation selector. Upstream's alternative generators (ConvBuffer1x1, Winograd, ConcatZ, ...) and
       tuning come with the performance pass
-- [~] `InferenceContext` (one device buffer per value, constants uploaded once, programs cached by source, arguments
-      bound at build time, host conversion of partition inputs / outputs; no memory sharing yet) and `GpuDelegate`
+- [~] `InferenceContext` (device buffers per value, intermediates shared, constants uploaded once, programs cached by
+      source, arguments bound at build time, host conversion of partition inputs / outputs) and `GpuDelegate`
       (GetOpsToReplace: supported nodes -> PreviewDelegatePartitioning -> largest MaxDelegatedPartitions partitions;
       a delegate kernel per partition). To do: OpenCL `TensorBuffer` type (zero-copy device buffers), fp16
       storage / arithmetic (`GpuOptions.Precision` is accepted, every setting computes in fp32), GPU-side layout
@@ -364,7 +381,32 @@ a real GPU and is out of reach in this container.
       float ResNet50, DenseNet121, NASNet-Mobile and MobileNetV3-Small run fully on the GPU and match. ConvNeXt-Tiny
       and EfficientNet-B0 are refused like upstream: their SHAPE -> STRIDED_SLICE -> PACK -> RESHAPE chains leave a
       dynamic tensor (pack.cc does not constant-fold), and the delegate only supports static shapes
-- [ ] Performance pass (needs a GPU)
+
+### Remaining GPU work
+
+Correctness work that can be validated here (pocl):
+- [ ] LSTM (upstream LSTMOperationParser: BASIC kernel as CONCAT + FULLY_CONNECTED + LSTM nodes, FULL kernel
+      decomposed into FC / elementwise nodes). Needs variable (state) tensors written back across invokes
+      (upstream's GetNewValueIdsForVariableInputNodes), which the delegate does not support yet
+- [ ] QUANTIZE / DEQUANTIZE of runtime tensors and the quantized-model mode (upstream `allow_quant_ops`:
+      int8 / uint8 partition tensors, QuantizeAndDequantize emulation); today only constant DEQUANTIZE is taken
+- [ ] Upstream's custom GPU ops (model_builder.cc custom parsers, e.g. Convolution2DTransposeBias,
+      MaxPoolingWithArgmax2D, MaxUnpooling2D, Resampler, landmarks ops)
+- [ ] Remaining parser gaps vs upstream: STRIDED_SLICE with ellipsis / new-axis masks stays on the CPU (as upstream);
+      GATHER with batch_dims; SELECT (v1) with a rank-1 condition; BATCH_MATMUL of rank-2 operands
+- [ ] Graph transformations of upstream's model_transformer (fusing elementwise ops into their producer, merging
+      padding into convolution, removing no-op reshapes): numerically neutral, mostly a performance item
+- [ ] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc). Today the host
+      converts partition inputs / outputs
+- [ ] OpenCL `TensorBuffer` type for `CompiledModel` (device buffers bound to inputs / outputs without a host round
+      trip; uses the delegate buffer-handle API already ported)
+- [ ] `max_delegated_partitions` > 1 tested on models with several GPU-friendly regions
+
+Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed):
+- [ ] fp16 storage and arithmetic (`GpuOptions.Precision` Fp16 / Default; today every setting computes in fp32)
+- [ ] Performance pass: upstream's specialized generators (ConvBuffer1x1, Winograd 4x4-to-6x6, ConvPowerVR
+      block sizes, ConcatZ / ConcatXY, depthwise 3x3), work-group tuning, texture storage (Texture2D)
+- [ ] Benchmarks against upstream's GPU delegate on the same device
 
 ## Phase 6 — Beyond the core
 

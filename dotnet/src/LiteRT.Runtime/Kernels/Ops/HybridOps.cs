@@ -312,10 +312,12 @@ internal static unsafe class HybridConv
         int imageSize = inH * inW * inC;
         int rows = outH * outW;
         byte* image = EnsureBuffer(ref d.Image, ref d.ImageCapacity, imageSize);
-        byte* col = EnsureBuffer(ref d.Col, ref d.ColCapacity, (long)rows * kp);
+        bool pointwise = fh == 1 && fw == 1 && p.StrideHeight == 1 && p.StrideWidth == 1;
+        // A 1x1 stride-1 convolution with no K padding reads the quantized image directly (im2col would copy it).
+        bool direct = pointwise && kp == k;
+        byte* col = direct ? null : EnsureBuffer(ref d.Col, ref d.ColCapacity, (long)rows * kp);
         d.Gemm.EnsureRows(batches, kp);
         CalculateActivationRange(p.Activation, out float actMin, out float actMax);
-        bool pointwise = fh == 1 && fw == 1 && p.StrideHeight == 1 && p.StrideWidth == 1;
         for (int b = 0; b < batches; b++)
         {
             float* src = (float*)input.Data + (long)b * imageSize;
@@ -323,13 +325,34 @@ internal static unsafe class HybridConv
             d.Gemm.ScalingFactors[b] = d.PerChannel ? sf : sf * d.FilterScale;
             d.Gemm.InputOffsets[b] = zp;
             byte padValue = (byte)(zp + 128);
-            for (int oy = 0; oy < outH; oy++)
+            if (direct) col = image;
+            else for (int oy = 0; oy < outH; oy++)
                 for (int ox = 0; ox < outW; ox++)
                 {
                     byte* dst = col + ((long)oy * outW + ox) * kp;
                     if (pointwise)
                     {
                         Buffer.MemoryCopy(image + ((long)oy * inW + ox) * inC, dst, inC, inC);
+                    }
+                    else if (p.DilationWidthFactor == 1)
+                    {
+                        // Taps kx = 0..fw-1 of a filter row are contiguous in the image: one copy for the in-image
+                        // run, padding fills on either side.
+                        int iy0 = oy * p.StrideHeight - pad.Height, ix0 = ox * p.StrideWidth - pad.Width;
+                        int kxLo = Math.Max(0, -ix0), kxHi = Math.Min(fw, inW - ix0);
+                        for (int ky = 0; ky < fh; ky++)
+                        {
+                            int iy = iy0 + ky * p.DilationHeightFactor;
+                            byte* dd = dst + ky * fw * inC;
+                            if ((uint)iy >= (uint)inH || kxHi <= kxLo)
+                            {
+                                new Span<byte>(dd, fw * inC).Fill(padValue);
+                                continue;
+                            }
+                            if (kxLo > 0) new Span<byte>(dd, kxLo * inC).Fill(padValue);
+                            Buffer.MemoryCopy(image + ((long)iy * inW + ix0 + kxLo) * inC, dd + kxLo * inC, (kxHi - kxLo) * inC, (kxHi - kxLo) * inC);
+                            if (kxHi < fw) new Span<byte>(dd + kxHi * inC, (fw - kxHi) * inC).Fill(padValue);
+                        }
                     }
                     else
                     {

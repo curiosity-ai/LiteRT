@@ -21,9 +21,13 @@ public sealed unsafe class CompiledModel : IDisposable
     private readonly ExternalWeightLoader? _externalWeights;
 
     private readonly LiteRT.Gpu.GpuDelegate? _gpu;
+    private readonly Environment _env;
+    // Tensors bound to OpenCL tensor buffers through GPU-delegate buffer handles: tensor index -> cl_mem.
+    private readonly Dictionary<int, nint> _deviceBound = [];
 
-    private CompiledModel(Model model, Options options)
+    private CompiledModel(Environment env, Model model, Options options)
     {
+        _env = env;
         _model = model;
         var acc = options.HardwareAccelerators;
         if ((acc & ~(HardwareAccelerator.Cpu | HardwareAccelerator.Gpu)) != 0)
@@ -74,10 +78,22 @@ public sealed unsafe class CompiledModel : IDisposable
     /// </summary>
     private LiteRT.Gpu.GpuDelegate? ApplyGpu(GpuOptions o, bool cpuFallback)
     {
-        var gpu = new LiteRT.Gpu.GpuDelegate(new LiteRT.Gpu.GpuDelegateOptions { AllowNonGpuDevices = o.AllowNonGpuDevices });
+        // The delegate runs on the environment's OpenCL context, shared with OpenCL tensor buffers.
         string? failure = null;
-        if (LiteRT.Gpu.Cl.GpuEnvironment.TryCreate(o.AllowNonGpuDevices) is { } probe) probe.Dispose();
-        else failure = "No OpenCL GPU device is available.";
+        LiteRT.Gpu.Cl.GpuEnvironment? shared = null;
+        if (LiteRT.Gpu.Cl.GpuEnvironment.IsOpenClAvailable)
+        {
+            try { shared = _env.GetGpuEnvironment(allowNonGpuDevices: true); }
+            catch (LiteRT.Gpu.Cl.GpuException) { }
+        }
+        if (shared == null || (!shared.Device.Info.IsGpu && !o.AllowNonGpuDevices))
+        {
+            failure = "No OpenCL GPU device is available.";
+            shared = null;
+        }
+        var gpu = shared != null
+            ? new LiteRT.Gpu.GpuDelegate(new LiteRT.Gpu.GpuDelegateOptions { AllowNonGpuDevices = o.AllowNonGpuDevices }, shared)
+            : new LiteRT.Gpu.GpuDelegate(new LiteRT.Gpu.GpuDelegateOptions { AllowNonGpuDevices = o.AllowNonGpuDevices });
         if (failure == null)
         {
             var s = _interpreter.ModifyGraphWithDelegate(gpu);
@@ -99,13 +115,13 @@ public sealed unsafe class CompiledModel : IDisposable
 
     /// <summary>Port of <c>CompiledModel::Create</c>.</summary>
     public static CompiledModel Create(Environment env, Model model, Options? options = null) =>
-        new(model, options ?? Options.Create());
+        new(env, model, options ?? Options.Create());
 
     public static CompiledModel Create(Environment env, Model model, HardwareAccelerator accelerators)
     {
         var o = Options.Create();
         o.HardwareAccelerators = accelerators;
-        return new CompiledModel(model, o);
+        return new CompiledModel(env, model, o);
     }
 
     public Model Model => _model;
@@ -194,10 +210,18 @@ public sealed unsafe class CompiledModel : IDisposable
         var sw = Stopwatch.StartNew();
         // Bind buffers (no-op when they are already bound from the previous Run).
         bool rebound = false;
+        bool anyDeviceOutput = false;
         for (int i = 0; i < inputs.Count; i++)
+        {
             rebound |= Bind(r, r.InputTensorIndex(i), inputs[i], isInput: true);
+            BindDevice(r, r.InputTensorIndex(i), inputs[i], isInput: true);
+        }
         for (int i = 0; i < outputs.Count; i++)
+        {
             rebound |= Bind(r, r.OutputTensorIndex(i), outputs[i], isInput: false);
+            anyDeviceOutput |= BindDevice(r, r.OutputTensorIndex(i), outputs[i], isInput: false);
+        }
+        r.AllowBufferHandleOutput = anyDeviceOutput;
         if (rebound) Check(r.AllocateTensors(), "AllocateTensors");
         if (_staging.Count > 0)
             foreach (var key in _staging.Keys.ToList())
@@ -210,6 +234,12 @@ public sealed unsafe class CompiledModel : IDisposable
             var t = r.InputTensor(i);
             if (inputs[i].Size < t.Bytes)
                 throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Input buffer {i} is too small ({inputs[i].Size} < {t.Bytes}).");
+            if (inputs[i].ClMemory != 0)
+            {
+                // Device-bound inputs are read by the GPU partition; others are copied to the tensor.
+                if (!_deviceBound.ContainsKey(r.InputTensorIndex(i)) && t.Bytes > 0) inputs[i].Read(t.AsBytes());
+                continue;
+            }
             if (t.Bytes > 0 && t.Data != inputs[i].Pointer) Buffer.MemoryCopy(inputs[i].Pointer, t.Data, t.Bytes, t.Bytes);
         }
         Check(r.Invoke(), "Invoke");
@@ -218,7 +248,11 @@ public sealed unsafe class CompiledModel : IDisposable
             var t = r.OutputTensor(i);
             if (outputs[i].Size < t.Bytes)
                 throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Output buffer {i} is too small ({outputs[i].Size} < {t.Bytes}).");
-            if (t.Bytes > 0 && t.Data != outputs[i].Pointer) Buffer.MemoryCopy(t.Data, outputs[i].Pointer, outputs[i].Size, t.Bytes);
+            if (outputs[i].ClMemory != 0)
+            {
+                if (!_deviceBound.ContainsKey(r.OutputTensorIndex(i)) && t.Bytes > 0) outputs[i].Write<byte>(t.AsBytes());
+            }
+            else if (t.Bytes > 0 && t.Data != outputs[i].Pointer) Buffer.MemoryCopy(t.Data, outputs[i].Pointer, outputs[i].Size, t.Bytes);
             if (!outputs[i].TensorType.Layout.Equals(new Layout(t.Dims))) outputs[i].Reshape(TypeOf(t));
         }
         // A synchronous run waits on events attached to the outputs (LiteRtCompiledModelT::Run).
@@ -252,7 +286,7 @@ public sealed unsafe class CompiledModel : IDisposable
     /// size with the default 64-byte alignment and no strides (LiteRtCompiledModelT::GetTensorBufferRequirements).
     /// </summary>
     public TensorBufferRequirements GetInputBufferRequirements(int signatureIndex, int inputIndex) =>
-        CpuRequirements(Runner(signatureIndex).InputTensor(inputIndex));
+        Requirements(Runner(signatureIndex).InputTensor(inputIndex));
 
     public TensorBufferRequirements GetInputBufferRequirements(int signatureIndex, string inputName) =>
         GetInputBufferRequirements(signatureIndex, IndexOf(Runner(signatureIndex).InputNames, inputName, "input"));
@@ -263,7 +297,7 @@ public sealed unsafe class CompiledModel : IDisposable
 
     /// <summary>Port of <c>CompiledModel::GetOutputBufferRequirements</c>.</summary>
     public TensorBufferRequirements GetOutputBufferRequirements(int signatureIndex, int outputIndex) =>
-        CpuRequirements(Runner(signatureIndex).OutputTensor(outputIndex));
+        Requirements(Runner(signatureIndex).OutputTensor(outputIndex));
 
     public TensorBufferRequirements GetOutputBufferRequirements(int signatureIndex, string outputName) =>
         GetOutputBufferRequirements(signatureIndex, IndexOf(Runner(signatureIndex).OutputNames, outputName, "output"));
@@ -272,8 +306,15 @@ public sealed unsafe class CompiledModel : IDisposable
 
     public TensorBufferRequirements GetOutputBufferRequirements(string outputName) => GetOutputBufferRequirements(0, outputName);
 
-    private static TensorBufferRequirements CpuRequirements(TfLiteTensor t) =>
-        TensorBufferRequirements.Create([TensorBufferType.HostMemory], t.Bytes);
+    /// <summary>
+    /// Host memory; with the GPU accelerator, float32 tensors also accept OpenCL buffers (bound on the device when the
+    /// GPU partition reads / writes the tensor, copied otherwise). Host memory stays first, so default buffers are host
+    /// buffers.
+    /// </summary>
+    private TensorBufferRequirements Requirements(TfLiteTensor t) =>
+        _gpu != null && t.Type == TfLiteType.Float32
+            ? TensorBufferRequirements.Create([TensorBufferType.HostMemory, TensorBufferType.OpenClBuffer], t.Bytes)
+            : TensorBufferRequirements.Create([TensorBufferType.HostMemory], t.Bytes);
 
     private static int IndexOf(IReadOnlyList<string> names, string name, string what)
     {
@@ -309,7 +350,7 @@ public sealed unsafe class CompiledModel : IDisposable
         bool bindable = (t.AllocationType == TfLiteAllocationType.ArenaRw || (known && t.AllocationType == TfLiteAllocationType.Custom))
                         && !t.IsVariable
                         && (isInput ? !sg.Outputs.Contains(tensorIndex) : !sg.Inputs.Contains(tensorIndex))
-                        && (nint)buffer.Pointer % 64 == 0 && buffer.Size >= t.Bytes;
+                        && buffer.ClMemory == 0 && (nint)buffer.Pointer % 64 == 0 && buffer.Size >= t.Bytes;
         if (bindable)
         {
             if (known && _bound[key] == ((nint)buffer.Pointer, buffer.Size)) return false;
@@ -319,6 +360,56 @@ public sealed unsafe class CompiledModel : IDisposable
         }
         if (!known) return false; // stays in the arena; data is copied
         return MoveToStaging(sg, tensorIndex);
+    }
+
+    /// <summary>
+    /// Binds an OpenCL tensor buffer to a float32 tensor of the primary subgraph that only the GPU partition reads
+    /// (input) or that the GPU partition produces (output), through a GPU-delegate buffer handle: the partition then
+    /// reads / writes the device buffer directly. Any other buffer clears a previous device binding. Returns true when
+    /// the tensor is device-bound after the call.
+    /// </summary>
+    private bool BindDevice(SignatureRunner r, int tensorIndex, TensorBuffer buffer, bool isInput)
+    {
+        var sg = r.Subgraph;
+        bool wanted = buffer.ClMemory != 0 && _gpu != null && ReferenceEquals(buffer.ClEnvironment, _gpu.Environment)
+                      && ReferenceEquals(sg, _interpreter.PrimarySubgraph) && sg.Tensor(tensorIndex).Type == TfLiteType.Float32
+                      && buffer.Size >= sg.Tensor(tensorIndex).Bytes && (isInput ? OnlyGpuReads(sg, tensorIndex) : GpuProduces(sg, tensorIndex));
+        bool bound = _deviceBound.TryGetValue(tensorIndex, out var cur);
+        if (wanted && bound && cur == buffer.ClMemory) return true;
+        if (bound)
+        {
+            Check(_interpreter.SetBufferHandle(tensorIndex, TfLiteConstants.NullBufferHandle, _gpu!), "SetBufferHandle");
+            sg.Tensor(tensorIndex).DataIsStale = false;
+            _deviceBound.Remove(tensorIndex);
+        }
+        if (!wanted) return false;
+        int handle = _gpu!.RegisterBuffer(buffer.ClMemory, buffer.Size);
+        Check(_interpreter.SetBufferHandle(tensorIndex, handle, _gpu), "SetBufferHandle");
+        _deviceBound[tensorIndex] = buffer.ClMemory;
+        return true;
+    }
+
+    private bool OnlyGpuReads(Subgraph sg, int tensorIndex)
+    {
+        bool any = false;
+        foreach (int n in sg.ExecutionPlan)
+        {
+            var node = sg.NodeAndRegistration(n).node;
+            if (Array.IndexOf(node.Inputs, tensorIndex) < 0) continue;
+            if (node.Delegate != _gpu) return false;
+            any = true;
+        }
+        return any && !sg.Outputs.Contains(tensorIndex);
+    }
+
+    private bool GpuProduces(Subgraph sg, int tensorIndex)
+    {
+        foreach (int n in sg.ExecutionPlan)
+        {
+            var node = sg.NodeAndRegistration(n).node;
+            if (Array.IndexOf(node.Outputs, tensorIndex) >= 0) return node.Delegate == _gpu;
+        }
+        return false;
     }
 
     /// <summary>

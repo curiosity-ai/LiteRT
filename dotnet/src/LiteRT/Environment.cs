@@ -21,5 +21,34 @@ public sealed class Environment : IDisposable
         return a;
     }
 
-    public void Dispose() { }
+    private LiteRT.Gpu.Cl.GpuEnvironment? _gpu;
+    private readonly object _gpuLock = new();
+
+    /// <summary>
+    /// The OpenCL environment shared by this environment's OpenCL tensor buffers and GPU-accelerated compiled models
+    /// (upstream: the GPU environment held by LiteRtEnvironment). Created on first use.
+    /// </summary>
+    internal LiteRT.Gpu.Cl.GpuEnvironment GetGpuEnvironment(bool allowNonGpuDevices = false)
+    {
+        lock (_gpuLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_gpu == null && !LiteRT.Gpu.Cl.GpuEnvironment.IsOpenClAvailable) throw new LiteRT.Gpu.Cl.GpuException("OpenCL is not available.");
+            return _gpu ??= LiteRT.Gpu.Cl.GpuEnvironment.Create(allowNonGpuDevices);
+        }
+    }
+
+    internal bool HasGpuEnvironment => _gpu != null;
+
+    private bool _disposed;
+
+    public void Dispose()
+    {
+        lock (_gpuLock)
+        {
+            _disposed = true;
+            _gpu?.Dispose();
+            _gpu = null;
+        }
+    }
 }

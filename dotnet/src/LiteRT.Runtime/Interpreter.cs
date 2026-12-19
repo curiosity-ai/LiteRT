@@ -236,11 +236,14 @@ public sealed class SignatureRunner
 
     public TfLiteStatus AllocateTensors() => _subgraph.AllocateTensors();
 
+    /// <summary>Port of <c>SignatureRunner::SetAllowBufferHandleOutput</c>.</summary>
+    public bool AllowBufferHandleOutput { get; set; }
+
     /// <summary>Port of <c>SignatureRunner::Invoke</c>: outputs are made CPU-readable unless buffer handles are allowed.</summary>
     public TfLiteStatus Invoke()
     {
         var s = _subgraph.Invoke();
-        if (s != TfLiteStatus.Ok) return s;
+        if (s != TfLiteStatus.Ok || AllowBufferHandleOutput) return s;
         var outputs = _def.Outputs;
         for (int i = 0; i < outputs.Count; i++)
         {

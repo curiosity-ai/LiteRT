@@ -513,8 +513,13 @@ Correctness work that can be validated here (pocl):
 - [x] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc): the host copies flat
       BHWC floats into a device buffer and `bhwc_to_slices` / `slices_to_bhwc` kernels reorder them
       (`InferenceContext.ConverterSource`); non-float32 tensors are still widened / quantized on the host
-- [ ] OpenCL `TensorBuffer` type for `CompiledModel` (device buffers bound to inputs / outputs without a host round
-      trip; uses the delegate buffer-handle API already ported)
+- [x] OpenCL `TensorBuffer` for `CompiledModel`: `TensorBuffer.CreateManaged(env, OpenClBuffer, type)` allocates in the
+      `Environment`'s OpenCL context, which the GPU accelerator now shares. float32 tensors that only the GPU partition
+      reads, or that it produces, are bound through GPU-delegate buffer handles (`GpuDelegate.RegisterBuffer`,
+      `Interpreter.SetBufferHandle`; the converter kernels read / write the device buffer, outputs stay stale on the
+      CPU); other tensors are copied. Requirements list HostMemory first, then OpenClBuffer.
+      `OpenClBuffersRunOnTheDevice`, `OpenClBufferReadWrite`. Port note: upstream binds external buffers via
+      cl/api.h InferenceRunner objects; Lock / map of OpenCL buffers is not implemented (Read / Write)
 - [x] `max_delegated_partitions` > 1: golden `two_gpu_regions` (two GPU regions split by REVERSE_V2);
       `SeveralPartitionsAreDelegated` checks 1 -> the larger region only, 2 -> two delegate kernels, outputs match
 

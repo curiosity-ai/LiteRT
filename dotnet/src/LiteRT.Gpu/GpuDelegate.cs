@@ -33,9 +33,70 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
     private GpuEnvironment? _env;
     private readonly List<DelegateKernel> _kernels = [];
 
+    private readonly bool _sharedEnv;
+
     public GpuDelegate(GpuDelegateOptions? options = null) => _options = options ?? new GpuDelegateOptions();
 
+    /// <summary>
+    /// A delegate on an existing OpenCL environment (not disposed with the delegate), so device buffers created in
+    /// that environment can be bound to tensors (<see cref="RegisterBuffer"/>).
+    /// </summary>
+    public GpuDelegate(GpuDelegateOptions? options, GpuEnvironment sharedEnvironment) : this(options)
+    {
+        _env = sharedEnvironment;
+        _sharedEnv = true;
+    }
+
     public GpuEnvironment Environment => _env ??= GpuEnvironment.Create(_options.AllowNonGpuDevices);
+
+    // ---- buffer handles (TfLite buffer-handle API over OpenCL buffers) ----
+
+    private readonly Dictionary<int, (nint Memory, long Bytes)> _handles = [];
+    private int _nextHandle;
+
+    /// <summary>
+    /// Registers a device buffer of this delegate's OpenCL context holding a tensor's bytes in TfLite (BHWC) order and
+    /// returns a buffer handle for <c>Interpreter.SetBufferHandle</c>. A delegated partition then reads such an input
+    /// and writes such an output on the device, with no host copy; the tensor's CPU data is stale until
+    /// <c>EnsureTensorDataIsReadable</c>. Port note: upstream's OpenCL delegate binds external buffers through
+    /// cl/api.h (InferenceRunner::SetInputObject / SetOutputObject); the port uses the TfLite buffer-handle API.
+    /// The caller keeps the memory alive while the handle is in use.
+    /// </summary>
+    public int RegisterBuffer(nint clMemory, long bytes)
+    {
+        int h = _nextHandle++;
+        _handles[h] = (clMemory, bytes);
+        return h;
+    }
+
+    internal bool TryGetBuffer(TfLiteTensor t, out nint memory)
+    {
+        memory = 0;
+        if (t.Delegate != this || t.BufferHandle == TfLiteConstants.NullBufferHandle || t.Type != TfLiteType.Float32) return false;
+        if (!_handles.TryGetValue(t.BufferHandle, out var b) || b.Bytes < t.Bytes) return false;
+        memory = b.Memory;
+        return true;
+    }
+
+    public override unsafe TfLiteStatus CopyFromBufferHandle(TfLiteContext context, int bufferHandle, TfLiteTensor tensor)
+    {
+        if (!_handles.TryGetValue(bufferHandle, out var b) || b.Bytes < tensor.Bytes) return TfLiteStatus.DelegateDataNotFound;
+        if (tensor.Bytes > 0) Environment.Queue.EnqueueReadBuffer(b.Memory, tensor.Bytes, tensor.Data);
+        return TfLiteStatus.Ok;
+    }
+
+    public override unsafe TfLiteStatus CopyToBufferHandle(TfLiteContext context, int bufferHandle, TfLiteTensor tensor)
+    {
+        if (!_handles.TryGetValue(bufferHandle, out var b) || b.Bytes < tensor.Bytes) return TfLiteStatus.DelegateDataNotFound;
+        if (tensor.Bytes > 0) Environment.Queue.EnqueueWriteBuffer(b.Memory, tensor.Bytes, tensor.Data);
+        return TfLiteStatus.Ok;
+    }
+
+    public override void FreeBufferHandle(TfLiteContext context, ref int bufferHandle)
+    {
+        _handles.Remove(bufferHandle);
+        bufferHandle = TfLiteConstants.NullBufferHandle;
+    }
 
     /// <summary>Nodes the last Prepare delegated, and the reasons other nodes were rejected (for diagnostics).</summary>
     public IReadOnlyList<int> DelegatedNodes { get; private set; } = [];
@@ -102,18 +163,21 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
     {
         foreach (var k in _kernels) k.Dispose();
         _kernels.Clear();
-        _env?.Dispose();
+        if (!_sharedEnv) _env?.Dispose();
         _env = null;
+        _handles.Clear();
     }
 
     /// <summary>One delegated partition: its graph and inference context.</summary>
     private sealed class DelegateKernel : IDisposable
     {
         private readonly InferenceContext _context;
+        private readonly GpuDelegate _delegate;
         public InferenceContext Context => _context;
 
         public DelegateKernel(GpuDelegate d, TfLiteContext c, TfLiteDelegateParams p)
         {
+            _delegate = d;
             try
             {
                 var graph = ModelBuilder.BuildModel(c, p, d._options.EnableQuantizedInference, out var map);
@@ -129,7 +193,7 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
         {
             try
             {
-                _context.Run(c);
+                _context.Run(c, _delegate);
                 return TfLiteStatus.Ok;
             }
             catch (GpuException e)

@@ -55,6 +55,9 @@ public sealed unsafe class TensorBuffer : IDisposable
     private readonly bool _owned;
     private int _disposed;
 
+    private LiteRT.Gpu.Cl.ClBuffer? _cl;
+    private LiteRT.Gpu.Cl.GpuEnvironment? _clEnv;
+
     private TensorBuffer(RankedTensorType type, byte* data, long size, bool owned)
     {
         TensorType = type;
@@ -64,7 +67,52 @@ public sealed unsafe class TensorBuffer : IDisposable
     }
 
     public RankedTensorType TensorType { get; private set; }
-    public TensorBufferType BufferType => TensorBufferType.HostMemory;
+    public TensorBufferType BufferType => _cl != null ? TensorBufferType.OpenClBuffer : TensorBufferType.HostMemory;
+
+    /// <summary>
+    /// Port of <c>TensorBuffer::CreateManaged(env, buffer_type, tensor_type, size)</c>: host memory, or an OpenCL
+    /// buffer (<see cref="TensorBufferType.OpenClBuffer"/>) in the environment's OpenCL context holding the tensor's
+    /// bytes in TfLite order. OpenCL buffers are accessed with <see cref="Write{T}"/> / <see cref="Read{T}"/>
+    /// (upstream: Lock maps the buffer); bound to a GPU-accelerated compiled model they are read and written on the
+    /// device.
+    /// </summary>
+    public static TensorBuffer CreateManaged(Environment env, TensorBufferType bufferType, RankedTensorType type, long? bufferSize = null)
+    {
+        switch (bufferType)
+        {
+            case TensorBufferType.HostMemory:
+                return CreateManaged(type, bufferSize);
+            case TensorBufferType.OpenClBuffer:
+            {
+                long size = bufferSize ?? type.Bytes;
+                LiteRT.Gpu.Cl.GpuEnvironment gpu;
+                try { gpu = env.GetGpuEnvironment(allowNonGpuDevices: true); }
+                catch (LiteRT.Gpu.Cl.GpuException e) { throw new LiteRtException(LiteRtStatus.ErrorUnsupported, $"OpenCL is not available: {e.Message}"); }
+                var b = new TensorBuffer(type, null, size, false) { _clEnv = gpu };
+                b._cl = new LiteRT.Gpu.Cl.ClBuffer(gpu.Context, size);
+                b.ClearDevice();
+                return b;
+            }
+            default:
+                throw new LiteRtException(LiteRtStatus.ErrorUnsupported, $"Tensor buffer type {bufferType} is not supported.");
+        }
+    }
+
+    private void ClearDevice()
+    {
+        var zeros = new byte[checked((int)Size)];
+        _cl!.Write<byte>(_clEnv!.Queue, zeros);
+    }
+
+    /// <summary>The OpenCL memory object of an OpenCL buffer (0 for host buffers).</summary>
+    internal nint ClMemory => _cl?.Handle ?? 0;
+    internal LiteRT.Gpu.Cl.GpuEnvironment? ClEnvironment => _clEnv;
+
+    private void RequireHost(string what)
+    {
+        if (_cl != null)
+            throw new LiteRtException(LiteRtStatus.ErrorUnsupported, $"{what} needs host memory; use Read / Write on an OpenCL buffer.");
+    }
     public long Size { get; private set; }
     public long PackedSize => TensorType.Bytes;
 
@@ -84,7 +132,11 @@ public sealed unsafe class TensorBuffer : IDisposable
     internal byte* Pointer => _data;
 
     /// <summary>Port of <c>TensorBuffer::Lock</c>: a view over the buffer contents.</summary>
-    public Span<byte> AsBytes() => new(_data, checked((int)Size));
+    public Span<byte> AsBytes()
+    {
+        RequireHost("AsBytes");
+        return new(_data, checked((int)Size));
+    }
 
     public Span<T> AsSpan<T>() where T : unmanaged => MemoryMarshal.Cast<byte, T>(AsBytes());
 
@@ -94,6 +146,11 @@ public sealed unsafe class TensorBuffer : IDisposable
         var bytes = MemoryMarshal.AsBytes(data);
         if (bytes.Length > Size)
             throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Data ({bytes.Length} bytes) larger than buffer ({Size} bytes).");
+        if (_cl != null)
+        {
+            if (bytes.Length > 0) fixed (byte* p = bytes) _clEnv!.Queue.EnqueueWriteBuffer(_cl.Handle, bytes.Length, p);
+            return;
+        }
         bytes.CopyTo(AsBytes());
     }
 
@@ -101,10 +158,22 @@ public sealed unsafe class TensorBuffer : IDisposable
     public void Read<T>(Span<T> data) where T : unmanaged
     {
         var dst = MemoryMarshal.AsBytes(data);
+        if (_cl != null)
+        {
+            int n = (int)Math.Min(dst.Length, Size);
+            if (n > 0) fixed (byte* p = dst) _clEnv!.Queue.EnqueueReadBuffer(_cl.Handle, n, p);
+            return;
+        }
         AsBytes()[..Math.Min(dst.Length, (int)Size)].CopyTo(dst);
     }
 
-    public T[] ToArray<T>() where T : unmanaged => AsSpan<T>().ToArray();
+    public T[] ToArray<T>() where T : unmanaged
+    {
+        if (_cl == null) return AsSpan<T>().ToArray();
+        var r = new T[Size / sizeof(T)];
+        Read<T>(r);
+        return r;
+    }
 
     internal void Reshape(RankedTensorType type)
     {
@@ -140,5 +209,7 @@ public sealed unsafe class TensorBuffer : IDisposable
         ClearEvent();
         if (_owned && _data != null) NativeMemory.AlignedFree(_data);
         _data = null;
+        _cl?.Dispose();
+        _cl = null;
     }
 }

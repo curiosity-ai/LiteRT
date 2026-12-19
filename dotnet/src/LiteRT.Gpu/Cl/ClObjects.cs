@@ -227,6 +227,9 @@ public sealed class GpuEnvironment : IDisposable
         }
     }
 
+    /// <summary>Whether an OpenCL runtime library could be loaded.</summary>
+    public static bool IsOpenClAvailable => OpenCL.IsAvailable;
+
     /// <summary>Tries to create an environment; null when OpenCL or a suitable device is missing.</summary>
     public static GpuEnvironment? TryCreate(bool allowNonGpu = false)
     {

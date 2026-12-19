@@ -31,6 +31,41 @@ public class CompiledModelTests
         RunAndCompare(name, o, gpu: true);
     }
 
+    /// <summary>
+    /// OpenCL tensor buffers (TensorBuffer.CreateManaged(env, OpenClBuffer, ...)): tensors the GPU partition reads or
+    /// writes are bound on the device through buffer handles, others are copied; results match upstream. A later run
+    /// with host buffers unbinds them.
+    /// </summary>
+    [Theory]
+    [InlineData("e2e_cnn")]
+    [InlineData("e2e_mlp")]
+    [InlineData("e2e_attention")]
+    [InlineData("e2e_decoder")]
+    public void OpenClBuffersRunOnTheDevice(string name)
+    {
+        if (GpuClTests.Env() is not { } probe) return;
+        probe.Dispose();
+        var o = Options.Create();
+        o.HardwareAccelerators = HardwareAccelerator.Gpu | HardwareAccelerator.Cpu;
+        o.Gpu.AllowNonGpuDevices = true;
+        RunAndCompare(name, o, gpu: true, deviceBuffers: true);
+    }
+
+    [Fact]
+    public void OpenClBufferReadWrite()
+    {
+        if (GpuClTests.Env() is not { } probe) return;
+        probe.Dispose();
+        using var env = Environment.Create();
+        var type = new RankedTensorType(ElementType.Float32, new Layout([2, 3]));
+        using var b = TensorBuffer.CreateManaged(env, TensorBufferType.OpenClBuffer, type);
+        Assert.Equal(TensorBufferType.OpenClBuffer, b.BufferType);
+        Assert.Equal(new float[6], b.ToArray<float>());
+        b.Write<float>([1, 2, 3, 4, 5, 6]);
+        Assert.Equal([1f, 2, 3, 4, 5, 6], b.ToArray<float>());
+        Assert.Throws<LiteRtException>(() => b.AsBytes());
+    }
+
     [Fact]
     public void GpuOnlyWithoutDeviceOrSupportFails()
     {
@@ -46,7 +81,7 @@ public class CompiledModelTests
         Assert.False(compiled.IsGpuAccelerated);
     }
 
-    private static void RunAndCompare(string name, Options? options, bool gpu = false)
+    private static void RunAndCompare(string name, Options? options, bool gpu = false, bool deviceBuffers = false)
     {
         var io = Npz.Load(Golden(name + ".npz"));
         using var env = Environment.Create();
@@ -57,6 +92,16 @@ public class CompiledModelTests
 
         var inputs = compiled.CreateInputBuffers();
         var outputs = compiled.CreateOutputBuffers();
+        var hostInputs = inputs;
+        var hostOutputs = outputs;
+        if (deviceBuffers)
+        {
+            TensorBuffer Device(TensorBuffer h, TensorBufferRequirements req) =>
+                req.SupportedTypes.Contains(TensorBufferType.OpenClBuffer) ? TensorBuffer.CreateManaged(env, TensorBufferType.OpenClBuffer, h.TensorType) : h;
+            inputs = inputs.Select((h, i) => Device(h, compiled.GetInputBufferRequirements(i))).ToArray();
+            outputs = outputs.Select((h, i) => Device(h, compiled.GetOutputBufferRequirements(i))).ToArray();
+            Assert.Contains(inputs.Concat(outputs), b => b.BufferType == TensorBufferType.OpenClBuffer);
+        }
         // Signature inputs may be ordered differently from subgraph inputs: map via the tensor.
         var runner = compiled.Interpreter.GetSignatureRunner(model.GetSignature(0).Key == Model.DefaultSignatureKey ? null : model.GetSignature(0).Key)!;
         for (int i = 0; i < inputs.Length; i++)
@@ -66,6 +111,19 @@ public class CompiledModelTests
             inputs[i].Write<byte>(io[$"input_{subgraphInput}"].Data);
         }
         compiled.Run(inputs, outputs);
+        if (deviceBuffers)
+        {
+            // Run again on the same bindings, then once with host buffers (unbinds the device buffers).
+            compiled.Run(inputs, outputs);
+            int bound = compiled.Interpreter.Inputs.Concat(compiled.Interpreter.Outputs)
+                .Count(t => compiled.Interpreter.GetBufferHandle(t).BufferHandle != LiteRT.Runtime.TfLiteConstants.NullBufferHandle);
+            Assert.True(bound > 0, "no tensor was bound to a device buffer");
+            for (int i = 0; i < inputs.Length; i++)
+                if (!ReferenceEquals(inputs[i], hostInputs[i])) hostInputs[i].Write<float>(inputs[i].ToArray<float>());
+            compiled.Run(hostInputs, hostOutputs);
+            for (int o = 0; o < outputs.Length; o++)
+                Assert.Equal(outputs[o].ToArray<float>(), hostOutputs[o].ToArray<float>());
+        }
         for (int o = 0; o < outputs.Length; o++)
         {
             var t = runner.OutputTensor(o);
@@ -77,7 +135,7 @@ public class CompiledModelTests
                 Assert.True(Math.Abs(expected[k] - actual[k]) < (gpu ? 2e-4 * Math.Max(1, Math.Abs(expected[k])) : 1e-4), $"{name}[{k}]: {expected[k]} vs {actual[k]}");
         }
         Assert.True(compiled.LastInferenceDurationNanoseconds > 0);
-        foreach (var b in inputs.Concat(outputs)) b.Dispose();
+        foreach (var b in inputs.Concat(outputs).Concat(hostInputs).Concat(hostOutputs).Distinct()) b.Dispose();
     }
 
     [Fact]

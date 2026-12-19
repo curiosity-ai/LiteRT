@@ -195,12 +195,21 @@ public sealed unsafe class InferenceContext : IDisposable
         public int X = x, Y = y, Z = z, W = w;
     }
 
-    /// <summary>Uploads the partition inputs, runs every operation, downloads the outputs into the TfLite tensors.</summary>
-    public void Run(TfLiteContext context)
+    /// <summary>
+    /// Uploads the partition inputs, runs every operation, downloads the outputs into the TfLite tensors. Inputs and
+    /// outputs bound to device buffers of <paramref name="owner"/> (buffer handles) are read / written on the device.
+    /// </summary>
+    public void Run(TfLiteContext context, GpuDelegate? owner = null)
     {
         foreach (var b in _inputs)
         {
-            b.Flat.Write(_env.Queue, HostFloats(context.GetTensor(b.TensorIndex)));
+            var t = context.GetTensor(b.TensorIndex);
+            if (owner != null && owner.TryGetBuffer(t, out nint external)) b.Converter.SetMemory(0, external);
+            else
+            {
+                b.Converter.SetMemory(0, b.Flat.Handle);
+                b.Flat.Write(_env.Queue, HostFloats(t));
+            }
             Convert(b);
         }
         foreach (var (op, kernel) in _ops)
@@ -211,8 +220,17 @@ public sealed unsafe class InferenceContext : IDisposable
         }
         foreach (var b in _outputs)
         {
-            Convert(b);
             var t = context.GetTensor(b.TensorIndex);
+            if (owner != null && owner.TryGetBuffer(t, out nint external))
+            {
+                // Written on the device only: CPU readers go through EnsureTensorDataIsReadable.
+                b.Converter.SetMemory(1, external);
+                Convert(b);
+                t.DataIsStale = true;
+                continue;
+            }
+            b.Converter.SetMemory(1, b.Flat.Handle);
+            Convert(b);
             if (t.Type == TfLiteType.Float32)
             {
                 b.Flat.Read(_env.Queue, t.AsSpan<float>());
@@ -222,6 +240,7 @@ public sealed unsafe class InferenceContext : IDisposable
             b.Flat.Read(_env.Queue, host);
             StoreHost(host, t);
         }
+        if (owner != null) _env.Queue.WaitForCompletion();
     }
 
     private Span<float> Scratch(long n)

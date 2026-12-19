@@ -1466,6 +1466,34 @@ def _():
     return m.build(), [qb, qs]
 
 
+@case("densify_fc")
+def _():
+    m = tf.keras.Sequential([tf.keras.Input((16,), batch_size=2), tf.keras.layers.Dense(32, activation="relu"),
+                             tf.keras.layers.Dense(8)])
+    for layer in m.layers:
+        w, b = layer.get_weights()
+        layer.set_weights([w * (RNG.uniform(size=w.shape) < 0.15), b])
+    conv = tf.lite.TFLiteConverter.from_keras_model(m)
+    conv.optimizations = [tf.lite.Optimize.EXPERIMENTAL_SPARSITY]
+    return conv.convert(), [randn(2, 16)]
+
+
+@case("fake_quant")
+def _():
+    from ai_edge_litert import schema_py_generated as fb
+    m = hand_model()
+    x = m.input("x", [3, 50], np.float32)
+    outs = []
+    for i, (lo, hi, bits) in enumerate([(-1.0, 2.5, 8), (-0.3, 0.7, 4), (0.0, 6.0, 8)]):
+        o = m.tensor(f"o{i}", [3, 50], np.float32)
+        opt = fb.FakeQuantOptionsT()
+        opt.min, opt.max, opt.numBits = lo, hi, bits
+        m.op("FAKE_QUANT", [x], [o], "FakeQuantOptions", opt)
+        outs.append(o)
+    m.output(*outs)
+    return m.build(), [randn(3, 50, scale=2.0)]
+
+
 # ---------------------------------------------------------------- recurrent
 @case("while_keras_lstm_seq")
 def _():

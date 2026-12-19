@@ -560,6 +560,12 @@ public static class BuiltinOptionsParser
                 if (!o.IsNull) { p.Seed = o.Seed; p.Seed2 = o.Seed2; }
                 return p;
             }
+            case BuiltinOperator.FakeQuant:
+            {
+                var o = op.BuiltinOptionsAsFakeQuantOptions;
+                return o.IsNull ? new TfLiteFakeQuantParams()
+                    : new TfLiteFakeQuantParams { Min = o.Min, Max = o.Max, NumBits = o.NumBits, NarrowRange = o.NarrowRange };
+            }
             case BuiltinOperator.SkipGram:
             {
                 var o = op.BuiltinOptionsAsSkipGramOptions;

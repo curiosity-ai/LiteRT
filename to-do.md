@@ -42,7 +42,8 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] Resource variables (VAR_HANDLE, READ/ASSIGN_VARIABLE; shared per-interpreter `InterpreterResources`)
 - [x] Control flow subgraphs (WHILE static/dynamic incl. read-only-input elision, IF static/dynamic, CALL_ONCE)
 - [ ] STABLEHLO_COMPOSITE; WHILE lazy preparation (`ShouldOptimizeMemoryForLargeTensors`)
-- [ ] Sparse tensors (DENSIFY, sparse FC)
+- [x] DENSIFY (FormatConverter sparse→dense: CSR / dense levels, block maps; float / fp16 / int8)
+- [ ] Sparse FULLY_CONNECTED kernels (int8 / float sparse weights without DENSIFY)
 - [x] String tensors (`string_util`): `StringUtil` / `DynamicBuffer`; string paths of RESHAPE, SQUEEZE, GATHER,
   GATHER_ND, TILE, SLICE, STRIDED_SLICE, FILL, EQUAL / NOT_EQUAL (golden `string_*`)
 - [~] External buffers / buffers beyond 2 GB (`Buffer.offset/size` handled; `external_buffer` not)
@@ -122,6 +123,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] RFFT2D, COMPLEX_ABS, REAL, IMAG
 - [x] BITCAST, BITWISE_XOR, RIGHT_SHIFT
 - [x] DILATE, REDUCE_WINDOW (goldens from hand-built models: `tools/golden/hand_model.py`)
+- [x] FAKE_QUANT (NudgeQuantizationRange / FakeQuantizeArray)
 
 ### 3b. Quantized (int8 / uint8 / int16) — bit-exact
 - [x] QUANTIZE (float→int8/uint8/int16, requantize), DEQUANTIZE (int8/uint8/int16/fp16)
@@ -232,7 +234,7 @@ Vulkan). Plan:
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 902 passing.
+- `dotnet test` → 910 passing.
 
 ## Performance status (CPU)
 

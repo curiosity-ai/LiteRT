@@ -166,3 +166,6 @@ public enum TfLiteCombinerType { Sum = 0, Mean = 1, Sqrtn = 2 }
 
 /// <summary>Port of <c>TfLiteEmbeddingLookupSparseParams</c>.</summary>
 public sealed class TfLiteEmbeddingLookupSparseParams { public TfLiteCombinerType Combiner; }
+
+/// <summary>Port of <c>TfLiteFakeQuantParams</c>.</summary>
+public sealed class TfLiteFakeQuantParams { public float Min, Max; public int NumBits; public bool NarrowRange; }

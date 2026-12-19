@@ -86,6 +86,8 @@ public sealed partial class BuiltinOpResolver
         add(BuiltinOperator.Bucketize, SegmentKernels.RegisterBucketize());
         add(BuiltinOperator.Unique, UniqueKernel.Register());
         add(BuiltinOperator.Hashtable, HashtableKernels.RegisterHashtable());
+        add(BuiltinOperator.Densify, SparseKernels.RegisterDensify());
+        add(BuiltinOperator.FakeQuant, SparseKernels.RegisterFakeQuant());
         add(BuiltinOperator.HashtableLookup, TextKernels.RegisterHashtableLookup());
         add(BuiltinOperator.SkipGram, TextKernels.RegisterSkipGram());
         add(BuiltinOperator.LshProjection, TextKernels.RegisterLshProjection());

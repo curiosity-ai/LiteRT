@@ -1171,13 +1171,26 @@ def _():
     return convert_keras(m), [randn(1, 4, 7)]
 
 
-def _tf_keras_lstm(batch, time, feat, units, **kw):
+def _tf_keras_lstm(batch, time, feat, units, dynamic_range=False, **kw):
     import tf_keras
     m = tf_keras.Sequential([tf_keras.Input((time, feat), batch_size=batch), tf_keras.layers.LSTM(units, **kw)])
     for w in m.weights:  # non-trivial biases / recurrent weights
         w.assign(RNG.standard_normal(w.shape).astype(np.float32) * 0.4)
     conv = tf.lite.TFLiteConverter.from_keras_model(m)
+    if dynamic_range:
+        conv.optimizations = [tf.lite.Optimize.DEFAULT]
     return conv.convert()
+
+
+@case("hybrid_lstm_seq")
+def _():
+    INVOKES["hybrid_lstm_seq"] = 2
+    return _tf_keras_lstm(3, 6, 40, 36, dynamic_range=True, return_sequences=True), [randn(3, 6, 40)]
+
+
+@case("hybrid_lstm_last")
+def _():
+    return _tf_keras_lstm(2, 4, 48, 40, dynamic_range=True), [randn(2, 4, 48)]
 
 
 @case("lstm_seq")

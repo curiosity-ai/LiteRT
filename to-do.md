@@ -392,6 +392,14 @@ CPU: closing the XNNPACK gap (in progress)
       T=4); TRANSPOSE whose output's second-innermost axis is the input's contiguous one (attention K^T, [B,T,H,D] ->
       [B,H,D,T]) as a blocked batched 2-D transpose instead of a strided gather (17 -> 13 us at T=4; T=1 24 -> 17 us).
       `TransposeTests` checks every rank-3 / rank-4 permutation. transformer T=4 1.11x -> 0.99x
+- Full interleaved rerun after these changes (best of 3, ratio C# / XNNPACK; rechecked outliers in parentheses):
+  T=1: every model at or below 1.05x (f_efficientnet_b0 1.00x, transformer 1.05x, mobilenet_v2 1.03x; the rest
+  0.05-0.98x). T=4: 18 of 23 within 5% before the reduction / transpose change; transformer then 0.99x. Still behind
+  at T=4: mobilenet_v2_int8 1.10-1.29x (the port's own time swings 1.20-1.46 ms run to run here, XNNPACK 1.08-1.12),
+  h_mobilenet_v3_small 1.08-1.12x, mobilenet_v2 1.07-1.09x, h_nasnet_mobile 1.04-1.07x. Isolated T=4 layers of
+  mobilenet_v2_int8 sum to 0.94 ms (below XNNPACK's whole model); the rest is running them in sequence (data moving
+  between cores) and fork-join. Two tasks per thread for the channel-split int8 depthwise (to rebalance under VM
+  scheduling noise) was slower and dropped
 - Investigated, not adopted: int8 depthwise on small maps (6x6x672, 3x3x1152 with 5x5 filters): pixel-major across
   eight channel blocks (more vpdpwssd chains), channel-block groups outermost to keep the ring in L1, both no faster
   (~1 ns per vpdpwssd either way); these layers are already faster than XNNPACK's

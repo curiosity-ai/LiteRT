@@ -15,6 +15,35 @@ public class CompiledModelTests
     [InlineData("concat")]
     public void RunMatchesUpstream(string name) => RunAndCompare(name, null);
 
+    /// <summary>Model::GetInputTensorType / GetOutputTensorType (from the flatbuffer) agree with the compiled model's
+    /// tensors, by index and by name.</summary>
+    [Theory]
+    [InlineData("e2e_cnn")]
+    [InlineData("e2e_attention")]
+    [InlineData("concat")]
+    public void ModelTensorTypesMatchCompiledModel(string name)
+    {
+        using var model = Model.CreateFromFile(Golden(name + ".tflite"));
+        using var compiled = CompiledModel.Create(Environment.Create(), model, HardwareAccelerator.Cpu);
+        var sig = model.GetSignature(0);
+        for (int i = 0; i < sig.InputNames.Count; i++)
+        {
+            var expected = compiled.GetInputTensorType(0, i);
+            Assert.Equal(expected.ElementType, model.GetInputTensorType(0, i).ElementType);
+            Assert.Equal(expected.Layout.Dimensions, model.GetInputTensorType(0, i).Layout.Dimensions);
+            Assert.Equal(expected.Layout.Dimensions, model.GetInputTensorType(0, sig.InputNames[i]).Layout.Dimensions);
+        }
+        for (int i = 0; i < sig.OutputNames.Count; i++)
+        {
+            var expected = compiled.GetOutputTensorType(0, i);
+            Assert.Equal(expected.ElementType, model.GetOutputTensorType(0, i).ElementType);
+            Assert.Equal(expected.Layout.Dimensions, model.GetOutputTensorType(0, i).Layout.Dimensions);
+            Assert.Equal(expected.Layout.Dimensions, model.GetOutputTensorType(0, sig.OutputNames[i]).Layout.Dimensions);
+        }
+        Assert.Throws<LiteRtException>(() => model.GetInputTensorType(0, sig.InputNames.Count));
+        Assert.Throws<LiteRtException>(() => model.GetOutputTensorType(0, "no such output"));
+    }
+
     /// <summary>The GPU accelerator (OpenCL; pocl's CPU device in containers) through the CompiledModel API.</summary>
     [Theory]
     [InlineData("e2e_cnn")]

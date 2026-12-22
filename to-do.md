@@ -256,6 +256,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 
 - [x] `Environment`, `Model`, `Signature`, `CompiledModel` (CPU accelerator),
       `TensorBuffer` (host memory), `Options` / `CpuOptions` (num threads)
+- [x] `Model.Get{Input,Output}TensorType` (by index and by name, read from the flatbuffer without compiling, like
+      `litert::Model`; the LiteRT-LM vision executor reads signature shapes with them)
 - [x] `TensorBufferRequirements` (Create / CreateWithAlignment / Join), all `TensorBufferType` values,
       `CompiledModel.Get{Input,Output}BufferRequirements` (host memory, tensor size, 64-byte alignment), `Event`
       (managed host events, pollable sync-fence fds), buffer events, `RunAsync` (CPU: waits on input events, runs

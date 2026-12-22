@@ -84,5 +84,50 @@ public sealed class Model : IDisposable
         return i >= 0 ? i : throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Signature '{key}' not found.");
     }
 
+    /// <summary>Port of <c>Model::GetInputTensorType(signature_index, input_index)</c>: the type of a signature input
+    /// as the flatbuffer declares it (no compilation needed).</summary>
+    public RankedTensorType GetInputTensorType(int signatureIndex, int inputIndex)
+    {
+        var sig = SignatureAt(signatureIndex);
+        if ((uint)inputIndex >= (uint)sig.Inputs.Count) throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Input index out of bounds");
+        return TensorTypeOf(sig.SubgraphIndex, sig.Inputs[inputIndex].Index);
+    }
+
+    /// <summary>Port of <c>Model::GetInputTensorType(signature_index, input_name)</c>.</summary>
+    public RankedTensorType GetInputTensorType(int signatureIndex, string inputName)
+    {
+        var sig = SignatureAt(signatureIndex);
+        foreach (var (name, index) in sig.Inputs)
+            if (name == inputName) return TensorTypeOf(sig.SubgraphIndex, index);
+        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Input '{inputName}' not found.");
+    }
+
+    /// <summary>Port of <c>Model::GetOutputTensorType(signature_index, output_index)</c>.</summary>
+    public RankedTensorType GetOutputTensorType(int signatureIndex, int outputIndex)
+    {
+        var sig = SignatureAt(signatureIndex);
+        if ((uint)outputIndex >= (uint)sig.Outputs.Count) throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Output index out of bounds");
+        return TensorTypeOf(sig.SubgraphIndex, sig.Outputs[outputIndex].Index);
+    }
+
+    /// <summary>Port of <c>Model::GetOutputTensorType(signature_index, output_name)</c>.</summary>
+    public RankedTensorType GetOutputTensorType(int signatureIndex, string outputName)
+    {
+        var sig = SignatureAt(signatureIndex);
+        foreach (var (name, index) in sig.Outputs)
+            if (name == outputName) return TensorTypeOf(sig.SubgraphIndex, index);
+        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Output '{outputName}' not found.");
+    }
+
+    private Signature SignatureAt(int index) =>
+        (uint)index < (uint)_signatures.Count ? _signatures[index]
+            : throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, $"Signature index {index} out of range.");
+
+    private RankedTensorType TensorTypeOf(int subgraph, int tensor)
+    {
+        var t = FlatBuffer.Model.Subgraphs[subgraph].Tensors[tensor];
+        return new RankedTensorType((ElementType)TfLiteTypeExtensions.FromSchema(t.Type), new Layout(t.Shape.ToArray()));
+    }
+
     public void Dispose() => FlatBuffer.Dispose();
 }

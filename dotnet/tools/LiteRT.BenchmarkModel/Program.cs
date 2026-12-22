@@ -12,8 +12,10 @@ string? graph = null;
 int numThreads = 1, numRuns = 50, warmup = 1;
 double warmupMinSecs = 0.5, minSecs = 1.0, maxSecs = 150;
 bool profile = false;
+string? signature = null;
 foreach (var a in args)
 {
+    if (a.StartsWith("--signature=")) signature = a[12..];
     if (a.StartsWith("--graph=")) graph = a[8..];
     else if (a.StartsWith("--num_threads=")) numThreads = int.Parse(a[14..]);
     else if (a.StartsWith("--num_runs=")) numRuns = int.Parse(a[11..]);
@@ -34,23 +36,29 @@ var initSw = Stopwatch.StartNew();
 using var model = FlatBufferModel.BuildFromFile(graph);
 var reporter = new DefaultErrorReporter { WriteToStderr = true };
 using var interpreter = new InterpreterBuilder(model, new BuiltinOpResolver(), reporter).SetNumThreads(numThreads).Build();
-if (interpreter.AllocateTensors() != TfLiteStatus.Ok) return 2;
+// --signature=KEY times that signature's subgraph instead of the primary one (inputs: deterministic pseudo-random data;
+// integer inputs are zero so that token ids and positions stay in range).
+var runner = signature is null ? null : interpreter.GetSignatureRunner(signature) ?? throw new ArgumentException($"No signature {signature}");
+if ((runner?.AllocateTensors() ?? interpreter.AllocateTensors()) != TfLiteStatus.Ok) return 2;
+Func<TfLiteStatus> invoke = runner is null ? interpreter.Invoke : runner.Invoke;
 double initMs = initSw.Elapsed.TotalMilliseconds;
 
 // Fill inputs with deterministic pseudo-random data.
 var rng = new Random(42);
-for (int i = 0; i < interpreter.Inputs.Count; i++)
+int numInputs = runner?.InputCount ?? interpreter.Inputs.Count;
+for (int i = 0; i < numInputs; i++)
 {
-    var t = interpreter.InputTensor(i);
+    var t = runner?.InputTensor(i) ?? interpreter.InputTensor(i);
+    if (runner is not null && t.Type is TfLiteType.Int32 or TfLiteType.Int64) { t.AsBytes().Clear(); continue; }
     if (t.Type == TfLiteType.Float32) { var s = t.AsSpan<float>(); for (int k = 0; k < s.Length; k++) s[k] = (float)(rng.NextDouble() * 2 - 1); }
     else rng.NextBytes(t.AsBytes());
 }
 
 var firstSw = Stopwatch.StartNew();
-if (interpreter.Invoke() != TfLiteStatus.Ok) return 3;
+if (invoke() != TfLiteStatus.Ok) return 3;
 double firstMs = firstSw.Elapsed.TotalMilliseconds;
 var warmSw = Stopwatch.StartNew();
-for (int i = 0; i < warmup || warmSw.Elapsed.TotalSeconds < warmupMinSecs; i++) interpreter.Invoke();
+for (int i = 0; i < warmup || warmSw.Elapsed.TotalSeconds < warmupMinSecs; i++) invoke();
 
 // Preallocated so the timing loop itself allocates nothing (allocations per invoke are reported below).
 var buffer = new double[Math.Max(numRuns, 1 << 20)];
@@ -61,7 +69,7 @@ var runSw = Stopwatch.StartNew();
 while ((count < numRuns || runSw.Elapsed.TotalSeconds < minSecs) && runSw.Elapsed.TotalSeconds < maxSecs && count < buffer.Length)
 {
     long t0 = Stopwatch.GetTimestamp();
-    interpreter.Invoke();
+    invoke();
     buffer[count++] = Stopwatch.GetElapsedTime(t0).TotalMicroseconds;
 }
 long allocPerRun = (GC.GetTotalAllocatedBytes(true) - alloc0) / count;
@@ -79,13 +87,13 @@ Console.WriteLine($"Arena: {arena / 1024.0 / 1024.0:F3} MB, persistent arena: {p
 if (profile)
 {
     // Per-op times from real invokes, recorded by a BufferedProfiler (like benchmark_model's op profiling).
-    var plan = interpreter.ExecutionPlan;
-    var sg = interpreter.PrimarySubgraph;
+    var sg = runner?.Subgraph ?? interpreter.PrimarySubgraph;
+    var plan = sg.ExecutionPlan;
     int profRuns = Math.Max(10, Math.Min(numRuns, 200));
     var profiler = new LiteRT.Runtime.Profiling.BufferedProfiler((uint)((plan.Count + 4) * profRuns + 16), allowDynamicBufferIncrease: true);
     interpreter.SetProfiler(profiler);
     profiler.StartProfiling();
-    for (int r = 0; r < profRuns; r++) interpreter.Invoke();
+    for (int r = 0; r < profRuns; r++) invoke();
     profiler.StopProfiling();
     interpreter.SetProfiler(null);
     var perOp = new Dictionary<string, (double us, int count)>();

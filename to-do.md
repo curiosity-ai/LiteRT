@@ -645,6 +645,9 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
 - [ ] NPU / vendor dispatch API (likely out of scope; evaluate)
 - [ ] Tensor API (`tensor/`) graph-building port (optional)
 - [ ] Model metadata / signature tooling
+- [x] Models stored in a byte range of a larger file (`FlatBufferModel.BuildFromFile(path, offset, length)`,
+      `Model.CreateFromFile(path, offset, length)`): port of `BuildFromAllocation(MMAPAllocation(path, offset, length))`,
+      used by the LiteRT-LM port (curiosity-ai/LiteRT-LM) for the sections of a `.litertlm` file
 
 ---
 

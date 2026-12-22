@@ -44,6 +44,29 @@ public sealed unsafe class FlatBufferModel : IDisposable
         return new FlatBufferModel(p, info.Length, mmf, view, false);
     }
 
+    /// <summary>
+    /// A model stored at <paramref name="offset"/> in a larger file (port of
+    /// <c>BuildFromAllocation(MMAPAllocation(path, offset, length))</c>, which LiteRT-LM uses for the sections of a
+    /// .litertlm file): the range is memory-mapped, and buffer offsets in the model are relative to its start.
+    /// </summary>
+    public static FlatBufferModel BuildFromFile(string path, long offset, long length)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists) throw new FileNotFoundException("Model file not found.", path);
+        if (offset < 0 || length < 0 || offset > info.Length || length > info.Length - offset)
+            throw new ArgumentOutOfRangeException(nameof(offset), $"The range [{offset}, {offset + length}) is outside the {info.Length}-byte file.");
+        var mmf = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+        var view = mmf.CreateViewAccessor(offset, length, MemoryMappedFileAccess.Read);
+        byte* p = null;
+        view.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
+        p += view.PointerOffset;
+        return new FlatBufferModel(p, length, mmf, view, false);
+    }
+
+    /// <summary><see cref="BuildFromFile(string, long, long)"/> followed by the model verifier.</summary>
+    public static FlatBufferModel VerifyAndBuildFromFile(string path, long offset, long length) =>
+        VerifyOrDispose(BuildFromFile(path, offset, length));
+
     /// <summary>Port of <c>FlatBufferModel::BuildFromBuffer</c>; copies into aligned native memory.</summary>
     public static FlatBufferModel BuildFromBuffer(ReadOnlySpan<byte> buffer)
     {

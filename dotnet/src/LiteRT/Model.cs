@@ -65,6 +65,10 @@ public sealed class Model : IDisposable
 
     /// <summary>Directory of the model file (upstream <c>model_directory_</c>): relative external weight paths resolve against it.</summary>
     public string? Directory { get; private init; }
+    /// <summary>A model stored in the byte range [offset, offset + length) of a file (e.g. a .litertlm section).</summary>
+    public static Model CreateFromFile(string path, long offset, long length) =>
+        new(FlatBufferModel.VerifyAndBuildFromFile(path, offset, length)) { Directory = Path.GetDirectoryName(Path.GetFullPath(path)) };
+
     public static Model CreateFromBuffer(ReadOnlySpan<byte> buffer) => new(FlatBufferModel.VerifyAndBuildFromBuffer(buffer));
 
     public IReadOnlyList<Signature> Signatures => _signatures;

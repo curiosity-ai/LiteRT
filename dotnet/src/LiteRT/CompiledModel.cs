@@ -178,6 +178,34 @@ public sealed unsafe class CompiledModel : IDisposable
         return Enumerable.Range(0, r.OutputCount).Select(i => TensorBuffer.CreateManaged(TypeOf(r.OutputTensor(i)))).ToArray();
     }
 
+    private TfLiteTensor NamedInput(string signatureKey, string inputName) =>
+        Runner(_model.GetSignatureIndex(signatureKey)).InputTensor(inputName)
+        ?? throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Input '{inputName}' not found in signature '{signatureKey}'.");
+
+    private TfLiteTensor NamedOutput(string signatureKey, string outputName) =>
+        Runner(_model.GetSignatureIndex(signatureKey)).OutputTensor(outputName)
+        ?? throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Output '{outputName}' not found in signature '{signatureKey}'.");
+
+    /// <summary>Port of <c>CompiledModel::GetInputTensorType(signature_key, input_name)</c>.</summary>
+    public RankedTensorType GetInputTensorType(string signatureKey, string inputName)
+    {
+        AllocateIfNeeded();
+        return TypeOf(NamedInput(signatureKey, inputName));
+    }
+
+    /// <summary>Port of <c>CompiledModel::GetOutputTensorType(signature_key, output_name)</c>.</summary>
+    public RankedTensorType GetOutputTensorType(string signatureKey, string outputName)
+    {
+        AllocateIfNeeded();
+        return TypeOf(NamedOutput(signatureKey, outputName));
+    }
+
+    /// <summary>Port of <c>CompiledModel::CreateInputBuffer(signature_key, input_name)</c>.</summary>
+    public TensorBuffer CreateInputBuffer(string signatureKey, string inputName) => TensorBuffer.CreateManaged(GetInputTensorType(signatureKey, inputName));
+
+    /// <summary>Port of <c>CompiledModel::CreateOutputBuffer(signature_key, output_name)</c>.</summary>
+    public TensorBuffer CreateOutputBuffer(string signatureKey, string outputName) => TensorBuffer.CreateManaged(GetOutputTensorType(signatureKey, outputName));
+
     public TensorBuffer[] CreateInputBuffers(string signatureKey) => CreateInputBuffers(_model.GetSignatureIndex(signatureKey));
     public TensorBuffer[] CreateOutputBuffers(string signatureKey) => CreateOutputBuffers(_model.GetSignatureIndex(signatureKey));
 

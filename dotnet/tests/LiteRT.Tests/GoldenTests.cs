@@ -45,7 +45,20 @@ public class GoldenTests(ITestOutputHelper output)
     [MemberData(nameof(Cases))]
     public void FastRequantizationMatchesUpstream(string name) => RunCase(name, numThreads: 2, exact: false);
 
-    private unsafe void RunCase(string name, int numThreads, bool exact = true)
+    /// <summary>
+    /// Dynamic-range models whose fully connected layers XNNPACK runs dynamically quantized (qd8 activations): by
+    /// default the port reproduces that arithmetic, so its float outputs match <c>output_xnnpack_*</c> to the usual
+    /// float tolerance (not just within the builtin kernels' quantization noise).
+    /// </summary>
+    [Theory]
+    [InlineData("fc_int4_hybrid")]
+    [InlineData("hybrid_fc")]
+    [InlineData("hybrid_fc_zero_row")]
+    [InlineData("hybrid_e2e_decoder")]
+    [InlineData("sparse_fc_hybrid")]
+    public void DynamicQuantizationMatchesXnnpack(string name) => RunCase(name, numThreads: 2, exact: false, againstXnnpack: true);
+
+    private unsafe void RunCase(string name, int numThreads, bool exact = true, bool againstXnnpack = false)
     {
         var io = Npz.Load(CasePath(name, ".npz"));
         using var model = FlatBufferModel.BuildFromFile(CasePath(name, ".tflite"));
@@ -87,6 +100,11 @@ public class GoldenTests(ITestOutputHelper output)
             var expected = io[$"output_{o}"];
             var actual = interpreter.OutputTensor(o);
             Assert.Equal(expected.Shape, actual.Dims);
+            if (againstXnnpack)
+            {
+                Compare(name, o, io[$"output_xnnpack_{o}"], actual, 0);
+                continue;
+            }
             if (!exact && expected.Kind is 'i' or 'u' && actual.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
             {
                 CompareWithinLsb(name, o, expected, actual, "builtin kernels", BuiltinTolerance.GetValueOrDefault(name, 1));

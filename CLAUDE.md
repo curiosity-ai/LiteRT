@@ -15,6 +15,9 @@ lives entirely under `dotnet/`. The task backlog and phase plan are in
    int8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / SUB / MUL requantize like XNNPACK (upstream's default CPU
    path): `(float)acc · scale`, round half to even. That matches XNNPACK exactly and stays within one
    quantization step per op of the builtin kernels. Other quantized kernels are bit-exact in both modes.
+   Likewise by default float-input FULLY_CONNECTED with constant int8/int4/int2 weights (dynamic range) quantizes its
+   activations per row like XNNPACK (qd8), and float SUM/MEAN over rows adds in XNNPACK's rsum order; exact mode runs
+   the builtin hybrid kernels and upstream's summation order.
 2. **Performance** — comparable to upstream CPU kernels. Use `Vector128/256/512<T>`,
    `System.Numerics.Tensors.TensorPrimitives`, hardware intrinsics (AVX2/AVX-512/
    AdvSimd) and multithreading; avoid allocations on the `Invoke` hot path.

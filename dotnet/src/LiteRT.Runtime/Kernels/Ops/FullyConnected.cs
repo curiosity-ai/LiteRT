@@ -16,6 +16,8 @@ public static unsafe class FullyConnectedKernel
         public nint PackedSource;
         public QuantGemmData? Quant;
         public HybridGemmData? Hybrid;
+        /// <summary>XNNPACK's dynamically quantized path (FullyConnectedQd8), the default for hybrid nodes.</summary>
+        public FullyConnectedQd8.Data? Qd8;
         public bool Int16, Int16Acc32;
         public int ActMin, ActMax;
         public FullyConnected4Bit.Data? Op4Bit;
@@ -33,6 +35,7 @@ public static unsafe class FullyConnectedKernel
             Packed.Dispose();
             Quant?.Dispose();
             Hybrid?.Dispose();
+            Qd8?.Dispose();
             Op4Bit?.Dispose();
             Blockwise?.Dispose();
             Sparse?.Dispose();
@@ -158,6 +161,17 @@ public static unsafe class FullyConnectedKernel
             EnsureMsg(!PackedInt.IsPacked(filter.Type), "Sparse int4 / int2 FULLY_CONNECTED filters are not supported.");
             data.Sparse = new SparseFullyConnected.Data();
             SparseFullyConnected.Prepare(context, p, input, filter, bias, output, numUnits, data.Sparse);
+            return context.ResizeTensor(output, OutputShape(p, input, filter, batchSize));
+        }
+        data.Qd8?.Dispose();
+        data.Qd8 = null;
+        if (isHybrid && FullyConnectedQd8.Applies(context, input, filter))
+        {
+            if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Float32);
+            output.Type = TfLiteType.Float32;
+            var int8Filter = PackedInt.IsPacked(filter.Type) ? UnpackedFilter(filter, data) : filter;
+            data.Qd8 = new FullyConnectedQd8.Data();
+            FullyConnectedQd8.Prepare(int8Filter, data.Qd8);
             return context.ResizeTensor(output, OutputShape(p, input, filter, batchSize));
         }
         bool use4Bit = isHybrid && FullyConnected4Bit.Applies(input, filter, batchSize, numUnits);
@@ -363,6 +377,11 @@ public static unsafe class FullyConnectedKernel
             var o = output.AsSpan<float>();
             int units = filter.Dims[0];
             for (int i = 0; i < o.Length; i++) o[i] = bias != null ? ((float*)bias.Data)[i % units] : 0f;
+            return TfLiteStatus.Ok;
+        }
+        if (data.Qd8 != null)
+        {
+            FullyConnectedQd8.Eval(context, p, input, bias, output, data.Qd8);
             return TfLiteStatus.Ok;
         }
         if (data.Hybrid != null && filter.Type != TfLiteType.Float32 && input.Type == TfLiteType.Float32)

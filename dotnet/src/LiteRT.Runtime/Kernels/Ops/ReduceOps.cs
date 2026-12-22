@@ -1,6 +1,10 @@
 // Ports of tflite/kernels/reduce.cc (MEAN, SUM, REDUCE_MAX/MIN/PROD/ANY/ALL for float/int
-// types) and tflite/kernels/arg_min_max.cc.
+// types) and tflite/kernels/arg_min_max.cc; XNNPACK's f32 rsum (the default float SUM / MEAN over rows).
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
@@ -166,6 +170,8 @@ public static unsafe class ReduceKernel
         public float* In, Out;
         public int Red;
         public ReduceType Type;
+        /// <summary>Exact mode: SUM in upstream's order (left to right). Default: SUM / MEAN like XNNPACK's rsum.</summary>
+        public bool Exact;
         public readonly void Run(long start, long end)
         {
             for (long o = start; o < end; o++)
@@ -175,11 +181,119 @@ public static unsafe class ReduceKernel
                 {
                     ReduceType.Max => System.Numerics.Tensors.TensorPrimitives.Max(row),
                     ReduceType.Min => System.Numerics.Tensors.TensorPrimitives.Min(row),
-                    ReduceType.Sum => System.Numerics.Tensors.TensorPrimitives.Sum(row),
-                    _ => System.Numerics.Tensors.TensorPrimitives.Sum(row) / Red,
+                    ReduceType.Sum => Exact ? SequentialSum(row) : XnnRsum(row),
+                    // Port note: upstream's last-axis float MEAN goes through Eigen, whose order is not reproduced.
+                    _ => Exact ? System.Numerics.Tensors.TensorPrimitives.Sum(row) / Red : XnnRsum(row) * (1.0f / Red),
                 };
             }
         }
+    }
+
+    /// <summary>optimized_ops::ReduceImpl's float sum of one row: <c>res = x[0]; res += x[i]</c> in order.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static float SequentialSum(ReadOnlySpan<float> row)
+    {
+        if (row.IsEmpty) return 0.0f;
+        float res = row[0];
+        for (int i = 1; i < row.Length; i++) res += row[i];
+        return res;
+    }
+
+    /// <summary>
+    /// Port of XNNPACK's f32 rsum micro-kernel (src/f32-rsum, the commit LiteRT-LM pins) as XNNPACK selects it on x86:
+    /// xnn_f32_rsum_ukernel__avx512f_u32_acc2 with AVX-512F, else xnn_f32_rsum_ukernel__avx_u32_acc4. The two agree on
+    /// the blocks of 32 but handle the tail differently, so both are reproduced.
+    /// Port note: XNNPACK's SSE2 / NEON / scalar kernels add in yet other orders; without AVX-512F the port uses the AVX
+    /// order on every platform.
+    /// </summary>
+    internal static float XnnRsum(ReadOnlySpan<float> row) => Avx512F.IsSupported ? XnnRsumAvx512(row) : XnnRsumAvx(row);
+
+    /// <summary>
+    /// avx512f_u32_acc2: two 16-lane accumulators over blocks of 32, one more block of 16 into the first, the two added,
+    /// the tail (fewer than 16) added to lanes 0..n − 1, then the tree 8 + 8, 4 + 4, 2 + 2, 1 + 1.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static float XnnRsumAvx512(ReadOnlySpan<float> row)
+    {
+        ref float x = ref MemoryMarshal.GetReference(row);
+        int n = row.Length, i = 0;
+        Span<float> v = stackalloc float[16];
+        if (Vector512.IsHardwareAccelerated)
+        {
+            Vector512<float> acc0 = Vector512<float>.Zero, acc1 = Vector512<float>.Zero;
+            for (; i + 32 <= n; i += 32)
+            {
+                acc0 += Vector512.LoadUnsafe(ref x, (nuint)i);
+                acc1 += Vector512.LoadUnsafe(ref x, (nuint)(i + 16));
+            }
+            if (n - i >= 16)
+            {
+                acc0 += Vector512.LoadUnsafe(ref x, (nuint)i);
+                i += 16;
+            }
+            (acc0 + acc1).CopyTo(v);
+        }
+        else
+        {
+            Span<float> a = stackalloc float[32];
+            a.Clear();
+            for (; i + 32 <= n; i += 32)
+                for (int l = 0; l < 32; l++) a[l] += Unsafe.Add(ref x, i + l);
+            if (n - i >= 16)
+            {
+                for (int l = 0; l < 16; l++) a[l] += Unsafe.Add(ref x, i + l);
+                i += 16;
+            }
+            for (int l = 0; l < 16; l++) v[l] = a[l] + a[l + 16];
+        }
+        for (int l = 0; i + l < n; l++) v[l] += Unsafe.Add(ref x, i + l);
+        for (int l = 0; l < 8; l++) v[l] += v[l + 8];
+        for (int l = 0; l < 4; l++) v[l] += v[l + 4];
+        v[0] += v[2];
+        v[1] += v[3];
+        return v[0] + v[1];
+    }
+
+    /// <summary>
+    /// avx_u32_acc4: four 8-lane accumulators over blocks of 32, then up to three blocks of 8 into accumulators 0, 1, 2,
+    /// then (0 + 2) + (1 + 3), the tail (fewer than 8) added to lanes 0..n − 1, then the tree 4 + 4, 2 + 2, 1 + 1.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static float XnnRsumAvx(ReadOnlySpan<float> row)
+    {
+        ref float x = ref MemoryMarshal.GetReference(row);
+        int n = row.Length, i = 0;
+        Span<float> v = stackalloc float[8];
+        if (Vector256.IsHardwareAccelerated)
+        {
+            Vector256<float> a0 = default, a1 = default, a2 = default, a3 = default;
+            for (; i + 32 <= n; i += 32)
+            {
+                a0 += Vector256.LoadUnsafe(ref x, (nuint)i);
+                a1 += Vector256.LoadUnsafe(ref x, (nuint)(i + 8));
+                a2 += Vector256.LoadUnsafe(ref x, (nuint)(i + 16));
+                a3 += Vector256.LoadUnsafe(ref x, (nuint)(i + 24));
+            }
+            if (n - i >= 8) { a0 += Vector256.LoadUnsafe(ref x, (nuint)i); i += 8; }
+            if (n - i >= 8) { a1 += Vector256.LoadUnsafe(ref x, (nuint)i); i += 8; }
+            if (n - i >= 8) { a2 += Vector256.LoadUnsafe(ref x, (nuint)i); i += 8; }
+            ((a0 + a2) + (a1 + a3)).CopyTo(v);
+        }
+        else
+        {
+            Span<float> a = stackalloc float[32];
+            a.Clear();
+            for (; i + 32 <= n; i += 32)
+                for (int l = 0; l < 32; l++) a[l] += Unsafe.Add(ref x, i + l);
+            for (int acc = 0; acc < 3 && n - i >= 8; acc++, i += 8)
+                for (int l = 0; l < 8; l++) a[acc * 8 + l] += Unsafe.Add(ref x, i + l);
+            for (int l = 0; l < 8; l++) v[l] = (a[l] + a[16 + l]) + (a[8 + l] + a[24 + l]);
+        }
+        for (int l = 0; i + l < n; l++) v[l] += Unsafe.Add(ref x, i + l);
+        for (int l = 0; l < 4; l++) v[l] += v[l + 4];
+        v[0] += v[2];
+        v[1] += v[3];
+        return v[0] + v[1];
     }
 
     /// <summary>Port of reference_ops::ReduceGeneric / Mean: accumulates in input order.</summary>
@@ -263,7 +377,7 @@ public static unsafe class ReduceKernel
         float* outp = (float*)output.Data;
         if (inner == 1)
         {
-            var rows = new LastAxisRows { In = inp, Out = outp, Red = (int)red, Type = type };
+            var rows = new LastAxisRows { In = inp, Out = outp, Red = (int)red, Type = type, Exact = ctx?.ExactRequantization ?? true };
             // Port note: upstream's reduction is single-threaded. Rows are split across the backend's threads like the
             // row-split kernels around it (layer norm after a FULLY_CONNECTED), so each core reads the rows it wrote.
             int threads = ctx?.EffectiveNumThreads ?? 1;

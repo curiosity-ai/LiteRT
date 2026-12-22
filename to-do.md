@@ -648,6 +648,22 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
 - [x] Models stored in a byte range of a larger file (`FlatBufferModel.BuildFromFile(path, offset, length)`,
       `Model.CreateFromFile(path, offset, length)`): port of `BuildFromAllocation(MMAPAllocation(path, offset, length))`,
       used by the LiteRT-LM port (curiosity-ai/LiteRT-LM) for the sections of a `.litertlm` file
+- [x] XNNPACK's dynamically quantized FULLY_CONNECTED as the default for float inputs with constant int8 / int4 / int2
+      per-channel or per-tensor weights (`Kernels/Ops/FullyConnectedQd8.cs`): per-row qd8 activation quantization
+      (`xnn_f32_qd8_asymmetric_quantization_params`, lrintf conversion) and the qd8-f32-qcNw epilogue
+      `fma(float(acc)·inv_scale, w_scale, bias)`. LiteRT-LM's CPU engine runs these through XNNPACK; the builtin hybrid
+      kernels round differently (up to 2e-2 in fake_gemma4's logits), the port now matches XNNPACK's logits to 1e-7.
+      Exact mode keeps the builtin hybrid kernels. Checked against `output_xnnpack_*` of the dynamic-range goldens
+      (`GoldenTests.DynamicQuantizationMatchesXnnpack`) and a scalar reference of the quantizer (`Qd8QuantizationTests`).
+- [x] Float SUM / MEAN over rows: default = XNNPACK's f32 rsum micro-kernels (avx512f_u32_acc2 with AVX-512F, else
+      avx_u32_acc4; bit-exact, `XnnpackRsumTests` vs. the compiled kernels), exact mode SUM = upstream's left-to-right
+      order. (Dynamic quantization amplifies a 1-ULP sum difference into ~1e-3 logit differences in LLMs.)
+- [ ] XNNPACK-compatible blockwise int4 FULLY_CONNECTED (qd8-f32-qb4w) and dynamically quantized CONV_2D; the port keeps
+      the builtin kernels there (within quantization noise of XNNPACK)
+- [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
+      visible (float GEMM / BATCH_MATMUL, RSQRT, softmax, GELU). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs
+      NEON), so this can only match per ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA
+      (separate multiply and add), the port uses FMA like XNNPACK.
 
 ---
 
@@ -671,7 +687,7 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 1826 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 2024 passing (AVX-512, AVX2 and SSE tiers).
 
 ## Performance status (CPU)
 

@@ -678,8 +678,11 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       `XnnDepthwise` blocks 4 interior pixels (3x3 stride 1 shares a 3 x 6 input window); on float MobileNetV2 T=1 its
       depthwise layers take ~1.7-1.9 ms vs ~1.5-1.6 ms for the exact-mode kernels (sliding-window, per-row partial
       sums). Possible follow-up: a stride-2 3x3 interior block.
+- [x] Float TANH: default = XNNPACK's `rational_9_8_div` kernel (FMA variant on AVX-512 / FMA3, separate multiply-add
+      and the smaller clamp otherwise); bit-exact against the `xnn_f32_tanh_*` goldens. Exact mode keeps .NET's tanh.
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
-      visible (BATCH_MATMUL, RSQRT, softmax, GELU, TANH). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs
+      visible (BATCH_MATMUL, softmax, and the other unary ops XNNPACK takes: GELU, LOGISTIC, EXP, LOG, RSQRT, SIN, COS,
+      ELU, HARD_SWISH). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs
       NEON), so this can only match per ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA
       (separate multiply and add), the port uses FMA like XNNPACK.
 

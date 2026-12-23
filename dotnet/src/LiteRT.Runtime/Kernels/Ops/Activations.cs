@@ -312,7 +312,12 @@ public static class ActivationsKernel
         var input = GetInput(c, n, 0);
         var output = GetOutput(c, n, 0);
         if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "TANH");
-        TensorPrimitives.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>());
+        // Port note: upstream's default CPU path runs float TANH through XNNPACK's rational 9/8 kernel; exact mode
+        // keeps .NET's vectorized tanh (within the float tolerance of the builtin kernel's Eigen tanh).
+        if (!c.CpuBackendContext.ExactRequantization)
+            Internal.Optimized.XnnUnary.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>());
+        else
+            TensorPrimitives.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>());
         return TfLiteStatus.Ok;
     });
 

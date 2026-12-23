@@ -54,6 +54,13 @@ def dw(shape, kh, kw, stride, pad, mult=1, dilation=1, act=None):
     return f, shape
 
 
+def unary(op, shape, scale):
+    @tf.function(input_signature=[tf.TensorSpec(shape, tf.float32)])
+    def f(x):
+        return op(x)
+    return f, shape, scale
+
+
 CASES = {
     "fc_m1_k200_n33": fc(1, 200, 33),
     "fc_m3_k40_n24": fc(3, 40, 24),
@@ -73,6 +80,8 @@ CASES = {
     "dw1x1_c40": dw((1, 6, 6, 40), 1, 1, 1, "VALID"),
     "dw3x3_dil2_c12": dw((1, 12, 12, 12), 3, 3, 1, "SAME", dilation=2),
     "dw2x2_valid_c7": dw((1, 9, 9, 7), 2, 2, 1, "VALID"),
+    "tanh_1003": unary(tf.math.tanh, (1, 1003), 4.0),
+    "tanh_big_2x37": unary(tf.math.tanh, (2, 37), 12.0),
 }
 
 
@@ -86,9 +95,11 @@ def run(model, x, resolver):
 
 def main():
     out = sys.argv[1]
-    for name, (f, shape) in CASES.items():
+    for name, case in CASES.items():
+        f, shape = case[0], case[1]
+        scale = case[2] if len(case) > 2 else 1.0
         model = tf.lite.TFLiteConverter.from_concrete_functions([f.get_concrete_function()]).convert()
-        x = rng.standard_normal(shape).astype(np.float32)
+        x = (rng.standard_normal(shape) * scale).astype(np.float32)
         builtin = run(model, x, litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES)
         xnn = run(model, x, litert.OpResolverType.AUTO)
         base = os.path.join(out, f"xnn_f32_{name}")

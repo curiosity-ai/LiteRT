@@ -284,7 +284,15 @@ public static class ActivationsKernel
     internal static byte[]? Int8Lut(TfLiteNode n) => n.UserData is LutData { Int16: null, Lut: { } lut } ? lut : null;
 
     public static TfLiteRegistration RegisterLogistic() =>
-        MakeLut("LOGISTIC", v => 1.0f / (1.0f + MathF.Exp(-v)), (c, n) => Unary<LogisticOp>(c, n, "LOGISTIC", XnnUnary.Sigmoid));
+        MakeLut("LOGISTIC", v => 1.0f / (1.0f + MathF.Exp(-v)), (c, n) =>
+        {
+            if (!c.CpuBackendContext.ExactRequantization) return Unary<LogisticOp>(c, n, "LOGISTIC", XnnUnary.Sigmoid);
+            var input = GetInput(c, n, 0);
+            if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "LOGISTIC");
+            // optimized_ops::Logistic: Eigen scalar_logistic_op assigned over the whole tensor (one thread).
+            unsafe { EigenMath.LogisticAssign((float*)input.Data, (float*)GetOutput(c, n, 0).Data, input.NumElements); }
+            return TfLiteStatus.Ok;
+        });
     private sealed class HardSwishOpData { public QuantActivationsExtra.HardSwishData? Quant; public byte[]? Lut; }
 
     public static TfLiteRegistration RegisterHardSwish() => new()
@@ -502,17 +510,46 @@ public static class ActivationsKernel
                 for (int b = start; b < end; b++) XnnUnary.SoftmaxRow(ip + (long)b * depth, op + (long)b * depth, depth);
                 return;
             }
+            // Eigen (SoftmaxImpl) over the rows of this task as one contiguous block: (x - max) * beta, then exp
+            // assigned with LinearVectorizedTraversal (pexp on the 16-byte aligned packets of the block, std::exp on
+            // the head and the tail), then each row's Eigen sum, its inverse and a multiply.
             for (int b = start; b < end; b++)
             {
                 var src = new ReadOnlySpan<float>(ip + (long)b * depth, depth);
                 var dst = new Span<float>(op + (long)b * depth, depth);
                 float max = TensorPrimitives.Max(src);
-                // dst = exp((src - max) * beta)
                 TensorPrimitives.Subtract(src, max, dst);
-                if (beta != 1f) TensorPrimitives.Multiply(dst, beta, dst);
-                TensorPrimitives.Exp(dst, dst);
-                float sum = TensorPrimitives.Sum(dst);
-                TensorPrimitives.Divide(dst, sum, dst);
+                TensorPrimitives.Multiply(dst, beta, dst);
+            }
+            long size = (long)(end - start) * depth;
+            float* blk = op + (long)start * depth;
+            if (size > 0) EigenMath.ExpAssign(blk, size);
+            for (int b = start; b < end; b++)
+            {
+                var dst = new Span<float>(op + (long)b * depth, depth);
+                float scale = 1.0f / ReduceKernel.EigenSum(dst);
+                TensorPrimitives.Multiply(dst, scale, dst);
+            }
+        }
+    }
+
+    /// <summary>One task of optimized_ops::Softmax's split: task t of n gets upstream's batch range.</summary>
+    private unsafe struct SoftmaxSplitTask : IRangeTask
+    {
+        public SoftmaxRowsTask Rows;
+        public int Outer, Tasks;
+        public readonly void Run(long t0, long t1)
+        {
+            for (long t = t0; t < t1; t++)
+            {
+                // batch_end = batch_start + (batch_size - batch_start) / (capped_thread_count - i)
+                int bs = 0, be = 0;
+                for (int i = 0; i <= t; i++)
+                {
+                    bs = be;
+                    be = bs + (Outer - bs) / (Tasks - i);
+                }
+                Rows.Run(bs, be);
             }
         }
     }
@@ -527,7 +564,18 @@ public static class ActivationsKernel
             const int minBatchPerThread = 8;
             int threads = Math.Min(Math.Max(outer / minBatchPerThread, 1), ctx.EffectiveNumThreads);
             var task = new SoftmaxRowsTask { beta = beta, depth = depth, ip = ip, op = op, xnn = xnn };
-            if (threads <= 1 || (long)outer * depth < 4096) task.Run(0, outer);
+            if (!xnn)
+            {
+                // Port note: the builtin kernel's rounding depends on its thread split (Eigen's aligned packets run
+                // per task block), so the split is upstream's, whatever the size.
+                if (threads <= 1) task.Run(0, outer);
+                else
+                {
+                    var split = new SoftmaxSplitTask { Rows = task, Outer = outer, Tasks = threads };
+                    ctx.ExecuteRanges(threads, threads, ref split);
+                }
+            }
+            else if (threads <= 1 || (long)outer * depth < 4096) task.Run(0, outer);
             else ctx.ExecuteRanges(threads, outer, ref task);
         }
     }

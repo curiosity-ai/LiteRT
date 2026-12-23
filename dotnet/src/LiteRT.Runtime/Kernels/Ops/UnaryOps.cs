@@ -8,13 +8,16 @@ namespace LiteRT.Runtime.Kernels.Ops;
 public readonly struct AbsF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Abs(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Abs(x); }
 public readonly struct AbsI : IUnaryOp<int> { public static int Invoke(int x) => x < 0 ? unchecked(-x) : x; public static Vector<int> Invoke(Vector<int> x) => Vector.Abs(x); }
 public readonly struct NegOp<T> : IUnaryOp<T> where T : unmanaged, INumber<T> { public static T Invoke(T x) => -x; public static Vector<T> Invoke(Vector<T> x) => -x; }
-public readonly struct ExpF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Exp(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Exp(x); }
-public readonly struct LogF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Log(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Log(x); }
+// Port note: the builtin kernels call std::exp / std::log / std::sin / std::cos per element; MathF maps to the same
+// C library functions, while Vector.Exp / Log / Sin / Cos are approximations that differ by an ulp or more, so these
+// stay scalar (exact mode; the default mode runs XNNPACK's kernels, see XnnUnary).
+public readonly struct ExpF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Exp(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Exp(x); public static bool IsVectorizable => false; }
+public readonly struct LogF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Log(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Log(x); public static bool IsVectorizable => false; }
 public readonly struct SqrtF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Sqrt(x); public static Vector<float> Invoke(Vector<float> x) => Vector.SquareRoot(x); }
 public readonly struct RsqrtF : IUnaryOp<float> { public static float Invoke(float x) => 1f / MathF.Sqrt(x); public static Vector<float> Invoke(Vector<float> x) => Vector<float>.One / Vector.SquareRoot(x); }
 public readonly struct SquareF : IUnaryOp<float> { public static float Invoke(float x) => x * x; public static Vector<float> Invoke(Vector<float> x) => x * x; }
-public readonly struct SinF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Sin(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Sin(x); }
-public readonly struct CosF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Cos(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Cos(x); }
+public readonly struct SinF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Sin(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Sin(x); public static bool IsVectorizable => false; }
+public readonly struct CosF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Cos(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Cos(x); public static bool IsVectorizable => false; }
 public readonly struct FloorF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Floor(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Floor(x); }
 public readonly struct CeilF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Ceiling(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Ceiling(x); }
 public readonly struct RoundF : IUnaryOp<float>

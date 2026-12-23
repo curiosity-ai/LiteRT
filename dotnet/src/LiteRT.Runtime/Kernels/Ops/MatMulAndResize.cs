@@ -1,5 +1,7 @@
 // Ports of tflite/kernels/{batch_matmul,resize_bilinear,resize_nearest_neighbor,l2norm}.cc
 // (float paths).
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using LiteRT.Runtime.Kernels.Internal;
@@ -230,6 +232,74 @@ public static unsafe partial class BatchMatMulKernel
         return c.ResizeTensor(output, OutputShape(lhs, rhs, p.AdjX, p.AdjY));
     }
 
+    /// <summary>
+    /// Exact mode, float: the builtin kernel's order. On x86 upstream's optimized BatchMatMul runs Eigen's GEMM built
+    /// for baseline SSE (no FMA): every output is Σ_k lhs[m,k]·rhs[k,n] added left to right, each product and sum rounded
+    /// separately (verified bit-exact against the ai-edge-litert wheel). Rows are vectorized across n (no contraction:
+    /// the JIT does not fuse a·b + c).
+    /// </summary>
+    private static void EvalFloatExact(OpData data, TfLiteTensor lhs, TfLiteTensor rhs, TfLiteTensor output, bool adjX, bool adjY,
+        int m, int nn, int k, long batches, int nb, ReadOnlySpan<long> ls, ReadOnlySpan<long> rs, ReadOnlySpan<int> outBatch,
+        long lhsMat, long rhsMat, CpuBackendContext cpu)
+    {
+        Span<int> idx = stackalloc int[Math.Max(nb, 1)];
+        idx.Clear();
+        long lb = 0, rb = 0;
+        float* rT = adjY ? data.RhsUnpacked.Get<float>((long)k * nn) : null;
+        for (long b = 0; b < batches; b++)
+        {
+            float* l = (float*)lhs.Data + lb * lhsMat;
+            float* r = (float*)rhs.Data + rb * rhsMat;
+            if (adjY)
+            {
+                // rhs is [N, K]: transpose into [K, N].
+                for (int j = 0; j < nn; j++)
+                    for (int kk = 0; kk < k; kk++)
+                        rT[(long)kk * nn + j] = r[(long)j * k + kk];
+                r = rT;
+            }
+            var task = new ExactRowsTask { L = l, R = r, Out = (float*)output.Data + b * m * nn, M = m, N = nn, K = k, AdjX = adjX };
+            cpu.ExecuteRanges(Math.Max(1, Math.Min(cpu.EffectiveNumThreads, m)), m, ref task);
+            for (int d = nb - 1; d >= 0; d--)
+            {
+                lb += ls[d]; rb += rs[d];
+                if (++idx[d] < outBatch[d]) break;
+                lb -= ls[d] * idx[d]; rb -= rs[d] * idx[d];
+                idx[d] = 0;
+            }
+        }
+    }
+
+    private struct ExactRowsTask : IRangeTask
+    {
+        public float* L, R, Out;
+        public int M, N, K;
+        public bool AdjX;
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        public readonly void Run(long start, long end)
+        {
+            int n = N, k = K, w = Vector<float>.Count;
+            for (long i = start; i < end; i++)
+            {
+                float* o = Out + i * n;
+                new Span<float>(o, n).Clear();
+                for (int kk = 0; kk < k; kk++)
+                {
+                    float a = AdjX ? L[(long)kk * M + i] : L[i * k + kk];
+                    float* r = R + (long)kk * n;
+                    var av = new Vector<float>(a);
+                    int j = 0;
+                    for (; j + w <= n; j += w)
+                    {
+                        var prod = av * Vector.Load(r + j);
+                        (Vector.Load(o + j) + prod).Store(o + j);
+                    }
+                    for (; j < n; j++) o[j] = o[j] + a * r[j];
+                }
+            }
+        }
+    }
+
     private static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n)
     {
         var p = (TfLiteBatchMatMulParams)n.BuiltinData!;
@@ -274,6 +344,11 @@ public static unsafe partial class BatchMatMulKernel
         long lb = 0, rb = 0;
         long prevRb = -1;
         var cpu = c.CpuBackendContext;
+        if (cpu.ExactRequantization)
+        {
+            EvalFloatExact(data, lhs, rhs, output, p.AdjX, p.AdjY, m, nn, k, batches, nb, ls, rs, outBatch, lhsMat, rhsMat, cpu);
+            return TfLiteStatus.Ok;
+        }
         int threads = cpu.EffectiveNumThreads;
         if (threads > 1 && batches >= threads && (long)m * nn * k <= 1L << 22)
         {

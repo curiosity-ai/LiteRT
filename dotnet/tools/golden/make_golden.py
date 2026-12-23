@@ -3152,6 +3152,45 @@ def perception_models(out_dir):
     print("ok   perception models")
 
 
+# ---------------------------------------------------------------- exact_f32_*: builtin float kernels, bit for bit
+# Shapes and values that expose the builtin kernels' arithmetic (Eigen packet math built without FMA, Eigen's
+# reduction order and aligned / scalar split, libm, Eigen's non-FMA GEMM); the port's exact mode must reproduce them
+# bit for bit (GoldenTests.ExactModeFloatKernelsAreBitExact).
+def _attention_logits(rows, depth, seed):
+    rng = np.random.default_rng(seed)
+    x = (rng.standard_normal((rows, depth)) * 6).astype(np.float32)
+    masked = rng.random((rows, depth - depth // 2)) < 0.5
+    x[:, depth // 2:] += np.float32(-0.7 * np.finfo(np.float32).max) * masked
+    x[::3, :50] -= 95.0  # exp arguments in (-104, -87): pexp's generic ldexp path
+    return x
+
+
+unary("exact_f32_mean_last_axis", lambda x: tf.reduce_mean(x, axis=-1, keepdims=True), (8, 1024))
+unary("exact_f32_mean_last_axis_odd", lambda x: tf.reduce_mean(x, axis=-1), (5, 1001))
+unary("exact_f32_mean_all", lambda x: tf.reduce_mean(x), (3, 333))
+unary("exact_f32_rms_norm", lambda x: x * tf.math.rsqrt(tf.reduce_mean(x * x, axis=-1, keepdims=True) + 1e-6), (6, 512))
+unary("exact_f32_softmax_attention", tf.nn.softmax, (16, 4096), gen=lambda s: _attention_logits(*s, 1))
+unary("exact_f32_softmax_odd", tf.nn.softmax, (7, 1001), gen=lambda s: _attention_logits(*s, 2))
+unary("exact_f32_logistic", tf.sigmoid, (37, 13), gen=lambda s: randn(*s, scale=30))
+unary("exact_f32_exp", tf.exp, (8, 61), gen=lambda s: randn(*s, scale=8))
+unary("exact_f32_log", tf.math.log, (8, 61), gen=lambda s: np.abs(randn(*s, scale=40)) + 1e-3)
+unary("exact_f32_sin", tf.sin, (8, 61), gen=lambda s: (RNG.random(s) * 200).astype(np.float32))
+unary("exact_f32_cos", tf.cos, (8, 61), gen=lambda s: (RNG.random(s) * 200).astype(np.float32))
+
+
+@case("exact_f32_batch_matmul")
+def _():
+    return convert(lambda a, b: tf.linalg.matmul(a, b), [spec(2, 64, 512), spec(2, 512, 40)]), [randn(2, 64, 512), randn(2, 512, 40)]
+
+
+@case("exact_f32_batch_matmul_adj_y")
+def _():
+    fn = lambda a, b: tf.raw_ops.BatchMatMulV2(x=a, y=b, adj_x=False, adj_y=True)
+    a = np.abs(randn(2, 33, 300)); a /= a.sum(-1, keepdims=True)
+    return convert(fn, [spec(2, 33, 300), spec(2, 24, 300)]), [a, randn(2, 24, 300)]
+
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None

@@ -89,6 +89,24 @@ public class GoldenTests(ITestOutputHelper output)
         RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: bitExact, xnnSlack: slack);
     }
 
+    public static IEnumerable<object[]> ExactF32Cases() =>
+        Cases().Where(c => ((string)c[0]).StartsWith("exact_f32_", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Exact mode reproduces the builtin float kernels bit for bit where their arithmetic is known: Eigen's packet
+    /// math as upstream's x86-64 builds compile it (SSE, no FMA: pexp, the logistic packetOp, the aligned / scalar
+    /// split of an assignment), Eigen's reduction order (MEAN, softmax sums), libm (EXP / LOG / SIN / COS) and the
+    /// non-FMA GEMM of BATCH_MATMUL. Found on a real LLM, where the dynamic-range FULLY_CONNECTED layers amplify
+    /// last-bit differences into different tokens.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(ExactF32Cases))]
+    public void ExactModeFloatKernelsAreBitExact(string name)
+    {
+        RunCase(name, numThreads: 1, exact: true, bitExact: true);
+        RunCase(name, numThreads: 4, exact: true, bitExact: true);
+    }
+
     /// <summary>xnn_f32_ goldens whose XNNPACK kernel on AVX-512 differs from its FMA3 / AVX2 kernel.</summary>
     private static readonly string[] Avx512OnlyXnnCases =
     [
@@ -166,6 +184,15 @@ public class GoldenTests(ITestOutputHelper output)
                         if (double.IsFinite(d)) slackTol = Math.Max(slackTol, 2 * d);
                     }
                 Compare(name, o, want, actual, slackTol);
+                continue;
+            }
+            if (bitExact)
+            {
+                var got = actual.AsBytes().ToArray();
+                Assert.Equal(expected.Data.Length, got.Length);
+                long bad = 0;
+                for (int i = 0; i < got.Length; i++) if (got[i] != expected.Data[i]) bad++;
+                Assert.True(bad == 0, $"{name} output {o} ({numThreads} threads): {bad} of {got.Length} bytes differ from the builtin kernels");
                 continue;
             }
             if (!exact && expected.Kind is 'i' or 'u' && actual.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)

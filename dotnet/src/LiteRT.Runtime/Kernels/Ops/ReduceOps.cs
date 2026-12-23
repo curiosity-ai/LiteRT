@@ -172,6 +172,8 @@ public static unsafe class ReduceKernel
         public ReduceType Type;
         /// <summary>Exact mode: SUM in upstream's order (left to right). Default: SUM / MEAN like XNNPACK's rsum.</summary>
         public bool Exact;
+        /// <summary>More than one row: upstream's MEAN takes the Eigen path (normalized_num_dims > 1), else MeanGeneral.</summary>
+        public bool ManyRows;
         public readonly void Run(long start, long end)
         {
             for (long o = start; o < end; o++)
@@ -182,11 +184,57 @@ public static unsafe class ReduceKernel
                     ReduceType.Max => System.Numerics.Tensors.TensorPrimitives.Max(row),
                     ReduceType.Min => System.Numerics.Tensors.TensorPrimitives.Min(row),
                     ReduceType.Sum => Exact ? SequentialSum(row) : XnnRsum(row),
-                    // Port note: upstream's last-axis float MEAN goes through Eigen, whose order is not reproduced.
-                    _ => Exact ? System.Numerics.Tensors.TensorPrimitives.Sum(row) / Red : XnnRsum(row) * (1.0f / Red),
+                    // optimized_ops::Mean<float, float>: MeanLastDim/Float (Eigen colwise().sum() / n) with an outer
+                    // dimension, else MeanGeneral (a left-to-right sum, then / n).
+                    _ => Exact ? (ManyRows ? EigenSum(row) : SequentialSum(row)) / Red : XnnRsum(row) * (1.0f / Red),
                 };
             }
         }
+    }
+
+    /// <summary>
+    /// Eigen's float sum of a contiguous column (redux_impl, LinearVectorizedTraversal), as upstream's builds run it:
+    /// 4-lane packets (SSE on x86-64, NEON on Arm), the loop starting at the first 16-byte aligned element, two
+    /// accumulators over blocks of 8, one more packet into the first, predux (a0 + a2) + (a1 + a3), then the elements
+    /// before the aligned start and the tail added in order. Fewer than 4 aligned elements: a left-to-right sum.
+    /// Port note: verified bit-exact against the ai-edge-litert wheel's MEAN (its Eigen is built for baseline SSE).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static float EigenSum(ReadOnlySpan<float> x)
+    {
+        int size = x.Length;
+        if (size == 0) return 0.0f;
+        ref float r = ref MemoryMarshal.GetReference(x);
+        nuint addr = (nuint)Unsafe.AsPointer(ref r);
+        // first_default_aligned: scalars to skip until a 16-byte boundary (size if not even float-aligned).
+        int alignedStart = addr % sizeof(float) != 0 ? size : Math.Min((int)((4 - (addr / sizeof(float) & 3)) & 3), size);
+        int alignedSize2 = (size - alignedStart) / 8 * 8, alignedSize = (size - alignedStart) / 4 * 4;
+        int alignedEnd2 = alignedStart + alignedSize2, alignedEnd = alignedStart + alignedSize;
+        float res;
+        if (alignedSize != 0)
+        {
+            var p0 = Vector128.LoadUnsafe(ref r, (nuint)alignedStart);
+            if (alignedSize > 4)
+            {
+                var p1 = Vector128.LoadUnsafe(ref r, (nuint)(alignedStart + 4));
+                for (int i = alignedStart + 8; i < alignedEnd2; i += 8)
+                {
+                    p0 += Vector128.LoadUnsafe(ref r, (nuint)i);
+                    p1 += Vector128.LoadUnsafe(ref r, (nuint)(i + 4));
+                }
+                p0 += p1;
+                if (alignedEnd > alignedEnd2) p0 += Vector128.LoadUnsafe(ref r, (nuint)alignedEnd2);
+            }
+            res = (p0.GetElement(0) + p0.GetElement(2)) + (p0.GetElement(1) + p0.GetElement(3));
+            for (int i = 0; i < alignedStart; i++) res += Unsafe.Add(ref r, i);
+            for (int i = alignedEnd; i < size; i++) res += Unsafe.Add(ref r, i);
+        }
+        else
+        {
+            res = r;
+            for (int i = 1; i < size; i++) res += Unsafe.Add(ref r, i);
+        }
+        return res;
     }
 
     /// <summary>optimized_ops::ReduceImpl's float sum of one row: <c>res = x[0]; res += x[i]</c> in order.</summary>
@@ -377,7 +425,7 @@ public static unsafe class ReduceKernel
         float* outp = (float*)output.Data;
         if (inner == 1)
         {
-            var rows = new LastAxisRows { In = inp, Out = outp, Red = (int)red, Type = type, Exact = ctx?.ExactRequantization ?? true };
+            var rows = new LastAxisRows { In = inp, Out = outp, Red = (int)red, Type = type, Exact = ctx?.ExactRequantization ?? true, ManyRows = outer > 1 };
             // Port note: upstream's reduction is single-threaded. Rows are split across the backend's threads like the
             // row-split kernels around it (layer norm after a FULLY_CONNECTED), so each core reads the rows it wrote.
             int threads = ctx?.EffectiveNumThreads ?? 1;

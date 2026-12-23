@@ -423,8 +423,11 @@ public static unsafe class FullyConnectedKernel
         }
         if (!data.PackedIsConstant)
             data.Packed.PackRowMajorNK((float*)filter.Data, n, k, k);
+        // Port note: outside exact mode the FMA chains start at the bias like XNNPACK's f32 GEMM (upstream's default CPU
+        // path); exact mode adds the bias after the chain like the builtin kernels.
         Gemm.Run(m, n, k, (float*)input.Data, k, data.Packed, (float*)output.Data, n,
-            bias != null ? (float*)bias.Data : null, min, max, context.CpuBackendContext);
+            bias != null ? (float*)bias.Data : null, min, max, context.CpuBackendContext,
+            biasFirst: !context.CpuBackendContext.ExactRequantization);
         return TfLiteStatus.Ok;
     }
 }

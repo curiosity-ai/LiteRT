@@ -58,19 +58,25 @@ public class GoldenTests(ITestOutputHelper output)
     [InlineData("sparse_fc_hybrid")]
     public void DynamicQuantizationMatchesXnnpack(string name) => RunCase(name, numThreads: 2, exact: false, againstXnnpack: true);
 
-    public static IEnumerable<object[]> XnnAveragePoolCases() =>
-        Cases().Where(c => ((string)c[0]).StartsWith("avg_pool_xnn_", StringComparison.Ordinal));
+    public static IEnumerable<object[]> XnnBitExactCases() =>
+        Cases().Where(c => ((string)c[0]).StartsWith("avg_pool_xnn_", StringComparison.Ordinal)
+                           || ((string)c[0]).StartsWith("xnn_f32_", StringComparison.Ordinal));
 
     /// <summary>
-    /// Float AVERAGE_POOL_2D in the default mode reproduces XNNPACK's operator (9-tap passes, TF SAME pixelwise
-    /// divisors, separable decomposition), so it matches upstream's default CPU path bit for bit.
+    /// Float kernels that the default mode runs in XNNPACK's arithmetic match upstream's default CPU path bit for bit:
+    /// AVERAGE_POOL_2D (9-tap passes, TF SAME pixelwise divisors, separable decomposition) and the FULLY_CONNECTED /
+    /// CONV_2D GEMMs (one FMA chain per output starting at the bias).
     /// </summary>
     [Theory]
-    [MemberData(nameof(XnnAveragePoolCases))]
-    public void XnnpackAveragePoolIsBitExact(string name)
+    [MemberData(nameof(XnnBitExactCases))]
+    public void XnnpackFloatKernelsAreBitExact(string name)
     {
-        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: true);
-        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: true);
+        // The GEMM goldens were recorded with XNNPACK's FMA micro-kernels; without FMA (the SSE tier) the port, like
+        // XNNPACK's SSE kernels, multiplies and adds separately, so only the usual float tolerance applies.
+        bool bitExact = !name.StartsWith("xnn_f32_", StringComparison.Ordinal) || System.Runtime.Intrinsics.X86.Fma.IsSupported
+                        || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported;
+        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: bitExact);
+        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: bitExact);
     }
 
     private unsafe void RunCase(string name, int numThreads, bool exact = true, bool againstXnnpack = false,

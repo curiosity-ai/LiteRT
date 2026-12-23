@@ -118,25 +118,29 @@ public static unsafe class Gemm
         return NR;
     }
 
-    /// <summary>C[m, n] = clamp(Σ_k A[m,k]·W[n,k] + bias[n], min, max).</summary>
+    /// <summary>C[m, n] = clamp(Σ_k A[m,k]·W[n,k] + bias[n], min, max). Each output is one FMA chain over k in
+    /// order. With <paramref name="biasFirst"/> the chain starts at bias[n] (XNNPACK's f32 GEMM / IGEMM micro-kernels,
+    /// whose packed weights lead with the bias); otherwise it starts at zero and the bias is added after the chain
+    /// (the builtin kernels' epilogue).</summary>
     public static void Run(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
-        float* bias, float actMin, float actMax, CpuBackendContext? ctx)
+        float* bias, float actMin, float actMax, CpuBackendContext? ctx, bool biasFirst = false)
     {
         if (m == 0 || n == 0) return;
+        biasFirst &= bias != null;
         if (n <= 8 && w.TailWidth == 8 && Fma.IsSupported)
         {
-            RunNarrow(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx);
+            RunNarrow(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx, biasFirst);
             return;
         }
         if (n <= 16 && Use512 && w.TailWidth == 16)
         {
-            RunNarrow16(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx);
+            RunNarrow16(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx, biasFirst);
             return;
         }
         var args = new Args
         {
             M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax,
-            Panels = w.Panels, RowBlocks = (m + MR - 1) / MR, TailWidth = w.TailWidth,
+            Panels = w.Panels, RowBlocks = (m + MR - 1) / MR, TailWidth = w.TailWidth, BiasFirst = biasFirst,
         };
         // Tile order: when A is small enough to stay cache resident, sweep panel-major so each packed
         // W panel is loaded once; otherwise sweep row-block-major so each A block is loaded once.
@@ -170,9 +174,9 @@ public static unsafe class Gemm
     /// processed <see cref="NarrowRows"/> at a time against one 8-wide panel row per k (same per-output FMA order).
     /// </summary>
     private static void RunNarrow(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
-        float* bias, float actMin, float actMax, CpuBackendContext? ctx)
+        float* bias, float actMin, float actMax, CpuBackendContext? ctx, bool biasFirst)
     {
-        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax, TailWidth = w.TailWidth };
+        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax, BiasFirst = biasFirst, TailWidth = w.TailWidth };
         int blocks = (m + NarrowRows - 1) / NarrowRows;
         int threads = ctx?.EffectiveNumThreads ?? 1;
         if (threads <= 1 || 2L * m * n * k < (1 << 17) || blocks == 1)
@@ -197,6 +201,9 @@ public static unsafe class Gemm
         float* bv = stackalloc float[8];
         for (int j = 0; j < 8; j++) bv[j] = g.Bias != null && j < n ? g.Bias[j] : 0f;
         var bias = Vector256.Load(bv);
+        // Bias first: every chain starts at the bias and the epilogue adds zero.
+        var init = g.BiasFirst ? bias : Vector256<float>.Zero;
+        if (g.BiasFirst) bias = Vector256<float>.Zero;
         var lo = Vector256.Create(g.ActMin);
         var hi = Vector256.Create(g.ActMax);
         float* tmp = stackalloc float[8];
@@ -207,8 +214,8 @@ public static unsafe class Gemm
             float* a0 = g.A + (long)m0 * lda;
             if (rows == 16)
             {
-                Vector256<float> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
-                Vector256<float> c8 = default, c9 = default, c10 = default, c11 = default, c12 = default, c13 = default, c14 = default, c15 = default;
+                Vector256<float> c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init, c7 = init;
+                Vector256<float> c8 = init, c9 = init, c10 = init, c11 = init, c12 = init, c13 = init, c14 = init, c15 = init;
                 float* b = g.W;
                 // Six row pointers + la / la2 offsets: single addressing modes (see Narrow16Blocks).
                 long la = lda, la2 = 2L * lda;
@@ -256,7 +263,7 @@ public static unsafe class Gemm
             int r = 0;
             for (; r + 2 <= rows; r += 2)
             {
-                Vector256<float> c0 = default, c1 = default;
+                Vector256<float> c0 = init, c1 = init;
                 float* b = g.W;
                 float* ar = a0 + (long)r * lda;
                 for (int kk = 0; kk < k; kk++, b += nr)
@@ -270,7 +277,7 @@ public static unsafe class Gemm
             }
             for (; r < rows; r++)
             {
-                Vector256<float> c0 = default;
+                Vector256<float> c0 = init;
                 float* b = g.W;
                 float* ar = a0 + (long)r * lda;
                 for (int kk = 0; kk < k; kk++, b += nr) c0 = Fma.MultiplyAdd(Vector256.Create(ar[kk]), Vector256.Load(b), c0);
@@ -284,9 +291,9 @@ public static unsafe class Gemm
     /// run against the first 16 lanes of the panel (same per-output FMA order as the wide tile).
     /// </summary>
     private static void RunNarrow16(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
-        float* bias, float actMin, float actMax, CpuBackendContext? ctx)
+        float* bias, float actMin, float actMax, CpuBackendContext? ctx, bool biasFirst)
     {
-        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax, TailWidth = w.TailWidth };
+        var args = new Args { M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax, TailWidth = w.TailWidth, BiasFirst = biasFirst };
         int blocks = (m + 15) / 16;
         int threads = ctx?.EffectiveNumThreads ?? 1;
         if (threads <= 1 || 2L * m * n * k < (1 << 17) || blocks == 1)
@@ -310,6 +317,8 @@ public static unsafe class Gemm
         int nr = g.TailWidth, n = g.N, k = g.K, lda = g.Lda;
         var mask = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(n)).AsSingle();
         var bias = g.Bias != null ? Avx512F.MaskLoad(g.Bias, mask, Vector512<float>.Zero) : Vector512<float>.Zero;
+        var init = g.BiasFirst ? bias : Vector512<float>.Zero;
+        if (g.BiasFirst) bias = Vector512<float>.Zero;
         var lo = Vector512.Create(g.ActMin);
         var hi = Vector512.Create(g.ActMax);
         for (long blk = start; blk < end; blk++)
@@ -320,8 +329,8 @@ public static unsafe class Gemm
             float* cr = g.C + (long)m0 * g.Ldc;
             if (rows == 16)
             {
-                Vector512<float> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
-                Vector512<float> c8 = default, c9 = default, c10 = default, c11 = default, c12 = default, c13 = default, c14 = default, c15 = default;
+                Vector512<float> c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init, c7 = init;
+                Vector512<float> c8 = init, c9 = init, c10 = init, c11 = init, c12 = init, c13 = init, c14 = init, c15 = init;
                 float* b = g.W;
                 // Rows 3j .. 3j+2 are addressed as p[0], p[la], p[la2] from six row pointers (single x86 addressing
                 // modes; indexing a0 by i * lda made the JIT recompute 16 offsets per k).
@@ -360,7 +369,7 @@ public static unsafe class Gemm
             }
             for (int r = 0; r < rows; r++)
             {
-                var c0 = Vector512<float>.Zero;
+                var c0 = init;
                 float* b = g.W;
                 float* ar = a0 + (long)r * lda;
                 for (int kk = 0; kk < k; kk++, b += nr) c0 = Avx512F.FusedMultiplyAdd(Vector512.Create(ar[kk]), Vector512.Load(b), c0);
@@ -403,7 +412,7 @@ public static unsafe class Gemm
         public int M, N, K, Lda, Ldc, Panels, RowBlocks, TailWidth;
         public float* A, W, C, Bias;
         public float ActMin, ActMax;
-        public bool PanelMajor;
+        public bool PanelMajor, BiasFirst;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -413,6 +422,7 @@ public static unsafe class Gemm
         int m = g.M, n = g.N, k = g.K, lda = g.Lda, ldc = g.Ldc;
         float* a = g.A, w = g.W, c = g.C, bias = g.Bias;
         float actMin = g.ActMin, actMax = g.ActMax;
+        bool bf = g.BiasFirst;
         for (long i = start; i < end; i++)
         {
             int rb, p;
@@ -428,17 +438,17 @@ public static unsafe class Gemm
             float* biasP = bias != null ? bias + n0 : null;
             if (Use512)
             {
-                if (p == g.Panels - 1 && g.TailWidth == 16) Kernel8x16(rows, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols);
-                else if (rows == mr) Kernel8x32(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols);
-                else KernelEdge512(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax);
+                if (p == g.Panels - 1 && g.TailWidth == 16) Kernel8x16(rows, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols, bf);
+                else if (rows == mr) Kernel8x32(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols, bf);
+                else KernelEdge512(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf);
             }
             else if (rows == mr && cols == nr)
             {
-                Kernel6(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax);
+                Kernel6(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf);
             }
             else
             {
-                KernelEdge(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax);
+                KernelEdge(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf);
             }
         }
     }
@@ -460,10 +470,22 @@ public static unsafe class Gemm
     private static Vector512<float> LaneIndex { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(0f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15); }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void Kernel8x32(int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax, int cols)
+    private static void Kernel8x32(int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax, int cols,
+        bool biasFirst)
     {
-        Vector512<float> c00 = default, c01 = default, c10 = default, c11 = default, c20 = default, c21 = default, c30 = default, c31 = default;
-        Vector512<float> c40 = default, c41 = default, c50 = default, c51 = default, c60 = default, c61 = default, c70 = default, c71 = default;
+        Vector512<float> i0 = default, i1 = default;
+        if (biasFirst)
+        {
+            if (cols < 32)
+            {
+                i0 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, Vector512.LessThan(LaneIndex, Vector512.Create((float)cols)), Vector512<float>.Zero);
+                i1 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias + 16, Vector512.LessThan(LaneIndex, Vector512.Create((float)(cols - 16))), Vector512<float>.Zero);
+            }
+            else { i0 = Vector512.Load(bias); i1 = Vector512.Load(bias + 16); }
+            bias = null;
+        }
+        Vector512<float> c00 = i0, c01 = i1, c10 = i0, c11 = i1, c20 = i0, c21 = i1, c30 = i0, c31 = i1;
+        Vector512<float> c40 = i0, c41 = i1, c50 = i0, c51 = i1, c60 = i0, c61 = i1, c70 = i0, c71 = i1;
         float* a0 = a, a1 = a + lda, a2 = a + 2 * lda, a3 = a + 3 * lda;
         float* a4 = a + 4 * lda, a5 = a + 5 * lda, a6 = a + 6 * lda, a7 = a + 7 * lda;
         for (int kk = 0; kk < k; kk++)
@@ -530,15 +552,17 @@ public static unsafe class Gemm
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Kernel8x16(int rows, int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax,
-        int cols)
+        int cols, bool biasFirst)
     {
         var mask = Vector512.LessThan(LaneIndex, Vector512.Create((float)cols));
         var pb = bias != null ? System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, mask, Vector512<float>.Zero) : Vector512<float>.Zero;
+        var init = biasFirst ? pb : Vector512<float>.Zero;
+        if (biasFirst) pb = Vector512<float>.Zero;
         var lo = Vector512.Create(actMin);
         var hi = Vector512.Create(actMax);
         if (rows == 8)
         {
-            Vector512<float> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
+            Vector512<float> c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init, c7 = init;
             long la = lda, la2 = 2L * lda;
             float* p0 = a, p3 = a + 3 * la, p6 = a + 6 * la;
             for (int kk = 0; kk < k; kk++, b += 16, p0++, p3++, p6++)
@@ -564,7 +588,7 @@ public static unsafe class Gemm
         {
             float* ar = a + (long)r * lda;
             float* bb = b;
-            var acc = Vector512<float>.Zero;
+            var acc = init;
             for (int kk = 0; kk < k; kk++, bb += 16) acc = Vector512.FusedMultiplyAdd(Vector512.Create(ar[kk]), Vector512.Load(bb), acc);
             Narrow16Store(acc, pb, lo, hi, c + (long)r * ldc, mask);
         }
@@ -572,7 +596,7 @@ public static unsafe class Gemm
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void KernelEdge512(int rows, int cols, int k, float* a, int lda, float* b, float* c, int ldc,
-        float* bias, float actMin, float actMax)
+        float* bias, float actMin, float actMax, bool biasFirst)
     {
         var lo = Vector512.Create(actMin);
         var hi = Vector512.Create(actMax);
@@ -584,11 +608,13 @@ public static unsafe class Gemm
             pb0 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, m0, Vector512<float>.Zero);
             pb1 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias + 16, m1, Vector512<float>.Zero);
         }
+        Vector512<float> i0 = default, i1 = default;
+        if (biasFirst) { i0 = pb0; i1 = pb1; pb0 = default; pb1 = default; }
         for (int r = 0; r < rows; r++)
         {
             float* ar = a + (long)r * lda;
             float* bb = b;
-            Vector512<float> acc0 = default, acc1 = default;
+            Vector512<float> acc0 = i0, acc1 = i1;
             for (int kk = 0; kk < k; kk++)
             {
                 var av = Vector512.Create(ar[kk]);
@@ -601,11 +627,19 @@ public static unsafe class Gemm
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void Kernel6(int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax)
+    private static void Kernel6(int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax,
+        bool biasFirst)
     {
         int vl = Vector<float>.Count;
-        Vector<float> c00 = default, c01 = default, c10 = default, c11 = default, c20 = default, c21 = default;
-        Vector<float> c30 = default, c31 = default, c40 = default, c41 = default, c50 = default, c51 = default;
+        Vector<float> i0 = default, i1 = default;
+        if (biasFirst)
+        {
+            i0 = Unsafe.ReadUnaligned<Vector<float>>(bias);
+            i1 = Unsafe.ReadUnaligned<Vector<float>>(bias + vl);
+            bias = null;
+        }
+        Vector<float> c00 = i0, c01 = i1, c10 = i0, c11 = i1, c20 = i0, c21 = i1;
+        Vector<float> c30 = i0, c31 = i1, c40 = i0, c41 = i1, c50 = i0, c51 = i1;
         float* a0 = a, a1 = a + lda, a2 = a + 2 * lda, a3 = a + 3 * lda, a4 = a + 4 * lda, a5 = a + 5 * lda;
         int nr = 2 * vl;
         for (int kk = 0; kk < k; kk++)
@@ -652,17 +686,21 @@ public static unsafe class Gemm
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void KernelEdge(int rows, int cols, int k, float* a, int lda, float* b, float* c, int ldc,
-        float* bias, float actMin, float actMax)
+        float* bias, float actMin, float actMax, bool biasFirst)
     {
         int nr = NR;
         float* tmp = stackalloc float[nr];
+        // Bias-first chains start from the bias, zero padded to the panel width.
+        float* init = stackalloc float[nr];
+        for (int j = 0; j < nr; j++) init[j] = biasFirst && j < cols ? bias[j] : 0f;
+        if (biasFirst) bias = null;
         for (int r = 0; r < rows; r++)
         {
             float* ar = a + (long)r * lda;
             float* bb = b;
             if (Use512)
             {
-                Vector512<float> acc0 = default, acc1 = default;
+                Vector512<float> acc0 = Vector512.Load(init), acc1 = Vector512.Load(init + 16);
                 for (int kk = 0; kk < k; kk++)
                 {
                     var av = Vector512.Create(ar[kk]);
@@ -676,7 +714,7 @@ public static unsafe class Gemm
             else
             {
                 int vl = Vector<float>.Count;
-                Vector<float> acc0 = default, acc1 = default;
+                Vector<float> acc0 = Unsafe.ReadUnaligned<Vector<float>>(init), acc1 = Unsafe.ReadUnaligned<Vector<float>>(init + vl);
                 for (int kk = 0; kk < k; kk++)
                 {
                     var av = new Vector<float>(ar[kk]);

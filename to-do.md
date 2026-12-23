@@ -668,8 +668,12 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       vision encoder's pooling in LiteRT-LM's multimodal golden.
 - [ ] XNNPACK-compatible blockwise int4 FULLY_CONNECTED (qd8-f32-qb4w) and dynamically quantized CONV_2D; the port keeps
       the builtin kernels there (within quantization noise of XNNPACK)
+- [x] Float FULLY_CONNECTED / CONV_2D GEMM: default = XNNPACK's f32 GEMM / IGEMM order (one FMA chain per output over
+      k in order, starting at the bias; im2col's (ky, kx, ic) order is IGEMM's indirection order). Bit-exact against
+      `output_xnnpack_0` of the 10 `xnn_f32_*` goldens with FMA (`tools/golden/make_xnn_f32_gemm_golden.py`,
+      `GoldenTests.XnnpackFloatKernelsAreBitExact`); exact mode adds the bias after the chain like the builtin kernels.
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
-      visible (float GEMM / BATCH_MATMUL, RSQRT, softmax, GELU). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs
+      visible (DEPTHWISE_CONV_2D, BATCH_MATMUL, RSQRT, softmax, GELU, TANH). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs
       NEON), so this can only match per ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA
       (separate multiply and add), the port uses FMA like XNNPACK.
 

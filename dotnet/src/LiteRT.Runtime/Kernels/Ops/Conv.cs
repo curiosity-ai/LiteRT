@@ -308,7 +308,7 @@ public static unsafe class ConvKernel
         if (!data.NeedIm2Col)
         {
             int m = batches * outH * outW;
-            Gemm.Run(m, outC, inC, inData, inC, data.Packed[0], outData, outC, biasData, min, max, ctx);
+            Gemm.Run(m, outC, inC, inData, inC, data.Packed[0], outData, outC, biasData, min, max, ctx, biasFirst: !ctx.ExactRequantization);
             return TfLiteStatus.Ok;
         }
 
@@ -323,8 +323,10 @@ public static unsafe class ConvKernel
                 Im2Col(inB, inH, inW, inC, g * fc, fc, fh, fw, p.StrideHeight, p.StrideWidth,
                     p.DilationHeightFactor, p.DilationWidthFactor, data.Padding.Height, data.Padding.Width,
                     outH, outW, col, ctx);
+                // Port note: outside exact mode the chains start at the bias (XNNPACK's IGEMM, upstream's default CPU
+                // path; im2col's (ky, kx, ic) order is its indirection order and padded taps add zero).
                 Gemm.Run(rows, cg, kg, col, kg, data.Packed[g], outB + g * cg, outC,
-                    biasData != null ? biasData + g * cg : null, min, max, ctx);
+                    biasData != null ? biasData + g * cg : null, min, max, ctx, biasFirst: !ctx.ExactRequantization);
             }
         }
         return TfLiteStatus.Ok;

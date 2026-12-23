@@ -811,6 +811,11 @@ paths disagree by 2.5 on the top logit).
 - [x] Dynamic-range FULLY_CONNECTED: the per-row qd8 input quantization ran on one thread before the GEMM; now split
       across threads (128 x 3072 down projection 0.53 -> 0.31-0.39 ms vs XNNPACK 0.35). Qwen3 interleaved after it:
       prefill 92-104 tok/s vs upstream 91-104 (parity), decode 13-14 vs 9.9-10.6.
+- [x] Model table at T=4 after these changes (min us, port vs XNNPACK, 2026-12-23): faster or equal on 17 of 21
+      (e.g. f_resnet50 4779 vs 6121, h_efficientnet_b0 1820 vs 2356, q_densenet121 1094 vs 1401, transformer 3454 vs
+      3572); behind: mobilenet_v2_int8 1.2-1.27x (parity at T=2: 1834 vs 1902, so 2 -> 4 thread scaling),
+      mobilenet_v2 1.08-1.16x, q_resnet50 1.07x, h_densenet121 1.04x. Gemm.Run's tile order was restored (the
+      panel-major change for > 1 MB packed weights only helped the batched attention path, which has its own).
 - [ ] Remaining leads (prefill is at parity now): float GEMM at N = 4096 (16 KB row stride
       aliasing: N = 4000 runs ~10-20% faster per flop); K blocking for deep products (P·V, K = 4096); the 1024-wide
       dynamic-range FULLY_CONNECTED at 4 threads (0.53 vs 0.35 ms).

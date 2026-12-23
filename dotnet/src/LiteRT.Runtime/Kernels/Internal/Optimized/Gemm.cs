@@ -188,9 +188,8 @@ public static unsafe class Gemm
         // then finds its input rows in the same core's cache.
         // Panel-major also needs W to be worth keeping cached: when all of W fits in L1 / L2 anyway (small K x N),
         // row-major order writes C sequentially instead of in column slices of every row.
-        long packedBytes = (long)w.Panels * k * NR * sizeof(float);
-        args.PanelMajor = (long)m * k * sizeof(float) <= (1 << 20) && packedBytes > (256 << 10) &&
-                          (!(threads > 1 && flops >= (1 << 17) && args.RowBlocks >= threads * 4L) || packedBytes > (1 << 20));
+        args.PanelMajor = (long)m * k * sizeof(float) <= (1 << 20) && (long)w.Panels * k * NR * sizeof(float) > (256 << 10) &&
+                          !(threads > 1 && flops >= (1 << 17) && args.RowBlocks >= threads * 4L);
         if (threads <= 1 || flops < (1 << 17) || totalTiles == 1)
         {
             RunTiles(in args, 0, totalTiles);

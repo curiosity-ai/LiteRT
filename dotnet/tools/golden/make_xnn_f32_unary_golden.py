@@ -5,7 +5,7 @@ Usage: make_xnn_f32_unary_golden.py <golden_dir>   (venv with tensorflow-cpu, ai
 
 Writes xnn_f32_<op>_<case>.tflite / .npz with input_0, output_0 (builtin kernels) and output_xnnpack_0
 (OpResolverType.AUTO, upstream's default CPU path, which delegates these ops to XNNPACK's micro-kernels:
-rational approximations for GELU / approximate GELU / EXP / LOG / SIN / COS, exp-based LOGISTIC / ELU, rsqrt +
+reduce_mean / reduce_sum of mul(x, x) as reduce_*_squared (rsum2), rational approximations for GELU / approximate GELU / EXP / LOG / SIN / COS, exp-based LOGISTIC / ELU, rsqrt +
 Newton-Raphson RSQRT / SQRT, HARD_SWISH as x * clamp(x / 6 + 1/2, 0, 1), and softmax as rmax +
 raddstoreexpminusmax + multiplication by 1 / sum). Sizes are odd so the SIMD tails are exercised.
 """
@@ -111,6 +111,14 @@ CASES = {
     "hard_swish_2x37": unary(lambda t: t * tf.nn.relu6(t + 3.0) * (1.0 / 6.0), mix(74, 3.0, HSWISH_EXTRA), (2, 37)),
     "leaky_relu_1003": unary(leaky(0.2), mix(1003, 3.0, DEN + [0.0, -0.0, 1e-30, -1e-30]), (1, 1003)),
     "leaky_relu_2x37": unary(leaky(0.01), mix(74, 3.0, [0.0, -0.0]), (2, 37)),
+    # XNNPACK rewrites mul(x, x) -> sqr(x) and reduce_mean / reduce_sum(sqr(x)) -> reduce_*_squared(x) (f32 rsum2).
+    "mean_squared_5x1003": unary(lambda t: tf.reduce_mean(t * t, axis=-1, keepdims=True), mix(5015, 3.0), (5, 1003)),
+    "mean_squared_7x37": unary(lambda t: tf.reduce_mean(t * t, axis=-1), mix(259, 3.0), (7, 37)),
+    "sum_squared_3x77": unary(lambda t: tf.reduce_sum(t * t, axis=-1), mix(231, 3.0), (3, 77)),
+    "mean_squared_shared_4x96": unary(lambda t: tf.reduce_mean(t * t, axis=-1, keepdims=True) + t * t, mix(384, 2.0), (4, 96)),
+    "rms_norm_6x512": unary(lambda t: t * tf.math.rsqrt(tf.reduce_mean(t * t, axis=-1, keepdims=True) + 1e-6),
+                            mix(3072, 3.0), (6, 512)),
+    "mean_7x1003": unary(lambda t: tf.reduce_mean(t, axis=-1, keepdims=True), mix(7021, 3.0), (7, 1003)),
 }
 
 

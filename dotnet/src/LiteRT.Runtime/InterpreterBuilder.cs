@@ -237,6 +237,7 @@ public sealed unsafe class InterpreterBuilder
     private void ParseNodes(Schema.Tflite.SubGraph sg, Subgraph subgraph)
     {
         var ops = sg.Operators;
+        var squareOf = new Dictionary<int, int>();
         for (int i = 0; i < ops.Length; i++)
         {
             var op = ops[i];
@@ -269,9 +270,30 @@ public sealed unsafe class InterpreterBuilder
                     _errorReporter.Report($"Found builtin operator {reg.BuiltinCode} with custom options.");
                 builtinData = BuiltinOptionsParser.Parse(reg.BuiltinCode, op);
             }
-            subgraph.AddNodeWithParameters(op.Inputs.ToArray(), op.Outputs.ToArray(), op.Intermediates.ToArray(),
+            int[] inputs = op.Inputs.ToArray(), outputs = op.Outputs.ToArray();
+            inputs = LinkSquaredReduceInput(subgraph, reg.BuiltinCode, builtinData, inputs, outputs, squareOf);
+            subgraph.AddNodeWithParameters(inputs, outputs, op.Intermediates.ToArray(),
                 initData, hasInit, builtinData, reg);
         }
+    }
+
+    /// <summary>
+    /// Port note: upstream's default CPU path (XNNPACK) rewrites mul(x, x) to sqr(x) and reduce_mean / reduce_sum of it
+    /// to reduce_mean_squared / reduce_sum_squared(x) (subgraph.c), which sums fma(x, x, acc). To reproduce that the
+    /// port gives a float MEAN / SUM whose input is the output of MUL(x, x) (no fused activation) x as a third input,
+    /// so the planner keeps x alive; the reduce kernel uses it outside exact mode.
+    /// </summary>
+    private static int[] LinkSquaredReduceInput(Subgraph subgraph, BuiltinOperator code, object? builtinData, int[] inputs,
+        int[] outputs, Dictionary<int, int> squareOf)
+    {
+        if (code == BuiltinOperator.Mul && inputs.Length == 2 && inputs[0] == inputs[1] && inputs[0] >= 0 && outputs.Length == 1
+            && builtinData is TfLiteMulParams { Activation: TfLiteFusedActivation.None }
+            && subgraph.Tensor(inputs[0]).Type == TfLiteType.Float32)
+            squareOf[outputs[0]] = inputs[0];
+        else if (code is BuiltinOperator.Mean or BuiltinOperator.Sum && inputs.Length == 2 && inputs[0] >= 0
+            && squareOf.TryGetValue(inputs[0], out int x) && subgraph.Tensor(inputs[0]).Type == TfLiteType.Float32)
+            return [inputs[0], inputs[1], x];
+        return inputs;
     }
 
     /// <summary>Port of <c>InterpreterBuilder::operator()</c>.</summary>

@@ -112,6 +112,8 @@ public class GoldenTests(ITestOutputHelper output)
     [
         "xnn_f32_logistic_", "xnn_f32_elu_", "xnn_f32_rsqrt_", "xnn_f32_sqrt_", "xnn_f32_softmax_", "xnn_f32_log_",
         "xnn_f32_leaky_relu_", // negative subnormals: compare (avx512f, passed through) vs sign blend (avx: -0)
+        // f32 rsum / rsum2: avx512f and avx kernels add in different orders.
+        "xnn_f32_mean_", "xnn_f32_sum_squared_", "xnn_f32_rms_norm_",
     ];
 
     /// <summary>xnn_f32_ goldens whose kernel is the same SIMD template on NEON (with FMA) as on x86.</summary>

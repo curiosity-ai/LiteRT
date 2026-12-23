@@ -63,7 +63,8 @@ public static unsafe class ReduceKernel
 
     private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n, ReduceType type)
     {
-        EnsureEq(NumInputs(n), 2);
+        // A third input is the x of a MUL(x, x) feeding this MEAN / SUM (InterpreterBuilder.LinkSquaredReduceInput).
+        Ensure(NumInputs(n) is 2 or 3);
         EnsureEq(NumOutputs(n), 1);
         var p = (TfLiteReducerParams)n.BuiltinData!;
         var input = GetInput(c, n, 0);
@@ -138,6 +139,8 @@ public static unsafe class ReduceKernel
         switch (input.Type)
         {
             case TfLiteType.Float32:
+                if (NumInputs(n) == 3 && !c.CpuBackendContext.ExactRequantization && type is ReduceType.Mean or ReduceType.Sum
+                    && TryReduceSquaredLastAxis(GetInput(c, n, 2), input, output, resolved, type, c.CpuBackendContext)) break;
                 if (!TryReduceContiguousFloat(input, output, resolved, type, c.CpuBackendContext)) ReduceGeneric<float, float>(input, output, resolved, type);
                 break;
             case TfLiteType.Int32: Reduce<int, long>(input, output, resolved, type); break;
@@ -410,6 +413,137 @@ public static unsafe class ReduceKernel
     /// [outer, reduced, inner] and reduced along the middle axis with SIMD over `inner` (or over
     /// the reduced axis when inner == 1). Accumulation is in float, like the reference kernel.
     /// </summary>
+    /// <summary>
+    /// XNNPACK's subgraph rewrite optimize_common_subgraphs_reduce_sum_to_square (after mul_to_sqr): reduce_mean(sqr(x))
+    /// and reduce_sum(sqr(x)) run as reduce_mean_squared / reduce_sum_squared over x, with the f32 rsum2 micro-kernel
+    /// (Σ fma(x, x, acc) instead of Σ round(x · x)). Last-axis rows only (XNNPACK's discontiguous rdsum2 is not ported).
+    /// </summary>
+    private static bool TryReduceSquaredLastAxis(TfLiteTensor x, TfLiteTensor squared, TfLiteTensor output, List<int> axes,
+        ReduceType type, CpuBackendContext ctx)
+    {
+        if (x.Type != TfLiteType.Float32 || !x.Dims.AsSpan().SequenceEqual(squared.Dims) || axes.Count == 0) return false;
+        int lo = axes.Min(), hi = axes.Max();
+        if (hi - lo + 1 != axes.Count || hi != x.Dims.Length - 1) return false;
+        long outer = 1, red = 1;
+        for (int i = 0; i < lo; i++) outer *= x.Dims[i];
+        for (int i = lo; i <= hi; i++) red *= x.Dims[i];
+        if (red == 0 || red > int.MaxValue) return false;
+        var rows = new SquaredRows { In = (float*)x.Data, Out = (float*)output.Data, Red = (int)red, Scale = type == ReduceType.Mean ? 1.0f / red : 1.0f };
+        int threads = ctx.EffectiveNumThreads;
+        if (threads > 1 && outer >= threads && outer * red >= 1 << 13) ctx.ExecuteRanges(threads, outer, ref rows);
+        else rows.Run(0, outer);
+        return true;
+    }
+
+    private struct SquaredRows : IRangeTask
+    {
+        public float* In, Out;
+        public int Red;
+        public float Scale;
+        public readonly void Run(long start, long end)
+        {
+            for (long o = start; o < end; o++) Out[o] = 0.0f + XnnRsum2(new ReadOnlySpan<float>(In + o * Red, Red)) * Scale;
+        }
+    }
+
+    /// <summary>
+    /// XNNPACK's f32 rsum2 (sum of squares) as it selects it on x86: avx512f_u64_acc4 with AVX-512F, else avx_u32_acc4.
+    /// Port note: XNNPACK's SSE2 kernel (u16_acc4, scalar tail) adds in another order; without AVX-512F the port uses
+    /// the AVX order (no FMA, like XNNPACK's avx kernel) on every platform.
+    /// </summary>
+    internal static float XnnRsum2(ReadOnlySpan<float> row) => Avx512F.IsSupported ? XnnRsum2Avx512(row) : XnnRsum2Avx(row);
+
+    /// <summary>
+    /// avx512f_u64_acc4: four 16-lane accumulators of fma(x, x, acc) over blocks of 64, up to three more blocks of 16 into
+    /// accumulators 0, 1, 2, then (0 + 2) + (1 + 3), the tail (fewer than 16, masked) fused into lanes 0..n − 1, then the
+    /// tree 8 + 8, 4 + 4, 2 + 2, 1 + 1.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static float XnnRsum2Avx512(ReadOnlySpan<float> row)
+    {
+        ref float x = ref MemoryMarshal.GetReference(row);
+        int n = row.Length, i = 0;
+        Span<float> v = stackalloc float[16];
+        if (Vector512.IsHardwareAccelerated)
+        {
+            Vector512<float> a0 = default, a1 = default, a2 = default, a3 = default;
+            for (; i + 64 <= n; i += 64)
+            {
+                var t0 = Vector512.LoadUnsafe(ref x, (nuint)i);
+                var t1 = Vector512.LoadUnsafe(ref x, (nuint)(i + 16));
+                var t2 = Vector512.LoadUnsafe(ref x, (nuint)(i + 32));
+                var t3 = Vector512.LoadUnsafe(ref x, (nuint)(i + 48));
+                a0 = Vector512.FusedMultiplyAdd(t0, t0, a0);
+                a1 = Vector512.FusedMultiplyAdd(t1, t1, a1);
+                a2 = Vector512.FusedMultiplyAdd(t2, t2, a2);
+                a3 = Vector512.FusedMultiplyAdd(t3, t3, a3);
+            }
+            if (n - i >= 16) { var t = Vector512.LoadUnsafe(ref x, (nuint)i); a0 = Vector512.FusedMultiplyAdd(t, t, a0); i += 16; }
+            if (n - i >= 16) { var t = Vector512.LoadUnsafe(ref x, (nuint)i); a1 = Vector512.FusedMultiplyAdd(t, t, a1); i += 16; }
+            if (n - i >= 16) { var t = Vector512.LoadUnsafe(ref x, (nuint)i); a2 = Vector512.FusedMultiplyAdd(t, t, a2); i += 16; }
+            ((a0 + a2) + (a1 + a3)).CopyTo(v);
+        }
+        else
+        {
+            Span<float> a = stackalloc float[64];
+            a.Clear();
+            for (; i + 64 <= n; i += 64)
+                for (int l = 0; l < 64; l++) { float t = Unsafe.Add(ref x, i + l); a[l] = MathF.FusedMultiplyAdd(t, t, a[l]); }
+            for (int acc = 0; acc < 3 && n - i >= 16; acc++, i += 16)
+                for (int l = 0; l < 16; l++) { float t = Unsafe.Add(ref x, i + l); a[acc * 16 + l] = MathF.FusedMultiplyAdd(t, t, a[acc * 16 + l]); }
+            for (int l = 0; l < 16; l++) v[l] = (a[l] + a[32 + l]) + (a[16 + l] + a[48 + l]);
+        }
+        for (int l = 0; i + l < n; l++) { float t = Unsafe.Add(ref x, i + l); v[l] = MathF.FusedMultiplyAdd(t, t, v[l]); }
+        for (int l = 0; l < 8; l++) v[l] += v[l + 8];
+        for (int l = 0; l < 4; l++) v[l] += v[l + 4];
+        v[0] += v[2];
+        v[1] += v[3];
+        return v[0] + v[1];
+    }
+
+    /// <summary>
+    /// avx_u32_acc4: four 8-lane accumulators of acc + x · x (AVX has no FMA: rounded product, rounded sum) over blocks of
+    /// 32, up to three more blocks of 8, (0 + 2) + (1 + 3), the masked tail into lanes 0..n − 1, then 4 + 4, 2 + 2, 1 + 1.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static float XnnRsum2Avx(ReadOnlySpan<float> row)
+    {
+        ref float x = ref MemoryMarshal.GetReference(row);
+        int n = row.Length, i = 0;
+        Span<float> v = stackalloc float[8];
+        if (Vector256.IsHardwareAccelerated)
+        {
+            Vector256<float> a0 = default, a1 = default, a2 = default, a3 = default;
+            for (; i + 32 <= n; i += 32)
+            {
+                var t0 = Vector256.LoadUnsafe(ref x, (nuint)i);
+                var t1 = Vector256.LoadUnsafe(ref x, (nuint)(i + 8));
+                var t2 = Vector256.LoadUnsafe(ref x, (nuint)(i + 16));
+                var t3 = Vector256.LoadUnsafe(ref x, (nuint)(i + 24));
+                a0 += t0 * t0; a1 += t1 * t1; a2 += t2 * t2; a3 += t3 * t3;
+            }
+            if (n - i >= 8) { var t = Vector256.LoadUnsafe(ref x, (nuint)i); a0 += t * t; i += 8; }
+            if (n - i >= 8) { var t = Vector256.LoadUnsafe(ref x, (nuint)i); a1 += t * t; i += 8; }
+            if (n - i >= 8) { var t = Vector256.LoadUnsafe(ref x, (nuint)i); a2 += t * t; i += 8; }
+            ((a0 + a2) + (a1 + a3)).CopyTo(v);
+        }
+        else
+        {
+            Span<float> a = stackalloc float[32];
+            a.Clear();
+            for (; i + 32 <= n; i += 32)
+                for (int l = 0; l < 32; l++) { float t = Unsafe.Add(ref x, i + l); a[l] += t * t; }
+            for (int acc = 0; acc < 3 && n - i >= 8; acc++, i += 8)
+                for (int l = 0; l < 8; l++) { float t = Unsafe.Add(ref x, i + l); a[acc * 8 + l] += t * t; }
+            for (int l = 0; l < 8; l++) v[l] = (a[l] + a[16 + l]) + (a[8 + l] + a[24 + l]);
+        }
+        for (int l = 0; i + l < n; l++) { float t = Unsafe.Add(ref x, i + l); v[l] += t * t; }
+        for (int l = 0; l < 4; l++) v[l] += v[l + 4];
+        v[0] += v[2];
+        v[1] += v[3];
+        return v[0] + v[1];
+    }
+
     private static bool TryReduceContiguousFloat(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type,
         CpuBackendContext? ctx)
     {

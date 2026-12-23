@@ -784,10 +784,14 @@ paths disagree by 2.5 on the top logit).
 - [x] Exact mode vs. the builtin kernels (ai-edge-litert interpreter): op-by-op over the whole prefill_128 subgraph
       and the final logits (151,936) are now bit-identical. Fixed: MEAN, SOFTMAX, LOGISTIC, EXP / LOG / SIN / COS,
       float BATCH_MATMUL (above). Goldens `exact_f32_*`, `GoldenTests.ExactModeFloatKernelsAreBitExact`.
-- [ ] Default mode vs. XNNPACK: logits still differ (max 2.5). XNNPACK hides its intermediates; next step is to
-      promote intermediate tensors to model outputs (flatbuffer surgery) and compare op by op under
-      `OpResolverType.AUTO`. Candidates: qd8 FULLY_CONNECTED on 128-row prefill, f32 BATCH_MATMUL, odml.rms_norm
-      (XNNPACK builds it from square / reduce_mean / add / rsqrt / multiply), SOFTMAX, ROPE (COS / SIN, XNNPACK's sin).
+- [x] Default mode vs. XNNPACK (`OpResolverType.AUTO`): every prefill_128 op output (intermediates promoted to
+      signature outputs with tensorflow.lite.tools.flatbuffer_utils, compared in three chunks) and the final logits
+      are bit-identical. The one difference was XNNPACK's subgraph rewrite of reduce_mean(mul(x, x)) to
+      reduce_mean_squared(x) (f32 rsum2: Σ fma(x, x, acc)), in the odml.rms_norm composites: InterpreterBuilder links x
+      to such MEAN / SUM nodes (`LinkSquaredReduceInput`) and the default-mode kernel runs rsum2 (`XnnRsum2`).
+      Goldens `xnn_f32_mean_squared_*`, `sum_squared_*`, `rms_norm_*`, `mean_7x1003`.
+- [ ] The same XNNPACK rewrite of reduce_mean(squared_difference(x, mu)) (layer norm) is not reproduced yet, nor
+      rdsum2 (squared reductions over non-innermost axes).
 - [ ] The LiteRT-LM engine itself may differ from the interpreter's AUTO path (YNNPACK is registered too); compare its
       text scores against the interpreter once default mode matches XNNPACK.
 

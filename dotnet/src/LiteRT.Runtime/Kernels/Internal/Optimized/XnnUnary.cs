@@ -894,8 +894,12 @@ public static unsafe class XnnUnary
     public static void SoftmaxRow(float* x, float* y, int n)
     {
         if (n <= 0) return;
-        float max = RowMax(x, n);
-        float sum = Avx512F.IsSupported ? RaddStoreExpMinusMax512(x, y, n, max) : RaddStoreExpMinusMax256(x, y, n, max);
+        // Port note: XNNPACK runs with DAZ, emulated by flushing subnormal inputs; the max pass detects whether the row
+        // has any, so rows without them (all real ones) skip the per-element flush.
+        float max = RowMax(x, n, out bool subnormalInputs);
+        float sum = subnormalInputs
+            ? (Avx512F.IsSupported ? RaddStoreExpMinusMax512<FtzInputOn>(x, y, n, max) : RaddStoreExpMinusMax256<FtzInputOn>(x, y, n, max))
+            : (Avx512F.IsSupported ? RaddStoreExpMinusMax512<FtzInputOff>(x, y, n, max) : RaddStoreExpMinusMax256<FtzInputOff>(x, y, n, max));
         float scale = 1.0f / sum;
         int k = 0;
         if (Avx512F.IsSupported)
@@ -909,6 +913,53 @@ public static unsafe class XnnUnary
             for (; k <= n - 8; k += 8) Ftz(Avx.Multiply(Vector256.Load(y + k), vs)).Store(y + k);
         }
         for (; k < n; k++) y[k] = Ftz(y[k] * scale);
+    }
+
+    /// <summary>rmax with the inputs flushed (DAZ) only when the row has subnormals (reported in
+    /// <paramref name="subnormal"/>): flushing changes the max only then.</summary>
+    private static float RowMax(float* x, int n, out bool subnormal)
+    {
+        // One pass: the raw max and whether any input is subnormal; only then the DAZ max is recomputed.
+        int i = 0;
+        float max = float.NegativeInfinity;
+        subnormal = false;
+        if (n >= 16 && Avx512F.IsSupported)
+        {
+            var vm = Vector512.Create(float.NegativeInfinity);
+            var fmin = Vector512.Create(FltMin);
+            var any = Vector512<float>.Zero;
+            for (; i <= n - 16; i += 16)
+            {
+                var v = Vector512.Load(x + i);
+                vm = Avx512F.Max(vm, v);
+                any |= Vector512.LessThan(Vector512.Abs(v), fmin) & ~Vector512.Equals(v, Vector512<float>.Zero);
+            }
+            subnormal = any != Vector512<float>.Zero;
+            var m256 = Avx.Max(vm.GetLower(), vm.GetUpper());
+            var m128 = Sse.Max(m256.GetLower(), m256.GetUpper());
+            for (int k = 0; k < 4; k++) max = Math.Max(max, m128.GetElement(k));
+        }
+        else if (n >= 8)
+        {
+            var vm = Vector256.Create(float.NegativeInfinity);
+            var fmin = Vector256.Create(FltMin);
+            var any = Vector256<float>.Zero;
+            for (; i <= n - 8; i += 8)
+            {
+                var v = Vector256.Load(x + i);
+                vm = Avx.Max(vm, v);
+                any |= Vector256.LessThan(Vector256.Abs(v), fmin) & ~Vector256.Equals(v, Vector256<float>.Zero);
+            }
+            subnormal = any != Vector256<float>.Zero;
+            var m128 = Sse.Max(vm.GetLower(), vm.GetUpper());
+            for (int k = 0; k < 4; k++) max = Math.Max(max, m128.GetElement(k));
+        }
+        for (; i < n; i++)
+        {
+            if (x[i] != 0 && MathF.Abs(x[i]) < FltMin) subnormal = true;
+            max = Math.Max(max, x[i]);
+        }
+        return subnormal ? RowMax(x, n) : max;
     }
 
     /// <summary>rmax (order-independent; DAZ: maxps sees subnormals as zero).</summary>
@@ -936,10 +987,10 @@ public static unsafe class XnnUnary
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector512<float> ExpMinusMax512(Vector512<float> vi, Vector512<float> vmax)
+    private static Vector512<float> ExpMinusMax512<TF>(Vector512<float> vi, Vector512<float> vmax) where TF : IFtzInput
     {
         var vmagic = Vector512.Create(F(0x4b40007f));
-        var vx = Avx512F.Subtract(Ftz(vi), vmax);
+        var vx = Avx512F.Subtract(TF.On ? Ftz(vi) : vi, vmax);
         // Port note: lanes below the cutoff are zeroed at the end; computing them on x = 0 instead avoids subnormal
         // intermediates (at the cutoff itself vt * vs is subnormal: denormal stalls without FTZ, which masked attention
         // rows hit on every lane). Lanes at or above the cutoff, and NaN, are unchanged.
@@ -959,10 +1010,10 @@ public static unsafe class XnnUnary
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<float> ExpMinusMax256(Vector256<float> vi, Vector256<float> vmax)
+    private static Vector256<float> ExpMinusMax256<TF>(Vector256<float> vi, Vector256<float> vmax) where TF : IFtzInput
     {
         var vmagic = Vector256.Create(F(0x4b40007f));
-        var vx = Avx.Subtract(Ftz(vi), vmax);
+        var vx = Avx.Subtract(TF.On ? Ftz(vi) : vi, vmax);
         // Port note: as in ExpMinusMax512, lanes below the cutoff are computed on x = 0 (no subnormal intermediates).
         var vxc = Vector256.ConditionalSelect(Vector256.LessThan(vx, Vector256.Create(F(0xc2aeac4f))), Vector256<float>.Zero, vx);
         var vn = Fma.MultiplyAdd(vxc, Vector256.Create(F(0x3fb8aa3b)), vmagic);
@@ -981,7 +1032,7 @@ public static unsafe class XnnUnary
 
     /// <summary>xnn_f32_raddstoreexpminusmax_ukernel__avx512f_rr2_p5_u64_acc2: stores exp(x - max), returns the
     /// sum (two accumulators over 64-element blocks, one for the rest, _mm512_reduce_add_ps halving tree).</summary>
-    private static float RaddStoreExpMinusMax512(float* x, float* y, int n, float max)
+    private static float RaddStoreExpMinusMax512<TF>(float* x, float* y, int n, float max) where TF : IFtzInput
     {
         var vmax = Vector512.Create(max);
         var vacc0 = Vector512<float>.Zero;
@@ -989,10 +1040,10 @@ public static unsafe class XnnUnary
         int i = 0;
         for (; i <= n - 64; i += 64)
         {
-            var vf0 = ExpMinusMax512(Vector512.Load(x + i), vmax);
-            var vf1 = ExpMinusMax512(Vector512.Load(x + i + 16), vmax);
-            var vf2 = ExpMinusMax512(Vector512.Load(x + i + 32), vmax);
-            var vf3 = ExpMinusMax512(Vector512.Load(x + i + 48), vmax);
+            var vf0 = ExpMinusMax512<TF>(Vector512.Load(x + i), vmax);
+            var vf1 = ExpMinusMax512<TF>(Vector512.Load(x + i + 16), vmax);
+            var vf2 = ExpMinusMax512<TF>(Vector512.Load(x + i + 32), vmax);
+            var vf3 = ExpMinusMax512<TF>(Vector512.Load(x + i + 48), vmax);
             vf0.Store(y + i);
             vf1.Store(y + i + 16);
             vf2.Store(y + i + 32);
@@ -1005,7 +1056,7 @@ public static unsafe class XnnUnary
         var vacc = Avx512F.Add(vacc0, vacc1);
         for (; i <= n - 16; i += 16)
         {
-            var vf = ExpMinusMax512(Vector512.Load(x + i), vmax);
+            var vf = ExpMinusMax512<TF>(Vector512.Load(x + i), vmax);
             vf.Store(y + i);
             vacc = Avx512F.Add(vacc, vf);
         }
@@ -1014,7 +1065,7 @@ public static unsafe class XnnUnary
             int rem = n - i;
             float* buf = stackalloc float[16];
             Tail(x + i, buf, rem, 16);
-            var vf = ExpMinusMax512(Vector512.Load(buf), vmax);
+            var vf = ExpMinusMax512<TF>(Vector512.Load(buf), vmax);
             vf.Store(buf);
             new Span<float>(buf, rem).CopyTo(new Span<float>(y + i, rem));
             // _mm512_mask_add_ps: lanes past the tail keep the accumulator.
@@ -1036,7 +1087,7 @@ public static unsafe class XnnUnary
     }
 
     /// <summary>xnn_f32_raddstoreexpminusmax_ukernel__avx2_rr2_p5_u32_acc2.</summary>
-    private static float RaddStoreExpMinusMax256(float* x, float* y, int n, float max)
+    private static float RaddStoreExpMinusMax256<TF>(float* x, float* y, int n, float max) where TF : IFtzInput
     {
         var vmax = Vector256.Create(max);
         var vacc0 = Vector256<float>.Zero;
@@ -1044,10 +1095,10 @@ public static unsafe class XnnUnary
         int i = 0;
         for (; i <= n - 32; i += 32)
         {
-            var vf0 = ExpMinusMax256(Vector256.Load(x + i), vmax);
-            var vf1 = ExpMinusMax256(Vector256.Load(x + i + 8), vmax);
-            var vf2 = ExpMinusMax256(Vector256.Load(x + i + 16), vmax);
-            var vf3 = ExpMinusMax256(Vector256.Load(x + i + 24), vmax);
+            var vf0 = ExpMinusMax256<TF>(Vector256.Load(x + i), vmax);
+            var vf1 = ExpMinusMax256<TF>(Vector256.Load(x + i + 8), vmax);
+            var vf2 = ExpMinusMax256<TF>(Vector256.Load(x + i + 16), vmax);
+            var vf3 = ExpMinusMax256<TF>(Vector256.Load(x + i + 24), vmax);
             vf0.Store(y + i);
             vf1.Store(y + i + 8);
             vf2.Store(y + i + 16);
@@ -1060,7 +1111,7 @@ public static unsafe class XnnUnary
         var vacc = Avx.Add(vacc0, vacc1);
         for (; i <= n - 8; i += 8)
         {
-            var vf = ExpMinusMax256(Vector256.Load(x + i), vmax);
+            var vf = ExpMinusMax256<TF>(Vector256.Load(x + i), vmax);
             vf.Store(y + i);
             vacc = Avx.Add(vacc, vf);
         }
@@ -1069,7 +1120,7 @@ public static unsafe class XnnUnary
             int rem = n - i;
             float* buf = stackalloc float[8];
             Tail(x + i, buf, rem, 8);
-            var vf = ExpMinusMax256(Vector256.Load(buf), vmax);
+            var vf = ExpMinusMax256<TF>(Vector256.Load(buf), vmax);
             vf.Store(buf);
             new Span<float>(buf, rem).CopyTo(new Span<float>(y + i, rem));
             var mask = Vector256.LessThan(Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7), Vector256.Create(rem)).AsSingle();
@@ -1078,3 +1129,8 @@ public static unsafe class XnnUnary
         return Reduce256(vacc);
     }
 }
+
+/// <summary>Whether XNNPACK's softmax kernels flush subnormal inputs (DAZ emulation) for the row at hand.</summary>
+internal interface IFtzInput { static abstract bool On { get; } }
+internal readonly struct FtzInputOn : IFtzInput { public static bool On => true; }
+internal readonly struct FtzInputOff : IFtzInput { public static bool On => false; }

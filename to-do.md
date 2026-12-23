@@ -806,7 +806,9 @@ paths disagree by 2.5 on the top logit).
       subnormal (denormal stalls; XNNPACK runs with FTZ). They are now computed on x = 0 (zeroed anyway; same
       results), also in the AVX2 sigmoid. Interleaved after the fix: prefill 87-94 tok/s vs upstream 93-105,
       decode 13-15 vs 9.4-10.2.
-- [ ] Remaining prefill leads: masked softmax still ~2.5 ms vs 1.1 ms; float GEMM at N = 4096 (16 KB row stride
+- [x] XNNPACK-order softmax: the DAZ emulation (flush every input) is skipped for rows without subnormal inputs
+      (detected in the max pass): [8, 256, 4096] 2.4 -> 1.3-1.8 ms vs XNNPACK 1.1-1.4.
+- [ ] Remaining prefill leads (Qwen3 prefill 79-97 tok/s vs upstream 108-113 after the above): float GEMM at N = 4096 (16 KB row stride
       aliasing: N = 4000 runs ~10-20% faster per flop); K blocking for deep products (P·V, K = 4096); the 1024-wide
       dynamic-range FULLY_CONNECTED at 4 threads (0.53 vs 0.35 ms).
 - [ ] The LiteRT-LM engine itself may differ from the interpreter's AUTO path (YNNPACK is registered too); compare its

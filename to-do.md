@@ -821,7 +821,10 @@ paths disagree by 2.5 on the top logit).
       scale 1.0-1.3x and node 26 (14x14x384 -> 64, 7 AMX row blocks of one channel chunk) gets slower, 15.7 -> 27.8
       us. Tried (reverted): halving the AMX column chunk until there are 2 blocks per thread. The late 1x1 convs got
       slower in total (312 -> 374 us per invoke, each block reloads its A rows for less work); whole-model timings
-      swung 1.37-2.09 ms for one build, too noisy to rank it. Left: fewer tasks for these layers.
+      swung 1.37-2.09 ms for one build, too noisy to rank it. Also tried (reverted): capping these GEMMs (fewer
+      blocks than 2x threads) at 2 or 3 tasks: late convs 361-402 us vs 328-377 uncapped. The 4-thread loss on
+      these layers is not the split; remaining suspects are wake-up latency and cross-core reads of the previous
+      layer's output, which need a quiet machine to measure.
 - [ ] Remaining leads (prefill is at parity now): float GEMM at N = 4096 (16 KB row stride
       aliasing: N = 4000 runs ~10-20% faster per flop); K blocking for deep products (P·V, K = 4096); the 1024-wide
       dynamic-range FULLY_CONNECTED at 4 threads (0.53 vs 0.35 ms).

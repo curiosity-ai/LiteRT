@@ -2,6 +2,7 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using LiteRT.Runtime.Kernels.Internal;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
@@ -10,7 +11,15 @@ public static unsafe class PoolingKernel
 {
     private enum PoolType { Average, Max, L2 }
 
-    private sealed class OpData { public TfLitePaddingValues Padding; }
+    private sealed class OpData
+    {
+        public TfLitePaddingValues Padding;
+        /// <summary>Float AVERAGE_POOL_2D outside exact mode runs XNNPACK's operator (see <see cref="XnnAvgPool"/>).</summary>
+        public bool Xnn;
+        /// <summary>XNNPACK splits the pool into a horizontal and a vertical pass through <see cref="ScratchIndex"/>.</summary>
+        public bool Decompose, HorizontalFirst;
+        public int ScratchIndex = -1;
+    }
 
     public static TfLiteRegistration RegisterAverage() => Make(PoolType.Average);
     public static TfLiteRegistration RegisterMax() => Make(PoolType.Max);
@@ -38,6 +47,26 @@ public static unsafe class PoolingKernel
         data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, 1, 1, height, width,
             p.FilterHeight, p.FilterWidth, p.Padding, out int outHeight, out int outWidth);
         p.ComputedPadding = data.Padding;
+        // Port note: upstream's default CPU path delegates float AVERAGE_POOL_2D to XNNPACK (1x1 windows become a
+        // clamp, which the builtin kernel matches exactly). Outside exact mode the port reproduces XNNPACK's operator,
+        // including its separable decomposition; exact mode keeps the builtin kernel's summation order.
+        data.Xnn = type == PoolType.Average && input.Type == TfLiteType.Float32
+            && !(context.CpuBackendContext?.ExactRequantization ?? true)
+            && !(p.FilterHeight == 1 && p.FilterWidth == 1);
+        data.Decompose = data.Xnn && XnnAvgPool.ShouldDecompose(p.FilterHeight, p.FilterWidth, p.StrideHeight,
+            p.StrideWidth, height, width, p.Padding == TfLitePadding.Same, out data.HorizontalFirst);
+        if (data.Decompose)
+        {
+            if (data.ScratchIndex < 0) context.AddTensors(1, out data.ScratchIndex);
+            node.Temporaries = [data.ScratchIndex];
+            var scratch = context.GetTensor(data.ScratchIndex);
+            scratch.Type = TfLiteType.Float32;
+            scratch.AllocationType = TfLiteAllocationType.ArenaRw;
+            int[] mid = data.HorizontalFirst ? [batches, height, outWidth, channels] : [batches, outHeight, width, channels];
+            var st = context.ResizeTensor(scratch, mid);
+            if (st != TfLiteStatus.Ok) return st;
+        }
+        else node.Temporaries = [];
         return context.ResizeTensor(output, [batches, outHeight, outWidth, channels]);
     }
 
@@ -55,8 +84,43 @@ public static unsafe class PoolingKernel
         if (input.Type != TfLiteType.Float32)
             return UnsupportedType(input.Type, type switch { PoolType.Average => "AVERAGE_POOL_2D", PoolType.Max => "MAX_POOL_2D", _ => "L2_POOL_2D" });
         CalculateActivationRange(p.Activation, out float min, out float max);
+        if (data.Xnn)
+        {
+            EvalXnnAverage(context, node, data, p, input, output, min, max);
+            return TfLiteStatus.Ok;
+        }
         PoolFloat(type, input, output, p, data.Padding, min, max, context.CpuBackendContext);
         return TfLiteStatus.Ok;
+    }
+
+    private static void EvalXnnAverage(TfLiteContext context, TfLiteNode node, OpData data, TfLitePoolParams p,
+        TfLiteTensor input, TfLiteTensor output, float min, float max)
+    {
+        int b = input.Dims[0], h = input.Dims[1], w = input.Dims[2], c = input.Dims[3];
+        int oh = output.Dims[1], ow = output.Dims[2];
+        var ctx = context.CpuBackendContext;
+        float* src = (float*)input.Data, dst = (float*)output.Data;
+        int padTop = data.Padding.Height, padLeft = data.Padding.Width;
+        if (!data.Decompose)
+        {
+            XnnAvgPool.Pool(src, dst, b, h, w, c, p.FilterHeight, p.FilterWidth, p.StrideHeight, p.StrideWidth,
+                padTop, padLeft, oh, ow, min, max, ctx);
+            return;
+        }
+        // decompose_separable_pooling_node: pass 1 is unclamped, pass 2 keeps the activation.
+        float* mid = (float*)context.GetTensor(data.ScratchIndex).Data;
+        if (data.HorizontalFirst)
+        {
+            XnnAvgPool.Pool(src, mid, b, h, w, c, 1, p.FilterWidth, 1, p.StrideWidth, 0, padLeft, h, ow,
+                float.NegativeInfinity, float.PositiveInfinity, ctx);
+            XnnAvgPool.Pool(mid, dst, b, h, ow, c, p.FilterHeight, 1, p.StrideHeight, 1, padTop, 0, oh, ow, min, max, ctx);
+        }
+        else
+        {
+            XnnAvgPool.Pool(src, mid, b, h, w, c, p.FilterHeight, 1, p.StrideHeight, 1, padTop, 0, oh, w,
+                float.NegativeInfinity, float.PositiveInfinity, ctx);
+            XnnAvgPool.Pool(mid, dst, b, oh, w, c, 1, p.FilterWidth, 1, p.StrideWidth, 0, padLeft, oh, ow, min, max, ctx);
+        }
     }
 
     private struct PoolRowsTask : IRangeTask

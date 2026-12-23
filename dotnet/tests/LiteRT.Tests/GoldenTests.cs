@@ -58,7 +58,23 @@ public class GoldenTests(ITestOutputHelper output)
     [InlineData("sparse_fc_hybrid")]
     public void DynamicQuantizationMatchesXnnpack(string name) => RunCase(name, numThreads: 2, exact: false, againstXnnpack: true);
 
-    private unsafe void RunCase(string name, int numThreads, bool exact = true, bool againstXnnpack = false)
+    public static IEnumerable<object[]> XnnAveragePoolCases() =>
+        Cases().Where(c => ((string)c[0]).StartsWith("avg_pool_xnn_", StringComparison.Ordinal));
+
+    /// <summary>
+    /// Float AVERAGE_POOL_2D in the default mode reproduces XNNPACK's operator (9-tap passes, TF SAME pixelwise
+    /// divisors, separable decomposition), so it matches upstream's default CPU path bit for bit.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(XnnAveragePoolCases))]
+    public void XnnpackAveragePoolIsBitExact(string name)
+    {
+        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: true);
+        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: true);
+    }
+
+    private unsafe void RunCase(string name, int numThreads, bool exact = true, bool againstXnnpack = false,
+        bool bitExact = false)
     {
         var io = Npz.Load(CasePath(name, ".npz"));
         using var model = FlatBufferModel.BuildFromFile(CasePath(name, ".tflite"));
@@ -102,7 +118,17 @@ public class GoldenTests(ITestOutputHelper output)
             Assert.Equal(expected.Shape, actual.Dims);
             if (againstXnnpack)
             {
-                Compare(name, o, io[$"output_xnnpack_{o}"], actual, 0);
+                var want = io[$"output_xnnpack_{o}"];
+                if (bitExact)
+                {
+                    var got = actual.AsBytes().ToArray();
+                    long bad = 0;
+                    for (int i = 0; i < got.Length; i += 4)
+                        if (BitConverter.ToInt32(got, i) != BitConverter.ToInt32(want.Data, i)) bad++;
+                    Assert.True(bad == 0, $"{name} output {o}: {bad} of {got.Length / 4} values differ from XNNPACK");
+                    continue;
+                }
+                Compare(name, o, want, actual, 0);
                 continue;
             }
             if (!exact && expected.Kind is 'i' or 'u' && actual.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)

@@ -660,6 +660,12 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
 - [x] Float SUM / MEAN over rows: default = XNNPACK's f32 rsum micro-kernels (avx512f_u32_acc2 with AVX-512F, else
       avx_u32_acc4; bit-exact, `XnnpackRsumTests` vs. the compiled kernels), exact mode SUM = upstream's left-to-right
       order. (Dynamic quantization amplifies a 1-ULP sum difference into ~1e-3 logit differences in LLMs.)
+- [x] Float AVERAGE_POOL_2D: default = XNNPACK's operator (9-tap `avgpool_minmax_9p` passes over the column-major
+      indirection order, TF SAME pixelwise `1/valid_taps` multipliers, and the subgraph's separable decomposition into a
+      horizontal and a vertical pass for large windows, `should_decompose_separable_pooling`); bit-exact against
+      `output_xnnpack_0` of the 13 `avg_pool_xnn_*` goldens (`tools/golden/make_xnn_avgpool_golden.py`,
+      `GoldenTests.XnnpackAveragePoolIsBitExact`, 1 and 4 threads). Exact mode keeps the builtin kernel. This is the
+      vision encoder's pooling in LiteRT-LM's multimodal golden.
 - [ ] XNNPACK-compatible blockwise int4 FULLY_CONNECTED (qd8-f32-qb4w) and dynamically quantized CONV_2D; the port keeps
       the builtin kernels there (within quantization noise of XNNPACK)
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences

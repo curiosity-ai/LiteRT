@@ -131,6 +131,16 @@ public static unsafe class DepthwiseConvKernel
     internal static void DepthwiseConvFloat(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
         TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int depthMultiplier, float actMin, float actMax, CpuBackendContext ctx)
     {
+        if (!ctx.ExactRequantization)
+        {
+            // Port note: upstream's default CPU path runs float depthwise convolutions through XNNPACK; outside exact
+            // mode the port reproduces its chains (bias first, XNNPACK's tap order), see XnnDepthwise.
+            Internal.Optimized.XnnDepthwise.Run((float*)input.Data, (float*)filter.Data, bias != null ? (float*)bias.Data : null,
+                (float*)output.Data, input.Dims[0], input.Dims[1], input.Dims[2], input.Dims[3], filter.Dims[1], filter.Dims[2],
+                output.Dims[1], output.Dims[2], output.Dims[3], p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
+                p.DilationWidthFactor, pad.Height, pad.Width, depthMultiplier, actMin, actMax, ctx);
+            return;
+        }
         var a = new DwArgs
         {
             In = (float*)input.Data, Filter = (float*)filter.Data, Bias = bias != null ? (float*)bias.Data : null, Out = (float*)output.Data,

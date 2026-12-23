@@ -672,8 +672,14 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       k in order, starting at the bias; im2col's (ky, kx, ic) order is IGEMM's indirection order). Bit-exact against
       `output_xnnpack_0` of the 10 `xnn_f32_*` goldens with FMA (`tools/golden/make_xnn_f32_gemm_golden.py`,
       `GoldenTests.XnnpackFloatKernelsAreBitExact`); exact mode adds the bias after the chain like the builtin kernels.
+- [x] Float DEPTHWISE_CONV_2D (and depthwise-shaped grouped CONV_2D): default = XNNPACK's micro-kernel choice and
+      chains (bias first; unipass dwconv taps column-major for depth multiplier 1 and <= 25 taps, grouped IGEMM
+      row-major taps otherwise; padded taps skipped). Bit-exact against the 8 `xnn_f32_dw*` goldens with FMA.
+      `XnnDepthwise` blocks 4 interior pixels (3x3 stride 1 shares a 3 x 6 input window); on float MobileNetV2 T=1 its
+      depthwise layers take ~1.7-1.9 ms vs ~1.5-1.6 ms for the exact-mode kernels (sliding-window, per-row partial
+      sums). Possible follow-up: a stride-2 3x3 interior block.
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
-      visible (DEPTHWISE_CONV_2D, BATCH_MATMUL, RSQRT, softmax, GELU, TANH). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs
+      visible (BATCH_MATMUL, RSQRT, softmax, GELU, TANH). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs
       NEON), so this can only match per ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA
       (separate multiply and add), the port uses FMA like XNNPACK.
 

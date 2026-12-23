@@ -1,0 +1,303 @@
+// Port of XNNPACK's f32 depthwise convolution as the TFLite XNNPACK delegate runs it (upstream's default CPU path):
+//   XNNPACK src/operators/convolution-nhwc.c (micro-kernel choice: vmulcaddc / dwconv unipass / grouped IGEMM),
+//   src/f32-dwconv/unipass-avx512.c.in and siblings (xnn_f32_dwconv_minmax_ukernel_{3,4,9,25}p16c),
+//   src/indirection.c (xnn_indirection_init_dwconv2d_compressed, column-major taps; xnn_indirection_init_conv2d,
+//   row-major taps for IGEMM), src/packing.cc (dwconv and goki weight packing: bias first).
+// Every output is one multiply-add chain that starts at the bias:
+//  - depth multiplier 1 and at most 25 taps: XNNPACK's unipass dwconv visits the taps column-major (kernel_x outer,
+//    kernel_y inner); 1x1 windows (vmulcaddc) are the same single multiply-add;
+//  - otherwise (depth multiplier > 1 or larger windows) XNNPACK runs a grouped IGEMM whose k order is row-major.
+// Padded taps read XNNPACK's zero buffer and add a zero product, which leaves the chain unchanged, so they are skipped.
+// Port note: XNNPACK computes 16 channels per step of one pixel; the port computes Vector<float>.Count channels of up
+// to four pixels per step. Each lane's chain is the same, so the results are identical. Without FMA hardware
+// MultiplyAddEstimate multiplies and adds separately, as XNNPACK's SSE / AVX kernels do.
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+
+namespace LiteRT.Runtime.Kernels.Internal.Optimized;
+
+public static unsafe class XnnDepthwise
+{
+    /// <summary>Largest unipass dwconv primary tile on x86 / ARM (25p): larger windows go through IGEMM.</summary>
+    public const int MaxUnipassTaps = 25;
+
+    private struct Args : IRangeTask
+    {
+        public float* In, Filter, Bias, Out;
+        public int InH, InW, InC, Fh, Fw, OutH, OutW, OutC, Sh, Sw, Dh, Dw, PadH, PadW, Mult;
+        public float Min, Max;
+        public bool ColumnMajor;
+        public void Run(long start, long end) => Rows(this, (int)start, (int)end);
+    }
+
+    /// <summary>NHWC depthwise convolution with TFLite's [1, kh, kw, outC] filter, top / left padding
+    /// <paramref name="padH"/> / <paramref name="padW"/> and output clamped to [min, max].</summary>
+    public static void Run(float* input, float* filter, float* bias, float* output, int batches, int inH, int inW,
+        int inC, int fh, int fw, int outH, int outW, int outC, int sh, int sw, int dh, int dw, int padH, int padW,
+        int depthMultiplier, float min, float max, CpuBackendContext? ctx)
+    {
+        var a = new Args
+        {
+            In = input, Filter = filter, Bias = bias, Out = output, InH = inH, InW = inW, InC = inC, Fh = fh, Fw = fw,
+            OutH = outH, OutW = outW, OutC = outC, Sh = sh, Sw = sw, Dh = dh, Dw = dw, PadH = padH, PadW = padW,
+            Mult = depthMultiplier, Min = min, Max = max,
+            ColumnMajor = depthMultiplier == 1 && fh * fw <= MaxUnipassTaps,
+        };
+        int rows = batches * outH;
+        int threads = ctx?.EffectiveNumThreads ?? 1;
+        long work = (long)rows * outW * outC * fh * fw;
+        if (threads <= 1 || work < 1 << 15 || rows < 2) { a.Run(0, rows); return; }
+        ctx!.ExecuteRanges(Math.Min(threads * 2, rows), rows, ref a);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Rows(in Args a, int start, int end)
+    {
+        float* inData = a.In, fData = a.Filter, bData = a.Bias, oData = a.Out;
+        int inH = a.InH, inW = a.InW, inC = a.InC, fh = a.Fh, fw = a.Fw, outH = a.OutH, outW = a.OutW, outC = a.OutC;
+        int sh = a.Sh, sw = a.Sw, dh = a.Dh, dw = a.Dw, padH = a.PadH, padW = a.PadW, mult = a.Mult;
+        bool colMajor = a.ColumnMajor;
+        int taps = fh * fw;
+        int vl = Vector<float>.Count;
+        var vmin = new Vector<float>(a.Min);
+        var vmax = new Vector<float>(a.Max);
+        // Chain order of the taps: filter tap index, (ky, kx), and the input offset relative to the window origin.
+        int* tapIx = stackalloc int[taps];
+        int* tapY = stackalloc int[taps];
+        int* tapX = stackalloc int[taps];
+        long* rel = stackalloc long[taps];
+        for (int t = 0; t < taps; t++)
+        {
+            int ky, kx;
+            if (colMajor) { kx = t / fh; ky = t % fh; }
+            else { ky = t / fw; kx = t % fw; }
+            tapIx[t] = ky * fw + kx;
+            tapY[t] = ky * dh;
+            tapX[t] = kx * dw;
+            rel[t] = ((long)ky * dh * inW + (long)kx * dw) * inC;
+        }
+        long* off = stackalloc long[taps];
+        int* ix = stackalloc int[taps];
+        // Interior columns: windows fully inside the input horizontally.
+        int oxLo = Math.Min(outW, (padW + sw - 1) / sw);
+        int oxHi = Math.Max(oxLo, Math.Min(outW, (inW - 1 - (fw - 1) * dw + padW) / sw + 1));
+        if (inW - 1 - (fw - 1) * dw + padW < 0) oxHi = oxLo;
+        for (int r = start; r < end; r++)
+        {
+            int b = r / outH, oy = r % outH;
+            float* inB = inData + (long)b * inH * inW * inC;
+            float* outRow = oData + ((long)b * outH + oy) * outW * outC;
+            int iy0 = oy * sh - padH;
+            bool rowInterior = iy0 >= 0 && iy0 + (fh - 1) * dh < inH;
+            int ox = 0;
+            if (rowInterior && mult == 1)
+            {
+                for (; ox < oxLo; ox++) Edge(a, inB, outRow, iy0, ox, tapIx, tapY, tapX, off, ix, taps, vl, vmin, vmax);
+                float* rowBase = inB + (long)iy0 * inW * inC;
+                bool k3s1 = Vector512.IsHardwareAccelerated && fh == 3 && fw == 3 && sw == 1 && dh == 1 && dw == 1 && colMajor;
+                for (; ox + 4 <= oxHi; ox += 4)
+                {
+                    float* p0 = rowBase + (long)(ox * sw - padW) * inC;
+                    if (k3s1) Interior4K3S1(p0, (long)inW * inC, fData, bData, outRow + (long)ox * outC, outC, a.Min, a.Max);
+                    else Interior4(p0, (long)sw * inC, fData, bData, outRow + (long)ox * outC, rel, tapIx, taps, outC, a.Min, a.Max);
+                }
+                for (; ox < outW; ox++) Edge(a, inB, outRow, iy0, ox, tapIx, tapY, tapX, off, ix, taps, vl, vmin, vmax);
+            }
+            else
+                for (; ox < outW; ox++) Edge(a, inB, outRow, iy0, ox, tapIx, tapY, tapX, off, ix, taps, vl, vmin, vmax);
+        }
+    }
+
+    /// <summary>Four horizontally adjacent interior pixels (every tap valid), depth multiplier 1: four independent
+    /// chains per channel block, pixel q's window starting at p0 + q * pxStride.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Interior4(float* p0, long pxStride, float* f, float* bias, float* dst, long* rel, int* tapIx,
+        int taps, int c, float min, float max)
+    {
+        int ch = 0;
+        if (Vector512.IsHardwareAccelerated)
+        {
+            var lo = Vector512.Create(min);
+            var hi = Vector512.Create(max);
+            for (; ch <= c - 16; ch += 16)
+            {
+                var init = bias != null ? Vector512.Load(bias + ch) : Vector512<float>.Zero;
+                Vector512<float> a0 = init, a1 = init, a2 = init, a3 = init;
+                float* q0 = p0 + ch, fc = f + ch;
+                for (int j = 0; j < taps; j++)
+                {
+                    float* x = q0 + rel[j];
+                    var w = Vector512.Load(fc + (long)tapIx[j] * c);
+                    a0 = Vector512.FusedMultiplyAdd(Vector512.Load(x), w, a0);
+                    a1 = Vector512.FusedMultiplyAdd(Vector512.Load(x + pxStride), w, a1);
+                    a2 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 2 * pxStride), w, a2);
+                    a3 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 3 * pxStride), w, a3);
+                }
+                Vector512.Min(Vector512.Max(a0, lo), hi).Store(dst + ch);
+                Vector512.Min(Vector512.Max(a1, lo), hi).Store(dst + c + ch);
+                Vector512.Min(Vector512.Max(a2, lo), hi).Store(dst + 2L * c + ch);
+                Vector512.Min(Vector512.Max(a3, lo), hi).Store(dst + 3L * c + ch);
+            }
+        }
+        Interior4Tail(p0, pxStride, f, bias, dst, rel, tapIx, taps, c, ch, min, max);
+    }
+
+    /// <summary>Channels [ch, c) of <see cref="Interior4"/>: Vector&lt;float&gt; blocks, then scalars.</summary>
+    private static void Interior4Tail(float* p0, long pxStride, float* f, float* bias, float* dst, long* rel, int* tapIx,
+        int taps, int c, int ch, float min, float max)
+    {
+        int vl = Vector<float>.Count;
+        var vmin = new Vector<float>(min);
+        var vmax = new Vector<float>(max);
+        for (; ch <= c - vl; ch += vl)
+        {
+            var init = bias != null ? Unsafe.ReadUnaligned<Vector<float>>(bias + ch) : Vector<float>.Zero;
+            Vector<float> a0 = init, a1 = init, a2 = init, a3 = init;
+            float* q0 = p0 + ch, fc = f + ch;
+            for (int j = 0; j < taps; j++)
+            {
+                float* x = q0 + rel[j];
+                var w = Unsafe.ReadUnaligned<Vector<float>>(fc + (long)tapIx[j] * c);
+                a0 = Vector.MultiplyAddEstimate(Unsafe.ReadUnaligned<Vector<float>>(x), w, a0);
+                a1 = Vector.MultiplyAddEstimate(Unsafe.ReadUnaligned<Vector<float>>(x + pxStride), w, a1);
+                a2 = Vector.MultiplyAddEstimate(Unsafe.ReadUnaligned<Vector<float>>(x + 2 * pxStride), w, a2);
+                a3 = Vector.MultiplyAddEstimate(Unsafe.ReadUnaligned<Vector<float>>(x + 3 * pxStride), w, a3);
+            }
+            Unsafe.WriteUnaligned(dst + ch, Vector.Min(Vector.Max(a0, vmin), vmax));
+            Unsafe.WriteUnaligned(dst + c + ch, Vector.Min(Vector.Max(a1, vmin), vmax));
+            Unsafe.WriteUnaligned(dst + 2L * c + ch, Vector.Min(Vector.Max(a2, vmin), vmax));
+            Unsafe.WriteUnaligned(dst + 3L * c + ch, Vector.Min(Vector.Max(a3, vmin), vmax));
+        }
+        for (; ch < c; ch++)
+            for (int q = 0; q < 4; q++)
+            {
+                float* x0 = p0 + q * pxStride + ch;
+                float acc = bias != null ? bias[ch] : 0f;
+                for (int j = 0; j < taps; j++) acc = MulAdd(x0[rel[j]], f[(long)tapIx[j] * c + ch], acc);
+                dst[(long)q * c + ch] = MathF.Min(MathF.Max(acc, min), max);
+            }
+    }
+
+    /// <summary>3x3, stride 1, no dilation: four adjacent interior pixels share a 3 x 6 input window, loaded once per
+    /// channel block; each pixel's chain still runs column-major (kx outer, ky inner) from the bias.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Interior4K3S1(float* p0, long rowStride, float* f, float* bias, float* dst, int c, float min, float max)
+    {
+        int ch = 0;
+        var lo = Vector512.Create(min);
+        var hi = Vector512.Create(max);
+        long px = c;
+        for (; ch <= c - 16; ch += 16)
+        {
+            var init = bias != null ? Vector512.Load(bias + ch) : Vector512<float>.Zero;
+            Vector512<float> a0 = init, a1 = init, a2 = init, a3 = init;
+            float* r0 = p0 + ch, r1 = r0 + rowStride, r2 = r1 + rowStride, fc = f + ch;
+            // Column kx of the window holds inputs at columns kx .. kx + 3 for pixels 0 .. 3.
+            Col(r0, r1, r2, px, 0, fc, c, ref a0, ref a1, ref a2, ref a3);
+            Col(r0, r1, r2, px, 1, fc, c, ref a0, ref a1, ref a2, ref a3);
+            Col(r0, r1, r2, px, 2, fc, c, ref a0, ref a1, ref a2, ref a3);
+            Vector512.Min(Vector512.Max(a0, lo), hi).Store(dst + ch);
+            Vector512.Min(Vector512.Max(a1, lo), hi).Store(dst + c + ch);
+            Vector512.Min(Vector512.Max(a2, lo), hi).Store(dst + 2L * c + ch);
+            Vector512.Min(Vector512.Max(a3, lo), hi).Store(dst + 3L * c + ch);
+        }
+        if (ch < c)
+        {
+            // Channel tail: the generic interior block on the remaining channels.
+            long* rel = stackalloc long[9];
+            int* tapIx = stackalloc int[9];
+            for (int t = 0; t < 9; t++) { int kx = t / 3, ky = t % 3; tapIx[t] = ky * 3 + kx; rel[t] = ky * rowStride + kx * px; }
+            Interior4Tail(p0, px, f, bias, dst, rel, tapIx, 9, c, ch, min, max);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Col(float* r0, float* r1, float* r2, long px, int kx, float* fc, int c, ref Vector512<float> a0,
+        ref Vector512<float> a1, ref Vector512<float> a2, ref Vector512<float> a3)
+    {
+        // ky = 0, 1, 2 in order for every pixel.
+        Row(r0 + kx * px, px, Vector512.Load(fc + (long)(0 * 3 + kx) * c), ref a0, ref a1, ref a2, ref a3);
+        Row(r1 + kx * px, px, Vector512.Load(fc + (long)(1 * 3 + kx) * c), ref a0, ref a1, ref a2, ref a3);
+        Row(r2 + kx * px, px, Vector512.Load(fc + (long)(2 * 3 + kx) * c), ref a0, ref a1, ref a2, ref a3);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Row(float* x, long px, Vector512<float> w, ref Vector512<float> a0, ref Vector512<float> a1,
+        ref Vector512<float> a2, ref Vector512<float> a3)
+    {
+        a0 = Vector512.FusedMultiplyAdd(Vector512.Load(x), w, a0);
+        a1 = Vector512.FusedMultiplyAdd(Vector512.Load(x + px), w, a1);
+        a2 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 2 * px), w, a2);
+        a3 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 3 * px), w, a3);
+    }
+
+    /// <summary>One output pixel, any position and depth multiplier: the valid taps in chain order.</summary>
+    private static void Edge(in Args a, float* inB, float* outRow, int iy0, int ox, int* tapIx, int* tapY, int* tapX,
+        long* off, int* ix, int taps, int vl, Vector<float> vmin, Vector<float> vmax)
+    {
+        int ix0 = ox * a.Sw - a.PadW;
+        int n = 0;
+        for (int t = 0; t < taps; t++)
+        {
+            int iy = iy0 + tapY[t], xx = ix0 + tapX[t];
+            if ((uint)iy >= (uint)a.InH || (uint)xx >= (uint)a.InW) continue;
+            off[n] = ((long)iy * a.InW + xx) * a.InC;
+            ix[n] = tapIx[t];
+            n++;
+        }
+        Pixel(inB, a.Filter, a.Bias, outRow + (long)ox * a.OutC, off, ix, n, a.OutC, a.Mult, vl, vmin, vmax, a.Min, a.Max);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Pixel(float* inB, float* f, float* bias, float* dst, long* inOff, int* tapIx, int n, int outC,
+        int mult, int vl, Vector<float> vmin, Vector<float> vmax, float min, float max)
+    {
+        if (mult == 1)
+        {
+            int c = 0;
+            if (Vector512.IsHardwareAccelerated)
+            {
+                var lo = Vector512.Create(min);
+                var hi = Vector512.Create(max);
+                for (; c <= outC - 16; c += 16)
+                {
+                    var acc = bias != null ? Vector512.Load(bias + c) : Vector512<float>.Zero;
+                    for (int j = 0; j < n; j++)
+                        acc = Vector512.FusedMultiplyAdd(Vector512.Load(inB + inOff[j] + c), Vector512.Load(f + (long)tapIx[j] * outC + c), acc);
+                    Vector512.Min(Vector512.Max(acc, lo), hi).Store(dst + c);
+                }
+            }
+            for (; c <= outC - vl; c += vl)
+            {
+                var acc = bias != null ? Unsafe.ReadUnaligned<Vector<float>>(bias + c) : Vector<float>.Zero;
+                for (int j = 0; j < n; j++)
+                    acc = Vector.MultiplyAddEstimate(Unsafe.ReadUnaligned<Vector<float>>(inB + inOff[j] + c),
+                        Unsafe.ReadUnaligned<Vector<float>>(f + (long)tapIx[j] * outC + c), acc);
+                Unsafe.WriteUnaligned(dst + c, Vector.Min(Vector.Max(acc, vmin), vmax));
+            }
+            for (; c < outC; c++)
+            {
+                float acc = bias != null ? bias[c] : 0f;
+                for (int j = 0; j < n; j++) acc = MulAdd(inB[inOff[j] + c], f[(long)tapIx[j] * outC + c], acc);
+                dst[c] = MathF.Min(MathF.Max(acc, min), max);
+            }
+            return;
+        }
+        // Depth multiplier > 1: output channel oc reads input channel oc / mult (grouped IGEMM, row-major taps).
+        for (int oc = 0; oc < outC; oc++)
+        {
+            int icn = oc / mult;
+            float acc = bias != null ? bias[oc] : 0f;
+            for (int j = 0; j < n; j++) acc = MulAdd(inB[inOff[j] + icn], f[(long)tapIx[j] * outC + oc], acc);
+            dst[oc] = MathF.Min(MathF.Max(acc, min), max);
+        }
+    }
+
+    /// <summary>The scalar chain step: fused where the vector path fuses (MultiplyAddEstimate's choice).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float MulAdd(float x, float w, float acc) =>
+        Vector.IsHardwareAccelerated && System.Runtime.Intrinsics.X86.Fma.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported
+            ? MathF.FusedMultiplyAdd(x, w, acc)
+            : x * w + acc;
+}

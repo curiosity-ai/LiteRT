@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Float FULLY_CONNECTED / CONV_2D goldens with XNNPACK outputs, for the port's default (XNNPACK-order) GEMM.
+"""Float FULLY_CONNECTED / CONV_2D / DEPTHWISE_CONV_2D goldens with XNNPACK outputs, for the port's default (XNNPACK-order) GEMM.
 
 Usage: make_xnn_f32_gemm_golden.py <golden_dir>   (venv with tensorflow-cpu, ai-edge-litert, numpy)
 
 Writes xnn_f32_<cfg>.tflite / .npz with input_0, output_0 (builtin kernels) and output_xnnpack_0
 (OpResolverType.AUTO, upstream's default CPU path). XNNPACK's f32 GEMM / IGEMM micro-kernels run one FMA chain per
-output over k in order, starting from the bias.
+output over k in order, starting from the bias; the dwconv micro-kernels one chain over the taps (column-major) from
+the bias, or grouped IGEMM (row-major taps) for depth multipliers > 1 and windows over 25 taps.
 """
 import os
 import sys
@@ -41,6 +42,18 @@ def conv(shape, kh, kw, oc, stride, pad, groups=1, act=None):
     return f, shape
 
 
+def dw(shape, kh, kw, stride, pad, mult=1, dilation=1, act=None):
+    ic = shape[3]
+    w = (rng.standard_normal((kh, kw, ic, mult)) / np.sqrt(kh * kw)).astype(np.float32)
+    b = rng.standard_normal(ic * mult).astype(np.float32)
+
+    @tf.function(input_signature=[tf.TensorSpec(shape, tf.float32)])
+    def f(x):
+        y = tf.nn.depthwise_conv2d(x, w, [1, stride, stride, 1], pad, dilations=[dilation, dilation]) + b
+        return tf.nn.relu6(y) if act == "relu6" else y
+    return f, shape
+
+
 CASES = {
     "fc_m1_k200_n33": fc(1, 200, 33),
     "fc_m3_k40_n24": fc(3, 40, 24),
@@ -52,6 +65,14 @@ CASES = {
     "conv3x3_same_c8_oc24": conv((1, 10, 10, 8), 3, 3, 24, 1, "SAME"),
     "conv3x3_s2_c12_oc33_relu6": conv((2, 11, 9, 12), 3, 3, 33, 2, "SAME", act="relu6"),
     "conv5x5_valid_c4_oc16": conv((1, 12, 12, 4), 5, 5, 16, 1, "VALID"),
+    "dw3x3_same_c32_relu6": dw((1, 13, 11, 32), 3, 3, 1, "SAME", act="relu6"),
+    "dw3x3_s2_c20": dw((2, 12, 12, 20), 3, 3, 2, "SAME"),
+    "dw5x5_same_c24": dw((1, 10, 10, 24), 5, 5, 1, "SAME"),
+    "dw7x7_same_c16_igemm": dw((1, 11, 11, 16), 7, 7, 1, "SAME"),
+    "dw3x3_mult2_c8": dw((1, 9, 9, 8), 3, 3, 1, "SAME", mult=2),
+    "dw1x1_c40": dw((1, 6, 6, 40), 1, 1, 1, "VALID"),
+    "dw3x3_dil2_c12": dw((1, 12, 12, 12), 3, 3, 1, "SAME", dilation=2),
+    "dw2x2_valid_c7": dw((1, 9, 9, 7), 2, 2, 1, "VALID"),
 }
 
 

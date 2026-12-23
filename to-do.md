@@ -762,7 +762,16 @@ h_efficientnet_b0 T=1 0.94, f_densenet121 T=4 1.05, mobilenet_v2_int8 T=4 1.14. 
 scaling: the port is 1.3x faster than XNNPACK at T=1 but scales 2.1x to T=4 (XNNPACK 2.9x); the 7x7 / 14x14 AMX
 convolutions and small-map depthwise layers barely speed up with threads. Raising the AMX parallel threshold
 (1<<18 MACs) to 4M-64M made every int8 model slower; restricting AMX to M >= 16 / 32 rows was inconclusive (noise).
-Next idea: split small GEMMs by output panels with A built once per thread, and check per-thread AMX tile setup cost.
+Follow-up (2026-12-23): int8 ADD now splits across threads from 8K elements (was 32K). Its inputs come from
+convolutions whose rows were spread over the cores, so a single thread read most of them from other cores' caches:
+the 28x28x32 adds went from 10 to 5 us at T=4, and int8 MobileNetV2 T=4 is now 1.09x XNNPACK (8 interleaved rounds).
+Tried and reverted, all slower or within noise: (a) choosing the AMX block shape (16/32 rows x 1..4 panel pairs) by
+a greedy-schedule cost model; (b) column-major AMX block order for small M, so each thread owns whole weight panels
+(every thread then flips all of A: +20% on the 14x14 / 7x7 convs); (c) a row x channel grid for depthwise layers
+whose rows do not divide by the thread count (cross-core reads made the depthwise and the next pointwise
+conv slower). Single-op timings (perf available via linux-tools: `perf record` with `DOTNET_PerfMapEnabled=1
+DOTNET_EnableWriteXorExecute=0`) put the 1x1 convs at parity with XNNPACK at T=1; the per-op epilogue
+(fp32 requantization, already XNNPACK's instruction sequence) is ~45% of a K=64 conv.
 
 ## Validation status
 

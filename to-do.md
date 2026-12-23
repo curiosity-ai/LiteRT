@@ -816,6 +816,10 @@ paths disagree by 2.5 on the top logit).
       3572); behind: mobilenet_v2_int8 1.2-1.27x (parity at T=2: 1834 vs 1902, so 2 -> 4 thread scaling),
       mobilenet_v2 1.08-1.16x, q_resnet50 1.07x, h_densenet121 1.04x. Gemm.Run's tile order was restored (the
       panel-major change for > 1 MB packed weights only helped the batched attention path, which has its own).
+- [ ] mobilenet_v2_int8 T=2 -> T=4 per node (2026-12-23 profile): the large depthwise layers scale 1.4-1.5x (XNNPACK's
+      whole model scales 1.46x over the same step); the late 1x1 convolutions (7x7 / 14x14 outputs, 12-35 us each)
+      scale 1.0-1.3x and node 26 (14x14x384 -> 64, 7 AMX row blocks of one channel chunk) gets slower, 15.7 -> 27.8
+      us. Next: for GEMMs with fewer blocks than 2x threads, split channels inside the row block or run fewer tasks.
 - [ ] Remaining leads (prefill is at parity now): float GEMM at N = 4096 (16 KB row stride
       aliasing: N = 4000 runs ~10-20% faster per flop); K blocking for deep products (P·V, K = 4096); the 1024-wide
       dynamic-range FULLY_CONNECTED at 4 threads (0.53 vs 0.35 ms).

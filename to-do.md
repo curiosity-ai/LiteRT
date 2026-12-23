@@ -790,8 +790,13 @@ paths disagree by 2.5 on the top logit).
       reduce_mean_squared(x) (f32 rsum2: Σ fma(x, x, acc)), in the odml.rms_norm composites: InterpreterBuilder links x
       to such MEAN / SUM nodes (`LinkSquaredReduceInput`) and the default-mode kernel runs rsum2 (`XnnRsum2`).
       Goldens `xnn_f32_mean_squared_*`, `sum_squared_*`, `rms_norm_*`, `mean_7x1003`.
-- [ ] The same XNNPACK rewrite of reduce_mean(squared_difference(x, mu)) (layer norm) is not reproduced yet, nor
-      rdsum2 (squared reductions over non-innermost axes).
+- [x] XNNPACK's reduce_mean(squared_difference(x, mu)) -> reduce_mean_squared(sub(x, mu)) rewrite (layer norm; only
+      when the graph has sub(x, mu), which the converter places after the variance): the MEAN gets x and mu as
+      inputs 3 and 4 and squares its own x − mu (`SquaredDifferenceSources`). Goldens `xnn_f32_layer_norm_5x768`,
+      `xnn_f32_variance_no_sub_4x101`.
+- [ ] rdsum2 (squared reductions over non-innermost axes) and mu broadcasts other than one value per row.
+- [ ] Seen once (2026-12-23, `DOTNET_EnableAVX2=0` tier): the test host stopped after 53 tests, the kernel log showing
+      ".NET TP Worker overflowed sigaltstack"; three reruns of that tier passed (2519). Watch for a recurrence.
 - [ ] The LiteRT-LM engine itself may differ from the interpreter's AUTO path (YNNPACK is registered too); compare its
       text scores against the interpreter once default mode matches XNNPACK.
 

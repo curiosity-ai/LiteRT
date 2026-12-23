@@ -77,6 +77,13 @@ def softmax(shape, scale, extra_rows=0):
     return unary(tf.nn.softmax, x, shape)
 
 
+def layer_norm(t):
+    mu = tf.reduce_mean(t, axis=-1, keepdims=True)
+    d = t - mu
+    var = tf.reduce_mean(tf.math.squared_difference(t, mu), axis=-1, keepdims=True)
+    return d * tf.math.rsqrt(var + 1e-5)
+
+
 def leaky(alpha):
     return lambda t: tf.nn.leaky_relu(t, alpha)
 
@@ -119,6 +126,10 @@ CASES = {
     "rms_norm_6x512": unary(lambda t: t * tf.math.rsqrt(tf.reduce_mean(t * t, axis=-1, keepdims=True) + 1e-6),
                             mix(3072, 3.0), (6, 512)),
     "mean_7x1003": unary(lambda t: tf.reduce_mean(t, axis=-1, keepdims=True), mix(7021, 3.0), (7, 1003)),
+    # reduce_mean(squared_difference(x, mu)) -> reduce_mean_squared(sub(x, mu)) when sub(x, mu) exists (layer norm).
+    "layer_norm_5x768": unary(layer_norm, mix(3840, 3.0), (5, 768)),
+    "variance_no_sub_4x101": unary(lambda t: tf.reduce_mean(tf.math.squared_difference(t, tf.reduce_mean(t, -1, keepdims=True)),
+                                                              -1, keepdims=True), mix(404, 3.0), (4, 101)),
 }
 
 

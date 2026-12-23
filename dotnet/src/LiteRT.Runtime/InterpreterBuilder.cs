@@ -238,6 +238,7 @@ public sealed unsafe class InterpreterBuilder
     {
         var ops = sg.Operators;
         var squareOf = new Dictionary<int, int>();
+        var squaredDiffs = SquaredDifferenceSources(sg, subgraph);
         for (int i = 0; i < ops.Length; i++)
         {
             var op = ops[i];
@@ -272,6 +273,9 @@ public sealed unsafe class InterpreterBuilder
             }
             int[] inputs = op.Inputs.ToArray(), outputs = op.Outputs.ToArray();
             inputs = LinkSquaredReduceInput(subgraph, reg.BuiltinCode, builtinData, inputs, outputs, squareOf);
+            if (reg.BuiltinCode is BuiltinOperator.Mean or BuiltinOperator.Sum && inputs.Length == 2 && inputs[0] >= 0
+                && squaredDiffs.TryGetValue(inputs[0], out var sd))
+                inputs = [inputs[0], inputs[1], sd.X, sd.Mu];
             subgraph.AddNodeWithParameters(inputs, outputs, op.Intermediates.ToArray(),
                 initData, hasInit, builtinData, reg);
         }
@@ -283,6 +287,43 @@ public sealed unsafe class InterpreterBuilder
     /// port gives a float MEAN / SUM whose input is the output of MUL(x, x) (no fused activation) x as a third input,
     /// so the planner keeps x alive; the reduce kernel uses it outside exact mode.
     /// </summary>
+    /// <summary>
+    /// XNNPACK's optimize_common_subgraphs_reduce_sqrdiff_to_square: reduce_mean / reduce_sum(squared_difference(x, mu))
+    /// becomes reduce_*_squared(sub(x, mu)) when the graph already computes sub(x, mu) and the squared difference has no
+    /// other consumer. Maps each such SQUARED_DIFFERENCE output to its (x, mu).
+    /// Port note: the SUB may run after the reduction (the converter emits it there); the port's reduction recomputes
+    /// x − mu itself (the same rounded difference), so it gets x and mu as its third and fourth inputs.
+    /// </summary>
+    private Dictionary<int, (int X, int Mu)> SquaredDifferenceSources(Schema.Tflite.SubGraph sg, Subgraph subgraph)
+    {
+        var result = new Dictionary<int, (int, int)>();
+        var ops = sg.Operators;
+        var subs = new Dictionary<(int, int), (int Position, int Output)>();
+        var consumers = new Dictionary<int, int>();
+        for (int i = 0; i < ops.Length; i++)
+        {
+            var op = ops[i];
+            foreach (int t in op.Inputs.ToArray()) if (t >= 0) consumers[t] = consumers.GetValueOrDefault(t) + 1;
+            var reg = (int)op.OpcodeIndex < _opIndexToRegistration.Count ? _opIndexToRegistration[(int)op.OpcodeIndex] : null;
+            if (reg?.BuiltinCode != BuiltinOperator.Sub || op.Inputs.Length != 2 || op.Outputs.Length != 1) continue;
+            if (BuiltinOptionsParser.Parse(BuiltinOperator.Sub, op) is not TfLiteSubParams { Activation: TfLiteFusedActivation.None }) continue;
+            int a = op.Inputs[0], b = op.Inputs[1], o = op.Outputs[0];
+            if (a < 0 || b < 0 || subgraph.Tensor(o).Type != TfLiteType.Float32) continue;
+            subs.TryAdd((a, b), (i, o));
+        }
+        var graphOutputs = new HashSet<int>(sg.Outputs.ToArray());
+        for (int i = 0; i < ops.Length; i++)
+        {
+            var op = ops[i];
+            var reg = (int)op.OpcodeIndex < _opIndexToRegistration.Count ? _opIndexToRegistration[(int)op.OpcodeIndex] : null;
+            if (reg?.BuiltinCode != BuiltinOperator.SquaredDifference || op.Inputs.Length != 2 || op.Outputs.Length != 1) continue;
+            int o = op.Outputs[0];
+            if (subgraph.Tensor(o).Type != TfLiteType.Float32 || consumers.GetValueOrDefault(o) != 1 || graphOutputs.Contains(o)) continue;
+            if (subs.ContainsKey((op.Inputs[0], op.Inputs[1]))) result[o] = (op.Inputs[0], op.Inputs[1]);
+        }
+        return result;
+    }
+
     private static int[] LinkSquaredReduceInput(Subgraph subgraph, BuiltinOperator code, object? builtinData, int[] inputs,
         int[] outputs, Dictionary<int, int> squareOf)
     {

@@ -63,8 +63,9 @@ public static unsafe class ReduceKernel
 
     private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n, ReduceType type)
     {
-        // A third input is the x of a MUL(x, x) feeding this MEAN / SUM (InterpreterBuilder.LinkSquaredReduceInput).
-        Ensure(NumInputs(n) is 2 or 3);
+        // A third input is the x of a MUL(x, x) feeding this MEAN / SUM; third and fourth inputs are the x and mu of a
+        // SQUARED_DIFFERENCE(x, mu) (InterpreterBuilder.LinkSquaredReduceInput / SquaredDifferenceSources).
+        Ensure(NumInputs(n) is 2 or 3 or 4);
         EnsureEq(NumOutputs(n), 1);
         var p = (TfLiteReducerParams)n.BuiltinData!;
         var input = GetInput(c, n, 0);
@@ -139,8 +140,9 @@ public static unsafe class ReduceKernel
         switch (input.Type)
         {
             case TfLiteType.Float32:
-                if (NumInputs(n) == 3 && !c.CpuBackendContext.ExactRequantization && type is ReduceType.Mean or ReduceType.Sum
-                    && TryReduceSquaredLastAxis(GetInput(c, n, 2), input, output, resolved, type, c.CpuBackendContext)) break;
+                if (NumInputs(n) >= 3 && !c.CpuBackendContext.ExactRequantization && type is ReduceType.Mean or ReduceType.Sum
+                    && TryReduceSquaredLastAxis(GetInput(c, n, 2), NumInputs(n) == 4 ? GetInput(c, n, 3) : null, input, output,
+                        resolved, type, c.CpuBackendContext)) break;
                 if (!TryReduceContiguousFloat(input, output, resolved, type, c.CpuBackendContext)) ReduceGeneric<float, float>(input, output, resolved, type);
                 break;
             case TfLiteType.Int32: Reduce<int, long>(input, output, resolved, type); break;
@@ -418,17 +420,28 @@ public static unsafe class ReduceKernel
     /// and reduce_sum(sqr(x)) run as reduce_mean_squared / reduce_sum_squared over x, with the f32 rsum2 micro-kernel
     /// (Σ fma(x, x, acc) instead of Σ round(x · x)). Last-axis rows only (XNNPACK's discontiguous rdsum2 is not ported).
     /// </summary>
-    private static bool TryReduceSquaredLastAxis(TfLiteTensor x, TfLiteTensor squared, TfLiteTensor output, List<int> axes,
-        ReduceType type, CpuBackendContext ctx)
+    private static bool TryReduceSquaredLastAxis(TfLiteTensor x, TfLiteTensor? mu, TfLiteTensor squared, TfLiteTensor output,
+        List<int> axes, ReduceType type, CpuBackendContext ctx)
     {
         if (x.Type != TfLiteType.Float32 || !x.Dims.AsSpan().SequenceEqual(squared.Dims) || axes.Count == 0) return false;
+        // mu: one value per row (keep-dims mean over the reduced axes), the only broadcast the port handles here.
+        if (mu != null && (mu.Type != TfLiteType.Float32 || mu.Dims.Length != x.Dims.Length)) return false;
         int lo = axes.Min(), hi = axes.Max();
         if (hi - lo + 1 != axes.Count || hi != x.Dims.Length - 1) return false;
         long outer = 1, red = 1;
         for (int i = 0; i < lo; i++) outer *= x.Dims[i];
         for (int i = lo; i <= hi; i++) red *= x.Dims[i];
         if (red == 0 || red > int.MaxValue) return false;
-        var rows = new SquaredRows { In = (float*)x.Data, Out = (float*)output.Data, Red = (int)red, Scale = type == ReduceType.Mean ? 1.0f / red : 1.0f };
+        if (mu != null)
+        {
+            for (int i = 0; i < lo; i++) if (mu.Dims[i] != x.Dims[i]) return false;
+            for (int i = lo; i <= hi; i++) if (mu.Dims[i] != 1) return false;
+        }
+        var rows = new SquaredRows
+        {
+            In = (float*)x.Data, Mu = mu == null ? null : (float*)mu.Data, Out = (float*)output.Data, Red = (int)red,
+            Scale = type == ReduceType.Mean ? 1.0f / red : 1.0f,
+        };
         int threads = ctx.EffectiveNumThreads;
         if (threads > 1 && outer >= threads && outer * red >= 1 << 13) ctx.ExecuteRanges(threads, outer, ref rows);
         else rows.Run(0, outer);
@@ -437,12 +450,25 @@ public static unsafe class ReduceKernel
 
     private struct SquaredRows : IRangeTask
     {
-        public float* In, Out;
+        public float* In, Mu, Out;
         public int Red;
         public float Scale;
         public readonly void Run(long start, long end)
         {
-            for (long o = start; o < end; o++) Out[o] = 0.0f + XnnRsum2(new ReadOnlySpan<float>(In + o * Red, Red)) * Scale;
+            float[]? rented = null;
+            Span<float> d = Mu == null ? default : Red <= 2048 ? stackalloc float[Red] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(Red)).AsSpan(0, Red);
+            for (long o = start; o < end; o++)
+            {
+                var row = new ReadOnlySpan<float>(In + o * Red, Red);
+                if (Mu != null)
+                {
+                    // sub(x, mu): the rounded difference XNNPACK's rewritten reduction squares.
+                    System.Numerics.Tensors.TensorPrimitives.Subtract(row, Mu[o], d);
+                    Out[o] = 0.0f + XnnRsum2(d) * Scale;
+                }
+                else Out[o] = 0.0f + XnnRsum2(row) * Scale;
+            }
+            if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
         }
     }
 

@@ -212,8 +212,9 @@ public sealed class SignatureRunner
 
     public string SignatureKey => _def.SignatureKey;
     public Subgraph Subgraph => _subgraph;
-    public IReadOnlyList<string> InputNames => _def.Inputs.Select(i => i.Name).ToList();
-    public IReadOnlyList<string> OutputNames => _def.Outputs.Select(i => i.Name).ToList();
+    public IReadOnlyList<string> InputNames => _inputNames ??= _def.Inputs.Select(i => i.Name).ToArray();
+    public IReadOnlyList<string> OutputNames => _outputNames ??= _def.Outputs.Select(i => i.Name).ToArray();
+    private string[]? _inputNames, _outputNames;
     public int InputCount => _def.Inputs.Count;
     public int OutputCount => _def.Outputs.Count;
 

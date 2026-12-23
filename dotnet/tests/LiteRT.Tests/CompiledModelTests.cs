@@ -188,6 +188,34 @@ public class CompiledModelTests
     }
 
     [Fact]
+    public void WarmRunDoesNotAllocate()
+    {
+        // The decode loop of an LLM calls Run once per token: positional and name-keyed Run must not allocate.
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("add.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        var inputs = compiled.CreateInputBuffers();
+        var outputs = compiled.CreateOutputBuffers();
+        var sig = model.GetSignature(0);
+        var inMap = new Dictionary<string, TensorBuffer>();
+        var outMap = new Dictionary<string, TensorBuffer>();
+        for (int i = 0; i < inputs.Length; i++) inMap[sig.InputNames[i]] = inputs[i];
+        for (int i = 0; i < outputs.Length; i++) outMap[sig.OutputNames[i]] = outputs[i];
+        for (int i = 0; i < 20; i++)
+        {
+            compiled.Run(inputs, outputs);
+            compiled.Run(sig.Key, inMap, outMap);
+        }
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++) compiled.Run(inputs, outputs);
+        long positional = GC.GetAllocatedBytesForCurrentThread() - before;
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++) compiled.Run(sig.Key, inMap, outMap);
+        long named = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal((0L, 0L), (positional, named));
+    }
+
+    [Fact]
     public void RejectsWrongInputCount()
     {
         using var env = Environment.Create();

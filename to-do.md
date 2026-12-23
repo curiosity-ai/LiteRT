@@ -825,6 +825,9 @@ paths disagree by 2.5 on the top logit).
       blocks than 2x threads) at 2 or 3 tasks: late convs 361-402 us vs 328-377 uncapped. The 4-thread loss on
       these layers is not the split; remaining suspects are wake-up latency and cross-core reads of the previous
       layer's output, which need a quiet machine to measure.
+- [x] `CompiledModel.Run` (positional and name-keyed) no longer allocates once warm (Stopwatch object, boxed
+      IReadOnlyList enumerators, LINQ in the name-keyed overload, per-access InputNames / OutputNames lists, the
+      FindIndex closure); test `CompiledModelTests.WarmRunDoesNotAllocate`. LLM decode calls it once per token.
 - [ ] Remaining leads (prefill is at parity now): float GEMM at N = 4096 (16 KB row stride
       aliasing: N = 4000 runs ~10-20% faster per flop); K blocking for deep products (P·V, K = 4096); the 1024-wide
       dynamic-range FULLY_CONNECTED at 4 threads (0.53 vs 0.35 ms).

@@ -235,7 +235,7 @@ public sealed unsafe class CompiledModel : IDisposable
         if (outputs.Count != r.OutputCount)
             throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Expected {r.OutputCount} outputs, got {outputs.Count}.");
         AllocateIfNeeded();
-        var sw = Stopwatch.StartNew();
+        long startTicks = Stopwatch.GetTimestamp();
         // Bind buffers (no-op when they are already bound from the previous Run).
         bool rebound = false;
         bool anyDeviceOutput = false;
@@ -254,9 +254,10 @@ public sealed unsafe class CompiledModel : IDisposable
         if (_staging.Count > 0)
             foreach (var key in _staging.Keys.ToList())
                 if (key.Item1 == r.Subgraph && _bound.TryGetValue(key, out var p) && p == (_staging[key].Ptr, long.MaxValue)) MoveToStaging(key.Item1, key.Item2);
-        // CPU consumers wait for the producers of their input buffers.
-        foreach (var b in inputs)
-            if (b.HasEvent) b.GetEvent().Wait();
+        // CPU consumers wait for the producers of their input buffers. (Indexed loops: foreach over an
+        // IReadOnlyList boxes its enumerator, and Run must not allocate.)
+        for (int i = 0; i < inputs.Count; i++)
+            if (inputs[i].HasEvent) inputs[i].GetEvent().Wait();
         for (int i = 0; i < inputs.Count; i++)
         {
             var t = r.InputTensor(i);
@@ -285,9 +286,9 @@ public sealed unsafe class CompiledModel : IDisposable
         }
         // A synchronous run waits on events attached to the outputs (LiteRtCompiledModelT::Run).
         if (!async)
-            foreach (var b in outputs)
-                if (b.HasEvent) b.GetEvent().Wait();
-        LastInferenceDurationNanoseconds = (long)(sw.Elapsed.TotalMilliseconds * 1e6);
+            for (int i = 0; i < outputs.Count; i++)
+                if (outputs[i].HasEvent) outputs[i].GetEvent().Wait();
+        LastInferenceDurationNanoseconds = (long)(Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds * 1e6);
     }
 
     public void Run(IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs) => Run(0, inputs, outputs);
@@ -358,12 +359,31 @@ public sealed unsafe class CompiledModel : IDisposable
     {
         int si = _model.GetSignatureIndex(signatureKey);
         var r = Runner(si);
-        var ins = r.InputNames.Select(n => inputs.TryGetValue(n, out var b) ? b
-            : throw new LiteRtException(LiteRtStatus.ErrorMissingInputTensor, $"Missing input '{n}'.")).ToList();
-        var outs = r.OutputNames.Select(n => outputs.TryGetValue(n, out var b) ? b
-            : throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Missing output '{n}'.")).ToList();
-        Run(si, ins, outs);
+        // Port note: the ordered lists are cached per signature so a decode loop's Run does not allocate; they are
+        // cleared afterwards so the model does not keep the caller's buffers alive.
+        _namedRunLists ??= new (TensorBuffer[], TensorBuffer[])[_model.NumSignatures];
+        ref var lists = ref _namedRunLists[si];
+        if (lists.Item1 == null)
+            lists = (new TensorBuffer[r.InputNames.Count], new TensorBuffer[r.OutputNames.Count]);
+        var (ins, outs) = lists;
+        try
+        {
+            for (int i = 0; i < ins.Length; i++)
+                ins[i] = inputs.TryGetValue(r.InputNames[i], out var b) ? b
+                    : throw new LiteRtException(LiteRtStatus.ErrorMissingInputTensor, $"Missing input '{r.InputNames[i]}'.");
+            for (int i = 0; i < outs.Length; i++)
+                outs[i] = outputs.TryGetValue(r.OutputNames[i], out var b) ? b
+                    : throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Missing output '{r.OutputNames[i]}'.");
+            Run(si, ins, outs);
+        }
+        finally
+        {
+            Array.Clear(ins);
+            Array.Clear(outs);
+        }
     }
+
+    private (TensorBuffer[], TensorBuffer[])[]? _namedRunLists;
 
     /// <summary>
     /// Makes <paramref name="buffer"/> the tensor's storage when possible (zero-copy). Returns true when

@@ -19,8 +19,9 @@ public sealed class Signature
     public int SubgraphIndex { get; }
     internal IReadOnlyList<(string Name, int Index)> Inputs { get; }
     internal IReadOnlyList<(string Name, int Index)> Outputs { get; }
-    public IReadOnlyList<string> InputNames => Inputs.Select(i => i.Name).ToList();
-    public IReadOnlyList<string> OutputNames => Outputs.Select(i => i.Name).ToList();
+    public IReadOnlyList<string> InputNames => _inputNames ??= Inputs.Select(i => i.Name).ToArray();
+    public IReadOnlyList<string> OutputNames => _outputNames ??= Outputs.Select(i => i.Name).ToArray();
+    private string[]? _inputNames, _outputNames;
 }
 
 /// <summary>Port of <c>litert::Model</c>: an immutable, loaded .tflite model.</summary>
@@ -80,8 +81,9 @@ public sealed class Model : IDisposable
 
     public int GetSignatureIndex(string key)
     {
-        int i = _signatures.FindIndex(s => s.Key == key);
-        return i >= 0 ? i : throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Signature '{key}' not found.");
+        for (int i = 0; i < _signatures.Count; i++)
+            if (_signatures[i].Key == key) return i;
+        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Signature '{key}' not found.");
     }
 
     /// <summary>Port of <c>Model::GetInputTensorType(signature_index, input_index)</c>: the type of a signature input

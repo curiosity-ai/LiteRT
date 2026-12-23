@@ -57,7 +57,23 @@ public static unsafe class UnaryKernels
         return c.ResizeTensor(output, CopyDims(input));
     }
 
-    private static TfLiteRegistration Float<TOp>(string name) where TOp : IUnaryOp<float> => new()
+    /// <summary>An XNNPACK f32 unary kernel (<see cref="XnnUnary"/>); false when none applies on this machine.</summary>
+    internal delegate bool XnnKernel(ReadOnlySpan<float> x, Span<float> y, CpuBackendContext? ctx);
+
+    /// <summary>
+    /// The float path: upstream's default CPU path delegates these ops to XNNPACK, so the default mode runs
+    /// XNNPACK's micro-kernel (<paramref name="xnn"/>) when there is one for this ISA; exact mode (and machines
+    /// without one) keep the builtin-kernel port.
+    /// </summary>
+    private static void FloatEval<TOp>(TfLiteContext c, TfLiteTensor input, TfLiteTensor output, XnnKernel? xnn) where TOp : IUnaryOp<float>
+    {
+        var x = input.AsReadOnlySpan<float>();
+        var y = output.AsSpan<float>();
+        if (xnn != null && !c.CpuBackendContext.ExactRequantization && xnn(x, y, c.CpuBackendContext)) return;
+        Elementwise.Unary<float, TOp>(x, y, c.CpuBackendContext);
+    }
+
+    private static TfLiteRegistration Float<TOp>(string name, XnnKernel? xnn = null) where TOp : IUnaryOp<float> => new()
     {
         Prepare = Prepare,
         Invoke = (c, n) =>
@@ -65,17 +81,19 @@ public static unsafe class UnaryKernels
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
             if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, name);
-            Elementwise.Unary<float, TOp>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext);
+            FloatEval<TOp>(c, input, output, xnn);
             return TfLiteStatus.Ok;
         },
     };
 
-    public static TfLiteRegistration RegisterExp() => Float<ExpF>("EXP");
-    public static TfLiteRegistration RegisterLog() => Quantizable<LogF>(QuantUnary.Op.Log, "LOG");
-    public static TfLiteRegistration RegisterSqrt() => Quantizable<SqrtF>(QuantUnary.Op.Sqrt, "SQRT");
+    // Port note: EXP / LOG / SQRT / RSQRT / SIN / COS run XNNPACK's kernels by default (rational approximations,
+    // rsqrt + Newton-Raphson for SQRT / RSQRT), see XnnUnary.
+    public static TfLiteRegistration RegisterExp() => Float<ExpF>("EXP", XnnUnary.Exp);
+    public static TfLiteRegistration RegisterLog() => Quantizable<LogF>(QuantUnary.Op.Log, "LOG", XnnUnary.Log);
+    public static TfLiteRegistration RegisterSqrt() => Quantizable<SqrtF>(QuantUnary.Op.Sqrt, "SQRT", XnnUnary.Sqrt);
 
     /// <summary>A float kernel whose int8 / quantized int16 inputs go to <see cref="QuantUnary"/>.</summary>
-    private static TfLiteRegistration Quantizable<TOp>(QuantUnary.Op op, string name) where TOp : IUnaryOp<float> => new()
+    private static TfLiteRegistration Quantizable<TOp>(QuantUnary.Op op, string name, XnnKernel? xnn = null) where TOp : IUnaryOp<float> => new()
     {
         Init = (c, n, b) => new QuantUnary.Data(),
         Prepare = (c, n) => QuantUnary.Prepare(c, n, op),
@@ -84,16 +102,16 @@ public static unsafe class UnaryKernels
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
             if (input.Type != TfLiteType.Float32) return QuantUnary.Eval(c, n, op);
-            Elementwise.Unary<float, TOp>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext);
+            FloatEval<TOp>(c, input, output, xnn);
             return TfLiteStatus.Ok;
         },
     };
     /// <summary>elementwise.cc RSQRT: float, int8 (GetInvSqrtQuantizedMultiplierExp) or int16 (LUT).</summary>
-    public static TfLiteRegistration RegisterRsqrt() => Quantizable<RsqrtF>(QuantUnary.Op.Rsqrt, "RSQRT");
+    public static TfLiteRegistration RegisterRsqrt() => Quantizable<RsqrtF>(QuantUnary.Op.Rsqrt, "RSQRT", XnnUnary.Rsqrt);
 
     public static TfLiteRegistration RegisterSquare() => Float<SquareF>("SQUARE");
-    public static TfLiteRegistration RegisterSin() => Float<SinF>("SIN");
-    public static TfLiteRegistration RegisterCos() => Float<CosF>("COS");
+    public static TfLiteRegistration RegisterSin() => Float<SinF>("SIN", XnnUnary.Sin);
+    public static TfLiteRegistration RegisterCos() => Float<CosF>("COS", XnnUnary.Cos);
     public static TfLiteRegistration RegisterFloor() => Float<FloorF>("FLOOR");
     public static TfLiteRegistration RegisterCeil() => Float<CeilF>("CEIL");
     public static TfLiteRegistration RegisterRound() => Float<RoundF>("ROUND");

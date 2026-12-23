@@ -680,11 +680,42 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       sums). Possible follow-up: a stride-2 3x3 interior block.
 - [x] Float TANH: default = XNNPACK's `rational_9_8_div` kernel (FMA variant on AVX-512 / FMA3, separate multiply-add
       and the smaller clamp otherwise); bit-exact against the `xnn_f32_tanh_*` goldens. Exact mode keeps .NET's tanh.
+      (Now part of `XnnUnary`: vectorized avx / sse2 / neon tiers, multithreaded, FTZ / DAZ emulated.)
+- [x] Float unary ops and SOFTMAX in XNNPACK's arithmetic by default (`XnnUnary`; exact mode keeps the builtin ports):
+      GELU (`vgelu` rational 12/10) and approximate GELU (`vapproxgelu`), EXP (rational 3/2), LOG (rational 3/3),
+      SIN / COS (rational 5/4), HARD_SWISH (`x * clamp(x/6 + 1/2, 0, 1)` with FMA), RSQRT / SQRT (rsqrt estimate + one
+      Newton step: `vrsqrt14ps` on AVX-512, `vrsqrtps` otherwise; XNNPACK's default SQRT is not correctly rounded),
+      LOGISTIC (avx512f `rr2_lut32_p2_perm2_scalef_div`, avx2 `rr1_p5_div`), ELU (avx512f `rr1_p6`, avx2
+      `rr1_lut4_p4_perm`), LEAKY_RELU (only for a normal, non-zero alpha, as the delegate), SOFTMAX with beta = 1 (rmax,
+      `raddstoreexpminusmax` avx512f `rr2_p5_u64_acc2` / avx2 `rr2_p5_u32_acc2` with their accumulation and reduction
+      order, then `* (1 / sum)`). The rational templates are written once over an `xnn_simd`-like ISA abstraction
+      (avx512f, fma3, avx, sse2, aarch64 neon: FMA vs. separate multiply-add, FMA-dependent clamps). Bit-exact against
+      the 28 `xnn_f32_{gelu,gelu_approx,logistic,softmax,exp,rsqrt,sqrt,log,sin,cos,elu,hard_swish,leaky_relu}_*`
+      goldens (`tools/golden/make_xnn_f32_unary_golden.py`, inputs incl. clamp thresholds, overflow / underflow,
+      subnormals) at 1 and 4 threads on AVX-512, and on the FMA3 tier (`DOTNET_EnableAVX512=0`) for the kernels whose
+      AVX-512 variant computes the same lanes (tanh, gelu, exp, sin, cos, hard_swish; not logistic, elu, rsqrt, sqrt,
+      softmax, log, leaky_relu, see `GoldenTests.Avx512OnlyXnnCases`). Other tiers are checked within tolerance only:
+      the goldens are AVX-512 outputs, and the AVX `vrsqrtps` estimate is implementation-specific (Intel vs AMD).
+      LOGISTIC / ELU / SOFTMAX without AVX2+FMA (XNNPACK's avx / sse2 kernels) and RSQRT / SQRT / LOG / LOGISTIC / ELU /
+      SOFTMAX on ARM (different NEON algorithms) are not ported and keep the builtin ports there.
+      XNNPACK runs every operator with denormals disabled (`PTHREADPOOL_FLAG_DISABLE_DENORMALS`: FTZ + DAZ). .NET
+      cannot set MXCSR, so `XnnUnary` flushes subnormal inputs / outputs and the intermediates where it matters (the
+      rsqrt Newton step's `y*y` for x > 2^126, `t*s` in the avx2 sigmoid and the softmax exp). The earlier XNNPACK-order
+      kernels (GEMM, depthwise, average pool, rsum) do not emulate FTZ / DAZ yet, so they can differ from XNNPACK on
+      subnormal inputs or results.
+      Speed vs. the previous default path (single thread, AVX-512, best of 3 on a noisy VM): 256K floats in cache:
+      0.3-0.8x the time for all except SQRT 1.5x (estimate + Newton step + masks instead of `vsqrtps`) and HARD_SWISH
+      0.94x; 16M floats (memory-bound): 0.1-0.9x except RSQRT 1.2x and LOGISTIC 1.14x (XNNPACK divides where the old
+      path used a reciprocal estimate).
+- [ ] FTZ / DAZ emulation for the other XNNPACK-order float kernels (GEMM / IGEMM, depthwise, average pool, rsum,
+      BATCH_MATMUL when ported).
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
-      visible (BATCH_MATMUL, softmax, and the other unary ops XNNPACK takes: GELU, LOGISTIC, EXP, LOG, RSQRT, SIN, COS,
-      ELU, HARD_SWISH). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs
-      NEON), so this can only match per ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA
-      (separate multiply and add), the port uses FMA like XNNPACK.
+      visible (BATCH_MATMUL; the unary ops XNNPACK takes that are still builtin ports: ABS / NEG / SQUARE / ROUND / CEIL /
+      FLOOR are exact either way). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs NEON), so this can only match per
+      ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA (separate multiply and add), the
+      port uses FMA like XNNPACK.
+- [ ] Testing note: in .NET 11 `DOTNET_EnableAVX512F=0` no longer disables AVX-512 (`Avx512F.IsSupported` stays true);
+      use `DOTNET_EnableAVX512=0` for the FMA3 tier (`DOTNET_EnableAVX2=0`: AVX tier, `DOTNET_EnableAVX=0`: SSE tier).
 
 ---
 

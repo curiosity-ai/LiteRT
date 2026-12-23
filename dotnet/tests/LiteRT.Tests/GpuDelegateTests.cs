@@ -51,8 +51,8 @@ public class GpuDelegateTests(ITestOutputHelper output)
             var actual = it.OutputTensor(o).AsSpan<float>();
             Assert.Equal(expected.Length, actual.Length);
             for (int k = 0; k < expected.Length; k++)
-                Assert.True(MathF.Abs(expected[k] - actual[k]) <= tol * MathF.Max(1, MathF.Abs(expected[k])),
-                    $"{name} output {o}[{k}]: {actual[k]} vs {expected[k]}");
+                Assert.True(expected[k] == actual[k] || MathF.Abs(expected[k] - actual[k]) <= tol * MathF.Max(1, MathF.Abs(expected[k])),
+                    $"{name} output {o}[{k}]: {actual[k]} vs {expected[k]}"); // == : infinities
         }
         return gpu.DelegatedNodes.Count;
     }

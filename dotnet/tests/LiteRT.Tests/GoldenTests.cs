@@ -64,23 +64,47 @@ public class GoldenTests(ITestOutputHelper output)
 
     /// <summary>
     /// Float kernels that the default mode runs in XNNPACK's arithmetic match upstream's default CPU path bit for bit:
-    /// AVERAGE_POOL_2D (9-tap passes, TF SAME pixelwise divisors, separable decomposition) and the FULLY_CONNECTED /
-    /// CONV_2D GEMMs (one FMA chain per output starting at the bias).
+    /// AVERAGE_POOL_2D (9-tap passes, TF SAME pixelwise divisors, separable decomposition), the FULLY_CONNECTED /
+    /// CONV_2D GEMMs (one FMA chain per output starting at the bias) and the unary / softmax micro-kernels.
     /// </summary>
     [Theory]
     [MemberData(nameof(XnnBitExactCases))]
     public void XnnpackFloatKernelsAreBitExact(string name)
     {
-        // The GEMM goldens were recorded with XNNPACK's FMA micro-kernels; without FMA (the SSE tier) the port, like
-        // XNNPACK's SSE kernels, multiplies and adds separately, so only the usual float tolerance applies.
-        bool bitExact = !name.StartsWith("xnn_f32_", StringComparison.Ordinal) || System.Runtime.Intrinsics.X86.Fma.IsSupported
-                        || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported;
-        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: bitExact);
-        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: bitExact);
+        // The goldens were recorded with XNNPACK's AVX-512 / FMA micro-kernels; without FMA (the SSE tier) the port, like
+        // XNNPACK's SSE kernels, multiplies and adds separately, so only the usual float tolerance applies. Kernels with
+        // an AVX-512-specific algorithm (vrsqrt14ps, lookup tables, vscalefps) match only on AVX-512.
+        bool avx512Only = Avx512OnlyXnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal));
+        bool bitExact = !name.StartsWith("xnn_f32_", StringComparison.Ordinal)
+                        || (avx512Only ? System.Runtime.Intrinsics.X86.Avx512F.IsSupported
+                            : System.Runtime.Intrinsics.X86.Fma.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported);
+        // On ARM only the kernels whose NEON variant is the same template as the recorded x86 one can match.
+        if (System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && name.StartsWith("xnn_f32_", StringComparison.Ordinal)
+            && !NeonSameAsX86XnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal)))
+            bitExact = false;
+        // Off AVX-512, rsqrt / sqrt start from vrsqrtps instead of vrsqrt14ps: where FTZ skips the Newton step
+        // (x > 2^126) that estimate's error stays, so allow twice XNNPACK's own deviation from the builtin kernels.
+        bool slack = avx512Only && !bitExact;
+        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: bitExact, xnnSlack: slack);
+        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: bitExact, xnnSlack: slack);
     }
 
+    /// <summary>xnn_f32_ goldens whose XNNPACK kernel on AVX-512 differs from its FMA3 / AVX2 kernel.</summary>
+    private static readonly string[] Avx512OnlyXnnCases =
+    [
+        "xnn_f32_logistic_", "xnn_f32_elu_", "xnn_f32_rsqrt_", "xnn_f32_sqrt_", "xnn_f32_softmax_", "xnn_f32_log_",
+        "xnn_f32_leaky_relu_", // negative subnormals: compare (avx512f, passed through) vs sign blend (avx: -0)
+    ];
+
+    /// <summary>xnn_f32_ goldens whose kernel is the same SIMD template on NEON (with FMA) as on x86.</summary>
+    private static readonly string[] NeonSameAsX86XnnCases =
+    [
+        "xnn_f32_tanh_", "xnn_f32_gelu_", "xnn_f32_exp_", "xnn_f32_sin_", "xnn_f32_cos_", "xnn_f32_hard_swish_",
+        "xnn_f32_leaky_relu_",
+    ];
+
     private unsafe void RunCase(string name, int numThreads, bool exact = true, bool againstXnnpack = false,
-        bool bitExact = false)
+        bool bitExact = false, bool xnnSlack = false)
     {
         var io = Npz.Load(CasePath(name, ".npz"));
         using var model = FlatBufferModel.BuildFromFile(CasePath(name, ".tflite"));
@@ -134,7 +158,14 @@ public class GoldenTests(ITestOutputHelper output)
                     Assert.True(bad == 0, $"{name} output {o}: {bad} of {got.Length / 4} values differ from XNNPACK");
                     continue;
                 }
-                Compare(name, o, want, actual, 0);
+                double slackTol = 0;
+                if (xnnSlack)
+                    for (long i = 0; i < want.Count; i++)
+                    {
+                        double d = Math.Abs(expected.Get(i) - want.Get(i));
+                        if (double.IsFinite(d)) slackTol = Math.Max(slackTol, 2 * d);
+                    }
+                Compare(name, o, want, actual, slackTol);
                 continue;
             }
             if (!exact && expected.Kind is 'i' or 'u' && actual.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)

@@ -78,6 +78,9 @@ cd dotnet && dotnet build -c Release LiteRT.slnx && dotnet test -c Release tests
 # or simply: dotnet/build.sh
 ```
 
+SIMD tiers: run the suite with no switch (AVX-512 here), `DOTNET_EnableAVX512=0` (AVX2 / FMA3), `DOTNET_EnableAVX2=0`
+(AVX) and `DOTNET_EnableAVX=0` (SSE). In .NET 11 `DOTNET_EnableAVX512F=0` does not disable AVX-512.
+
 Benchmarking (always warm up: tiered JIT makes the first ~100 invokes slower):
 
 ```bash

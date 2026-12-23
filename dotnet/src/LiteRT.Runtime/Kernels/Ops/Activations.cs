@@ -173,14 +173,27 @@ public static class ActivationsKernel
         return context.ResizeTensor(output, CopyDims(input));
     }
 
-    private static TfLiteStatus Unary<TOp>(TfLiteContext c, TfLiteNode n, string name) where TOp : IUnaryOp<float>
+    private static TfLiteStatus Unary<TOp>(TfLiteContext c, TfLiteNode n, string name) where TOp : IUnaryOp<float> =>
+        Unary<TOp>(c, n, name, null);
+
+    /// <summary>
+    /// Float activation; by default through XNNPACK's micro-kernel (<paramref name="xnn"/>, see <see cref="XnnUnary"/>)
+    /// when it has one for this ISA, as upstream's default CPU path delegates the op to XNNPACK. Exact mode keeps the
+    /// builtin-kernel port.
+    /// </summary>
+    private static TfLiteStatus Unary<TOp>(TfLiteContext c, TfLiteNode n, string name, UnaryKernels.XnnKernel? xnn) where TOp : IUnaryOp<float>
     {
         var input = GetInput(c, n, 0);
         var output = GetOutput(c, n, 0);
         if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, name);
-        Elementwise.Unary<float, TOp>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext);
+        var x = input.AsReadOnlySpan<float>();
+        var y = output.AsSpan<float>();
+        if (xnn != null && !c.CpuBackendContext.ExactRequantization && xnn(x, y, c.CpuBackendContext)) return TfLiteStatus.Ok;
+        Elementwise.Unary<float, TOp>(x, y, c.CpuBackendContext);
         return TfLiteStatus.Ok;
     }
+
+    private static readonly UnaryKernels.XnnKernel XnnElu = (x, y, ctx) => XnnUnary.Elu(x, y, 1.0f, ctx);
 
     private sealed class ReluOpData { public QuantActivationsExtra.ReluData? Quant; public byte[]? Lut; }
 
@@ -271,7 +284,7 @@ public static class ActivationsKernel
     internal static byte[]? Int8Lut(TfLiteNode n) => n.UserData is LutData { Int16: null, Lut: { } lut } ? lut : null;
 
     public static TfLiteRegistration RegisterLogistic() =>
-        MakeLut("LOGISTIC", v => 1.0f / (1.0f + MathF.Exp(-v)), (c, n) => Unary<LogisticOp>(c, n, "LOGISTIC"));
+        MakeLut("LOGISTIC", v => 1.0f / (1.0f + MathF.Exp(-v)), (c, n) => Unary<LogisticOp>(c, n, "LOGISTIC", XnnUnary.Sigmoid));
     private sealed class HardSwishOpData { public QuantActivationsExtra.HardSwishData? Quant; public byte[]? Lut; }
 
     public static TfLiteRegistration RegisterHardSwish() => new()
@@ -299,13 +312,13 @@ public static class ActivationsKernel
                 QuantActivationsExtra.HardSwish(q, GetInput(c, n, 0), GetOutput(c, n, 0));
                 return TfLiteStatus.Ok;
             }
-            return Unary<HardSwishOp>(c, n, "HARD_SWISH");
+            return Unary<HardSwishOp>(c, n, "HARD_SWISH", XnnUnary.HardSwish);
         },
     };
 
     // EluPrepare: int8 LUT of (x < 0 ? expm1(x) : x).
     public static TfLiteRegistration RegisterElu() =>
-        MakeLut("ELU", v => v < 0f ? MathUtil.Expm1(v) : v, (c, n) => Unary<EluOp>(c, n, "ELU"));
+        MakeLut("ELU", v => v < 0f ? MathUtil.Expm1(v) : v, (c, n) => Unary<EluOp>(c, n, "ELU", XnnElu));
 
     public static TfLiteRegistration RegisterTanh() => MakeLut("TANH", MathF.Tanh, (c, n) =>
     {
@@ -314,9 +327,8 @@ public static class ActivationsKernel
         if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "TANH");
         // Port note: upstream's default CPU path runs float TANH through XNNPACK's rational 9/8 kernel; exact mode
         // keeps .NET's vectorized tanh (within the float tolerance of the builtin kernel's Eigen tanh).
-        if (!c.CpuBackendContext.ExactRequantization)
-            Internal.Optimized.XnnUnary.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>());
-        else
+        if (c.CpuBackendContext.ExactRequantization
+            || !XnnUnary.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext))
             TensorPrimitives.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>());
         return TfLiteStatus.Ok;
     });
@@ -327,7 +339,8 @@ public static class ActivationsKernel
         (c, n) =>
         {
             var p = (TfLiteGeluParams)n.BuiltinData!;
-            return p.Approximate ? Unary<GeluApproxOp>(c, n, "GELU") : Unary<GeluOp>(c, n, "GELU");
+            // XNNPACK: approximate -> xnn_unary_approxgelu, else xnn_unary_gelu.
+            return p.Approximate ? Unary<GeluApproxOp>(c, n, "GELU", XnnUnary.ApproxGelu) : Unary<GeluOp>(c, n, "GELU", XnnUnary.Gelu);
         });
 
     public static TfLiteRegistration RegisterLeakyRelu() => new()
@@ -362,6 +375,10 @@ public static class ActivationsKernel
             if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "LEAKY_RELU");
             var i = input.AsReadOnlySpan<float>();
             var o = output.AsSpan<float>();
+            // The XNNPACK delegate takes LEAKY_RELU only for a normal, non-zero alpha (x < 0 ? x * alpha : x).
+            if (!c.CpuBackendContext.ExactRequantization && float.IsNormal(alpha)
+                && XnnUnary.LeakyRelu(i, o, alpha, c.CpuBackendContext))
+                return TfLiteStatus.Ok;
             for (int k = 0; k < i.Length; k++)
             {
                 float v = i[k];
@@ -456,7 +473,10 @@ public static class ActivationsKernel
             if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "SOFTMAX");
             int depth = input.Dims[^1];
             int outer = depth == 0 ? 0 : (int)(input.NumElements / depth);
-            SoftmaxFloat(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), outer, depth, p.Beta, c.CpuBackendContext);
+            // Port note: the XNNPACK delegate takes SOFTMAX only with beta == 1; by default that runs XNNPACK's softmax
+            // operator arithmetic (exp by the rr2_p5 kernel, sum in its accumulation order, times 1 / sum).
+            bool xnn = p.Beta == 1.0f && !c.CpuBackendContext.ExactRequantization && XnnUnary.SoftmaxSupported;
+            SoftmaxFloat(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), outer, depth, p.Beta, c.CpuBackendContext, xnn);
             return TfLiteStatus.Ok;
         },
     };
@@ -465,6 +485,7 @@ public static class ActivationsKernel
     {
         public float beta;
         public int depth;
+        public bool xnn;
         public float* ip, op;
         public void Run(long start__, long end__) => Body((int)start__, (int)end__);
 
@@ -476,6 +497,11 @@ public static class ActivationsKernel
             var depth = this.depth;
             var ip = this.ip;
             var op = this.op;
+            if (xnn)
+            {
+                for (int b = start; b < end; b++) XnnUnary.SoftmaxRow(ip + (long)b * depth, op + (long)b * depth, depth);
+                return;
+            }
             for (int b = start; b < end; b++)
             {
                 var src = new ReadOnlySpan<float>(ip + (long)b * depth, depth);
@@ -492,14 +518,15 @@ public static class ActivationsKernel
     }
 
     /// <summary>Port of optimized_ops::SoftmaxImpl (float): exp((x - max) * beta) / sum.</summary>
-    internal static unsafe void SoftmaxFloat(ReadOnlySpan<float> input, Span<float> output, int outer, int depth, float beta, CpuBackendContext ctx)
+    internal static unsafe void SoftmaxFloat(ReadOnlySpan<float> input, Span<float> output, int outer, int depth, float beta, CpuBackendContext ctx,
+        bool xnn = false)
     {
         fixed (float* pi = input) fixed (float* po = output)
         {
             float* ip = pi, op = po;
             const int minBatchPerThread = 8;
             int threads = Math.Min(Math.Max(outer / minBatchPerThread, 1), ctx.EffectiveNumThreads);
-            var task = new SoftmaxRowsTask { beta = beta, depth = depth, ip = ip, op = op };
+            var task = new SoftmaxRowsTask { beta = beta, depth = depth, ip = ip, op = op, xnn = xnn };
             if (threads <= 1 || (long)outer * depth < 4096) task.Run(0, outer);
             else ctx.ExecuteRanges(threads, outer, ref task);
         }

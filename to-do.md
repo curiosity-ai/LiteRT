@@ -801,10 +801,14 @@ paths disagree by 2.5 on the top logit).
       `litert_lm.Benchmark`; this host swings ±25%): decode 13-15 tok/s vs upstream 9-12, prefill 78-81 vs upstream
       94-140. Earlier decode was 7 (attention BATCH_MATMUL repacked the 4096-position KV cache for 2 rows): fixed by
       the small-M adj_y path, register-transposed packing, parallel packing + one batched dispatch, panel-major tiles.
-- [ ] Prefill is still 1.2-1.7x slower: per prefill_128 call BATCH_MATMUL ~420 ms (QK^T 8.6 ms vs XNNPACK 5.4 ms
-      per node at 4 threads; single-threaded the port is on par), FULLY_CONNECTED 93 ms, SOFTMAX 64 ms, ADD (mask)
-      41 ms. Leads: 4-thread scaling of the float GEMM (2.5x vs XNNPACK's 4.4x), 16 KB output row stride (N = 4096
-      aliasing: N = 4000 runs ~10-20% faster per flop), K blocking for deep products (P·V, K = 4096).
+- [x] Prefill: the masked attention rows (-0.7·FLT_MAX) made the XNNPACK-order softmax 10x slower than XNNPACK
+      (12 vs 1.1 ms for [8, 256, 4096]): lanes below the exp cutoff were clamped to the cutoff, where vt · vs is
+      subnormal (denormal stalls; XNNPACK runs with FTZ). They are now computed on x = 0 (zeroed anyway; same
+      results), also in the AVX2 sigmoid. Interleaved after the fix: prefill 87-94 tok/s vs upstream 93-105,
+      decode 13-15 vs 9.4-10.2.
+- [ ] Remaining prefill leads: masked softmax still ~2.5 ms vs 1.1 ms; float GEMM at N = 4096 (16 KB row stride
+      aliasing: N = 4000 runs ~10-20% faster per flop); K blocking for deep products (P·V, K = 4096); the 1024-wide
+      dynamic-range FULLY_CONNECTED at 4 threads (0.53 vs 0.35 ms).
 - [ ] The LiteRT-LM engine itself may differ from the interpreter's AUTO path (YNNPACK is registered too); compare its
       text scores against the interpreter once default mode matches XNNPACK.
 

@@ -183,6 +183,19 @@ internal static unsafe class FullyConnectedQd8
         d.Gemm.PackedSource = (nint)int8Filter.Data;
     }
 
+    private struct QuantizeRowsTask : IRangeTask
+    {
+        public float* X, Inv;
+        public byte* Dst;
+        public int* Zp;
+        public int K, Kp;
+        public readonly void Run(long start, long end)
+        {
+            for (long r = start; r < end; r++)
+                Qd8.QuantizeRow(X + r * K, K, Dst + r * Kp, Kp, out Zp[r], out Inv[r]);
+        }
+    }
+
     public static void Eval(TfLiteContext c, TfLiteFullyConnectedParams p, TfLiteTensor input, TfLiteTensor? bias, TfLiteTensor output, Data d)
     {
         var w = d.Gemm.Packed;
@@ -195,8 +208,16 @@ internal static unsafe class FullyConnectedQd8
             d.ZeroPoints = new int[rows];
         }
         float* x = (float*)input.Data;
-        for (int r = 0; r < rows; r++)
-            Qd8.QuantizeRow(x + (long)r * k, k, d.Gemm.QuantizedInput + (long)r * w.Kp, w.Kp, out d.ZeroPoints[r], out d.InvScales[r]);
+        fixed (float* inv0 = d.InvScales)
+        fixed (int* zp0 = d.ZeroPoints)
+        {
+            // Rows are quantized independently (xnn_compute_f32_qx8_convert runs per batch in parallel too).
+            var q = new QuantizeRowsTask { X = x, K = k, Kp = w.Kp, Dst = d.Gemm.QuantizedInput, Zp = zp0, Inv = inv0 };
+            var cpu = c.CpuBackendContext;
+            int threads = cpu.EffectiveNumThreads;
+            if (threads > 1 && rows >= 2 && (long)rows * k >= 1 << 15) cpu.ExecuteRanges(Math.Min(threads, rows), rows, ref q);
+            else q.Run(0, rows);
+        }
         CalculateActivationRange(p.Activation, out float actMin, out float actMax);
         fixed (float* inv = d.InvScales)
         fixed (int* zp = d.ZeroPoints)

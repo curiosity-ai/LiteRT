@@ -819,7 +819,9 @@ paths disagree by 2.5 on the top logit).
 - [ ] mobilenet_v2_int8 T=2 -> T=4 per node (2026-12-23 profile): the large depthwise layers scale 1.4-1.5x (XNNPACK's
       whole model scales 1.46x over the same step); the late 1x1 convolutions (7x7 / 14x14 outputs, 12-35 us each)
       scale 1.0-1.3x and node 26 (14x14x384 -> 64, 7 AMX row blocks of one channel chunk) gets slower, 15.7 -> 27.8
-      us. Next: for GEMMs with fewer blocks than 2x threads, split channels inside the row block or run fewer tasks.
+      us. Tried (reverted): halving the AMX column chunk until there are 2 blocks per thread. The late 1x1 convs got
+      slower in total (312 -> 374 us per invoke, each block reloads its A rows for less work); whole-model timings
+      swung 1.37-2.09 ms for one build, too noisy to rank it. Left: fewer tasks for these layers.
 - [ ] Remaining leads (prefill is at parity now): float GEMM at N = 4096 (16 KB row stride
       aliasing: N = 4000 runs ~10-20% faster per flop); K blocking for deep products (P·V, K = 4096); the 1024-wide
       dynamic-range FULLY_CONNECTED at 4 threads (0.53 vs 0.35 ms).

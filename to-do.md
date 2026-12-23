@@ -757,7 +757,12 @@ Interleaved min-of-3 rounds, min latency in us, `--num_runs=50`; upstream = ai-e
 | q_resnet50 | 1857 | 1445 | 0.77 | 883 | 806 | 0.91 |
 
 Faster or within 5%: 20 of 22 at T=1 (behind: h_efficientnet_b0 1.07, q_efficientnet_b0 1.16) and 20 of 22 at
-T=4 (behind: mobilenet_v2_int8 1.18, f_densenet121 1.06).
+T=4 (behind: mobilenet_v2_int8 1.18, f_densenet121 1.06). Rechecked with 8 rounds: q_efficientnet_b0 T=1 1.00,
+h_efficientnet_b0 T=1 0.94, f_densenet121 T=4 1.05, mobilenet_v2_int8 T=4 1.14. The int8 MobileNetV2 gap is thread
+scaling: the port is 1.3x faster than XNNPACK at T=1 but scales 2.1x to T=4 (XNNPACK 2.9x); the 7x7 / 14x14 AMX
+convolutions and small-map depthwise layers barely speed up with threads. Raising the AMX parallel threshold
+(1<<18 MACs) to 4M-64M made every int8 model slower; restricting AMX to M >= 16 / 32 rows was inconclusive (noise).
+Next idea: split small GEMMs by output panels with A built once per thread, and check per-thread AMX tile setup cost.
 
 ## Validation status
 

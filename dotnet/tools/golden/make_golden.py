@@ -3191,6 +3191,19 @@ def _():
 
 
 
+# Few LHS rows against a transposed RHS (decode attention): BatchMatMulKernel's unpacked small-M path.
+@case("batch_matmul_adj_y_small_m")
+def _():
+    fn = lambda a, b: tf.raw_ops.BatchMatMulV2(x=a, y=b, adj_x=False, adj_y=True)
+    return convert(fn, [spec(3, 2, 300), spec(3, 75, 300)]), [randn(3, 2, 300), randn(3, 75, 300)]
+
+
+@case("batch_matmul_adj_y_small_m_bcast")
+def _():
+    fn = lambda a, b: tf.raw_ops.BatchMatMulV2(x=a, y=b, adj_x=False, adj_y=True)
+    return convert(fn, [spec(2, 3, 4, 64), spec(1, 3, 130, 64)]), [randn(2, 3, 4, 64), randn(1, 3, 130, 64)]
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else None

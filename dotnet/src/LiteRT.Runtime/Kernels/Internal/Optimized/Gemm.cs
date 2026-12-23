@@ -55,7 +55,17 @@ public sealed unsafe class PackedMatrix : IDisposable
             float* dst = Data + (long)p * k * nr;
             int n0 = p * nr, pw = Width(p);
             int cols = Math.Min(pw, n - n0);
-            for (int kk = 0; kk < k; kk++)
+            int kFast = 0;
+            if (Avx.IsSupported && cols == pw && pw % 8 == 0)
+            {
+                // Port note: 8 x 8 blocks transposed in registers (contiguous loads of 8 rows, contiguous stores of 8
+                // packed k-rows) instead of a strided gather per element; the packed values are the same.
+                kFast = k / 8 * 8;
+                for (int kb = 0; kb < kFast; kb += 8)
+                    for (int jb = 0; jb < pw; jb += 8)
+                        Transpose8x8(w + (long)(n0 + jb) * ldw + kb, ldw, dst + (long)kb * pw + jb, pw);
+            }
+            for (int kk = kFast; kk < k; kk++)
             {
                 float* d = dst + (long)kk * pw;
                 int j = 0;
@@ -63,6 +73,32 @@ public sealed unsafe class PackedMatrix : IDisposable
                 for (; j < pw; j++) d[j] = 0f;
             }
         }
+    }
+
+    /// <summary>dst[c * ldd + r] = src[r * lds + c] for an 8 x 8 block.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Transpose8x8(float* src, int lds, float* dst, int ldd)
+    {
+        var r0 = Avx.LoadVector256(src); var r1 = Avx.LoadVector256(src + lds);
+        var r2 = Avx.LoadVector256(src + 2L * lds); var r3 = Avx.LoadVector256(src + 3L * lds);
+        var r4 = Avx.LoadVector256(src + 4L * lds); var r5 = Avx.LoadVector256(src + 5L * lds);
+        var r6 = Avx.LoadVector256(src + 6L * lds); var r7 = Avx.LoadVector256(src + 7L * lds);
+        var t0 = Avx.UnpackLow(r0, r1); var t1 = Avx.UnpackHigh(r0, r1);
+        var t2 = Avx.UnpackLow(r2, r3); var t3 = Avx.UnpackHigh(r2, r3);
+        var t4 = Avx.UnpackLow(r4, r5); var t5 = Avx.UnpackHigh(r4, r5);
+        var t6 = Avx.UnpackLow(r6, r7); var t7 = Avx.UnpackHigh(r6, r7);
+        var u0 = Avx.Shuffle(t0, t2, 0x44); var u1 = Avx.Shuffle(t0, t2, 0xEE);
+        var u2 = Avx.Shuffle(t1, t3, 0x44); var u3 = Avx.Shuffle(t1, t3, 0xEE);
+        var u4 = Avx.Shuffle(t4, t6, 0x44); var u5 = Avx.Shuffle(t4, t6, 0xEE);
+        var u6 = Avx.Shuffle(t5, t7, 0x44); var u7 = Avx.Shuffle(t5, t7, 0xEE);
+        Avx.Store(dst, Avx.Permute2x128(u0, u4, 0x20));
+        Avx.Store(dst + ldd, Avx.Permute2x128(u1, u5, 0x20));
+        Avx.Store(dst + 2L * ldd, Avx.Permute2x128(u2, u6, 0x20));
+        Avx.Store(dst + 3L * ldd, Avx.Permute2x128(u3, u7, 0x20));
+        Avx.Store(dst + 4L * ldd, Avx.Permute2x128(u0, u4, 0x31));
+        Avx.Store(dst + 5L * ldd, Avx.Permute2x128(u1, u5, 0x31));
+        Avx.Store(dst + 6L * ldd, Avx.Permute2x128(u2, u6, 0x31));
+        Avx.Store(dst + 7L * ldd, Avx.Permute2x128(u3, u7, 0x31));
     }
 
     /// <summary>Packs W given as [K,N] row-major (W[n,k] = w[k*ldw + n]).</summary>
@@ -152,8 +188,9 @@ public static unsafe class Gemm
         // then finds its input rows in the same core's cache.
         // Panel-major also needs W to be worth keeping cached: when all of W fits in L1 / L2 anyway (small K x N),
         // row-major order writes C sequentially instead of in column slices of every row.
-        args.PanelMajor = (long)m * k * sizeof(float) <= (1 << 20) && (long)w.Panels * k * NR * sizeof(float) > (256 << 10) &&
-                          !(threads > 1 && flops >= (1 << 17) && args.RowBlocks >= threads * 4L);
+        long packedBytes = (long)w.Panels * k * NR * sizeof(float);
+        args.PanelMajor = (long)m * k * sizeof(float) <= (1 << 20) && packedBytes > (256 << 10) &&
+                          (!(threads > 1 && flops >= (1 << 17) && args.RowBlocks >= threads * 4L) || packedBytes > (1 << 20));
         if (threads <= 1 || flops < (1 << 17) || totalTiles == 1)
         {
             RunTiles(in args, 0, totalTiles);
@@ -399,6 +436,58 @@ public static unsafe class Gemm
         if (n == 8) { v.Store(dst); return; }
         // vmaskmovps: lanes j < n.
         Avx.MaskStore(dst, Vector256.LessThan(Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7), Vector256.Create(n)).AsSingle(), v);
+    }
+
+    /// <summary>
+    /// Several same-shaped GEMMs C_b = A_b · W_{pack(b)} (no bias, no clamp) in one parallel dispatch over (batch, tile),
+    /// with the tile order Run would use for one of them. False when Run would take a narrow-N path (the caller then
+    /// loops over Run).
+    /// </summary>
+    public static bool RunBatched(int batches, int m, int n, int k, float** a, int lda, PackedMatrix[] packs, int* packOf,
+        float* c, long cStride, int ldc, CpuBackendContext ctx)
+    {
+        if (m == 0 || n == 0 || batches == 0) return true;
+        var w0 = packs[packOf[0]];
+        if ((n <= 8 && w0.TailWidth == 8 && Fma.IsSupported) || (n <= 16 && Use512 && w0.TailWidth == 16)) return false;
+        var task = new BatchedTilesTask { A = a, PackOf = packOf, Packs = packs, C = c, CStride = cStride };
+        var args = new Args
+        {
+            M = m, N = n, K = k, Lda = lda, Ldc = ldc, ActMin = float.MinValue, ActMax = float.MaxValue,
+            Panels = w0.Panels, RowBlocks = (m + MR - 1) / MR, TailWidth = w0.TailWidth,
+        };
+        long packedBytes = (long)w0.Panels * k * NR * sizeof(float);
+        args.PanelMajor = packedBytes > (256 << 10);
+        task.Args = args;
+        task.TilesPerBatch = (long)args.RowBlocks * args.Panels;
+        long total = task.TilesPerBatch * batches;
+        int threads = ctx.EffectiveNumThreads;
+        if (threads <= 1) task.Run(0, total);
+        else ctx.ExecuteRanges((int)Math.Min(total, threads * 4L), total, ref task);
+        return true;
+    }
+
+    private struct BatchedTilesTask : IRangeTask
+    {
+        public Args Args;
+        public float** A;
+        public int* PackOf;
+        public PackedMatrix[] Packs;
+        public float* C;
+        public long CStride, TilesPerBatch;
+        public void Run(long start, long end)
+        {
+            while (start < end)
+            {
+                long b = start / TilesPerBatch, t0 = start % TilesPerBatch;
+                long t1 = Math.Min(TilesPerBatch, t0 + (end - start));
+                var g = Args;
+                g.A = A[b];
+                g.W = Packs[PackOf[b]].Data;
+                g.C = C + b * CStride;
+                RunTiles(in g, t0, t1);
+                start += t1 - t0;
+            }
+        }
     }
 
     private struct TilesTask : IRangeTask

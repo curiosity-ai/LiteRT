@@ -73,6 +73,43 @@ public class SimdTierTests
         for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
     }
 
+    /// <summary>Float BATCH_MATMUL with few LHS rows and adj_y (the unpacked small-M path) equals the packed GEMM bit for
+    /// bit (same multiply-add chains), with and without broadcast batches.</summary>
+    [Theory]
+    [InlineData("batch_matmul_adj_y_small_m", 1, 1)]
+    [InlineData("batch_matmul_adj_y_small_m", 4, 2)]
+    [InlineData("batch_matmul_adj_y_small_m_bcast", 4, 3)]
+    public void FloatSmallMBatchMatMulMatchesPackedGemm(string model, int threads, int seed)
+    {
+        float[] expected, got;
+        try
+        {
+            Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = true;
+            expected = RunFinite(model, threads, seed);
+        }
+        finally { Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = false; }
+        got = RunFinite(model, threads, seed);
+        Assert.Equal(expected.Length, got.Length);
+        for (int i = 0; i < got.Length; i++) Assert.Equal(BitConverter.SingleToInt32Bits(expected[i]), BitConverter.SingleToInt32Bits(got[i]));
+    }
+
+    /// <summary>Random finite float inputs over many magnitudes (raw random bytes would make NaN payloads, whose
+    /// propagation depends on operand order, not on the arithmetic being compared).</summary>
+    private static float[] RunFinite(string name, int threads, int seed)
+    {
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, name + ".tflite"));
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).SetNumThreads(threads).Build();
+        Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+        var rng = new Random(seed);
+        for (int i = 0; i < it.Inputs.Count; i++)
+        {
+            var x = it.InputTensor(i).AsSpan<float>();
+            for (int j = 0; j < x.Length; j++) x[j] = (float)((rng.NextDouble() * 2 - 1) * Math.Pow(2, rng.Next(-30, 30)));
+        }
+        Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+        return it.OutputTensor(0).AsSpan<float>().ToArray();
+    }
+
     /// <summary>int16 x int8 CONV_2D / DEPTHWISE / FULLY_CONNECTED: SIMD dot products equal the reference loops
     /// bit for bit on full-range random int16 inputs (int32 and int64 accumulator variants).</summary>
     [Theory]

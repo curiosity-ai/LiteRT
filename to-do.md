@@ -797,6 +797,14 @@ paths disagree by 2.5 on the top logit).
 - [ ] rdsum2 (squared reductions over non-innermost axes) and mu broadcasts other than one value per row.
 - [ ] Seen once (2026-12-23, `DOTNET_EnableAVX2=0` tier): the test host stopped after 53 tests, the kernel log showing
       ".NET TP Worker overflowed sigaltstack"; three reruns of that tier passed (2519). Watch for a recurrence.
+- [x] Speed (LiteRT-LM `tools/benchmark`, 64 prefill / 32 decode tokens, 4 threads, alternating with upstream's
+      `litert_lm.Benchmark`; this host swings ±25%): decode 13-15 tok/s vs upstream 9-12, prefill 78-81 vs upstream
+      94-140. Earlier decode was 7 (attention BATCH_MATMUL repacked the 4096-position KV cache for 2 rows): fixed by
+      the small-M adj_y path, register-transposed packing, parallel packing + one batched dispatch, panel-major tiles.
+- [ ] Prefill is still 1.2-1.7x slower: per prefill_128 call BATCH_MATMUL ~420 ms (QK^T 8.6 ms vs XNNPACK 5.4 ms
+      per node at 4 threads; single-threaded the port is on par), FULLY_CONNECTED 93 ms, SOFTMAX 64 ms, ADD (mask)
+      41 ms. Leads: 4-thread scaling of the float GEMM (2.5x vs XNNPACK's 4.4x), 16 KB output row stride (N = 4096
+      aliasing: N = 4000 runs ~10-20% faster per flop), K blocking for deep products (P·V, K = 4096).
 - [ ] The LiteRT-LM engine itself may differ from the interpreter's AUTO path (YNNPACK is registered too); compare its
       text scores against the interpreter once default mode matches XNNPACK.
 

@@ -96,11 +96,15 @@ if (profile)
     for (int r = 0; r < profRuns; r++) invoke();
     profiler.StopProfiling();
     interpreter.SetProfiler(null);
+    // Events carry their subgraph's index in ExtraEventMetadata: keep the profiled subgraph's (a signature may run in
+    // subgraph 1 or later).
+    int sgIndex = 0;
+    while (sgIndex < interpreter.SubgraphsSize && !ReferenceEquals(interpreter.Subgraph(sgIndex), sg)) sgIndex++;
     var perOp = new Dictionary<string, (double us, int count)>();
     var perNode = new Dictionary<long, double>();
     foreach (var e in profiler.GetProfileEvents())
     {
-        if (e.EventType != LiteRT.Runtime.Profiling.ProfileEventType.OperatorInvokeEvent || e.ExtraEventMetadata != 0) continue;
+        if (e.EventType != LiteRT.Runtime.Profiling.ProfileEventType.OperatorInvokeEvent || e.ExtraEventMetadata != sgIndex) continue;
         var cur = perOp.GetValueOrDefault(e.Tag);
         perOp[e.Tag] = (cur.us + e.ElapsedTime, cur.count + 1);
         perNode[e.EventMetadata] = perNode.GetValueOrDefault(e.EventMetadata) + e.ElapsedTime;

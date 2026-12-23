@@ -462,7 +462,8 @@ public static unsafe class Gemm
         long total = task.TilesPerBatch * batches;
         int threads = ctx.EffectiveNumThreads;
         if (threads <= 1) task.Run(0, total);
-        else ctx.ExecuteRanges((int)Math.Min(total, threads * 4L), total, ref task);
+        // Many small tasks: the tiles of large batched products are cheap, and finer ranges balance uneven cores.
+        else ctx.ExecuteRanges((int)Math.Min(total, threads * 16L), total, ref task);
         return true;
     }
 

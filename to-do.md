@@ -677,7 +677,14 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       row-major taps otherwise; padded taps skipped). Bit-exact against the 8 `xnn_f32_dw*` goldens with FMA.
       `XnnDepthwise` blocks 4 interior pixels (3x3 stride 1 shares a 3 x 6 input window); on float MobileNetV2 T=1 its
       depthwise layers take ~1.7-1.9 ms vs ~1.5-1.6 ms for the exact-mode kernels (sliding-window, per-row partial
-      sums). Possible follow-up: a stride-2 3x3 interior block.
+      sums). Since then: 3x3 / stride 1 rows keep the nine weights in registers and load each 3 x 6 input window once,
+      and edge pixels run four channel blocks at a time (on f_efficientnet_b0 the depthwise layers now take the same
+      time as the exact-mode kernels). Possible follow-up: a stride-2 3x3 interior block.
+- [x] Denormal stalls in the XNNPACK-order kernels: without FTZ / DAZ (which .NET cannot set) the sigmoid and softmax
+      exp kernels produced subnormal intermediates for very negative inputs and hit the CPU's slow microcode path
+      (LOGISTIC up to 5x slower on an untrained EfficientNet). Lanes that XNNPACK flushes to 0 now compute on a clamped
+      input and are selected at the end (same results). XnnUnary's parallel threshold matches Elementwise.Unary (16K
+      elements), so the following op finds its rows in the same core's cache.
 - [x] Float TANH: default = XNNPACK's `rational_9_8_div` kernel (FMA variant on AVX-512 / FMA3, separate multiply-add
       and the smaller clamp otherwise); bit-exact against the `xnn_f32_tanh_*` goldens. Exact mode keeps .NET's tanh.
       (Now part of `XnnUnary`: vectorized avx / sse2 / neon tiers, multithreaded, FTZ / DAZ emulated.)

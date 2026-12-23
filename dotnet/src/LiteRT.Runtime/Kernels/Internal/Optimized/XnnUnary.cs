@@ -278,7 +278,9 @@ public static unsafe class XnnUnary
     /// variants multiply and add separately (and clamp some functions at a smaller |x|).</summary>
     public static bool HasFma => Fma.IsSupported || AdvSimd.Arm64.IsSupported;
 
-    private const int ParallelThreshold = 1 << 15;
+    // Same split as Elementwise.Unary (the builtin path and the binary ops): the next op then finds its input rows in
+    // the same core's cache.
+    private const int ParallelThreshold = 1 << 14;
 
     private enum Tier { None, Avx512, Fma3, Avx, Sse2, Neon }
 
@@ -761,6 +763,11 @@ public static unsafe class XnnUnary
             var vone = Vector512.Create(1.0f);
             var vmagic = Vector512.Create(F(0x48c00000)); // 0x1.800000p18f
             var vz = (vx.AsInt32() | Vector512.Create(unchecked((int)0x80000000))).AsSingle();
+            // Port note: below z = -87.5, e = exp(z) < FLT_MIN is subnormal, which XNNPACK's FTZ / DAZ turns into 0
+            // (f = 0). Without FTZ the subnormal intermediates take the CPU's slow microcode path, so those lanes
+            // compute on a clamped z and get f = 0 at the end: same results, no denormal stalls. vmaxps(T, z) keeps NaN.
+            var vtiny = Vector512.LessThan(vz, Vector512.Create(-87.5f));
+            vz = Avx512F.Max(Vector512.Create(-87.5f), vz);
             var vn = Avx512F.FusedMultiplyAdd(vz, Vector512.Create(F(0x3fb8aa3b)), vmagic);
             var vl = Avx512F.PermuteVar16x32x2(SigTableLo, vn.AsInt32(), SigTableHi);
             vn = Avx512F.Subtract(vn, vmagic);
@@ -771,7 +778,7 @@ public static unsafe class XnnUnary
             vp = Avx512F.FusedMultiplyAdd(vt, vp, vl);
             var ve = Avx512F.Scale(vp, vn);
             var vd = Avx512F.Add(ve, vone);
-            var vf = Avx512F.Divide(ve, vd);
+            var vf = Vector512.ConditionalSelect(vtiny, Vector512<float>.Zero, Avx512F.Divide(ve, vd));
             // _mm512_testn_epi32_mask(x, sign): sign bit clear -> 1 - f.
             var positive = Vector512.Equals(vx.AsInt32() & Vector512.Create(unchecked((int)0x80000000)), Vector512<int>.Zero).AsSingle();
             return Vector512.ConditionalSelect(positive, Avx512F.Subtract(vone, vf), vf);
@@ -783,10 +790,13 @@ public static unsafe class XnnUnary
             var vone = Vector256.Create(1.0f);
             var vmagic = Vector256.Create(F(0x4b40007f)); // 0x1.8000FEp23f
             var vz = Avx.Or(vx, Vector256.Create(-0.0f));
-            var vn = Fma.MultiplyAdd(vz, Vector256.Create(F(0x3fb8aa3b)), vmagic);
+            // Port note: lanes below the cutoff end up 0 (the andnot below); computing them on the clamped z avoids
+            // subnormal intermediates (denormal stalls without FTZ) and changes no result. vmaxps(T, z) keeps NaN.
+            var vzc = Avx.Max(Vector256.Create(F(0xc2aeac4f)), vz);
+            var vn = Fma.MultiplyAdd(vzc, Vector256.Create(F(0x3fb8aa3b)), vmagic);
             var vs = Avx2.ShiftLeftLogical(vn.AsInt32(), 23).AsSingle();
             vn = Avx.Subtract(vn, vmagic);
-            var vt = Fma.MultiplyAdd(vn, Vector256.Create(F(0xbf317218)), vz);
+            var vt = Fma.MultiplyAdd(vn, Vector256.Create(F(0xbf317218)), vzc);
             var vp = Fma.MultiplyAdd(Vector256.Create(F(0x3c07cfce)), vt, Vector256.Create(F(0x3d2b9d0d)));
             vp = Fma.MultiplyAdd(vp, vt, Vector256.Create(F(0x3e2aad40)));
             vp = Fma.MultiplyAdd(vp, vt, Vector256.Create(F(0x3efffee3)));
@@ -929,10 +939,13 @@ public static unsafe class XnnUnary
     {
         var vmagic = Vector512.Create(F(0x4b40007f));
         var vx = Avx512F.Subtract(Ftz(vi), vmax);
-        var vn = Avx512F.FusedMultiplyAdd(vx, Vector512.Create(F(0x3fb8aa3b)), vmagic);
+        // Port note: lanes below the cutoff are zeroed at the end; computing them on the clamped x avoids
+        // subnormal intermediates (denormal stalls without FTZ, e.g. masked attention rows). vmaxps keeps NaN.
+        var vxc = Avx512F.Max(Vector512.Create(F(0xc2aeac4f)), vx);
+        var vn = Avx512F.FusedMultiplyAdd(vxc, Vector512.Create(F(0x3fb8aa3b)), vmagic);
         var vs = Avx512F.ShiftLeftLogical(vn.AsInt32(), 23).AsSingle();
         vn = Avx512F.Subtract(vn, vmagic);
-        var vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0xbf317200)), vx);
+        var vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0xbf317200)), vxc);
         vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0xb5bfbe8e)), vt);
         var vp = Avx512F.FusedMultiplyAdd(Vector512.Create(F(0x3c07cfce)), vt, Vector512.Create(F(0x3d2b9d0d)));
         vp = Avx512F.FusedMultiplyAdd(vp, vt, Vector512.Create(F(0x3e2aad40)));
@@ -948,10 +961,13 @@ public static unsafe class XnnUnary
     {
         var vmagic = Vector256.Create(F(0x4b40007f));
         var vx = Avx.Subtract(Ftz(vi), vmax);
-        var vn = Fma.MultiplyAdd(vx, Vector256.Create(F(0x3fb8aa3b)), vmagic);
+        // Port note: lanes below the cutoff are zeroed at the end; computing them on the clamped x avoids
+        // subnormal intermediates (denormal stalls without FTZ, e.g. masked attention rows). vmaxps keeps NaN.
+        var vxc = Avx.Max(Vector256.Create(F(0xc2aeac4f)), vx);
+        var vn = Fma.MultiplyAdd(vxc, Vector256.Create(F(0x3fb8aa3b)), vmagic);
         var vs = Avx2.ShiftLeftLogical(vn.AsInt32(), 23).AsSingle();
         vn = Avx.Subtract(vn, vmagic);
-        var vt = Fma.MultiplyAdd(vn, Vector256.Create(F(0xbf317200)), vx);
+        var vt = Fma.MultiplyAdd(vn, Vector256.Create(F(0xbf317200)), vxc);
         vt = Fma.MultiplyAdd(vn, Vector256.Create(F(0xb5bfbe8e)), vt);
         var vp = Fma.MultiplyAdd(Vector256.Create(F(0x3c07cfce)), vt, Vector256.Create(F(0x3d2b9d0d)));
         vp = Fma.MultiplyAdd(vp, vt, Vector256.Create(F(0x3e2aad40)));

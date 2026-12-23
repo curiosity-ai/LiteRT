@@ -96,11 +96,17 @@ public static unsafe class XnnDepthwise
                 for (; ox < oxLo; ox++) Edge(a, inB, outRow, iy0, ox, tapIx, tapY, tapX, off, ix, taps, vl, vmin, vmax);
                 float* rowBase = inB + (long)iy0 * inW * inC;
                 bool k3s1 = Vector512.IsHardwareAccelerated && fh == 3 && fw == 3 && sw == 1 && dh == 1 && dw == 1 && colMajor;
+                if (k3s1 && oxHi - ox >= 4)
+                {
+                    int blocks = (oxHi - ox) / 4;
+                    RowK3S1(rowBase + (long)(ox - padW) * inC, (long)inW * inC, fData, bData, outRow + (long)ox * outC, outC,
+                        blocks, a.Min, a.Max);
+                    ox += 4 * blocks;
+                }
                 for (; ox + 4 <= oxHi; ox += 4)
                 {
                     float* p0 = rowBase + (long)(ox * sw - padW) * inC;
-                    if (k3s1) Interior4K3S1(p0, (long)inW * inC, fData, bData, outRow + (long)ox * outC, outC, a.Min, a.Max);
-                    else Interior4(p0, (long)sw * inC, fData, bData, outRow + (long)ox * outC, rel, tapIx, taps, outC, a.Min, a.Max);
+                    Interior4(p0, (long)sw * inC, fData, bData, outRow + (long)ox * outC, rel, tapIx, taps, outC, a.Min, a.Max);
                 }
                 for (; ox < outW; ox++) Edge(a, inB, outRow, iy0, ox, tapIx, tapY, tapX, off, ix, taps, vl, vmin, vmax);
             }
@@ -179,6 +185,104 @@ public static unsafe class XnnDepthwise
             }
     }
 
+    /// <summary>A run of <paramref name="blocks"/> x 4 interior pixels of a 3x3 / stride 1 row: channel blocks outside,
+    /// so the nine weight vectors stay in registers, pixel blocks inside; every pixel's chain is still the bias, then the
+    /// taps column-major (kx outer, ky inner).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void RowK3S1(float* p0, long rowStride, float* f, float* bias, float* dst, int c, int blocks, float min, float max)
+    {
+        var lo = Vector512.Create(min);
+        var hi = Vector512.Create(max);
+        long px = c;
+        int ch = 0;
+        for (; ch <= c - 16; ch += 16)
+        {
+            var init = bias != null ? Vector512.Load(bias + ch) : Vector512<float>.Zero;
+            float* fc = f + ch;
+            var w0 = Vector512.Load(fc); var w1 = Vector512.Load(fc + 1L * c); var w2 = Vector512.Load(fc + 2L * c);
+            var w3 = Vector512.Load(fc + 3L * c); var w4 = Vector512.Load(fc + 4L * c); var w5 = Vector512.Load(fc + 5L * c);
+            var w6 = Vector512.Load(fc + 6L * c); var w7 = Vector512.Load(fc + 7L * c); var w8 = Vector512.Load(fc + 8L * c);
+            float* r0 = p0 + ch;
+            float* d = dst + ch;
+            for (int bk = 0; bk < blocks; bk++, r0 += 4 * px, d += 4 * px)
+            {
+                float* r1 = r0 + rowStride, r2 = r1 + rowStride;
+                // The 3 x 6 input window, loaded once (18 distinct vectors for the 36 multiply-adds).
+                var x00 = Vector512.Load(r0);
+                var x01 = Vector512.Load(r0 + 1 * px);
+                var x02 = Vector512.Load(r0 + 2 * px);
+                var x03 = Vector512.Load(r0 + 3 * px);
+                var x04 = Vector512.Load(r0 + 4 * px);
+                var x05 = Vector512.Load(r0 + 5 * px);
+                var x10 = Vector512.Load(r1);
+                var x11 = Vector512.Load(r1 + 1 * px);
+                var x12 = Vector512.Load(r1 + 2 * px);
+                var x13 = Vector512.Load(r1 + 3 * px);
+                var x14 = Vector512.Load(r1 + 4 * px);
+                var x15 = Vector512.Load(r1 + 5 * px);
+                var x20 = Vector512.Load(r2);
+                var x21 = Vector512.Load(r2 + 1 * px);
+                var x22 = Vector512.Load(r2 + 2 * px);
+                var x23 = Vector512.Load(r2 + 3 * px);
+                var x24 = Vector512.Load(r2 + 4 * px);
+                var x25 = Vector512.Load(r2 + 5 * px);
+                Vector512<float> a0 = init, a1 = init, a2 = init, a3 = init;
+                a0 = Vector512.FusedMultiplyAdd(x00, w0, a0);
+                a1 = Vector512.FusedMultiplyAdd(x01, w0, a1);
+                a2 = Vector512.FusedMultiplyAdd(x02, w0, a2);
+                a3 = Vector512.FusedMultiplyAdd(x03, w0, a3);
+                a0 = Vector512.FusedMultiplyAdd(x10, w3, a0);
+                a1 = Vector512.FusedMultiplyAdd(x11, w3, a1);
+                a2 = Vector512.FusedMultiplyAdd(x12, w3, a2);
+                a3 = Vector512.FusedMultiplyAdd(x13, w3, a3);
+                a0 = Vector512.FusedMultiplyAdd(x20, w6, a0);
+                a1 = Vector512.FusedMultiplyAdd(x21, w6, a1);
+                a2 = Vector512.FusedMultiplyAdd(x22, w6, a2);
+                a3 = Vector512.FusedMultiplyAdd(x23, w6, a3);
+                a0 = Vector512.FusedMultiplyAdd(x01, w1, a0);
+                a1 = Vector512.FusedMultiplyAdd(x02, w1, a1);
+                a2 = Vector512.FusedMultiplyAdd(x03, w1, a2);
+                a3 = Vector512.FusedMultiplyAdd(x04, w1, a3);
+                a0 = Vector512.FusedMultiplyAdd(x11, w4, a0);
+                a1 = Vector512.FusedMultiplyAdd(x12, w4, a1);
+                a2 = Vector512.FusedMultiplyAdd(x13, w4, a2);
+                a3 = Vector512.FusedMultiplyAdd(x14, w4, a3);
+                a0 = Vector512.FusedMultiplyAdd(x21, w7, a0);
+                a1 = Vector512.FusedMultiplyAdd(x22, w7, a1);
+                a2 = Vector512.FusedMultiplyAdd(x23, w7, a2);
+                a3 = Vector512.FusedMultiplyAdd(x24, w7, a3);
+                a0 = Vector512.FusedMultiplyAdd(x02, w2, a0);
+                a1 = Vector512.FusedMultiplyAdd(x03, w2, a1);
+                a2 = Vector512.FusedMultiplyAdd(x04, w2, a2);
+                a3 = Vector512.FusedMultiplyAdd(x05, w2, a3);
+                a0 = Vector512.FusedMultiplyAdd(x12, w5, a0);
+                a1 = Vector512.FusedMultiplyAdd(x13, w5, a1);
+                a2 = Vector512.FusedMultiplyAdd(x14, w5, a2);
+                a3 = Vector512.FusedMultiplyAdd(x15, w5, a3);
+                a0 = Vector512.FusedMultiplyAdd(x22, w8, a0);
+                a1 = Vector512.FusedMultiplyAdd(x23, w8, a1);
+                a2 = Vector512.FusedMultiplyAdd(x24, w8, a2);
+                a3 = Vector512.FusedMultiplyAdd(x25, w8, a3);
+                Vector512.Min(Vector512.Max(a0, lo), hi).Store(d);
+                Vector512.Min(Vector512.Max(a1, lo), hi).Store(d + px);
+                Vector512.Min(Vector512.Max(a2, lo), hi).Store(d + 2 * px);
+                Vector512.Min(Vector512.Max(a3, lo), hi).Store(d + 3 * px);
+            }
+        }
+        if (ch < c)
+            for (int bk = 0; bk < blocks; bk++)
+                Interior4K3S1Tail(p0 + bk * 4 * px, rowStride, f, bias, dst + bk * 4 * px, c, ch, min, max);
+    }
+
+    private static void Interior4K3S1Tail(float* p0, long rowStride, float* f, float* bias, float* dst, int c, int ch, float min, float max)
+    {
+        long px = c;
+        long* rel = stackalloc long[9];
+        int* tapIx = stackalloc int[9];
+        for (int t = 0; t < 9; t++) { int kx = t / 3, ky = t % 3; tapIx[t] = ky * 3 + kx; rel[t] = ky * rowStride + kx * px; }
+        Interior4Tail(p0, px, f, bias, dst, rel, tapIx, 9, c, ch, min, max);
+    }
+
     /// <summary>3x3, stride 1, no dilation: four adjacent interior pixels share a 3 x 6 input window, loaded once per
     /// channel block; each pixel's chain still runs column-major (kx outer, ky inner) from the bias.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -193,10 +297,54 @@ public static unsafe class XnnDepthwise
             var init = bias != null ? Vector512.Load(bias + ch) : Vector512<float>.Zero;
             Vector512<float> a0 = init, a1 = init, a2 = init, a3 = init;
             float* r0 = p0 + ch, r1 = r0 + rowStride, r2 = r1 + rowStride, fc = f + ch;
-            // Column kx of the window holds inputs at columns kx .. kx + 3 for pixels 0 .. 3.
-            Col(r0, r1, r2, px, 0, fc, c, ref a0, ref a1, ref a2, ref a3);
-            Col(r0, r1, r2, px, 1, fc, c, ref a0, ref a1, ref a2, ref a3);
-            Col(r0, r1, r2, px, 2, fc, c, ref a0, ref a1, ref a2, ref a3);
+            // Column kx of the window holds inputs at columns kx .. kx + 3 for pixels 0 .. 3; per pixel the chain
+            // runs kx outer, ky inner (written out so the accumulators stay in registers).
+            Vector512<float> w;
+            w = Vector512.Load(fc + 0L * c);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 0), w, a0);
+            a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 1 * px), w, a1);
+            a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 2 * px), w, a2);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 3 * px), w, a3);
+            w = Vector512.Load(fc + 3L * c);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 0), w, a0);
+            a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 1 * px), w, a1);
+            a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 2 * px), w, a2);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 3 * px), w, a3);
+            w = Vector512.Load(fc + 6L * c);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 0), w, a0);
+            a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 1 * px), w, a1);
+            a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 2 * px), w, a2);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 3 * px), w, a3);
+            w = Vector512.Load(fc + 1L * c);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 1 * px), w, a0);
+            a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 2 * px), w, a1);
+            a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 3 * px), w, a2);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 4 * px), w, a3);
+            w = Vector512.Load(fc + 4L * c);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 1 * px), w, a0);
+            a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 2 * px), w, a1);
+            a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 3 * px), w, a2);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 4 * px), w, a3);
+            w = Vector512.Load(fc + 7L * c);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 1 * px), w, a0);
+            a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 2 * px), w, a1);
+            a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 3 * px), w, a2);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 4 * px), w, a3);
+            w = Vector512.Load(fc + 2L * c);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 2 * px), w, a0);
+            a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 3 * px), w, a1);
+            a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 4 * px), w, a2);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 5 * px), w, a3);
+            w = Vector512.Load(fc + 5L * c);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 2 * px), w, a0);
+            a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 3 * px), w, a1);
+            a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 4 * px), w, a2);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 5 * px), w, a3);
+            w = Vector512.Load(fc + 8L * c);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 2 * px), w, a0);
+            a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 3 * px), w, a1);
+            a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 4 * px), w, a2);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 5 * px), w, a3);
             Vector512.Min(Vector512.Max(a0, lo), hi).Store(dst + ch);
             Vector512.Min(Vector512.Max(a1, lo), hi).Store(dst + c + ch);
             Vector512.Min(Vector512.Max(a2, lo), hi).Store(dst + 2L * c + ch);
@@ -210,26 +358,6 @@ public static unsafe class XnnDepthwise
             for (int t = 0; t < 9; t++) { int kx = t / 3, ky = t % 3; tapIx[t] = ky * 3 + kx; rel[t] = ky * rowStride + kx * px; }
             Interior4Tail(p0, px, f, bias, dst, rel, tapIx, 9, c, ch, min, max);
         }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Col(float* r0, float* r1, float* r2, long px, int kx, float* fc, int c, ref Vector512<float> a0,
-        ref Vector512<float> a1, ref Vector512<float> a2, ref Vector512<float> a3)
-    {
-        // ky = 0, 1, 2 in order for every pixel.
-        Row(r0 + kx * px, px, Vector512.Load(fc + (long)(0 * 3 + kx) * c), ref a0, ref a1, ref a2, ref a3);
-        Row(r1 + kx * px, px, Vector512.Load(fc + (long)(1 * 3 + kx) * c), ref a0, ref a1, ref a2, ref a3);
-        Row(r2 + kx * px, px, Vector512.Load(fc + (long)(2 * 3 + kx) * c), ref a0, ref a1, ref a2, ref a3);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Row(float* x, long px, Vector512<float> w, ref Vector512<float> a0, ref Vector512<float> a1,
-        ref Vector512<float> a2, ref Vector512<float> a3)
-    {
-        a0 = Vector512.FusedMultiplyAdd(Vector512.Load(x), w, a0);
-        a1 = Vector512.FusedMultiplyAdd(Vector512.Load(x + px), w, a1);
-        a2 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 2 * px), w, a2);
-        a3 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 3 * px), w, a3);
     }
 
     /// <summary>One output pixel, any position and depth multiplier: the valid taps in chain order.</summary>
@@ -260,6 +388,43 @@ public static unsafe class XnnDepthwise
             {
                 var lo = Vector512.Create(min);
                 var hi = Vector512.Create(max);
+                // Four channel blocks at a time: four independent chains hide the multiply-add latency.
+                for (; c <= outC - 64; c += 64)
+                {
+                    Vector512<float> c0 = default, c1 = default, c2 = default, c3 = default;
+                    if (bias != null)
+                    {
+                        c0 = Vector512.Load(bias + c); c1 = Vector512.Load(bias + c + 16);
+                        c2 = Vector512.Load(bias + c + 32); c3 = Vector512.Load(bias + c + 48);
+                    }
+                    for (int j = 0; j < n; j++)
+                    {
+                        float* x = inB + inOff[j] + c;
+                        float* w = f + (long)tapIx[j] * outC + c;
+                        c0 = Vector512.FusedMultiplyAdd(Vector512.Load(x), Vector512.Load(w), c0);
+                        c1 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 16), Vector512.Load(w + 16), c1);
+                        c2 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 32), Vector512.Load(w + 32), c2);
+                        c3 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 48), Vector512.Load(w + 48), c3);
+                    }
+                    Vector512.Min(Vector512.Max(c0, lo), hi).Store(dst + c);
+                    Vector512.Min(Vector512.Max(c1, lo), hi).Store(dst + c + 16);
+                    Vector512.Min(Vector512.Max(c2, lo), hi).Store(dst + c + 32);
+                    Vector512.Min(Vector512.Max(c3, lo), hi).Store(dst + c + 48);
+                }
+                for (; c <= outC - 32; c += 32)
+                {
+                    Vector512<float> c0 = default, c1 = default;
+                    if (bias != null) { c0 = Vector512.Load(bias + c); c1 = Vector512.Load(bias + c + 16); }
+                    for (int j = 0; j < n; j++)
+                    {
+                        float* x = inB + inOff[j] + c;
+                        float* w = f + (long)tapIx[j] * outC + c;
+                        c0 = Vector512.FusedMultiplyAdd(Vector512.Load(x), Vector512.Load(w), c0);
+                        c1 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 16), Vector512.Load(w + 16), c1);
+                    }
+                    Vector512.Min(Vector512.Max(c0, lo), hi).Store(dst + c);
+                    Vector512.Min(Vector512.Max(c1, lo), hi).Store(dst + c + 16);
+                }
                 for (; c <= outC - 16; c += 16)
                 {
                     var acc = bias != null ? Vector512.Load(bias + c) : Vector512<float>.Zero;

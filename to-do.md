@@ -1050,6 +1050,18 @@ paths disagree by 2.5 on the top logit).
   hybrid MobileNetV3 / EfficientNet / ConvNeXt pass; hybrid ResNet50 / DenseNet121 / NASNet differ
   by up to ~3% because (a) of the rounding-tie difference below and (b) ULP-level float differences
   from earlier float layers flip individual input quantizations in later hybrid layers.
+  Record such a set with `tools/golden/record_extra_golden.py <models> <new dir>`, which uses the resolvers
+  GoldenTests expects (quantized: `output_*` = BUILTIN_REF, `output_opt_*` = builtin optimized; others: `output_*` =
+  builtin; quantized and `h_`: `output_xnnpack_*` = AUTO). A set recorded with `output_0` from `OpResolverType.AUTO`
+  (XNNPACK) and nothing else fails 24 golden tests (int8 ResNet50 / DenseNet121 / NASNet / ConvNeXt and the int8
+  transformer in all three modes, plus the three hybrid models above), although the port is unchanged: re-recorded
+  per the convention on the same host, every int8 model passes, the port's exact mode is bit-exact with BUILTIN_REF
+  at 1 and 4 threads (also on the transformer), and exact-mode outputs are byte-identical to the port of Dec 18
+  (when the note above was written). Left over: the three hybrid models (same differences as above, exact mode
+  only) and the int8 benchmark transformer (int8 MEAN / RSQRT / SOFTMAX / GELU layer norms and attention), which is
+  bit-exact with BUILTIN_REF but whose ±1-step checks fail because upstream's own optimized builtin kernels and
+  XNNPACK differ from BUILTIN_REF by 7 and 8 steps on it (the port's default mode: 7 from BUILTIN_REF, 6 from
+  XNNPACK). BUILTIN_REF aborts on the int8 benchmark MobileNetV2 (builtin == XNNPACK there; the port matches both).
 - Ported upstream unit tests: `simple_memory_arena_test`, `quantization_util_test`
   (QuantizeMultiplier*, MultiplyByQuantizedMultiplier*, CalculateInputRadius).
 - `CompiledModel` API tests (run, resize, error paths).

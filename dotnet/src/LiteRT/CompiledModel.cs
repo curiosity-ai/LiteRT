@@ -162,6 +162,15 @@ public sealed unsafe class CompiledModel : IDisposable
     public RankedTensorType GetInputTensorType(string inputName, int signatureIndex = 0) =>
         TypeOf(Runner(signatureIndex).InputTensor(inputName) ?? throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Input '{inputName}' not found."));
 
+    /// <summary>Port of <c>CompiledModel::GetSignatureKeys</c>: the keys of the model's signatures, in order.</summary>
+    public IReadOnlyList<string> GetSignatureKeys() => _model.Signatures.Select(s => s.Key).ToArray();
+
+    /// <summary>Port of <c>CompiledModel::GetSignatureInputNames(signature_key)</c>.</summary>
+    public IReadOnlyList<string> GetSignatureInputNames(string signatureKey) => _model.GetSignature(signatureKey).InputNames;
+
+    /// <summary>Port of <c>CompiledModel::GetSignatureOutputNames(signature_key)</c>.</summary>
+    public IReadOnlyList<string> GetSignatureOutputNames(string signatureKey) => _model.GetSignature(signatureKey).OutputNames;
+
     /// <summary>Port of <c>CompiledModel::CreateInputBuffers</c>.</summary>
     public TensorBuffer[] CreateInputBuffers(int signatureIndex = 0)
     {
@@ -319,6 +328,10 @@ public sealed unsafe class CompiledModel : IDisposable
 
     public TensorBufferRequirements GetInputBufferRequirements(int signatureIndex, string inputName) =>
         GetInputBufferRequirements(signatureIndex, IndexOf(Runner(signatureIndex).InputNames, inputName, "input"));
+
+    /// <summary>Port of <c>CompiledModel::GetInputBufferRequirements(signature_key, input_name)</c>.</summary>
+    public TensorBufferRequirements GetInputBufferRequirements(string signatureKey, string inputName) =>
+        GetInputBufferRequirements(_model.GetSignatureIndex(signatureKey), inputName);
 
     public TensorBufferRequirements GetInputBufferRequirements(int inputIndex) => GetInputBufferRequirements(0, inputIndex);
 

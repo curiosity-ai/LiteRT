@@ -215,6 +215,82 @@ public class CompiledModelTests
         Assert.Equal((0L, 0L), (positional, named));
     }
 
+    /// <summary>TensorBuffer::Duplicate / Get / Clear: duplicated handles share the memory, tensor type and event of
+    /// the underlying buffer, which outlives every handle but the last.</summary>
+    [Fact]
+    public void DuplicatedTensorBuffersShareTheUnderlyingBuffer()
+    {
+        var type = new RankedTensorType(ElementType.Float32, new Layout([2, 3]));
+        var original = TensorBuffer.CreateManaged(type);
+        original.Write<float>([1, 2, 3, 4, 5, 6]);
+        var dup = original.Duplicate();
+        Assert.Same(original.Get(), dup.Get());
+        Assert.Equal(original.Size, dup.Size);
+        Assert.Equal(TensorBufferType.HostMemory, dup.BufferType);
+        dup.AsSpan<float>()[0] = 42;
+        Assert.Equal(42f, original.AsSpan<float>()[0]);
+        using var other = TensorBuffer.CreateManaged(type);
+        Assert.NotSame(original.Get(), other.Get());
+        // The event belongs to the underlying buffer.
+        using var env = Environment.Create();
+        original.SetEvent(Event.CreateManaged(env, Event.EventType.Custom));
+        Assert.True(dup.HasEvent);
+        dup.ClearEvent();
+        Assert.False(original.HasEvent);
+        // Disposing one handle keeps the buffer alive for the other.
+        original.Dispose();
+        Assert.Equal([42f, 2, 3, 4, 5, 6], dup.ToArray<float>());
+        var dup2 = dup.Duplicate();
+        dup.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => dup.Duplicate());
+        dup2.Clear();
+        Assert.All(dup2.ToArray<float>(), v => Assert.Equal(0f, v));
+        dup2.Dispose();
+    }
+
+    /// <summary>CompiledModel::GetSignatureKeys / GetSignatureInputNames / GetInputBufferRequirements(signature key,
+    /// input name).</summary>
+    [Fact]
+    public void SignatureQueriesByKey()
+    {
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("e2e_cnn.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        var keys = compiled.GetSignatureKeys();
+        Assert.Equal(model.Signatures.Select(s => s.Key), keys);
+        var sig = model.GetSignature(0);
+        Assert.Equal(sig.InputNames, compiled.GetSignatureInputNames(keys[0]));
+        Assert.Equal(sig.OutputNames, compiled.GetSignatureOutputNames(keys[0]));
+        var req = compiled.GetInputBufferRequirements(keys[0], sig.InputNames[0]);
+        Assert.Equal([TensorBufferType.HostMemory], req.SupportedTypes);
+        Assert.Equal(compiled.GetInputTensorType(keys[0], sig.InputNames[0]).Bytes, req.BufferSize);
+        Assert.Throws<LiteRtException>(() => compiled.GetSignatureInputNames("no_such_signature"));
+        Assert.Throws<LiteRtException>(() => compiled.GetInputBufferRequirements(keys[0], "no_such_input"));
+    }
+
+    /// <summary>FlatBufferModel::VerifyAndBuildFromBuffer on caller-owned memory reads the model in place.</summary>
+    [Fact]
+    public unsafe void FlatBufferModelFromCallerOwnedBuffer()
+    {
+        byte[] bytes = File.ReadAllBytes(Golden("e2e_cnn.tflite"));
+        fixed (byte* p = bytes)
+        {
+            using var m = LiteRT.Runtime.FlatBufferModel.VerifyAndBuildFromBuffer(p, bytes.Length);
+            Assert.True(m.BasePointer == p);
+            Assert.True(m.HasTfliteIdentifier);
+            Assert.Equal(bytes.Length, m.Length);
+            byte[] corrupt = (byte[])bytes.Clone();
+            corrupt.AsSpan(4, 4).Clear();
+            bool rejected = false;
+            fixed (byte* q = corrupt)
+            {
+                try { LiteRT.Runtime.FlatBufferModel.VerifyAndBuildFromBuffer(q, corrupt.Length).Dispose(); }
+                catch (InvalidDataException) { rejected = true; }
+            }
+            Assert.True(rejected);
+        }
+    }
+
     [Fact]
     public void RejectsWrongInputCount()
     {

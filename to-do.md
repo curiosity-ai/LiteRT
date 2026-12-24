@@ -271,6 +271,13 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       (managed host events, pollable sync-fence fds), buffer events, `RunAsync` (CPU: waits on input events, runs
       synchronously, reports output events)
 - [x] Signature-based run by index, key, and name-keyed maps
+- [x] For LiteRT-LM's LoRA (2026-12-24): `TensorBuffer.Duplicate` (reference-counted handles of one underlying buffer:
+      memory, tensor type and event; released with the last handle), `TensorBuffer.Get` (the underlying buffer's
+      identity), `TensorBuffer.Clear`; `CompiledModel.GetSignatureKeys`, `GetSignatureInputNames` /
+      `GetSignatureOutputNames(signature key)`, `GetInputBufferRequirements(signature key, input name)`;
+      `FlatBufferModel.BuildFromBuffer` / `VerifyAndBuildFromBuffer(byte*, long)` on caller-owned memory (no copy).
+      Tests: `CompiledModelTests.DuplicatedTensorBuffersShareTheUnderlyingBuffer`, `SignatureQueriesByKey`,
+      `FlatBufferModelFromCallerOwnedBuffer`
 - [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /
       Run / Destroy over host-memory views of the tensors); upstream's `litert_custom_op_test` models in `tests/testdata`
 - [x] End-to-end golden models: small CNN, MLP, attention block (float / int8); MobileNetV2-style int8 network

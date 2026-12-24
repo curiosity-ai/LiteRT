@@ -75,6 +75,25 @@ public sealed unsafe class FlatBufferModel : IDisposable
         return new FlatBufferModel(p, buffer.Length, null, null, true);
     }
 
+    /// <summary>
+    /// Port of <c>FlatBufferModel::BuildFromBuffer(const char* caller_owned_buffer, size_t buffer_size)</c> without a
+    /// copy: the model reads <paramref name="data"/> in place, so the caller keeps the memory alive (and unchanged)
+    /// until the model is disposed.
+    /// </summary>
+    public static FlatBufferModel BuildFromBuffer(byte* data, long length)
+    {
+        if (data == null) throw new ArgumentNullException(nameof(data));
+        return new FlatBufferModel(data, length, null, null, false);
+    }
+
+    /// <summary><see cref="BuildFromBuffer(byte*, long)"/> followed by the model verifier (port of
+    /// <c>FlatBufferModel::VerifyAndBuildFromBuffer</c> on caller-owned memory).</summary>
+    public static FlatBufferModel VerifyAndBuildFromBuffer(byte* data, long length)
+    {
+        if (length < 8) throw new InvalidDataException("The model is not a valid Flatbuffer buffer (too small).");
+        return VerifyOrDispose(BuildFromBuffer(data, length));
+    }
+
     /// <summary>Port of <c>FlatBufferModel::VerifyAndBuildFromFile</c>: rejects malformed files.</summary>
     public static FlatBufferModel VerifyAndBuildFromFile(string path)
     {

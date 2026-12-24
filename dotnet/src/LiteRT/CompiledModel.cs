@@ -46,7 +46,7 @@ public sealed unsafe class CompiledModel : IDisposable
             // Constants stored in external weight files are bound before the first AllocateTensors.
             try
             {
-                _externalWeights = ExternalWeightLoader.Create(model);
+                _externalWeights = ExternalWeightLoader.Create(model, options);
                 _externalWeights?.Bind(_interpreter);
             }
             catch

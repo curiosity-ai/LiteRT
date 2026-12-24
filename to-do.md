@@ -57,6 +57,14 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
       relative to the model directory and binds the slices as kTfLiteMmapRo before allocation, as
       RestoreExternalWeightsForCpu; slices bounds-checked). `tools/golden/externalize_weights.py`, tests
       `ExternalWeightsAreBound`, `MissingExternalWeightFileIsReported`
+- [x] External weight sources in `Options` (litert_options.h): `SetExternalWeightScopedFile(handle, sections)`
+      (`ScopedWeightSection` per group name: a region of one file, e.g. a .litertlm TFLiteWeights section) and
+      `SetWeightInMemoryMap(group → bytes)`; the CPU weight loader resolves a group like upstream's
+      `ResolveWeightSource` (in-memory map, then scoped section, then the group's file path) with upstream's range
+      errors, and only for the buffers tensors reference. Ported external_weight_loader_litert_test.cc's CPU cases and
+      litert_options_test's SetExternalWeightScopedFileStoresMetadata (`ExternalWeightLoaderTests`). Port note: the
+      options take the file's `SafeFileHandle` without owning it (mappings outlive it). Also fixed `LiteRtStatus`:
+      `ErrorAlreadyExists` is 10 (was 2000), added `ErrorFailedPrecondition` (11) and `Cancelled` (100)
 - [x] Profiler hooks: `Profiler` / `ProfileEventType` (core/api/profiler.h), `SubgraphAwareProfiler`, scoped "Invoke" /
       "AllocateTensors" / per-operator events in `Subgraph`, `Interpreter.SetProfiler`, `ProfileBuffer` + `BufferedProfiler`
       (profiling/), `EventSourceProfiler` ("LiteRT" EventSource); allocation-free while profiling; the benchmark tool's

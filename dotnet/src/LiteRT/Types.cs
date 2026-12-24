@@ -55,6 +55,9 @@ public enum LiteRtStatus
     ErrorTimeoutExpired = 7,
     ErrorWrongVersion = 8,
     ErrorUnknown = 9,
+    ErrorAlreadyExists = 10,
+    ErrorFailedPrecondition = 11,
+    Cancelled = 100,
     ErrorFileIO = 500,
     ErrorInvalidFlatbuffer = 501,
     ErrorDynamicLoading = 502,
@@ -65,7 +68,6 @@ public enum LiteRtStatus
     ErrorInvalidGraphInvariant = 1002,
     ErrorGraphModification = 1003,
     ErrorInvalidToolConfig = 1500,
-    ErrorAlreadyExists = 2000,
 }
 
 public sealed class LiteRtException(LiteRtStatus status, string message) : Exception(message)

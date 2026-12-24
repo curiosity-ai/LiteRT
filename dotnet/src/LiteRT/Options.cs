@@ -1,5 +1,22 @@
-// Port of litert/cc/litert_options.h, litert/cc/options/litert_cpu_options.h and litert_gpu_options.h.
+// Port of litert/cc/litert_options.h, litert/cc/options/litert_cpu_options.h and litert_gpu_options.h;
+// ScopedWeightSection / ScopedWeightSource from litert/cc/internal/scoped_weight_source.h.
+using Microsoft.Win32.SafeHandles;
+
 namespace LiteRT;
+
+/// <summary>
+/// Port of <c>litert::ScopedWeightSection</c>: a contiguous region inside a scoped file that backs a single external
+/// buffer group.
+/// </summary>
+public readonly record struct ScopedWeightSection(ulong Offset, ulong Length);
+
+/// <summary>Port of <c>litert::ScopedWeightSource</c>: a file handle and the group sections sliced from it.</summary>
+internal sealed class ScopedWeightSource(SafeFileHandle file, Dictionary<string, ScopedWeightSection> sections)
+{
+    public SafeFileHandle File { get; } = file;
+    public Dictionary<string, ScopedWeightSection> Sections { get; } = sections;
+    public bool Empty => Sections.Count == 0;
+}
 
 /// <summary>Port of <c>litert::CpuOptions</c>.</summary>
 public sealed class CpuOptions
@@ -52,4 +69,35 @@ public sealed class Options
     public void AddCustomOpKernel(CustomOpKernel kernel) => _customOps.Add(kernel);
 
     internal IReadOnlyList<CustomOpKernel> CustomOpKernels => _customOps;
+
+    /// <summary>
+    /// Port of <c>Options::SetWeightInMemoryMap</c>: client-owned in-memory weights, group name → contiguous bytes,
+    /// for the model's external buffer groups. They are looked up before the scoped file and the group's file path.
+    /// </summary>
+    /// <remarks>Port note: the map and its memory must stay unchanged while compiled models created with these options
+    /// live (upstream keeps a pointer to the client's map); the memory is pinned for the compiled model's lifetime.</remarks>
+    public void SetWeightInMemoryMap(IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? map) => WeightInMemoryMap = map;
+
+    internal IReadOnlyDictionary<string, ReadOnlyMemory<byte>>? WeightInMemoryMap { get; private set; }
+
+    /// <summary>
+    /// Port of <c>Options::SetExternalWeightScopedFile</c>: registers a file that contains external buffer groups, and
+    /// the section (offset, length) of each group in it.
+    /// </summary>
+    /// <remarks>Port note: upstream moves its <c>ScopedFile</c> into the options; the port takes the file's handle and
+    /// does not own it. The handle must stay open until <see cref="CompiledModel.Create(Environment, Model, Options?)"/>
+    /// has mapped the sections; the compiled model's mappings stay valid after the handle is closed.</remarks>
+    public void SetExternalWeightScopedFile(SafeFileHandle scopedFile, IReadOnlyDictionary<string, ScopedWeightSection> sections)
+    {
+        if (scopedFile is null || scopedFile.IsInvalid || scopedFile.IsClosed)
+            throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Scoped file handle must be valid");
+        if (sections.Count == 0)
+            throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "At least one external buffer group must be provided");
+        foreach (var (name, section) in sections)
+            if (section.Length == 0)
+                throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Section length must be positive for group " + name);
+        ScopedWeightSource = new ScopedWeightSource(scopedFile, new Dictionary<string, ScopedWeightSection>(sections));
+    }
+
+    internal ScopedWeightSource? ScopedWeightSource { get; private set; }
 }

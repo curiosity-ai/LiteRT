@@ -1,9 +1,8 @@
 // Port of litert/runtime/magic_number_utils_test.cc (the ReplaceMagicNumbersIfAny and GetMagicNumberReplacements cases)
 // and tests of the environment options and of CompiledModel with magic numbers against upstream LiteRT
 // (tools/golden/make_magic_number_golden.py: the ai-edge-litert wheel's CompiledModel with magic number configs).
-// Not ported: the ComputeMagicNumberOverrides cases (ComputeMagicNumberOverrides_*, ComputeMagicNumberOverridesInMemoryTest,
-// DecompositionTest, ComputeMagicNumberOverridesCompositeTest), which test the shape specialization support that the
-// port does not have. TargetIsNotReplacedAgain checks the replacement in place, without the overrides.
+// The ComputeMagicNumberOverrides cases are in MagicNumberOverridesTests (TargetIsNotReplacedAgain there also checks
+// the overrides; this one checks the replacement in place).
 using System.Runtime.InteropServices;
 using LiteRT.Schema.Tflite;
 using Xunit;

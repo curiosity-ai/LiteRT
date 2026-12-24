@@ -11,8 +11,10 @@
 //   size; the flatbuffer keeps the larger buffer, which TFLite (and the port's interpreter) accepts. The port keeps
 //   the checks (a buffer smaller than the new shape, a dynamic dimension, an unsupported element type fail).
 // - Optional inputs (-1) are not inputs of the op, like LiteRtOpT's.
-// - ComputeMagicNumberOverrides and the shape specializations built from it (shape_specialization_utils.cc, the
-//   "shape_specializations" compiler options) are not ported. ABSL / LITERT_LOG logging is not ported.
+// - ComputeMagicNumberOverrides records what the replacement would change (the Record... functions), from the
+//   flatbuffer, which it does not modify; a constant's bytes are those of its flatbuffer buffer (inline or at an
+//   offset), and a constant with no bytes but an external buffer is one whose buffer is not loaded. ABSL / LITERT_LOG
+//   logging is not ported.
 // - MakeModelBufferWritable / ScopedModelBufferWrites: files are mapped copy-on-write (FlatBufferModel), and buffers
 //   in memory are writable, so nothing is needed before a write.
 using System.Runtime.CompilerServices;
@@ -22,8 +24,23 @@ using LiteRT.Schema.Tflite;
 
 namespace LiteRT;
 
-/// <summary>Port of <c>litert::internal::MagicNumberReplacement</c>.</summary>
-internal readonly record struct MagicNumberReplacement(long MagicNumber, long TargetNumber, bool AppliedToModel);
+/// <summary>Port of <c>litert::internal::MagicNumberReplacement</c>: one magic number and the real dimension that
+/// replaces it. <see cref="AppliedToModel"/>: ReplaceMagicNumbersIfAny makes the same replacement in the model (one of
+/// the configs); false for one whose target only holds for one instance of a subgraph.</summary>
+internal readonly record struct MagicNumberReplacement(long MagicNumber, long TargetNumber, bool AppliedToModel = false);
+
+/// <summary>Port of <c>litert::internal::MagicNumberOverrides</c>: what replacing magic numbers would change in one
+/// subgraph, as data. Tensor indices are those of the subgraph.</summary>
+internal sealed class MagicNumberOverrides
+{
+    /// <summary>New dims of the tensors whose shape changes.</summary>
+    public List<(int TensorIndex, int[] Dims)> TensorDims { get; } = [];
+    /// <summary>New contents of the constants that change.</summary>
+    public List<(int TensorIndex, byte[] Bytes)> ConstantOverrides { get; } = [];
+    /// <summary>A replacement that is not applied to the model would also change a constant inside the decomposition of
+    /// a composite op, which cannot be overridden: the overrides are only valid if the decompositions never run.</summary>
+    public bool CompositeDecompositionsHaveMagicNumbers { get; set; }
+}
 
 internal static unsafe class MagicNumberUtils
 {
@@ -68,7 +85,7 @@ internal static unsafe class MagicNumberUtils
         _ => throw new LiteRtException(LiteRtStatus.ErrorUnsupported, "Unsupported element type for magic-number constant buffer resize"),
     };
 
-    private static ulong TensorByteSize(TensorType type, ReadOnlySpan<int> dims)
+    internal static ulong TensorByteSize(TensorType type, ReadOnlySpan<int> dims)
     {
         ulong numElements = 1;
         foreach (int d in dims)
@@ -213,19 +230,19 @@ internal static unsafe class MagicNumberUtils
 
     // UpdateMagicNumber<T>: replaces the magic numbers among the elements of [data, data + count) that are not in
     // `replaced`. Returns the number of elements updated.
-    private static int UpdateMagicNumber<T>(Pass pass, ReadOnlySpan<MagicNumberReplacement> replacements, byte* data, long size)
+    private static int UpdateMagicNumber<T>(HashSet<nint>? replaced, ReadOnlySpan<MagicNumberReplacement> replacements, byte* data, long size)
         where T : unmanaged
     {
         int numUpdated = 0;
         for (; size >= sizeof(T); data += sizeof(T), size -= sizeof(T))
         {
-            if (pass.Replaced.Contains((nint)data)) continue;
+            if (replaced != null && replaced.Contains((nint)data)) continue;
             long value = typeof(T) == typeof(int) ? Unsafe.ReadUnaligned<int>(data) : Unsafe.ReadUnaligned<long>(data);
             long newValue = typeof(T) == typeof(int)
                 ? TryApplyingReplacements(value, int.MinValue, int.MaxValue, replacements)
                 : TryApplyingReplacements(value, long.MinValue, long.MaxValue, replacements);
             if (newValue == value) continue;
-            pass.Replaced.Add((nint)data);
+            replaced?.Add((nint)data);
             if (typeof(T) == typeof(int)) Unsafe.WriteUnaligned(data, (int)newValue);
             else Unsafe.WriteUnaligned(data, newValue);
             ++numUpdated;
@@ -265,8 +282,8 @@ internal static unsafe class MagicNumberUtils
         if (data == null) return 0;
         return param.Type switch
         {
-            TensorType.Int32 => UpdateMagicNumber<int>(pass, replacements, data, size),
-            TensorType.Int64 => UpdateMagicNumber<long>(pass, replacements, data, size),
+            TensorType.Int32 => UpdateMagicNumber<int>(pass.Replaced, replacements, data, size),
+            TensorType.Int64 => UpdateMagicNumber<long>(pass.Replaced, replacements, data, size),
             _ => 0,
         };
     }
@@ -293,7 +310,10 @@ internal static unsafe class MagicNumberUtils
 
     // UpdateMagicNumberInCompositeAttributes: replaces the magic numbers among the int attributes of a composite op,
     // in the flatbuffer. Returns the number of elements updated.
-    private static int UpdateMagicNumberInCompositeAttributes(Pass pass, ReadOnlySpan<MagicNumberReplacement> replacements, Operator op)
+    // When recording (`record`), the attributes are shared by every instance of the op's subgraph and cannot be
+    // recorded: fails instead if there is something to update.
+    private static int UpdateMagicNumberInCompositeAttributes(Pass pass, ReadOnlySpan<MagicNumberReplacement> replacements, Operator op,
+        bool record = false)
     {
         var opts = GetCompositeOptions(pass.Root, op);
         var attributes = opts.CompositeAttributes;
@@ -326,10 +346,14 @@ internal static unsafe class MagicNumberUtils
             var value = values[k];
             // Stands for the address of the value, which flexbuffers does not give.
             nint valueKey = (nint)(data + k);
-            if (!value.IsIntOrUint || pass.Replaced.Contains(valueKey)) continue;
+            if (!value.IsIntOrUint || (!record && pass.Replaced.Contains(valueKey))) continue;
             long oldValue = value.AsInt64();
             long newValue = TryApplyingReplacements(oldValue, long.MinValue, long.MaxValue, replacements);
             if (newValue == oldValue) continue;
+            if (record)
+                throw new LiteRtException(LiteRtStatus.ErrorUnsupported,
+                    $"A magic number is used by attribute '{keys[k].AsKeyString()}' of composite op '{opts.Name}', which cannot " +
+                    "differ between instances of a subgraph");
             // Upstream ignores whether the new value fits the attribute's width (MutateInt's result).
             value.MutateInt(newValue);
             pass.Replaced.Add(valueKey);
@@ -380,6 +404,150 @@ internal static unsafe class MagicNumberUtils
             updatedTensors += UpdateMagicNumberInParam(pass, replacements, subgraph, inputs[magicParamIndex]);
         }
         return updatedTensors;
+    }
+
+    // ---- Recording (ComputeMagicNumberOverrides) ----
+
+    // The constant bytes of `tensor` (Weights().Buffer()): its buffer's data inline or at an offset, else empty.
+    private static ReadOnlySpan<byte> Weights(Pass pass, Tensor tensor)
+    {
+        var buffers = pass.Root.Buffers;
+        if (tensor.Buffer == 0 || tensor.Buffer >= (uint)buffers.Length) return default;
+        var buffer = buffers[(int)tensor.Buffer];
+        return buffer.IsNull ? default : pass.Fb.GetBufferData(buffer);
+    }
+
+    // RecordMagicNumberInDimensions: records in `overrides` what UpdateMagicNumberInDimensions would change, the new
+    // dims of the tensor and, for a constant, its resized contents. Returns the number of dimensions updated.
+    private static int RecordMagicNumberInDimensions(Pass pass, ReadOnlySpan<MagicNumberReplacement> replacements, Tensor tensor,
+        int tensorIndex, MagicNumberOverrides overrides)
+    {
+        var dims = LayoutDims(tensor);
+        var newDims = dims.ToArray();
+        int numUpdated = 0;
+        for (int i = 0; i < newDims.Length; i++)
+        {
+            int newDim = (int)TryApplyingReplacements(newDims[i], int.MinValue, int.MaxValue, replacements);
+            if (newDim == newDims[i]) continue;
+            newDims[i] = newDim;
+            ++numUpdated;
+        }
+        if (numUpdated == 0) return 0;
+        // A shape with a dynamic dimension cannot be set on a tensor. It is only known once the subgraph is prepared,
+        // from its input shapes.
+        foreach (int d in newDims)
+            if (d < 0) return 0;
+        var weights = Weights(pass, tensor);
+        // The new contents of a constant whose bytes are in an external buffer that is not loaded cannot be given.
+        if (weights.IsEmpty && tensor.ExternalBuffer != 0)
+            throw new LiteRtException(LiteRtStatus.ErrorUnsupported,
+                "A magic number is used by the shape of a constant whose external buffer is not loaded");
+        overrides.TensorDims.Add((tensorIndex, newDims));
+        // Like ResizeConstantBufferToTensorShape: a constant keeps the leading bytes that fit its new shape.
+        if (!weights.IsEmpty)
+        {
+            ulong expected = TensorByteSize(tensor.Type, newDims);
+            if ((ulong)weights.Length < expected)
+                throw InvalidArgument("Magic-number constant buffer is smaller than updated tensor shape");
+            overrides.ConstantOverrides.Add((tensorIndex, weights[..(int)expected].ToArray()));
+        }
+        return numUpdated;
+    }
+
+    // RecordMagicNumberInParam: records the new contents of shape parameter `tensorIndex`. Returns the number of
+    // elements updated.
+    private static int RecordMagicNumberInParam(Pass pass, ReadOnlySpan<MagicNumberReplacement> replacements, SubGraph subgraph,
+        int tensorIndex, MagicNumberOverrides overrides)
+    {
+        var tensors = subgraph.Tensors;
+        Ensure((uint)tensorIndex < (uint)tensors.Length);
+        var tensor = tensors[tensorIndex];
+        // ShapeParamElementSize: int32 or int64.
+        int elementSize = tensor.Type switch { TensorType.Int32 => 4, TensorType.Int64 => 8, _ => 0 };
+        var weights = Weights(pass, tensor);
+        if (elementSize == 0 || weights.IsEmpty) return 0;
+        // A parameter whose own shape changed already has an override, which is updated in place.
+        byte[]? existing = null;
+        foreach (var (index, bytes) in overrides.ConstantOverrides)
+            if (index == tensorIndex) existing = bytes;
+        var target = existing ?? weights.ToArray();
+        int numUpdated;
+        fixed (byte* data = target)
+            numUpdated = elementSize == 4
+                ? UpdateMagicNumber<int>(null, replacements, data, target.Length)
+                : UpdateMagicNumber<long>(null, replacements, data, target.Length);
+        if (numUpdated > 0 && existing == null) overrides.ConstantOverrides.Add((tensorIndex, target));
+        return numUpdated;
+    }
+
+    // ReplaceMagicNumbersInSubgraph when recording: what replacing the magic numbers of `subgraphIndex` would change, in
+    // `overrides`. The attributes and the decomposition of a composite op are shared by every instance of the subgraph:
+    // only `unshared` (the replacements not applied to the model) is looked for there; an attribute fails, and a
+    // constant of a decomposition sets CompositeDecompositionsHaveMagicNumbers. The tensor shapes of a decomposition are
+    // set from the inputs of the composite op when it is prepared.
+    private static int RecordMagicNumbersInSubgraph(Pass pass, ReadOnlySpan<MagicNumberReplacement> replacements,
+        ReadOnlySpan<MagicNumberReplacement> unshared, int subgraphIndex, MagicNumberOverrides overrides,
+        HashSet<(int Subgraph, int Tensor)> visited, int depth)
+    {
+        if (depth > MaxCompositeDepth) throw InvalidArgument("Composite ops are nested too deeply");
+        var subgraph = pass.Root.Subgraphs[subgraphIndex];
+        int updatedTensors = 0;
+        var tensors = subgraph.Tensors;
+        for (int t = 0; t < tensors.Length; t++)
+            updatedTensors += RecordMagicNumberInDimensions(pass, replacements, tensors[t], t, overrides);
+
+        var ops = subgraph.Operators;
+        for (int i = 0; i < ops.Length; i++)
+        {
+            var op = ops[i];
+            var code = OpCode(pass.Root, op);
+            if (code == BuiltinOperator.StablehloComposite)
+            {
+                int decompIndex = GetDecompositionSubgraphIndex(pass.Root, op);
+                // A decomposition is visited once (tensor -1 stands for the subgraph).
+                if (!unshared.IsEmpty && visited.Add((decompIndex, -1)))
+                {
+                    // Recorded apart: these changes are not of `subgraph`.
+                    var decompOverrides = new MagicNumberOverrides();
+                    RecordMagicNumbersInSubgraph(pass, unshared, unshared, decompIndex, decompOverrides, visited, depth + 1);
+                    if (decompOverrides.ConstantOverrides.Count > 0 || decompOverrides.CompositeDecompositionsHaveMagicNumbers)
+                        overrides.CompositeDecompositionsHaveMagicNumbers = true;
+                }
+                if (IsOpRequiredToUpdateCompositeAttributes(pass.Root, op) && !unshared.IsEmpty)
+                    UpdateMagicNumberInCompositeAttributes(pass, unshared, op, record: true);
+                continue;
+            }
+            int magicParamIndex = GetInputIndexOfMagicNumber(code);
+            if (magicParamIndex == -1) continue;
+            var inputs = Operands(op.Inputs);
+            Ensure(magicParamIndex < inputs.Count);
+            if (visited.Add((subgraphIndex, inputs[magicParamIndex])))
+                updatedTensors += RecordMagicNumberInParam(pass, replacements, subgraph, inputs[magicParamIndex], overrides);
+        }
+        return updatedTensors;
+    }
+
+    /// <summary>
+    /// Port of <c>ComputeMagicNumberOverrides</c>: what ReplaceMagicNumbersIfAny would change in subgraph
+    /// <paramref name="subgraphIndex"/> for <paramref name="replacements"/>, without modifying the model, so that one
+    /// subgraph can be instantiated for several target dimensions (InterpreterBuilder.SetSubgraphSpecializations). The
+    /// model must not have had its magic numbers replaced yet. A replacement that is not applied to the model and is used
+    /// by a composite attribute fails with ErrorUnsupported. Not covered: a tensor that also has a dynamic dimension gets
+    /// no new dims, and a constant in an external buffer that is not loaded fails if its shape has a magic number.
+    /// </summary>
+    internal static MagicNumberOverrides ComputeMagicNumberOverrides(Model model, int subgraphIndex,
+        ReadOnlySpan<MagicNumberReplacement> replacements)
+    {
+        ValidateReplacements(replacements);
+        var overrides = new MagicNumberOverrides();
+        if (replacements.IsEmpty) return overrides;
+        var unshared = new List<MagicNumberReplacement>();
+        foreach (var r in replacements)
+            if (!r.AppliedToModel) unshared.Add(r);
+        var pass = new Pass(model.FlatBuffer);
+        Ensure(subgraphIndex >= 0 && subgraphIndex < pass.Root.Subgraphs.Length);
+        RecordMagicNumbersInSubgraph(pass, replacements, CollectionsMarshal.AsSpan(unshared), subgraphIndex, overrides, [], depth: 0);
+        return overrides;
     }
 
     // UpdateMagicNumbersInModel.

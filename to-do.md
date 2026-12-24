@@ -292,8 +292,20 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       drives the ai-edge-litert wheel's C API with ctypes): shapes of every signature after the replacement and the
       prefill / decode outputs (XNNPACK, 1e-4) on `model_magic_test.tflite`, shapes on `magic_number_composite.tflite`
       (whose odml.rms_norm XNNPACK runs natively; the output is checked against the decomposition)
-- [ ] `ComputeMagicNumberOverrides` and the shape specializations built on it (shape_specialization_utils.cc, the
-      `shape_specializations` compiler options, litert_compiled_model_shape_specialization_test)
+- [x] `ComputeMagicNumberOverrides` (2026-12-24, `MagicNumberUtils`: the Record... half of magic_number_utils.cc, on the
+      flatbuffer without modifying it: new tensor dims, resized constants and shape parameters, composite attributes
+      rejected for replacements not applied to the model, `CompositeDecompositionsHaveMagicNumbers`) and
+      `InterpreterBuilder.SetSubgraphSpecializations` (interpreter_builder.cc's SubgraphSpecialization: Add mode clones a
+      flatbuffer subgraph as a new SignatureDef, Replace mode edits the source; input_dims, tensor_dims, constant_overrides
+      into subgraph-owned memory, external constants). Tests: every ComputeMagicNumberOverrides case of
+      magic_number_utils_test.cc (`MagicNumberOverridesTests`; the in-memory LiteRtModelT graphs as small flatbuffers from
+      `tools/golden/make_specialization_test_models.py`) and interpreter_builder_specialization_test.cc
+      (`InterpreterBuilderSpecializationTests`, 24 cases on upstream's multi_signatures.bin / no_signatures*.bin).
+      Not ported: the GetTensorBufferIdentifiers checks (no delegate buffer identifiers in the port).
+- [ ] The shape specializations of CompiledModel built on them (shape_specialization_utils.cc:
+      BuildSubgraphsWithSpecializedShapes / AppendSignaturesWithSpecializedShapes, the `shape_specializations` compiler
+      options and LrtAddCompilerOptionsShapeSpecializationInputShape, compiled_model.cc's plumbing;
+      shape_specialization_utils_test, litert_compiled_model_shape_specialization_test)
 - [x] XNNPACK's native lowering of the `odml.rms_norm` and `odml.swiglu` composites (2026-12-24,
       `Kernels/Ops/OdmlComposites.cs`, port of xnnpack_delegate.cc's VisitRmsNormCompositeNode / VisitSwigluCompositeNode):
       the default mode runs them as XNNPACK does (rsum2 · 1/n + eps, XNNPACK's rsqrt, x · inv_rms · weight with broadcast

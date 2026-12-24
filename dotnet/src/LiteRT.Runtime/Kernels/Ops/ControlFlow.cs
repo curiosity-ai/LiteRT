@@ -119,6 +119,12 @@ public static unsafe class IfKernel
         public int Offset;
         public bool SubgraphHasDynamicOutputTensors;
         public int[]? NodeInputs; // node inputs minus the selector, cached so Eval does not slice per invoke
+        /// <summary>STABLEHLO_COMPOSITE that XNNPACK lowers itself (odml.rms_norm / odml.swiglu), checked in Init, and
+        /// why it is not lowered otherwise.</summary>
+        public OdmlComposites.Lowering? Lowering;
+        public string? LoweringFailure;
+        /// <summary>Whether the last Prepare chose the lowering (default mode) over the decomposition (exact mode).</summary>
+        public bool Lowered;
 
         public int[] Inputs(TfLiteNode n)
         {
@@ -150,14 +156,31 @@ public static unsafe class IfKernel
     public static TfLiteRegistration RegisterComposite() => new()
     {
         Init = (c, n, b) =>
-            new OpData { Mode = Mode.Composite, Branches = [((TfLiteStablehloCompositeParams)n.BuiltinData!).SubgraphIndex], Offset = 0 },
+        {
+            var p = (TfLiteStablehloCompositeParams)n.BuiltinData!;
+            var lowering = OdmlComposites.TryLower(c, n, p, out string? failure);
+            return new OpData { Mode = Mode.Composite, Branches = [p.SubgraphIndex], Offset = 0, Lowering = lowering, LoweringFailure = failure };
+        },
         Prepare = Prepare,
         Invoke = Eval,
     };
 
+    /// <summary>Whether the node is a STABLEHLO_COMPOSITE whose last Prepare chose XNNPACK's lowering, and why it
+    /// would not be lowered (tests).</summary>
+    internal static (bool Lowered, string? Failure) CompositeLowering(TfLiteNode n) =>
+        n.UserData is OpData { Mode: Mode.Composite } d ? (d.Lowered, d.LoweringFailure) : (false, null);
+
     private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n)
     {
         var d = (OpData)n.UserData!;
+        // Upstream's default CPU path (XNNPACK) runs odml.rms_norm / odml.swiglu as its own ops (OdmlComposites); the
+        // builtin kernels (exact mode) run the decomposition.
+        d.Lowered = d.Lowering != null && !c.CpuBackendContext.ExactRequantization;
+        if (d.Lowered)
+        {
+            d.Lowering!.Prepare(c, n);
+            return TfLiteStatus.Ok;
+        }
         Ensure(n.Inputs.Length > 0);
         switch (d.Mode)
         {
@@ -249,6 +272,11 @@ public static unsafe class IfKernel
     private static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n)
     {
         var d = (OpData)n.UserData!;
+        if (d.Lowered)
+        {
+            d.Lowering!.Eval(c, n);
+            return TfLiteStatus.Ok;
+        }
         var self = c.Subgraph;
         int branch;
         switch (d.Mode)

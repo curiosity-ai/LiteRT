@@ -114,6 +114,8 @@ public class GoldenTests(ITestOutputHelper output)
         "xnn_f32_leaky_relu_", // negative subnormals: compare (avx512f, passed through) vs sign blend (avx: -0)
         // f32 rsum / rsum2: avx512f and avx kernels add in different orders.
         "xnn_f32_mean_", "xnn_f32_sum_squared_", "xnn_f32_rms_norm_", "xnn_f32_layer_norm_", "xnn_f32_variance_",
+        // XNNPACK's odml.rms_norm lowering (rsum2, rsqrt) and odml.swiglu with silu (sigmoid).
+        "xnn_f32_odml_rms_norm_", "xnn_f32_odml_swiglu_silu_",
     ];
 
     /// <summary>xnn_f32_ goldens whose kernel is the same SIMD template on NEON (with FMA) as on x86.</summary>

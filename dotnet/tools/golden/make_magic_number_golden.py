@@ -192,7 +192,7 @@ def main():
   testdata = os.path.join(repo, "litert", "test", "testdata")
   # magic_number_composite.tflite: 131 in the input shape and in the decomposition's slice, cache_size = 2 * 4099 in
   # the attributes of odml.cache_update. (XNNPACK runs odml.rms_norm as an RMS norm rather than its decomposition,
-  # so the test checks its output against the decomposition; the shapes are upstream's.)
+  # like the port's default mode.)
   record(os.path.join(testdata, "magic_number_composite.tflite"), [(131, 64, None), (4099, 1024, None)],
          ["serving_default"], os.path.join(out, "magic_numbers", "composite.npz"))
   # model_magic_test.tflite (magic_number_utils_test's model) with the short context of

@@ -346,24 +346,10 @@ public sealed unsafe class MagicNumberUtilsTests
     public void CompiledModelReplacesMagicNumbersInCompositeOps()
     {
         // 131 in the input shape and in the decomposition's slice size, cache_size = 2 * 4099 in the attributes of
-        // odml.cache_update.
-        // Upstream's XNNPACK runs odml.rms_norm as an RMS norm, not its decomposition (whose body is not one), so the
-        // outputs are checked against the decomposition with the replaced slice size: concat(x[:, :, :4] twice) * scale,
-        // doubled by odml.cache_update's decomposition. The shapes are upstream's.
+        // odml.cache_update. Like upstream's XNNPACK, the port's default mode runs odml.rms_norm as an RMS norm, not its
+        // decomposition (whose body is not one: OdmlComposites), so the outputs are upstream's.
         CheckAgainstUpstream("magic_number_composite.tflite", "composite.npz", [new(131, 64, null), new(4099, 1024, null)],
-            ["serving_default"], reference: (expected, _, _) =>
-            {
-                var x = expected["input_serving_default_x"].AsFloat();
-                var scale = expected["input_serving_default_scale"].AsFloat();
-                var y = new float[x.Length];
-                for (int row = 0; row < 64; row++)
-                    for (int c = 0; c < 8; c++)
-                    {
-                        float v = x[row * 8 + c % 4] * scale[c];
-                        y[row * 8 + c] = v + v;
-                    }
-                return y;
-            });
+            ["serving_default"]);
         using var model = Model.CreateFromFile(TestModel("magic_number_composite.tflite"));
         int count = MagicNumberUtils.ReplaceMagicNumbersIfAny(Env([new(131, 64, null), new(4099, 1024, null)]), model);
         Assert.True(count > 0);

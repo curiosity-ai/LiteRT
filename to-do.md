@@ -294,7 +294,20 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       (whose odml.rms_norm XNNPACK runs natively; the output is checked against the decomposition)
 - [ ] `ComputeMagicNumberOverrides` and the shape specializations built on it (shape_specialization_utils.cc, the
       `shape_specializations` compiler options, litert_compiled_model_shape_specialization_test)
-- [ ] XNNPACK's native `odml.rms_norm` composite (the port runs the decomposition)
+- [x] XNNPACK's native lowering of the `odml.rms_norm` and `odml.swiglu` composites (2026-12-24,
+      `Kernels/Ops/OdmlComposites.cs`, port of xnnpack_delegate.cc's VisitRmsNormCompositeNode / VisitSwigluCompositeNode):
+      the default mode runs them as XNNPACK does (rsum2 · 1/n + eps, XNNPACK's rsqrt, x · inv_rms · weight with broadcast
+      weights; FP16 tensors with the FP32 reduction and FP16 multiplies, FP32 multiply for eps <= 2.5e-10; even split,
+      XNNPACK's sigmoid / approximate GELU / GELU, products), exact mode runs the decomposition like the builtin kernels.
+      The delegate's checks run in Init on the model's shapes (rejected composites run the decomposition; the reason is kept
+      for tests); `FlexBuffers.VerifyBuffer` (flexbuffers::Verifier) and map keys / type tests for them. Goldens
+      `xnn_f32_odml_*` (real decompositions; bit for bit XNNPACK on AVX-512, `tools/golden/make_odml_composite_golden.py`),
+      `OdmlCompositeTests` (odml_rms_norm_test.cc and odml_swiglu_test.cc on upstream's models, outputs of the wheel's
+      XNNPACK; FP16 bit for bit). `magic_number_composite.tflite` now matches upstream's CompiledModel output directly.
+      Not ported: FORCE_FP16 (no such delegate flag in the port; its 3 test cases), FP16 odml.swiglu (XNNPACK's f16
+      sigmoid / GELU kernels; the decomposition runs).
+- [ ] XNNPACK's `odml.scaled_dot_product_attention` lowering (VisitDotAttentionNode: a fused attention subgraph; the
+      port runs the decomposition)
 - [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /
       Run / Destroy over host-memory views of the tensors); upstream's `litert_custom_op_test` models in `tests/testdata`
 - [x] End-to-end golden models: small CNN, MLP, attention block (float / int8); MobileNetV2-style int8 network

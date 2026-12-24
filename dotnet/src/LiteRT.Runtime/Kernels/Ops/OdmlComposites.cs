@@ -1,0 +1,449 @@
+// Port of XNNPACK's native lowering of two STABLEHLO_COMPOSITE ops (tflite/delegates/xnnpack/xnnpack_delegate.cc:
+// VisitRmsNormCompositeNode, VisitSwigluCompositeNode). Upstream's default CPU path (XNNPACK) replaces an
+// odml.rms_norm / odml.swiglu composite by its own subgraph of XNNPACK ops and never runs the decomposition; the
+// builtin kernels (exact mode here) run the decomposition subgraph (stablehlo_composite.cc, IfKernel).
+//
+// odml.rms_norm: x_sq = square(x); mean_sq = mean(x_sq, -1, keep_dims) (fused by XNNPACK into reduce_mean_squared:
+// f32 rsum2 · 1/n); mean_eps = mean_sq + eps; inv_rms = rsqrt(mean_eps); out = x · inv_rms [· weight]. FP16 tensors
+// compute the reduction and rsqrt in FP32, narrow inv_rms to FP16 and multiply in FP16, or, for eps <= 2.5e-10, multiply
+// x · inv_rms in FP32 first.
+// odml.swiglu: gate, up = even_split(x, -1) (or the two inputs); act = gate · sigmoid(gate) (silu), approxgelu(gate)
+// (gelu_tanh, gelu_pytorch_tanh) or gelu(gate); out = act · up.
+//
+// Port note: the delegate checks the node when it is delegated (the model's shapes); the port does the same checks in
+// Init, on the shapes the model was built with, and keeps the result. Later resizes reshape the lowered ops like
+// XNNPACK's reshape (output = input shape, or the halved last dimension for the split form). Messages leave out
+// upstream's node index. FP16 swiglu is not lowered (XNNPACK's f16 sigmoid / GELU kernels are not ported): its
+// decomposition runs.
+using System.Runtime.CompilerServices;
+using LiteRT.Runtime.Kernels.Internal;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
+using static LiteRT.Runtime.Kernels.KernelUtil;
+
+namespace LiteRT.Runtime.Kernels.Ops;
+
+internal static unsafe class OdmlComposites
+{
+    private const int XnnMaxTensorDims = 6; // XNN_MAX_TENSOR_DIMS
+
+    /// <summary>A composite XNNPACK lowers: Prepare / Eval in place of the decomposition subgraph.</summary>
+    internal abstract class Lowering
+    {
+        public abstract void Prepare(TfLiteContext c, TfLiteNode n);
+        public abstract void Eval(TfLiteContext c, TfLiteNode n);
+    }
+
+    /// <summary>
+    /// The lowering XNNPACK would delegate the composite with, or null with the reason it would not
+    /// (<paramref name="reason"/> is null for composites XNNPACK does not know).
+    /// </summary>
+    internal static Lowering? TryLower(TfLiteContext c, TfLiteNode n, TfLiteStablehloCompositeParams p, out string? reason)
+    {
+        reason = null;
+        return p.Name switch
+        {
+            "odml.rms_norm" => RmsNorm.Check(c, n, p.Attributes, out reason),
+            "odml.swiglu" => Swiglu.Check(c, n, p.Attributes, out reason),
+            _ => null,
+        };
+    }
+
+    private static bool IsFloat(TfLiteTensor t) => t.Type is TfLiteType.Float32 or TfLiteType.Float16;
+
+    private static TfLiteTensor? Tensor(TfLiteContext c, int index) =>
+        index < 0 || index >= c.TensorsSize ? null : c.GetTensor(index);
+
+    /// <summary>CheckTensorFloatType + CheckTensorShape(1, XNN_MAX_TENSOR_DIMS).</summary>
+    private static string? CheckFloatTensor(TfLiteTensor t, int index)
+    {
+        if (!IsFloat(t)) return $"CheckTensorFloatType: unsupported type {t.Type.GetName()} in tensor #{index}";
+        if (t.Dims.Length < 1 || t.Dims.Length > XnnMaxTensorDims)
+            return $"unsupported number of shape dimensions ({t.Dims.Length}) in tensor #{index}";
+        foreach (int d in t.Dims)
+            if (d <= 0) return $"invalid num of elements in tensor #{index}";
+        return null;
+    }
+
+    private static string? CheckAttributes(byte[] attributes, string op, out FlexBuffers.Map map)
+    {
+        map = default;
+        if (attributes.Length == 0) return null;
+        if (!FlexBuffers.VerifyBuffer(attributes)) return $"malformed attributes flexbuffer in {op} operator";
+        var root = FlexBuffers.GetRoot(attributes);
+        if (!root.IsMap) return $"non-map attributes in {op} operator";
+        map = root.AsMap();
+        return null;
+    }
+
+    // ------------------------------------------------------------------ odml.rms_norm
+    internal sealed class RmsNorm : Lowering
+    {
+        public float Epsilon = 1e-6f;
+        public bool HasWeight;
+        private int _rows, _channels;
+        private int[] _weightRowOffset = [];
+        private int _weightChannelStride;
+        private float[] _inv = [];
+        private float[] _x32 = [];
+
+        /// <summary>VisitRmsNormCompositeNode's checks (subgraph == nullptr).</summary>
+        public static RmsNorm? Check(TfLiteContext c, TfLiteNode n, byte[] attributes, out string? reason)
+        {
+            reason = CheckNode(c, n, attributes, out float epsilon, out bool hasWeight);
+            return reason == null ? new RmsNorm { Epsilon = epsilon, HasWeight = hasWeight } : null;
+        }
+
+        private static string? CheckNode(TfLiteContext c, TfLiteNode n, byte[] attributes, out float epsilon, out bool hasWeight)
+        {
+            epsilon = 1e-6f;
+            hasWeight = false;
+            if (n.Inputs.Length is < 1 or > 2) return $"unexpected number of inputs ({n.Inputs.Length}) in STABLEHLO_COMPOSITE node";
+            if (n.Outputs.Length != 1) return $"unexpected number of outputs ({n.Outputs.Length} != 1) in STABLEHLO_COMPOSITE node";
+            int inputId = n.Inputs[0], outputId = n.Outputs[0];
+            var input = Tensor(c, inputId);
+            var output = Tensor(c, outputId);
+            if (input == null || output == null) return "invalid tensor index in odml.rms_norm operator";
+            if (!IsFloat(input)) return $"CheckTensorFloatType: unsupported type {input.Type.GetName()} in tensor #{inputId}";
+            if (CheckFloatTensor(input, inputId) is { } e1) return e1;
+            if (CheckFloatTensor(output, outputId) is { } e2) return e2;
+            if (input.Type != output.Type) return "unsupported mixed types in odml.rms_norm operator";
+            if (!HaveSameShapes(input, output)) return "mismatching input and output shapes in odml.rms_norm operator";
+            hasWeight = n.Inputs.Length >= 2 && n.Inputs[1] != TfLiteConstants.OptionalTensor;
+            if (hasWeight)
+            {
+                int weightId = n.Inputs[1];
+                var weight = Tensor(c, weightId);
+                if (weight == null) return $"invalid weight tensor index ({weightId}) in odml.rms_norm operator";
+                if (CheckFloatTensor(weight, weightId) is { } e3) return e3;
+                if (weight.Type != input.Type) return "unsupported mixed weight type in odml.rms_norm operator";
+                if (WeightError(input, weight) is { } e4) return e4;
+            }
+            if (CheckAttributes(attributes, "odml.rms_norm", out var map) is { } e5) return e5;
+            if (attributes.Length > 0)
+            {
+                var eps = map["epsilon"];
+                if (!eps.IsNull)
+                {
+                    if (!eps.IsNumeric) return "non-numeric epsilon attribute in odml.rms_norm operator";
+                    epsilon = eps.AsFloat();
+                    if (!float.IsFinite(epsilon)) return "non-finite epsilon attribute in odml.rms_norm operator";
+                }
+            }
+            return null;
+        }
+
+        private static string? WeightError(TfLiteTensor input, TfLiteTensor weight)
+        {
+            int inputDims = input.Dims.Length, weightDims = weight.Dims.Length;
+            if (weightDims > inputDims) return $"unsupported weight rank ({weightDims} > {inputDims}) in odml.rms_norm operator";
+            for (int i = 0; i < weightDims; i++)
+            {
+                int w = weight.Dims[weightDims - 1 - i], d = input.Dims[inputDims - 1 - i];
+                if (w != 1 && w != d) return "incompatible weight shape in odml.rms_norm operator";
+            }
+            return null;
+        }
+
+        public override void Prepare(TfLiteContext c, TfLiteNode n)
+        {
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            int rank = input.Dims.Length;
+            _channels = input.Dims[rank - 1];
+            long rows = input.NumElements / Math.Max(_channels, 1);
+            _rows = checked((int)rows);
+            if (HasWeight)
+            {
+                // The binary multiply broadcasts the weight over x (numpy rules, aligned at the last dimension).
+                var weight = GetInput(c, n, 1);
+                if (WeightError(input, weight) is { } e) Fail(e);
+                int wr = weight.Dims.Length;
+                var stride = new long[rank];
+                long s = 1;
+                for (int i = rank - 1; i >= 0; i--)
+                {
+                    int wi = i - (rank - wr);
+                    stride[i] = wi < 0 || weight.Dims[wi] == 1 ? 0 : s;
+                    if (wi >= 0) s *= weight.Dims[wi];
+                }
+                _weightChannelStride = (int)stride[rank - 1];
+                if (_weightRowOffset.Length != _rows) _weightRowOffset = new int[_rows];
+                for (int r = 0; r < _rows; r++)
+                {
+                    long rem = r, off = 0;
+                    for (int i = rank - 2; i >= 0; i--)
+                    {
+                        off += rem % input.Dims[i] * stride[i];
+                        rem /= input.Dims[i];
+                    }
+                    _weightRowOffset[r] = (int)off;
+                }
+            }
+            if (_inv.Length != _rows) _inv = new float[_rows];
+            if (input.Type == TfLiteType.Float16 && _x32.Length != input.NumElements) _x32 = new float[input.NumElements];
+            ControlFlowCommon.EnsureOk(c.ResizeTensor(output, CopyDims(input)));
+        }
+
+        public override void Eval(TfLiteContext c, TfLiteNode n)
+        {
+            var input = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            var weight = HasWeight ? GetInput(c, n, 1) : null;
+            if (_rows == 0 || _channels == 0) return;
+            var ctx = c.CpuBackendContext;
+            bool half = input.Type == TfLiteType.Float16;
+            fixed (float* inv = _inv)
+            fixed (float* x32 = _x32)
+            fixed (int* wro = _weightRowOffset)
+            {
+                float* x = (float*)input.Data;
+                if (half)
+                {
+                    // Convert (f16 -> f32) of the input, the FP32 variance input.
+                    System.Numerics.Tensors.TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>(input.Data, _rows * _channels),
+                        new Span<float>(x32, _rows * _channels));
+                    x = x32;
+                }
+                var task = new Rows
+                {
+                    X = x, X16 = (Half*)input.Data, W = weight == null ? null : (float*)weight.Data, Inv = inv, Out = output.Data,
+                    WeightRowOffset = wro, WeightChannelStride = _weightChannelStride, C = _channels, Eps = Epsilon,
+                    Scale = 1.0f / _channels, Half = half,
+                    MultiplyInFp32 = half && Epsilon <= 2.5e-10f,
+                };
+                int threads = ctx.EffectiveNumThreads;
+                bool parallel = threads > 1 && _rows >= threads && (long)_rows * _channels >= 1 << 13;
+                // 1-2. mean_sq = reduce_mean_squared(x) and 4. mean_eps = mean_sq + eps, per row.
+                task.Phase = 0;
+                if (parallel) ctx.ExecuteRanges(threads, _rows, ref task);
+                else task.Run(0, _rows);
+                // 5. inv_rms = rsqrt(mean_eps) over the [rows, 1] tensor.
+                var invSpan = new Span<float>(inv, _rows);
+                if (!XnnUnary.Rsqrt(invSpan, invSpan, ctx))
+                    for (int r = 0; r < _rows; r++) inv[r] = 1.0f / MathF.Sqrt(inv[r]);
+                // 6. out = x · inv_rms [· weight].
+                task.Phase = 1;
+                if (parallel) ctx.ExecuteRanges(threads, _rows, ref task);
+                else task.Run(0, _rows);
+            }
+        }
+
+        private struct Rows : IRangeTask
+        {
+            public float* X, W, Inv;
+            public Half* X16;
+            public byte* Out;
+            public int* WeightRowOffset;
+            public int WeightChannelStride, C, Phase;
+            public float Eps, Scale;
+            public bool Half, MultiplyInFp32;
+
+            [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+            public readonly void Run(long start, long end)
+            {
+                int c = C;
+                for (long r = start; r < end; r++)
+                {
+                    float* x = X + r * c;
+                    if (Phase == 0)
+                    {
+                        Inv[r] = (0.0f + ReduceKernel.XnnRsum2(new ReadOnlySpan<float>(x, c)) * Scale) + Eps;
+                        continue;
+                    }
+                    float inv = Inv[r];
+                    float* w = W == null ? null : W + WeightRowOffset[r];
+                    int ws = WeightChannelStride;
+                    if (!Half)
+                    {
+                        float* o = (float*)Out + r * c;
+                        if (w == null) System.Numerics.Tensors.TensorPrimitives.Multiply(new ReadOnlySpan<float>(x, c), inv, new Span<float>(o, c));
+                        else if (ws == 1)
+                            for (int i = 0; i < c; i++) o[i] = (x[i] * inv) * w[i];
+                        else
+                        {
+                            float wv = w[0];
+                            for (int i = 0; i < c; i++) o[i] = (x[i] * inv) * wv;
+                        }
+                        continue;
+                    }
+                    Half* o16 = (Half*)Out + r * c;
+                    Half* w16 = W == null ? null : (Half*)W + WeightRowOffset[r];
+                    if (MultiplyInFp32)
+                    {
+                        // norm_f32 = x_f32 · inv_rms, then convert (and the FP16 weight multiply).
+                        for (int i = 0; i < c; i++)
+                        {
+                            float norm = x[i] * inv;
+                            o16[i] = w16 == null ? (Half)norm : (Half)((float)(Half)norm * (float)w16[i * ws]);
+                        }
+                    }
+                    else
+                    {
+                        // inv_rms narrowed to FP16; FP16 multiplies (the product of two halves is exact in FP32).
+                        float inv16 = (float)(Half)inv;
+                        Half* xh = X16 + r * c;
+                        for (int i = 0; i < c; i++)
+                        {
+                            Half norm = (Half)((float)xh[i] * inv16);
+                            o16[i] = w16 == null ? norm : (Half)((float)norm * (float)w16[i * ws]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ odml.swiglu
+    internal enum GluActivation { Silu, GeluTanh, Gelu }
+
+    internal sealed class Swiglu : Lowering
+    {
+        public GluActivation Activation = GluActivation.Silu;
+        public bool HasSecondInput;
+        private float[] _scratch = [];
+
+        /// <summary>VisitSwigluCompositeNode's checks (subgraph == nullptr).</summary>
+        public static Swiglu? Check(TfLiteContext c, TfLiteNode n, byte[] attributes, out string? reason)
+        {
+            reason = CheckNode(c, n, attributes, out var activation, out bool hasSecondInput);
+            if (reason == null && GetInput(c, n, 0).Type == TfLiteType.Float16)
+                reason = "Port note: FP16 odml.swiglu is not lowered (XNNPACK's f16 kernels are not ported)";
+            return reason == null ? new Swiglu { Activation = activation, HasSecondInput = hasSecondInput } : null;
+        }
+
+        private static string? CheckNode(TfLiteContext c, TfLiteNode n, byte[] attributes, out GluActivation activation,
+            out bool hasSecondInput)
+        {
+            activation = GluActivation.Silu;
+            hasSecondInput = false;
+            if (n.Inputs.Length is < 1 or > 2) return $"unexpected number of inputs ({n.Inputs.Length}) in STABLEHLO_COMPOSITE node";
+            if (n.Outputs.Length != 1) return $"unexpected number of outputs ({n.Outputs.Length} != 1) in STABLEHLO_COMPOSITE node";
+            int input0Id = n.Inputs[0], outputId = n.Outputs[0];
+            var input0 = Tensor(c, input0Id);
+            var output = Tensor(c, outputId);
+            if (input0 == null || output == null) return "invalid tensor index in odml.swiglu operator";
+            if (CheckFloatTensor(input0, input0Id) is { } e1) return e1;
+            if (CheckFloatTensor(output, outputId) is { } e2) return e2;
+            if (input0.Type != output.Type) return "unsupported mixed types in odml.swiglu operator";
+            hasSecondInput = n.Inputs.Length >= 2 && n.Inputs[1] != TfLiteConstants.OptionalTensor;
+            if (hasSecondInput)
+            {
+                int input1Id = n.Inputs[1];
+                var input1 = Tensor(c, input1Id);
+                if (input1 == null) return $"invalid second input tensor index ({input1Id}) in odml.swiglu operator";
+                if (CheckFloatTensor(input1, input1Id) is { } e3) return e3;
+                if (input1.Type != input0.Type) return "unsupported mixed second input type in odml.swiglu operator";
+                if (!HaveSameShapes(input0, output) || !HaveSameShapes(input1, output))
+                    return "mismatching input and output shapes in odml.swiglu operator";
+            }
+            else
+            {
+                int rank = input0.Dims.Length;
+                if (rank != output.Dims.Length) return "mismatching input and output ranks in odml.swiglu operator";
+                for (int i = 0; i < rank - 1; i++)
+                    if (input0.Dims[i] != output.Dims[i]) return "mismatching leading dimensions in odml.swiglu operator";
+                int inLast = input0.Dims[rank - 1], outLast = output.Dims[rank - 1];
+                if (outLast <= 0 || inLast % 2 != 0 || inLast / 2 != outLast)
+                    return $"unsupported split dimensions ({inLast} -> {outLast}) in odml.swiglu operator";
+            }
+            if (CheckAttributes(attributes, "odml.swiglu", out var map) is { } e4) return e4;
+            if (attributes.Length > 0)
+            {
+                foreach (var key in map.Keys)
+                    if (key is not ("gate_size" or "activation")) return $"unsupported attribute \"{key}\" in odml.swiglu operator";
+                var gateSize = map["gate_size"];
+                if (!gateSize.IsNull)
+                {
+                    if (!gateSize.IsInt) return "non-integer gate_size attribute in odml.swiglu operator";
+                    long g = gateSize.AsInt64();
+                    int outLast = output.Dims[^1];
+                    if (g <= 0 || g != outLast) return $"unsupported gate_size attribute ({g}) in odml.swiglu operator";
+                }
+                var act = map["activation"];
+                if (!act.IsNull)
+                {
+                    if (!act.IsString) return "non-string activation attribute in odml.swiglu operator";
+                    string s = act.AsString();
+                    switch (s)
+                    {
+                        case "silu": activation = GluActivation.Silu; break;
+                        case "gelu_tanh" or "gelu_pytorch_tanh": activation = GluActivation.GeluTanh; break;
+                        case "gelu": activation = GluActivation.Gelu; break;
+                        default: return $"unsupported activation attribute \"{s}\" in odml.swiglu operator";
+                    }
+                }
+            }
+            return null;
+        }
+
+        public override void Prepare(TfLiteContext c, TfLiteNode n)
+        {
+            var input0 = GetInput(c, n, 0);
+            var dims = CopyDims(input0);
+            if (HasSecondInput)
+            {
+                EnsureMsg(HaveSameShapes(input0, GetInput(c, n, 1)), "mismatching input shapes in odml.swiglu operator");
+            }
+            else
+            {
+                EnsureMsg(dims[^1] % 2 == 0, "odd split dimension in odml.swiglu operator");
+                dims[^1] /= 2;
+            }
+            long count = 1;
+            foreach (int d in dims) count *= d;
+            if (_scratch.Length != count) _scratch = new float[count];
+            ControlFlowCommon.EnsureOk(c.ResizeTensor(GetOutput(c, n, 0), dims));
+        }
+
+        public override void Eval(TfLiteContext c, TfLiteNode n)
+        {
+            var input0 = GetInput(c, n, 0);
+            var output = GetOutput(c, n, 0);
+            int count = _scratch.Length;
+            if (count == 0) return;
+            int gate = output.Dims[^1], rows = count / gate;
+            float* x = (float*)input0.Data, o = (float*)output.Data;
+            float* up = HasSecondInput ? (float*)GetInput(c, n, 1).Data : null;
+            var ctx = c.CpuBackendContext;
+            fixed (float* g = _scratch)
+            {
+                // 1. gate, up = even_split(x, -1): the gate halves, contiguous.
+                if (!HasSecondInput)
+                    for (int r = 0; r < rows; r++)
+                        Buffer.MemoryCopy(x + (long)r * 2 * gate, g + (long)r * gate, gate * 4L, gate * 4L);
+                float* gp = HasSecondInput ? x : g;
+                var gs = new ReadOnlySpan<float>(gp, count);
+                var act = new Span<float>(o, count);
+                // 2. The gate activation, into the output.
+                switch (Activation)
+                {
+                    case GluActivation.Silu:
+                        if (!XnnUnary.Sigmoid(gs, act, ctx))
+                            for (int i = 0; i < count; i++) o[i] = 1.0f / (1.0f + MathF.Exp(-gp[i]));
+                        System.Numerics.Tensors.TensorPrimitives.Multiply(gs, act, act);
+                        break;
+                    case GluActivation.GeluTanh:
+                        if (!XnnUnary.ApproxGelu(gs, act, ctx))
+                            for (int i = 0; i < count; i++)
+                            {
+                                float v = gp[i];
+                                o[i] = 0.5f * v * (1.0f + MathF.Tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+                            }
+                        break;
+                    default:
+                        if (!XnnUnary.Gelu(gs, act, ctx))
+                            for (int i = 0; i < count; i++) o[i] = 0.5f * gp[i] * (1.0f + MathUtil.Erf(gp[i] * 0.7071067811865475f));
+                        break;
+                }
+                // 3. out = act · up.
+                if (HasSecondInput) System.Numerics.Tensors.TensorPrimitives.Multiply(act, new ReadOnlySpan<float>(up, count), act);
+                else
+                    for (int r = 0; r < rows; r++)
+                    {
+                        var row = act.Slice(r * gate, gate);
+                        System.Numerics.Tensors.TensorPrimitives.Multiply(row, new ReadOnlySpan<float>(x + (long)r * 2 * gate + gate, gate), row);
+                    }
+            }
+        }
+    }
+}

@@ -4,6 +4,8 @@
 // As upstream, warm-up and timed runs each continue until both their run count and their minimum time are
 // reached (the timed runs stop at max_secs). The time minimums matter more here than upstream: .NET's tiered
 // JIT recompiles hot kernels with full optimization only after they have run for a while.
+// Experiment hooks (environment): LITERT_BENCH_TIMES=<file> writes the timed runs' per-invoke times; LITERT_SET sets
+// internal static fields; LITERT_AB_FIELD / LITERT_AB_VALUES alternate one between values in the same process (A/B).
 using System.Diagnostics;
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
@@ -73,8 +75,48 @@ while ((count < numRuns || runSw.Elapsed.TotalSeconds < minSecs) && runSw.Elapse
     buffer[count++] = Stopwatch.GetElapsedTime(t0).TotalMicroseconds;
 }
 long allocPerRun = (GC.GetTotalAllocatedBytes(true) - alloc0) / count;
+// Experiment hook: LITERT_SET="Namespace.Type.StaticField=value;..." sets internal static fields before timing.
+if (Environment.GetEnvironmentVariable("LITERT_SET") is { Length: > 0 } sets)
+    foreach (var kv in sets.Split(';', StringSplitOptions.RemoveEmptyEntries))
+    {
+        var (name, value) = (kv[..kv.IndexOf('=')], kv[(kv.IndexOf('=') + 1)..]);
+        int d = name.LastIndexOf('.');
+        var f = typeof(Interpreter).Assembly.GetType(name[..d])!.GetField(name[(d + 1)..],
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!;
+        f.SetValue(null, Convert.ChangeType(value, f.FieldType, System.Globalization.CultureInfo.InvariantCulture));
+    }
+// Experiment hook: LITERT_AB_FIELD=Namespace.Type.StaticField LITERT_AB_VALUES=v0,v1,... alternates the field's value
+// every 20 invokes for LITERT_AB_SECS seconds and writes each value's per-invoke times to LITERT_AB_OUT.<k>.
+if (Environment.GetEnvironmentVariable("LITERT_AB_FIELD") is { Length: > 0 } abField)
+{
+    int dot = abField.LastIndexOf('.');
+    var type = typeof(Interpreter).Assembly.GetType(abField[..dot])!;
+    var field = type.GetField(abField[(dot + 1)..], System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public)!;
+    var values = Environment.GetEnvironmentVariable("LITERT_AB_VALUES")!.Split(',').Select(v => Convert.ChangeType(v, field.FieldType, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+    var abTimes = values.Select(_ => new List<double>()).ToArray();
+    double abSecs = double.Parse(Environment.GetEnvironmentVariable("LITERT_AB_SECS") ?? "10", System.Globalization.CultureInfo.InvariantCulture);
+    var abSw = Stopwatch.StartNew();
+    for (int blk = 0; abSw.Elapsed.TotalSeconds < abSecs; blk++)
+    {
+        int k = blk % values.Length;
+        field.SetValue(null, values[k]);
+        invoke();
+        for (int r = 0; r < 20; r++)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            invoke();
+            abTimes[k].Add(Stopwatch.GetElapsedTime(t0).TotalMicroseconds);
+        }
+    }
+    string abOut = Environment.GetEnvironmentVariable("LITERT_AB_OUT") ?? "ab";
+    for (int k = 0; k < values.Length; k++)
+        File.WriteAllLines($"{abOut}.{k}.txt", abTimes[k].Select(t => t.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)));
+}
 var times = buffer[..count];
 numRuns = count;
+// LITERT_BENCH_TIMES=<file>: per-invoke times in run order (us, one per line), for latency distributions.
+if (Environment.GetEnvironmentVariable("LITERT_BENCH_TIMES") is { Length: > 0 } timesPath)
+    File.WriteAllLines(timesPath, times.Select(t => t.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)));
 int gcs = GC.CollectionCount(0) - gc0;
 Array.Sort(times);
 var (arena, persistent) = interpreter.GetMemoryAllocInfo();

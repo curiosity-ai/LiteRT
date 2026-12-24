@@ -25,6 +25,8 @@ internal static unsafe partial class QuantDepthwise
 
     /// <summary>Tests: disable the paired kernel (per thread) to compare it with the simpler paths.</summary>
     [ThreadStatic] internal static bool DisablePaired;
+    /// <summary>A/B hook: row split as one task per thread (the static split) instead of one task per output row.</summary>
+    [ThreadStatic] internal static bool DisableRowTasks;
 
     /// <summary>Tests: run the managed accumulation loops instead of the native vpdpwssd row kernel (per thread).</summary>
     [ThreadStatic] internal static bool DisableNativeRows;
@@ -117,9 +119,35 @@ internal static unsafe partial class QuantDepthwise
                 else { r0 = (int)((long)A.TotalRows * t / A.Tasks); r1 = (int)((long)A.TotalRows * (t + 1) / A.Tasks); }
                 // 64-byte aligned rows (Scratch has 16 spare ints): zmm loads of a paired row never split cache lines.
                 fixed (int* s = Scratch[t]) fixed (int* tags = Tags[t])
+                {
+                    ResetTags(tags, A.Ring);
                     PairedRows(in A, (int*)(((nint)s + 63) & ~(nint)63), tags, r0, r1, b0, b1);
+                }
             }
         }
+    }
+
+    /// <summary>
+    /// Row split across threads: one output row per pool task. Each participant runs its static share of rows in order
+    /// (its ring of paired input rows carries over from row to row, as with one range per thread) and then takes single
+    /// rows from the back of the other shares, so cores running at different speeds (shared physical cores in a VM)
+    /// finish together. The ring is keyed by input row, so any row order reuses what it holds.
+    /// </summary>
+    private struct PairedRowTask : IParticipantRangeTask
+    {
+        public PairedArgs A;
+        public int[][] Scratch, Tags;
+        public void Run(int participant, long start, long end)
+        {
+            fixed (int* s = Scratch[participant]) fixed (int* tags = Tags[participant])
+                PairedRows(in A, (int*)(((nint)s + 63) & ~(nint)63), tags, (int)start, (int)end, 0, A.Cp / 16);
+        }
+    }
+
+    /// <summary>Empties a ring (tags[0..ring)) and marks its padding row (tags[ring]) unbuilt.</summary>
+    private static void ResetTags(int* tags, int ring)
+    {
+        for (int i = 0; i <= ring; i++) tags[i] = -1;
     }
 
     /// <summary>Runs the paired kernel; false if it does not apply (caller falls back).</summary>
@@ -163,15 +191,18 @@ internal static unsafe partial class QuantDepthwise
         }
         long need = ring * rowInts + accInts + rowInts + 16; // ring, accumulators, padding row
         if (need > int.MaxValue / 2) return false;
-        if (pd.Scratch.Length < tasks)
+        // Row split: one ring per participant; channel split / one task: one per task.
+        bool rowTasks = tasks > 1 && !channelSplit && !DisableRowTasks;
+        int buffers = rowTasks ? threads : tasks;
+        if (pd.Scratch.Length < buffers)
         {
-            Array.Resize(ref pd.Scratch, tasks);
-            Array.Resize(ref pd.Tags, tasks);
+            Array.Resize(ref pd.Scratch, buffers);
+            Array.Resize(ref pd.Tags, buffers);
         }
-        for (int t = 0; t < tasks; t++)
+        for (int t = 0; t < buffers; t++)
         {
             if (pd.Scratch[t] == null || pd.Scratch[t].Length < need) pd.Scratch[t] = new int[need];
-            if (pd.Tags[t] == null || pd.Tags[t].Length < ring) pd.Tags[t] = new int[ring];
+            if (pd.Tags[t] == null || pd.Tags[t].Length < ring + 1) pd.Tags[t] = new int[ring + 1];
         }
         // Rows hold the raw input (out-of-image taps = the input zero point, so x + offset = 0 there) and the bias
         // absorbs offset · Σw: Σ (x + offset)·w = Σ x·w + offset·Σ w exactly (int32 wrap-around is associative).
@@ -198,6 +229,13 @@ internal static unsafe partial class QuantDepthwise
                 Scratch = pd.Scratch, Tags = pd.Tags,
             };
             if (tasks == 1) task.Run(0, 1);
+            else if (rowTasks)
+            {
+                for (int t = 0; t < threads; t++)
+                    fixed (int* tags = pd.Tags[t]) ResetTags(tags, ring);
+                var rowTask = new PairedRowTask { A = task.A, Scratch = pd.Scratch, Tags = pd.Tags };
+                ctx.ExecuteParticipantRanges(totalRows, totalRows, ref rowTask);
+            }
             else ctx.ExecuteRanges(tasks, tasks, ref task);
         }
         return true;
@@ -296,7 +334,6 @@ internal static unsafe partial class QuantDepthwise
         int* accRow = scratch + (long)ring * rowInts;
         // AVX512-VNNI without AVX-VNNI (no managed vpdpwssd zmm): the native row kernel accumulates, managed code requantizes.
         bool native = VnniInt8.IsSupported && !AvxVnni.V512.IsSupported && !DisableNativeRows;
-        for (int i = 0; i < ring; i++) tags[i] = -1;
         int** rows = stackalloc int*[fh];
         var outOff = Vector512.Create(a.OutputOffset);
         var mn = Vector512.Create(a.ActMin);
@@ -310,9 +347,9 @@ internal static unsafe partial class QuantDepthwise
         int tail = c - (blocks - 1) * 16;
         var tailMask = Vector128.LessThan(Vector128.Create((sbyte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector128.Create((sbyte)tail));
         int paddedH = (outH - 1) * a.Sh + (fh - 1) * dh + 1;
-        // Rows above / below the image all read one padding row, built on first use.
+        // Rows above / below the image all read one padding row, built on first use (tags[ring] = 1 once built; the
+        // caller resets the tags).
         int* padRow = accRow + (long)outW * 16;
-        bool padBuilt = false;
         for (int r = r0; r < r1; r++)
         {
             int b = r / outH, oy = r % outH;
@@ -321,8 +358,8 @@ internal static unsafe partial class QuantDepthwise
                 int yp = oy * a.Sh + ky * dh;
                 if ((uint)(yp - a.PadH) >= (uint)a.InH)
                 {
-                    if (!padBuilt) BuildPairedRow(in a, b, -1, padRow, b0 * 16, b1 * 16);
-                    padBuilt = true;
+                    if (tags[ring] != 1) BuildPairedRow(in a, b, -1, padRow, b0 * 16, b1 * 16);
+                    tags[ring] = 1;
                     rows[ky] = padRow;
                     continue;
                 }

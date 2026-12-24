@@ -979,6 +979,68 @@ Same 4-core Cascade Lake Xeon @ 2.8 GHz. Float is at parity with XNNPACK (0.87-1
   the kernels evict the node / tensor objects from L2, and the kernel's own Eval would take the same misses if the
   check were skipped, so there is nothing cheap to gain there. The accumulator path (exact mode, uint8, hybrid) still
   calls the native kernel per 8-row block.
+- [x] T=4 latency distribution and worker pool robustness (2026-12-24). Per-invoke times (new
+  `LITERT_BENCH_TIMES=<file>` in the benchmark tool; XNNPACK timed the same way through ai-edge-litert), 8 interleaved
+  rounds on a quiet host, median / p90 / min us: mobilenet_v2_int8 port 1440 / 1552 / 1332 vs XNNPACK 1742 / 1867 /
+  1592; mobilenet_v2 2605 / 2771 / 2336 vs 2900 / 3398 / 2538. The port was not slower in the typical invoke; its
+  medians lose in the runs where this VM is loaded. What differs:
+  - Tail at startup: 20-140 ms invokes about 0.7 s after start (benchmark index ~45-90), T=4 only: tiered PGO's
+    final-tier installs while four threads spin on four vCPUs. Gone with a 3 s warm-up or `DOTNET_TieredPGO=0`.
+  - Another process's CPU bursts (test generator: one thread busy 2 ms of every ~10 ms): 12-15% of the port's invokes
+    lost the whole burst (+2.0-2.5 ms), XNNPACK's lost 0.3-1.0 ms. `perf sched`: XNNPACK's workers block ~1100 times a
+    second each and the burst starts on a CPU whose worker just blocked; the port's workers never block, so the burst
+    preempts a running worker at a scheduler tick, mostly in the middle of a task, and the job waits for it.
+  - Heavily loaded host (all of the below runs): the old pool's p99 reached 10-93 ms (lost wake-ups and starved JIT
+    threads, below), XNNPACK's 4-13 ms.
+  - Unequal vCPUs: a pinned probe per vCPU ran 25-50% faster on some vCPUs than others (L2-resident loop 18.8k vs
+    26-28k passes per 300 ms; L3-sized 0.8k vs 1.4k; shifts over minutes; steal time ~0). Pool instrumentation (per job:
+    busiest participant's task time vs the mean) at T=4: int8 depthwise (one task per thread) 1220 vs 1015 us per
+    invoke, int8 GEMM 955 vs 852, float GEMM 2958 vs 2664, float depthwise 833 vs 669.
+  Changes (outputs unchanged: SHA-256 of the 46 extra-golden / benchmark model outputs, default and exact mode, T=1 and
+  T=4, identical to before, also the int8 models with `DOTNET_EnableAVX512=0`):
+  - Lost wake-up fixed: the caller published the generation with a plain store and then read the sleeper count, a
+    store-load pair x86 may reorder, so a worker going to sleep could miss the job until its 10 ms wait timed out.
+  - Jobs complete when their tasks are done, not when every worker has checked in (a worker off its CPU without a
+    task no longer holds up every op). Claims are a compare-and-swap on (generation, front, back) per participant, so a
+    worker that wakes up after its job claims nothing; owners run their share front to back, others take single tasks
+    from the back (pthreadpool's order). `WorkerPoolTests.BackToBackJobsNeverRunStaleTasks` (20000 short jobs; fails
+    when the generation check is dropped).
+  - Idle workers `sched_yield` every 5 us while they spin, so other runnable threads (another process, the JIT's
+    background thread) run while a worker has nothing to do instead of at a tick in the middle of a task.
+  - `CpuBackendContext.ExecuteParticipantRanges` (tasks get the participant index) and the int8 paired depthwise row
+    split as one task per output row with a ring of paired rows per participant (keyed by input row, so stolen rows
+    reuse it). Depthwise busiest-vs-mean 926 vs 856 us (was 20% apart, now 8%).
+  In-process A/B (one binary, configurations alternated every 20 invokes; T=4, median / mean us):
+  - Yield on vs off, loaded host: mobilenet_v2_int8 2141 / 2161, mobilenet_v2 4391 / 4443, q_efficientnet_b0
+    1209 / 1228, q_resnet50 2079 / 2081, transformer 5668 / 5640 (+0-1.6%); with the burst generator, mobilenet_v2_int8
+    median 1517 -> 1516, p90 3611 -> 2397, p99 4596 -> 3691, mean 1962 -> 1764.
+  - New vs old pool (both in one test build, the inactive one disposed): mobilenet_v2_int8 2104 -> 2075 without
+    yield, 2101 -> 2108 with; transformer 4246 -> 4259.
+  - Depthwise row tasks vs one task per thread: mobilenet_v2_int8 medians 2865 -> 2781, 2599 -> 2611; means 2849 ->
+    2774, 2761 -> 2741.
+  Interleaved runs (XNNPACK / before / after; median of per-run medians / median of per-run p90 / min / mean of all
+  invokes, us; T=4; 24 rounds for the MobileNets, 12 for the rest). The host was heavily loaded throughout (quiet
+  mobilenet_v2_int8 is ~1440), so medians swing 20-40% between consecutive runs:
+
+| Model | XNNPACK | before | after |
+|---|---|---|---|
+| mobilenet_v2_int8 | 2865 / 3020 / 1666 / 2920 | 2798 / 3344 / 1396 / 3699 | 2842 / 3203 / 1905 / 2889 |
+| mobilenet_v2 | 4934 / 6500 / 3739 / 5501 | 4723 / 6170 / 3269 / 7178 | 4746 / 5910 / 3581 / 5155 |
+| q_resnet50 | 2248 / 2532 / 1548 / 2328 | 2076 / 2400 / 1228 / 2586 | 2083 / 2251 / 1181 / 2116 |
+| q_efficientnet_b0 | 1475 / 1599 / 1035 / 1445 | 1514 / 1727 / 1069 / 2000 | 1519 / 1963 / 1045 / 1611 |
+| f_resnet50 | 6214 / 7036 / 4468 / 6075 | 6795 / 8444 / 4565 / 7690 | 6775 / 7280 / 4555 / 7144 |
+| transformer | 4820 / 5212 / 3393 / 4937 | 5491 / 6584 / 3761 / 6369 | 6128 / 6482 / 3867 / 5873 |
+
+  (transformer rerun, 16 rounds without XNNPACK: before 4867, after 4900.) T=1: mobilenet_v2_int8 4844 -> 4905
+  (XNNPACK 6154), mobilenet_v2 9661 -> 9599 (9647). T=2 interleaved was
+  noise-bound (per-run medians bimodal); in-process new vs old pool at T=2: mobilenet_v2_int8 4532 -> 4549, mobilenet_v2
+  6531 -> 6540.
+  Tried and reverted: shorter spin budgets before blocking (50-500 us instead of 2 ms: p99 30-40 ms, slow wake-ups on
+  a loaded host); 2 or 3 tasks per thread for the int8 depthwise row split (+8% / +15%: ring rebuilt per task); 8 or
+  16 tasks per thread for the VNNI GEMM (+0.3-1%); float depthwise one row per task (no change).
+- [ ] Unequal vCPUs still cost the static splits ~10% at T=4 (GEMM tasks are 4 per thread and per-task A-row batching
+  makes finer tasks slower; XNNPACK balances with small tiles and per-tile stealing). Partitioning by measured
+  per-participant speed is untried.
 
 ## Real LLM check (2026-12-23)
 
@@ -1105,7 +1167,7 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 2024 passing (AVX-512, AVX2 and SSE tiers).
+- `dotnet test` → 2802 passing (AVX-512, AVX2, AVX and SSE tiers).
 
 ## Performance status (CPU)
 

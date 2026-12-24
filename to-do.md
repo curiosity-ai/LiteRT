@@ -857,6 +857,38 @@ paths disagree by 2.5 on the top logit).
       blocks than 2x threads) at 2 or 3 tasks: late convs 361-402 us vs 328-377 uncapped. The 4-thread loss on
       these layers is not the split; remaining suspects are wake-up latency and cross-core reads of the previous
       layer's output, which need a quiet machine to measure.
+- [x] AMX GEMM (2026-12-24): `RunAmxBlocks` zero-initialized its 32 KB stackalloc accumulator buffer on every call (the
+      assembly has no SkipLocalsInit), i.e. once per task, ~1 us each, four or more per thread on every multithreaded
+      AMX convolution; now `[SkipLocalsInit]` (the buffer is written by TILESTORED before it is read). Isolated 1x1
+      convs at T=4 (median / min us): 28x28x192->32 10/8 -> 7/5, 7x7x160->960 14/11 -> 10/8, 14x14x64->384 9/8 -> 8/6.
+      mobilenet_v2_int8 T=4, 16 interleaved rounds, median: 1351 -> 1300 us (XNNPACK 1203: 1.12x -> 1.08x); per node
+      (median of 3 profiles) the convolutions 753 -> 717 us, late 1x1 convs ~10% faster. T=1 / T=2 within noise
+      (T=2 2026 -> 1998 us, XNNPACK 1864, 12 rounds). Model table (T=1 / T=4, 22 models, min of 3 interleaved rounds):
+      no regression beyond this host's swings (T=1 readings of one binary vary 20-30% between rounds now).
+- [ ] mobilenet_v2_int8 T=4 analysis (2026-12-24), for the remaining 1.05-1.10x:
+      - perf task-clock with fixed invoke counts: the port's kernels use less CPU than XNNPACK's at T=1 (GEMM 1458 vs
+        2064, depthwise 1544 vs 1930 core-us per invoke) but inflate more at T=4 (GEMM 2350 vs 2333, depthwise 2136 vs
+        2067: x1.61 / x1.38 against XNNPACK's x1.13 / x1.07); pool spinning 1850 vs XNNPACK's 1298 core-us.
+      - Pool instrumentation (per-dispatch timestamps of every participant): wake-up 0.3-0.5 us, join slack ~0.3 us,
+        caller work between parallel ops ~1.2 us per op (~110 us per invoke with MEAN ~10 us and SOFTMAX ~5 us, both
+        serial), finish-time spread (max - mean) ~2 us per op (~650 core-us per invoke). An empty 4-task dispatch
+        costs 1.5 us; a chain of 60 int8 ADDs (16K elements) costs the same per op as XNNPACK (~3 us at T=4).
+      - This VM: a register-only FMA loop runs 0.65-0.75x per core when all 4 vCPUs are busy (threads of one run spread
+        up to 1.7x); after >= 1 us without AMX instructions the first AMX block on a core costs ~0.5 us extra (TMUL
+        warm-up; XNNPACK pays it too); scalar code after AMX runs ~18% slower (frequency license). Compute-dense
+        kernels (the port's) lose more to the 4-thread slowdown than XNNPACK's.
+      - Tried and reverted (in-process A/B harness alternating configurations every 20 invokes, and interleaved
+        runs; nothing beyond noise): (a) work-stealing rows for the int8 paired depthwise (one output row per claim,
+        ring buffer and tags per participant, thieves take rows from the back like pthreadpool): the 14x14 / 7x7
+        layers' finish times evened out but per row cost rose, depthwise total 628 -> 637 us, end to end -1%..+2%;
+        (b) a pool rewrite after pthreadpool (job descriptor and generation on one 128-byte line, slots initialized
+        by their owner instead of the caller, owner-front / thief-back claims for every job, Done on its own line):
+        empty dispatch still 1.5-1.6 us, models within +-5% both ways; (c) AMX tasks per op 1, 2, 8 or 16 per thread
+        (now 4), dynamic single-block units (mobilenet_v2_int8 +5%, q_resnet50 -2%), participant-contiguous row
+        ranges with all column chunks (aligned with the depthwise rows); (d) no TILERELEASE between tasks; (e)
+        pinning workers to CPUs; (f) float depthwise one row per task (now 2 tasks per thread).
+      - Remaining leads: running depthwise + projection per row band in one dispatch (beyond XNNPACK; it would cut the
+        cross-core reads and one join per block); parallel int8 MEAN (~7 us); the per-op caller path (~1.2 us).
 - [x] `CompiledModel.Run` (positional and name-keyed) no longer allocates once warm (Stopwatch object, boxed
       IReadOnlyList enumerators, LINQ in the name-keyed overload, per-access InputNames / OutputNames lists, the
       FindIndex closure); test `CompiledModelTests.WarmRunDoesNotAllocate`. LLM decode calls it once per token.

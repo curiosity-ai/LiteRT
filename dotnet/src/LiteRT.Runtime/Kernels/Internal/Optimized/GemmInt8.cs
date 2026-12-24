@@ -465,7 +465,9 @@ public static unsafe class GemmInt8
         public void Run(long start, long end) => RunAmxBlocks(in G, in A, in E, start * Chunks, end * Chunks);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    // SkipLocalsInit: the 32 KB accumulator buffer is written by TILESTORED before it is read; zeroing it cost ~1 us per
+    // call, i.e. per task (several per thread on every multithreaded AMX convolution).
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
     private static void RunAmxBlocks<TA, TEpi>(in Args g, in TA a, in TEpi epi, long start, long end)
         where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {

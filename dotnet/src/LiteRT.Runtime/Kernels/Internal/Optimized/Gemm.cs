@@ -135,7 +135,7 @@ public sealed unsafe class PackedMatrix : IDisposable
 public static unsafe class Gemm
 {
     /// <summary>True when the AVX-512 (Vector512) micro-kernel is used.</summary>
-    public static readonly bool Use512 = Vector512.IsHardwareAccelerated;
+    public static readonly bool Use512 = Simd512.IsSupported;
     /// <summary>Panel width (columns of W per packed panel): two SIMD vectors.</summary>
     public static readonly int NR = Use512 ? 32 : 2 * Vector<float>.Count;
     /// <summary>Rows per micro-tile.</summary>

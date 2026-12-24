@@ -191,6 +191,70 @@ public class AmxTests
         Assert.Equal(cpuHasAmx, GemmInt8.IsTileSupported(GemmInt8.TileKind.Amx));
     }
 
+    public static TheoryData<string, int, int, int, bool> TileShapes()
+    {
+        var d = new TheoryData<string, int, int, int, bool>();
+        (int M, int N, int K, bool Extreme)[] shapes =
+            [(1, 1, 1, false), (1, 40, 300, false), (2, 16, 64, false), (3, 33, 70, false), (4, 17, 5, false), (5, 31, 129, false),
+             (8, 48, 1152, false), (9, 100, 300, false), (17, 16, 16, false), (8, 32, 2048, true), (13, 20, 999, true)];
+        foreach (var kind in Enum.GetNames<GemmInt8.TileKind>())
+            if (kind is not (nameof(GemmInt8.TileKind.Auto) or nameof(GemmInt8.TileKind.Scalar)))
+                foreach (var s in shapes) d.Add(kind, s.M, s.N, s.K, s.Extreme);
+        return d;
+    }
+
+    /// <summary>Every supported tile computes the exact int32 accumulators on random shapes (row-count, column and K
+    /// tails); the extreme cases use only activations 255 / 0 and weights -128 / 127 (the int16 pair sums must not
+    /// saturate).</summary>
+    [Theory]
+    [MemberData(nameof(TileShapes))]
+    public unsafe void Int8GemmTileMatchesScalar(string tile, int m, int n, int k, bool extreme)
+    {
+        var kind = Enum.Parse<GemmInt8.TileKind>(tile);
+        if (!GemmInt8.IsTileSupported(kind)) return;
+        var rng = new Random(m * 1000 + n * 10 + k);
+        var w = new sbyte[n * k];
+        for (int i = 0; i < w.Length; i++) w[i] = extreme ? (rng.Next(4) == 0 ? (sbyte)127 : (sbyte)-128) : (sbyte)rng.Next(-128, 128);
+        using var packed = new PackedInt8Matrix();
+        fixed (sbyte* wp = w) packed.Pack(wp, n, k, k);
+        var a = new byte[m * packed.Kp];
+        for (int r = 0; r < m; r++)
+            for (int c = 0; c < k; c++) a[r * packed.Kp + c] = extreme ? (rng.Next(8) == 0 ? (byte)0 : (byte)255) : (byte)rng.Next(0, 256);
+        int[] Run(GemmInt8.TileKind kind)
+        {
+            var c = new int[m * n];
+            GemmInt8.ForcedTile = kind;
+            try
+            {
+                fixed (byte* ap = a) fixed (int* cp = c)
+                    GemmInt8.Run(m, n, ap, packed.Kp, packed, new RawAccumulators { C = cp, Ldc = n }, null);
+            }
+            finally { GemmInt8.ForcedTile = GemmInt8.TileKind.Auto; }
+            return c;
+        }
+        var want = new int[m * n];
+        for (int r = 0; r < m; r++)
+            for (int j = 0; j < n; j++)
+            {
+                int acc = 0;
+                for (int c = 0; c < k; c++) acc += a[r * packed.Kp + c] * w[j * k + c];
+                want[r * n + j] = acc;
+            }
+        Assert.Equal(want, Run(kind));
+    }
+
+    private unsafe struct RawAccumulators : IInt8Epilogue
+    {
+        public int* C;
+        public int Ldc;
+        public readonly bool NeedsRowSums => false;
+        public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
+        {
+            for (int r = 0; r < rows; r++)
+                for (int j = 0; j < cols; j++) C[(long)(m0 + r) * Ldc + n0 + j] = acc[r * 16 + j];
+        }
+    }
+
     /// <summary>AMX accumulators equal the scalar tile's on random shapes (M, N, K tails; threads).</summary>
     [Theory]
     [InlineData(1, 1, 1, 1)]

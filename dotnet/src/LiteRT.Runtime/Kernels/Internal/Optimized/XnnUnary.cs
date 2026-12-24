@@ -254,9 +254,6 @@ internal interface IXnnUnaryKernel
     static abstract Vector512<float> Avx512(Vector512<float> x, Vector512<float> p);
     /// <summary>The AVX2 + FMA3 tier (XNNPACK's fma3 / avx2 kernel).</summary>
     static abstract Vector256<float> Fma3(Vector256<float> x, Vector256<float> p);
-    /// <summary>True when the AVX-512 kernel computes every lane exactly like <see cref="Fma3"/> (then the 256-bit
-    /// form may be used on machines that prefer it); false for kernels with an AVX-512-specific algorithm.</summary>
-    static virtual bool Avx512SameAsFma3 => true;
     static virtual bool HasAvx => false;
     static virtual Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => throw new NotSupportedException();
     static virtual bool HasSse2 => false;
@@ -286,7 +283,9 @@ public static unsafe class XnnUnary
 
     private static Tier Select<TK>() where TK : IXnnUnaryKernel
     {
-        if (Avx512F.IsSupported && (Vector512.IsHardwareAccelerated || !TK.Avx512SameAsFma3)) return Tier.Avx512;
+        // XNNPACK takes its avx512f variant on every AVX-512 CPU (some differ from fma3 in a few lanes), also where .NET
+        // does not accelerate Vector512 (Simd512).
+        if (Simd512.IsSupported) return Tier.Avx512;
         if (Fma.IsSupported && Avx2.IsSupported) return Tier.Fma3;
         if (System.Runtime.Intrinsics.X86.Avx.IsSupported && TK.HasAvx) return Tier.Avx;
         if (System.Runtime.Intrinsics.X86.Sse2.IsSupported && TK.HasSse2) return Tier.Sse2;
@@ -592,7 +591,6 @@ public static unsafe class XnnUnary
         public static bool HasSse2 => true;
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
         // Lanes differ from fma3 only for non-positive, denormal or infinite inputs (vgetexpps vs the integer trick).
-        public static bool Avx512SameAsFma3 => false;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static TV Core<TS, TV>(TV vx) where TS : IXnnSimd<TV> where TV : struct
@@ -708,7 +706,6 @@ public static unsafe class XnnUnary
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasSse2 => true;
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
-        public static bool Avx512SameAsFma3 => false;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static TV Core<TS, TV>(TV vx) where TS : IXnnSimd<TV> where TV : struct =>
@@ -724,7 +721,6 @@ public static unsafe class XnnUnary
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasSse2 => true;
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
-        public static bool Avx512SameAsFma3 => false;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static TV Core<TS, TV>(TV vx) where TS : IXnnSimd<TV> where TV : struct
@@ -754,7 +750,6 @@ public static unsafe class XnnUnary
     private readonly struct SigmoidK : IXnnUnaryKernel
     {
         public static bool FlushInput => false;
-        public static bool Avx512SameAsFma3 => false;
 
         /// <summary>avx512f_rr2_lut32_p2_perm2_scalef_div: e = exp(-|x|) from a 32-entry 2^(k/32) table (vpermt2ps),
         /// a degree-2 polynomial and vscalefps; f = e / (e + 1), 1 - f for x &gt;= 0.</summary>
@@ -814,8 +809,6 @@ public static unsafe class XnnUnary
     // ---- elu (prescale = beta = 1, alpha from the op) ----
     private readonly struct EluK : IXnnUnaryKernel
     {
-        public static bool Avx512SameAsFma3 => false;
-
         /// <summary>avx512f_rr1_p6: expm1 via 2^n and a degree-6 polynomial, x for x &gt;= 0 (and NaN).</summary>
         public static Vector512<float> Avx512(Vector512<float> vx, Vector512<float> valpha)
         {
@@ -873,9 +866,6 @@ public static unsafe class XnnUnary
         // The blend variants multiply every lane with the sign bit set, so DAZ turns negative subnormals into -0 * s;
         // the compare variants (avx512f, neon) see them as zero and pass them through.
         public static bool FlushDenormals => false;
-        // The variants differ for negative subnormals (above), so the avx512f one is used whenever XNNPACK would pick
-        // it, also where .NET does not accelerate Vector512 (Skylake-X / Cascade Lake).
-        public static bool Avx512SameAsFma3 => false;
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> s) => System.Runtime.Intrinsics.X86.Avx.BlendVariable(x, Ftz(System.Runtime.Intrinsics.X86.Avx.Multiply(Ftz(x), s)), x);
         public static bool HasAvx => true;
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> s) => System.Runtime.Intrinsics.X86.Avx.BlendVariable(x, Ftz(System.Runtime.Intrinsics.X86.Avx.Multiply(Ftz(x), s)), x);

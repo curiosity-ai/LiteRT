@@ -95,7 +95,7 @@ public static unsafe class XnnDepthwise
             {
                 for (; ox < oxLo; ox++) Edge(a, inB, outRow, iy0, ox, tapIx, tapY, tapX, off, ix, taps, vl, vmin, vmax);
                 float* rowBase = inB + (long)iy0 * inW * inC;
-                bool k3s1 = Vector512.IsHardwareAccelerated && fh == 3 && fw == 3 && sw == 1 && dh == 1 && dw == 1 && colMajor;
+                bool k3s1 = Simd512.IsSupported && fh == 3 && fw == 3 && sw == 1 && dh == 1 && dw == 1 && colMajor;
                 if (k3s1 && oxHi - ox >= 4)
                 {
                     int blocks = (oxHi - ox) / 4;
@@ -122,7 +122,7 @@ public static unsafe class XnnDepthwise
         int taps, int c, float min, float max)
     {
         int ch = 0;
-        if (Vector512.IsHardwareAccelerated)
+        if (Simd512.IsSupported)
         {
             var lo = Vector512.Create(min);
             var hi = Vector512.Create(max);
@@ -384,7 +384,7 @@ public static unsafe class XnnDepthwise
         if (mult == 1)
         {
             int c = 0;
-            if (Vector512.IsHardwareAccelerated)
+            if (Simd512.IsSupported)
             {
                 var lo = Vector512.Create(min);
                 var hi = Vector512.Create(max);

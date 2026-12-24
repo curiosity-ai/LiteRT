@@ -113,7 +113,7 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
             int off = ZeroPoints[row] + 128;
             float* res = Result + (long)row * Ldc + n0;
             int* ar = acc + r * 16;
-            if (Vector512.IsHardwareAccelerated && cols == 16)
+            if (Simd512.IsSupported && cols == 16)
             {
                 var dot = Vector512.Load(ar) - Vector512.Load(RowSums + n0) * Vector512.Create(off);
                 var v = Vector512.ConvertToSingle(dot) * Vector512.Create(inv);

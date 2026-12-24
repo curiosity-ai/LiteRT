@@ -93,7 +93,7 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 - [x] Int8 GEMM (int8×int8→int32) with AVX-512 VNNI 8×16 micro-kernel + portable fallback;
       accumulators equal the reference kernel's (bit-exact)
 - [x] AVX-512 `MultiplyByQuantizedMultiplier` (bit-exact with scalar double rounding)
-- [x] AVX2-VNNI (256-bit), AVX2 (vpmaddwd) and 128-bit (SSE2 / AdvSimd pairwise-widening) int8 GEMM tiles;
+- [x] AVX-512BW (vpmaddwd, for AVX-512 CPUs without AVX-VNNI), AVX2-VNNI (256-bit), AVX2 (vpmaddwd) and 128-bit (SSE2 / AdvSimd pairwise-widening) int8 GEMM tiles;
       `SimdTierTests` checks every tile against the scalar one. Float SIMD paths use
       `MultiplyAddEstimate` (no software-emulated FMA on SSE-only CPUs) and Vector256 loops are
       guarded by `IsHardwareAccelerated` with Vector128 fallbacks. Suite passes on AVX-512, AVX2
@@ -833,14 +833,43 @@ Fixed on this host: float LEAKY_RELU used the fma3 (blend) variant where .NET do
 differs from XNNPACK's avx512f (compare) variant for negative subnormals (`xnn_f32_leaky_relu_1003`: 3 of 1003 values);
 it now declares `Avx512SameAsFma3 = false` like the other kernels whose variants differ.
 
-Two host-specific causes, both open:
-- [ ] .NET reports `Vector512.IsHardwareAccelerated = false` on Skylake-X / Cascade Lake (AVX-512 frequency
-  throttling), so `Gemm.Use512` and every `Vector512.IsHardwareAccelerated` path fall back to 256-bit kernels while
-  XNNPACK uses AVX-512. With `DOTNET_PreferredVectorBitWidth=512` float MobileNetV2 T=1 goes 17.2 -> 10.2 ms (XNNPACK
-  9.7). Decide on keying the kernels on `Avx512F.IsSupported` (or opting in to 512-bit vectors by default).
-- [ ] `AvxVnni.V512.IsSupported` is false without AVX-VNNI, so the int8 GEMM runs the AVX2 `vpmaddubsw` tile (3.3x
-  XNNPACK at T=1). Add an AVX-512BW `vpmaddubsw` / `vpmaddwd` tile (and check whether the runtime exposes
-  AVX512-VNNI alone).
+Two host-specific causes, both fixed (2026-12-24):
+- [x] .NET reports `Vector512.IsHardwareAccelerated = false` on Skylake-X / Cascade Lake (it only reports the
+  preferred vector width; AVX-512 frequency licences), so `Gemm.Use512` and every `Vector512.IsHardwareAccelerated`
+  path fell back to 256-bit kernels while XNNPACK uses AVX-512. `Vector512<T>` operations still compile to zmm code
+  there (checked in the JIT disassembly), and only the `DOTNET_PreferredVectorBitWidth` environment variable changes
+  the preference (no runtimeconfig / AppContext knob a library could set: tried `PreferredVectorBitWidth`,
+  `System.Runtime.PreferredVectorBitWidth`, `System.Runtime.Intrinsics.PreferredVectorBitWidth`). All 512-bit gates
+  now go through `Simd512.IsSupported` (Vector512 accelerated, or AVX-512 F/BW/DQ/VL), like XNNPACK's CPUID-based
+  avx512f / avx512skx selection; `XnnUnary` takes the avx512f variant on every AVX-512 CPU (the
+  `Avx512SameAsFma3` switch is gone). Outputs are bit-identical to `DOTNET_PreferredVectorBitWidth=512` on all 632
+  golden outputs except two that sum through `Vector<T>` / TensorPrimitives width (densify_fc, fp16_weights_cnn:
+  1-ulp float differences, not XNNPACK-matched paths), and identical to before on the 22 benchmark models; the 146
+  goldens with `output_xnnpack_*` reproduce bit for bit with this host's XNNPACK.
+- [x] `AvxVnni.V512.IsSupported` is false without AVX-VNNI, and .NET 11 has no class for AVX512-VNNI alone (checked
+  every `System.Runtime.Intrinsics.X86` class: `Avx10v1`, `AvxVnni(+V512)`, `AvxVnniInt8/16` all false here), so
+  `vpdpbusd zmm` is unreachable. New `TileKind.Bw512` int8 GEMM tile (AVX-512BW): A row blocks widened once to int16
+  (`WidenRows`), weights sign-extended per k-group, `vpmaddwd` + `vpaddd` (exact; `vpmaddubsw` would saturate), 8 / 4 / 1
+  row variants; `Int8GemmTileMatchesScalar` checks every tile's raw int32 accumulators against a scalar loop on
+  random shapes and on 255 / -128 extremes. It runs at ~40% of int8 MobileNetV2's time (perf); the rest of the gap to
+  XNNPACK is VNNI (4x the MACs per instruction).
+
+After (16 interleaved rounds, median of per-run medians, us; `base` = before this change):
+
+| Model | XNNPACK T=1 | base T=1 | port T=1 | XNNPACK T=2 | base T=2 | port T=2 | XNNPACK T=4 | base T=4 | port T=4 |
+|---|---|---|---|---|---|---|---|---|---|
+| mobilenet_v2 | 9797 | 16565 | 9714 | 8971 | 14742 | 8602 | 3848 | 7385 | 4442 |
+| mobilenet_v2_int8 | 6173 | 21728 | 11056 | 5335 | 19118 | 9986 | 2850 | 8935 | 5304 |
+| f_resnet50 | 17913 | 23703 | 17388 | 14589 | 18901 | 12732 | 5733 | 8151 | 6752 |
+| q_resnet50 | 4510 | 18043 | 7806 | 4134 | 14414 | 5734 | 2140 | 7963 | 3597 |
+| f_efficientnet_b0 | 5380 | 7919 | 5648 | 4327 | 5535 | 4571 | 2695 | 3989 | 2918 |
+| q_efficientnet_b0 | 3011 | 7374 | 4794 | 1658 | 3990 | 2713 | 1381 | 3827 | 2779 |
+| transformer | 15436 | 26620 | 16556 | 6416 | 11310 | 6864 | 4989 | 9315 | 5520 |
+
+Same 4-core Cascade Lake Xeon @ 2.8 GHz. Float is at parity with XNNPACK (0.87-1.18x); int8 went 2.4-4.0x -> 1.4-2.0x.
+- [ ] int8 on AVX-512 without a usable VNNI class: the remaining 1.4-2x is `vpmaddwd` + `vpaddd` (32 MACs per pair)
+  against XNNPACK's `vpdpbusd` (64 per instruction). Options: wait for .NET to expose AVX512-VNNI alone; pre-widen
+  weights to int16 at pack time (drops 2 of 34 port-0/5 uops per k-group, doubles weight traffic).
 
 ## Real LLM check (2026-12-23)
 

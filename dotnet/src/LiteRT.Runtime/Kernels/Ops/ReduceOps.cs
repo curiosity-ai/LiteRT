@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
@@ -271,7 +272,7 @@ public static unsafe class ReduceKernel
         ref float x = ref MemoryMarshal.GetReference(row);
         int n = row.Length, i = 0;
         Span<float> v = stackalloc float[16];
-        if (Vector512.IsHardwareAccelerated)
+        if (Simd512.IsSupported)
         {
             Vector512<float> acc0 = Vector512<float>.Zero, acc1 = Vector512<float>.Zero;
             for (; i + 32 <= n; i += 32)
@@ -490,7 +491,7 @@ public static unsafe class ReduceKernel
         ref float x = ref MemoryMarshal.GetReference(row);
         int n = row.Length, i = 0;
         Span<float> v = stackalloc float[16];
-        if (Vector512.IsHardwareAccelerated)
+        if (Simd512.IsSupported)
         {
             Vector512<float> a0 = default, a1 = default, a2 = default, a3 = default;
             for (; i + 64 <= n; i += 64)

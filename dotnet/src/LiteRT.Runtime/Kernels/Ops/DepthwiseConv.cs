@@ -9,6 +9,7 @@ using System.Runtime.Intrinsics;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using LiteRT.Runtime.Kernels.Internal;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
@@ -181,7 +182,7 @@ public static unsafe class DepthwiseConvKernel
         int inH = a.InH, inW = a.InW, inC = a.InC, fh = a.Fh, fw = a.Fw, outH = a.OutH, outW = a.OutW, outC = a.OutC;
         int sh = a.Sh, sw = a.Sw, dh = a.Dh, dw = a.Dw, padH = a.PadH, padW = a.PadW, dm = a.DepthMultiplier;
         float actMin = a.ActMin, actMax = a.ActMax;
-        bool v512 = Vector512.IsHardwareAccelerated;
+        bool v512 = Simd512.IsSupported;
         var lo512 = Vector512.Create(actMin); var hi512 = Vector512.Create(actMax);
         var lo256 = Vector256.Create(actMin); var hi256 = Vector256.Create(actMax);
         for (int r = start; r < end; r++)

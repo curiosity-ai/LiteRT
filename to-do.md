@@ -804,6 +804,43 @@ whose rows do not divide by the thread count (cross-core reads made the depthwis
 conv slower). Single-op timings (perf available via linux-tools: `perf record` with `DOTNET_PerfMapEnabled=1
 DOTNET_EnableWriteXorExecute=0`) put the 1x1 convs at parity with XNNPACK at T=1; the per-op epilogue
 (fp32 requantization, already XNNPACK's instruction sequence) is ~45% of a K=64 conv.
+Follow-up (2026-12-24): MEAN / SUM split across threads. int8 means over a contiguous block of leading axes (global
+pooling, squeeze-excite) of at least 64K elements sum row ranges per thread into int32 partials (AVX-512 only;
+integer sums, so bit-identical); float means / sums over non-last axes split their output columns into 16-wide blocks
+(same per-element addition order as before, register accumulation instead of a store and reload per row). In-process
+A/B at T=4 (40 rounds x 20 invokes, toggled), the 17 Mean ops of q/h/f_efficientnet_b0 took 76 -> 65, 111-139 ->
+99-127 and 105-115 -> 90-108 us per invoke; whole-model medians moved by under 1% (below this host's noise).
+Tried and reverted (2026-12-24): fusing a DEPTHWISE_CONV_2D with the 1x1 stride-1 CONV_2D that is the only reader of
+its output into one parallel dispatch per row band (each task ran its depthwise rows, then the pointwise GEMM of the
+same pixels; bit-identical to unfused, the pointwise output kept off the depthwise input in the arena plan). On the
+Sapphire Rapids host (AMX) in-process A/B medians had improved ~3% (int8 MobileNetV2 T=4 1394 -> 1349 and 1462 ->
+1407 us, T=2 ~2%, float ~1-2%), but on the Cascade Lake host below nearly every fused pair was slower than its two nodes
+unfused (int8 T=4 per-op sums 9588 -> 9719 us, float 7460 -> 7572; whole-model medians within +-1%): each band
+reads all of the pointwise weights while the unfused GEMM splits them, and without AMX that costs more than the
+saved fork-join. Not worth ~600 lines that only pay off on one host.
+
+### Cascade Lake host (2026-12-24)
+
+The VM moved to a 4-core Xeon @ 2.8 GHz, Cascade Lake (AVX-512F/BW/VNNI, no AMX, no AVX-VNNI). 16 interleaved
+rounds, median of per-run medians, us (XNNPACK = ai-edge-litert `OpResolverType.AUTO`):
+
+| Model | XNNPACK T=1 | port T=1 | XNNPACK T=2 | port T=2 | XNNPACK T=4 | port T=4 |
+|---|---|---|---|---|---|---|
+| mobilenet_v2 | 9673 | 16052 | 8807 | 13278 | 4471 | 7288 |
+| mobilenet_v2_int8 | 6226 | 20462 | 3399 | 11461 | 2762 | 9616 |
+
+Fixed on this host: float LEAKY_RELU used the fma3 (blend) variant where .NET does not accelerate Vector512, which
+differs from XNNPACK's avx512f (compare) variant for negative subnormals (`xnn_f32_leaky_relu_1003`: 3 of 1003 values);
+it now declares `Avx512SameAsFma3 = false` like the other kernels whose variants differ.
+
+Two host-specific causes, both open:
+- [ ] .NET reports `Vector512.IsHardwareAccelerated = false` on Skylake-X / Cascade Lake (AVX-512 frequency
+  throttling), so `Gemm.Use512` and every `Vector512.IsHardwareAccelerated` path fall back to 256-bit kernels while
+  XNNPACK uses AVX-512. With `DOTNET_PreferredVectorBitWidth=512` float MobileNetV2 T=1 goes 17.2 -> 10.2 ms (XNNPACK
+  9.7). Decide on keying the kernels on `Avx512F.IsSupported` (or opting in to 512-bit vectors by default).
+- [ ] `AvxVnni.V512.IsSupported` is false without AVX-VNNI, so the int8 GEMM runs the AVX2 `vpmaddubsw` tile (3.3x
+  XNNPACK at T=1). Add an AVX-512BW `vpmaddubsw` / `vpmaddwd` tile (and check whether the runtime exposes
+  AVX512-VNNI alone).
 
 ## Real LLM check (2026-12-23)
 

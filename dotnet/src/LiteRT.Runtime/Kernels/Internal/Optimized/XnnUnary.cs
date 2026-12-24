@@ -873,6 +873,9 @@ public static unsafe class XnnUnary
         // The blend variants multiply every lane with the sign bit set, so DAZ turns negative subnormals into -0 * s;
         // the compare variants (avx512f, neon) see them as zero and pass them through.
         public static bool FlushDenormals => false;
+        // The variants differ for negative subnormals (above), so the avx512f one is used whenever XNNPACK would pick
+        // it, also where .NET does not accelerate Vector512 (Skylake-X / Cascade Lake).
+        public static bool Avx512SameAsFma3 => false;
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> s) => System.Runtime.Intrinsics.X86.Avx.BlendVariable(x, Ftz(System.Runtime.Intrinsics.X86.Avx.Multiply(Ftz(x), s)), x);
         public static bool HasAvx => true;
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> s) => System.Runtime.Intrinsics.X86.Avx.BlendVariable(x, Ftz(System.Runtime.Intrinsics.X86.Avx.Multiply(Ftz(x), s)), x);

@@ -2592,12 +2592,182 @@ internal static unsafe class QuantMean
         return true;
     }
 
+    /// <summary>reference_ops::QuantizedMeanOrSum's multiplier for a mean over <paramref name="n"/> elements (unchanged
+    /// for a sum).</summary>
+    private static (int Mult, int Shift) MeanScale(int outputMultiplier, int outputShift, long n, bool computeSum)
+    {
+        if (computeSum) return (outputMultiplier, outputShift);
+        int shift = 63 - System.Numerics.BitOperations.LeadingZeroCount((ulong)n);
+        shift = Math.Min(shift, 32);
+        shift = Math.Min(shift, 31 + outputShift);
+        return ((int)(((long)outputMultiplier << shift) / n), outputShift - shift);
+    }
+
+    /// <summary>Requantizes int32 sums [o0, o1) into int8 outputs (the stage of <see cref="Eval"/>).</summary>
+    private static void RequantizeInt8(int* ts, sbyte* dst, long o0, long o1, int mult, int sh, int inZp, long n, int outZp, int kMin, int kMax)
+    {
+        long o = o0;
+        if (Requantize.IsSupported)
+        {
+            var q = Requantize.Prepare(Vector512.Create(mult), Vector512.Create(sh > 0 ? sh : 0), Vector512.Create(sh > 0 ? 0 : -sh));
+            var zpN = Vector512.Create(unchecked((int)(inZp * n)));
+            var vzp = Vector512.Create(outZp);
+            var vmin = Vector512.Create(kMin);
+            var vmax = Vector512.Create(kMax);
+            for (; o <= o1 - 16; o += 16)
+            {
+                var v = Requantize.Apply(Vector512.Load(ts + o) - zpN, in q) + vzp;
+                Requantize.StoreInt8(dst + o, Vector512.Min(Vector512.Max(v, vmin), vmax));
+            }
+        }
+        for (; o < o1; o++)
+        {
+            int shifted = unchecked((int)(ts[o] - inZp * n));
+            int v = MultiplyByQuantizedMultiplier(shifted, mult, sh) + outZp;
+            dst[o] = (sbyte)Math.Min(Math.Max(v, kMin), kMax);
+        }
+    }
+
+    /// <summary>
+    /// acc[c] (= or +=) Σ_j x[j·ld + c] for columns c &lt; n over rows [0, rows), with int32 accumulators in registers
+    /// (64 columns per pass over the rows); integer sums, so any order gives the same result.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SumColumns(sbyte* x, long rows, long ld, int n, int* acc, bool add)
+    {
+        int c = 0;
+        if (Avx512F.IsSupported)
+        {
+            for (; c <= n - 64; c += 64)
+            {
+                Vector512<int> a0 = default, a1 = default, a2 = default, a3 = default;
+                sbyte* p = x + c;
+                for (long j = 0; j < rows; j++, p += ld)
+                {
+                    a0 += Avx512F.ConvertToVector512Int32(Vector128.Load(p));
+                    a1 += Avx512F.ConvertToVector512Int32(Vector128.Load(p + 16));
+                    a2 += Avx512F.ConvertToVector512Int32(Vector128.Load(p + 32));
+                    a3 += Avx512F.ConvertToVector512Int32(Vector128.Load(p + 48));
+                }
+                if (add) { a0 += Vector512.Load(acc + c); a1 += Vector512.Load(acc + c + 16); a2 += Vector512.Load(acc + c + 32); a3 += Vector512.Load(acc + c + 48); }
+                a0.Store(acc + c); a1.Store(acc + c + 16); a2.Store(acc + c + 32); a3.Store(acc + c + 48);
+            }
+            for (; c <= n - 16; c += 16)
+            {
+                Vector512<int> a0 = default, a1 = default;
+                sbyte* p = x + c;
+                long j = 0;
+                for (; j + 1 < rows; j += 2, p += 2 * ld)
+                {
+                    a0 += Avx512F.ConvertToVector512Int32(Vector128.Load(p));
+                    a1 += Avx512F.ConvertToVector512Int32(Vector128.Load(p + ld));
+                }
+                if (j < rows) a0 += Avx512F.ConvertToVector512Int32(Vector128.Load(p));
+                a0 += a1;
+                if (add) a0 += Vector512.Load(acc + c);
+                a0.Store(acc + c);
+            }
+        }
+        for (; c < n; c++)
+        {
+            int sum = 0;
+            sbyte* p = x + c;
+            for (long j = 0; j < rows; j++, p += ld) sum += *p;
+            acc[c] = add ? acc[c] + sum : sum;
+        }
+    }
+
+    private struct RowsTask : IRangeTask
+    {
+        public sbyte* X;
+        public long Rows, Inner;
+        /// <summary>Per-task partial sums [Tasks, Inner].</summary>
+        public int* Partial;
+        public int Tasks;
+        public readonly void Run(long start, long end)
+        {
+            for (long t = start; t < end; t++)
+            {
+                long r0 = Rows * t / Tasks, r1 = Rows * (t + 1) / Tasks;
+                SumColumns(X + r0 * Inner, r1 - r0, Inner, (int)Inner, Partial + t * Inner, add: false);
+            }
+        }
+    }
+
+    [ThreadStatic] private static int[]? _partialSums;
+
+    /// <summary>A/B measurements: run int8 and float MEAN / SUM single-threaded.</summary>
+    internal static bool DisableParallel;
+
+    /// <summary>
+    /// int8 MEAN / SUM of [R, inner] over R (e.g. a global average pool of an NHWC image) across the backend's threads:
+    /// each task sums a contiguous range of rows (the rows the row-split kernel before it wrote on that core) into
+    /// partial sums that the caller adds and requantizes. Port note: upstream's kernel is single-threaded; the int32
+    /// sums (wrapping addition, any order) and the per-output requantization are the same, so the outputs are too.
+    /// Only from 64K elements: at T=4 the smaller squeeze-excite means of q_efficientnet_b0 (192x192 input; 17-35K
+    /// elements) went 2 -> 5 us, its 48x48x32 and 24x24x144 ones (74-83K) 12 -> 4 us.
+    /// </summary>
+    private static bool TryEvalRowsParallel(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier,
+        int outputShift, bool computeSum, CpuBackendContext ctx)
+    {
+        int threads = ctx.EffectiveNumThreads;
+        // AVX-512 only (SumColumns' vector path; its scalar column loop is slower than the serial kernel).
+        if (threads <= 1 || !Avx512F.IsSupported || input.Type != TfLiteType.Int8 || output.Type != TfLiteType.Int8 || axes.Count == 0)
+            return false;
+        int rank = input.Dims.Length;
+        // The reduced axes must be one contiguous block ending before the last axis, with only size-1 axes before
+        // them: the input is then [R, inner] and the output [inner].
+        int lo = rank, hi = -1;
+        foreach (int a0 in axes)
+        {
+            int a = a0 < 0 ? a0 + rank : a0;
+            lo = Math.Min(lo, a);
+            hi = Math.Max(hi, a);
+        }
+        if (hi >= rank - 1 || lo < 0 || axes.Count != hi - lo + 1) return false;
+        long r = 1, inner = 1;
+        for (int d = 0; d < lo; d++) if (input.Dims[d] != 1) return false;
+        for (int d = lo; d <= hi; d++)
+        {
+            bool reduced = false;
+            foreach (int a0 in axes) if ((a0 < 0 ? a0 + rank : a0) == d) reduced = true;
+            if (!reduced) return false;
+            r *= input.Dims[d];
+        }
+        for (int d = hi + 1; d < rank; d++) inner *= input.Dims[d];
+        if (r == 0 || r * inner < 1 << 16 || inner > 1 << 20) return false;
+        var (mult, sh) = MeanScale(outputMultiplier, outputShift, r, computeSum);
+        var (kMin, kMax) = QuantRange.Of(output.Type);
+        var task = new RowsTask { X = (sbyte*)input.Data, Rows = r, Inner = inner };
+        int tasks = (int)Math.Min(threads, r);
+        if (tasks < 2) return false;
+        long need = tasks * inner;
+        if (_partialSums == null || _partialSums.Length < need) _partialSums = new int[need];
+        fixed (int* part = _partialSums)
+        {
+            task.Partial = part;
+            task.Tasks = tasks;
+            ctx.ExecuteRanges(tasks, tasks, ref task);
+            for (int t = 1; t < tasks; t++)
+            {
+                int* src = part + t * inner;
+                long c = 0;
+                if (Avx512F.IsSupported)
+                    for (; c <= inner - 16; c += 16) (Vector512.Load(part + c) + Vector512.Load(src + c)).Store(part + c);
+                for (; c < inner; c++) part[c] += src[c];
+            }
+            RequantizeInt8(part, (sbyte*)output.Data, 0, inner, mult, sh, input.Params.ZeroPoint, r, output.Params.ZeroPoint, kMin, kMax);
+        }
+        return true;
+    }
+
     /// <summary>Port of reference_ops::QuantizedMeanOrSum (compute_sum=false).</summary>
     public static void Eval(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier, int outputShift,
-        bool computeSum = false)
+        bool computeSum = false, CpuBackendContext? ctx = null)
     {
         var (kMin, kMax) = QuantRange.Of(output.Type);
         long numOutputs = output.NumElements;
+        if (ctx != null && !DisableParallel && TryEvalRowsParallel(input, output, axes, outputMultiplier, outputShift, computeSum, ctx)) return;
         if (_tempSum == null || _tempSum.Length < Math.Max(numOutputs, 1)) _tempSum = new int[Math.Max(numOutputs, 1)];
         var tempSum = _tempSum;
         Array.Clear(tempSum, 0, (int)Math.Max(numOutputs, 1));

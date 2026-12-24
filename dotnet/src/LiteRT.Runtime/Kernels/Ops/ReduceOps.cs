@@ -126,7 +126,7 @@ public static unsafe class ReduceKernel
             input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
         {
             var rd = (ReduceOpData)n.UserData!;
-            QuantMean.Eval(input, output, resolved, rd.MeanMultiplier, rd.MeanShift, computeSum: type == ReduceType.Sum);
+            QuantMean.Eval(input, output, resolved, rd.MeanMultiplier, rd.MeanShift, computeSum: type == ReduceType.Sum, c.CpuBackendContext);
             return TfLiteStatus.Ok;
         }
         if (type == ReduceType.Prod && input.Quantization.Type != TfLiteQuantizationType.NoQuantization &&
@@ -593,24 +593,91 @@ public static unsafe class ReduceKernel
             else rows.Run(0, outer);
             return true;
         }
-        int n = (int)inner;
-        for (long o = 0; o < outer; o++)
-        {
-            var dst = new Span<float>(outp + o * n, n);
-            new ReadOnlySpan<float>(inp + o * red * n, n).CopyTo(dst);
-            for (long r = 1; r < red; r++)
-            {
-                var src = new ReadOnlySpan<float>(inp + (o * red + r) * n, n);
-                switch (type)
-                {
-                    case ReduceType.Max: System.Numerics.Tensors.TensorPrimitives.Max(dst, src, dst); break;
-                    case ReduceType.Min: System.Numerics.Tensors.TensorPrimitives.Min(dst, src, dst); break;
-                    default: System.Numerics.Tensors.TensorPrimitives.Add(dst, src, dst); break;
-                }
-            }
-            if (type == ReduceType.Mean) System.Numerics.Tensors.TensorPrimitives.Divide(dst, (float)red, dst);
-        }
+        var cols = new InnerColumns { In = inp, Out = outp, Outer = outer, Red = red, N = inner, Type = type };
+        long blocks = (inner + 15) / 16;
+        int nt = ctx?.EffectiveNumThreads ?? 1;
+        // Port note: upstream's reduction is single-threaded. Every output is computed by the same per-element sequence
+        // whichever 16-column block holds it, so splitting the columns across threads leaves the results unchanged.
+        if (nt > 1 && !QuantMean.DisableParallel && blocks >= 4 && outer * red * inner >= 1 << 14) ctx!.ExecuteRanges((int)Math.Min(nt, blocks), blocks, ref cols);
+        else cols.Run(0, blocks);
         return true;
+    }
+
+    /// <summary>
+    /// dst[c] = ((x[0, c] + x[1, c]) + ...) + x[rows - 1, c] (divided by rows for a mean) for c &lt; n, rows of stride
+    /// <paramref name="ld"/>: the per-element sequence of the row-by-row TensorPrimitives.Add loop, with the running
+    /// sums of up to 4 vectors of columns in registers instead of a store and reload per row.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SumColumns(float* x, long rows, long ld, int n, float* dst, bool mean)
+    {
+        int w = Vector<float>.Count, c = 0;
+        float red = rows;
+        var vred = new Vector<float>(red);
+        if (Vector.IsHardwareAccelerated)
+        {
+            for (; c <= n - 4 * w; c += 4 * w)
+            {
+                float* p = x + c;
+                var a0 = Vector.Load(p); var a1 = Vector.Load(p + w); var a2 = Vector.Load(p + 2 * w); var a3 = Vector.Load(p + 3 * w);
+                for (long j = 1; j < rows; j++)
+                {
+                    p += ld;
+                    a0 += Vector.Load(p); a1 += Vector.Load(p + w); a2 += Vector.Load(p + 2 * w); a3 += Vector.Load(p + 3 * w);
+                }
+                if (mean) { a0 /= vred; a1 /= vred; a2 /= vred; a3 /= vred; }
+                a0.Store(dst + c); a1.Store(dst + c + w); a2.Store(dst + c + 2 * w); a3.Store(dst + c + 3 * w);
+            }
+            for (; c <= n - w; c += w)
+            {
+                float* p = x + c;
+                var a0 = Vector.Load(p);
+                for (long j = 1; j < rows; j++) { p += ld; a0 += Vector.Load(p); }
+                if (mean) a0 /= vred;
+                a0.Store(dst + c);
+            }
+        }
+        for (; c < n; c++)
+        {
+            float* p = x + c;
+            float a = *p;
+            for (long j = 1; j < rows; j++) { p += ld; a += *p; }
+            dst[c] = mean ? a / red : a;
+        }
+    }
+
+    /// <summary>Reduction of [outer, red, n] over red, for the outputs in 16-column blocks [start, end).</summary>
+    private struct InnerColumns : IRangeTask
+    {
+        public float* In, Out;
+        public long Outer, Red, N;
+        public ReduceType Type;
+        public readonly void Run(long start, long end)
+        {
+            long c0 = start * 16, c1 = Math.Min(end * 16, N);
+            int n = (int)(c1 - c0);
+            if (Type is ReduceType.Sum or ReduceType.Mean)
+            {
+                for (long o = 0; o < Outer; o++) SumColumns(In + o * Red * N + c0, Red, N, n, Out + o * N + c0, Type == ReduceType.Mean);
+                return;
+            }
+            for (long o = 0; o < Outer; o++)
+            {
+                var dst = new Span<float>(Out + o * N + c0, n);
+                new ReadOnlySpan<float>(In + o * Red * N + c0, n).CopyTo(dst);
+                for (long r = 1; r < Red; r++)
+                {
+                    var src = new ReadOnlySpan<float>(In + (o * Red + r) * N + c0, n);
+                    switch (Type)
+                    {
+                        case ReduceType.Max: System.Numerics.Tensors.TensorPrimitives.Max(dst, src, dst); break;
+                        case ReduceType.Min: System.Numerics.Tensors.TensorPrimitives.Min(dst, src, dst); break;
+                        default: System.Numerics.Tensors.TensorPrimitives.Add(dst, src, dst); break;
+                    }
+                }
+                if (Type == ReduceType.Mean) System.Numerics.Tensors.TensorPrimitives.Divide(dst, (float)Red, dst);
+            }
+        }
     }
 
     private static void ReduceBool(TfLiteTensor input, TfLiteTensor output, List<int> axes, ReduceType type)

@@ -318,6 +318,10 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       XNNPACK; FP16 bit for bit). `magic_number_composite.tflite` now matches upstream's CompiledModel output directly.
       Not ported: FORCE_FP16 (no such delegate flag in the port; its 3 test cases), FP16 odml.swiglu (XNNPACK's f16
       sigmoid / GELU kernels; the decomposition runs).
+- [x] FLOAT16 SUB / DIV / RELU in the default mode (2026-12-24, for LiteRT-LM's LiteRtLogitMaskRunner graphs): the
+      builtin kernels have no 16-bit path, XNNPACK runs them (f16 -> f32 op -> f16; fused activations clamp with
+      maxps / minps). `HalfDispatch.WithXnnHalf`; exact mode keeps the builtin refusal. Golden `xnn_f16/binary_unary`
+      (`tools/golden/make_xnn_f16_golden.py`, the wheel's AUTO path, special values), `XnnFloat16OpsTests` bit for bit.
 - [ ] XNNPACK's `odml.scaled_dot_product_attention` lowering (VisitDotAttentionNode: a fused attention subgraph; the
       port runs the decomposition)
 - [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /

@@ -146,6 +146,24 @@ internal static unsafe class HalfDispatch
     /// Uses <paramref name="prepare"/> / <paramref name="eval"/> when input 0 is Float16 / BFloat16, else the
     /// original kernel. The original Init runs as usual (its OpData is left untouched on the half path).
     /// </summary>
+    /// <summary>
+    /// Like <see cref="WithHalf"/> for ops whose builtin kernels reject 16-bit floats but which XNNPACK (upstream's
+    /// default CPU path) runs on FLOAT16 tensors: the 16-bit kernels run in the default mode only; exact mode keeps the
+    /// builtin kernel (and its error).
+    /// </summary>
+    public static TfLiteRegistration WithXnnHalf(TfLiteRegistration reg, Func<TfLiteContext, TfLiteNode, TfLiteStatus> prepare,
+        Func<TfLiteContext, TfLiteNode, TfLiteStatus> eval)
+    {
+        var r = reg.Clone();
+        var basePrepare = reg.Prepare;
+        var baseInvoke = reg.Invoke!;
+        static bool Xnn(TfLiteContext c, TfLiteNode n) =>
+            GetInput(c, n, 0).Type == TfLiteType.Float16 && !c.CpuBackendContext.ExactRequantization;
+        r.Prepare = (c, n) => Xnn(c, n) ? prepare(c, n) : basePrepare?.Invoke(c, n) ?? TfLiteStatus.Ok;
+        r.Invoke = (c, n) => Xnn(c, n) ? eval(c, n) : baseInvoke(c, n);
+        return r;
+    }
+
     public static TfLiteRegistration WithHalf(TfLiteRegistration reg, Func<TfLiteContext, TfLiteNode, TfLiteStatus> prepare,
         Func<TfLiteContext, TfLiteNode, TfLiteStatus> eval)
     {
@@ -379,12 +397,21 @@ internal static unsafe class HalfKernels
         public bool Bf;
         public delegate*<float, float, float> F;
         public float Min, Max;
+        public bool Xnn;
         public void Run(long i, long ia, long ib)
         {
             float v = F(HalfUtil.ToFloat(A[ia], Bf), HalfUtil.ToFloat(B[ib], Bf));
             // Round to the 16-bit format first, then clamp (both bounds are representable).
             v = HalfUtil.Round(v, Bf);
-            O[i] = HalfUtil.FromFloat(Math.Min(Math.Max(v, Min), Max), Bf);
+            // XNNPACK clamps (only with a fused activation; otherwise it runs the kernel without min / max) with maxps /
+            // minps (a > b ? a : b, a < b ? a : b), which turns NaN into the lower bound.
+            if (Xnn)
+            {
+                if (Min != float.NegativeInfinity || Max != float.PositiveInfinity)
+                    v = (v > Min ? v : Min) is var lo && lo < Max ? lo : Max;
+            }
+            else v = Math.Min(Math.Max(v, Min), Max);
+            O[i] = HalfUtil.FromFloat(v, Bf);
         }
     }
 
@@ -397,7 +424,8 @@ internal static unsafe class HalfKernels
         public void Run(long i, long ia, long ib) => O[i] = F(HalfUtil.ToFloat(A[ia], Bf), HalfUtil.ToFloat(B[ib], Bf)) ? (byte)1 : (byte)0;
     }
 
-    private static TfLiteStatus Binary(TfLiteContext c, TfLiteNode n, delegate*<float, float, float> f, TfLiteFusedActivation act)
+    private static TfLiteStatus Binary(TfLiteContext c, TfLiteNode n, delegate*<float, float, float> f, TfLiteFusedActivation act,
+        bool xnn = false)
     {
         var a = GetInput(c, n, 0);
         var b = GetInput(c, n, 1);
@@ -412,13 +440,13 @@ internal static unsafe class HalfKernels
             case TfLiteFusedActivation.ReluN1To1: min = -1; max = 1; break;
             default: throw new TfLiteException($"Unsupported activation for {a.Type.GetName()}.");
         }
-        if (act == TfLiteFusedActivation.None)
+        if (act == TfLiteFusedActivation.None && !xnn)
         {
             // CalculateActivationRange<half>: numeric_limits lowest / max (no clamping of finite values).
             min = bf ? HalfUtil.BF16ToFloat(0xFF7F) : (float)Half.MinValue;
             max = bf ? HalfUtil.BF16ToFloat(0x7F7F) : (float)Half.MaxValue;
         }
-        var body = new BinaryBody { A = (ushort*)a.Data, B = (ushort*)b.Data, O = (ushort*)output.Data, Bf = bf, F = f, Min = min, Max = max };
+        var body = new BinaryBody { A = (ushort*)a.Data, B = (ushort*)b.Data, O = (ushort*)output.Data, Bf = bf, F = f, Min = min, Max = max, Xnn = xnn };
         Broadcast(output.Dims, a.Dims, b.Dims, ref body);
         return TfLiteStatus.Ok;
     }
@@ -439,6 +467,41 @@ internal static unsafe class HalfKernels
     {
         EnsureMsg(GetInput(c, n, 0).Type == TfLiteType.Float16, "MUL supports FLOAT16 but not BFLOAT16.");
         return Binary(c, n, &MulH, ((TfLiteMulParams)n.BuiltinData!).Activation);
+    }
+
+    // XNNPACK's f16 kernels for ops whose builtin kernels have no 16-bit path (SUB, DIV, RELU; see
+    // HalfDispatch.WithXnnHalf): f16 -> f32, the f32 operation, f32 -> f16 (round to nearest even; for + - * / the
+    // double rounding gives the correctly rounded half), clamped only by a fused activation.
+    private static float SubH(float a, float b) => a - b;
+    private static float DivH(float a, float b) => a / b;
+
+    public static TfLiteStatus PrepareXnnBinary(TfLiteContext c, TfLiteNode n)
+    {
+        EnsureMsg(GetInput(c, n, 0).Type == TfLiteType.Float16, "Only FLOAT16 has XNNPACK's 16-bit path.");
+        return PrepareBinary(c, n);
+    }
+
+    public static TfLiteStatus PrepareXnnUnary(TfLiteContext c, TfLiteNode n)
+    {
+        EnsureMsg(GetInput(c, n, 0).Type == TfLiteType.Float16, "Only FLOAT16 has XNNPACK's 16-bit path.");
+        return PrepareUnary(c, n);
+    }
+
+    public static TfLiteStatus SubXnn(TfLiteContext c, TfLiteNode n) =>
+        Binary(c, n, &SubH, ((TfLiteSubParams)n.BuiltinData!).Activation, xnn: true);
+
+    public static TfLiteStatus DivXnn(TfLiteContext c, TfLiteNode n) =>
+        Binary(c, n, &DivH, ((TfLiteDivParams)n.BuiltinData!).Activation, xnn: true);
+
+    /// <summary>RELU as XNNPACK's f16 clamp to [0, +inf): x > 0 ? x : +0 (NaN and -0 give +0).</summary>
+    public static TfLiteStatus ReluXnn(TfLiteContext c, TfLiteNode n)
+    {
+        var input = GetInput(c, n, 0);
+        var output = GetOutput(c, n, 0);
+        ushort* x = (ushort*)input.Data, y = (ushort*)output.Data;
+        long count = input.NumElements;
+        for (long i = 0; i < count; i++) y[i] = HalfUtil.ToFloat(x[i], false) > 0 ? x[i] : (ushort)0;
+        return TfLiteStatus.Ok;
     }
 
     // maximum_minimum.cc: TFLiteOperation<half, MaximumOp>: op(a, b) = a > b ? a : b (MinimumOp: a < b ? a : b),

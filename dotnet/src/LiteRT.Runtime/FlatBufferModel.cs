@@ -7,8 +7,9 @@ using LiteRT.Schema.Tflite;
 namespace LiteRT.Runtime;
 
 /// <summary>
-/// An immutable .tflite model held in unmanaged memory (either memory-mapped from a file or a
-/// 64-byte aligned copy), so constant tensors can point directly at their buffers.
+/// A .tflite model held in unmanaged memory (either memory-mapped copy-on-write from a file or a 64-byte aligned copy),
+/// so constant tensors can point directly at their buffers. Only the magic number replacement of the LiteRT
+/// CompiledModel writes to it.
 /// </summary>
 public sealed unsafe class FlatBufferModel : IDisposable
 {
@@ -37,11 +38,27 @@ public sealed unsafe class FlatBufferModel : IDisposable
         var info = new FileInfo(path);
         if (!info.Exists) throw new FileNotFoundException("Model file not found.", path);
         var mmf = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-        var view = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        var view = CreateCopyOnWriteView(mmf, 0, 0);
         byte* p = null;
         view.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
         p += view.PointerOffset;
         return new FlatBufferModel(p, info.Length, mmf, view, false);
+    }
+
+    // Port note: the file is mapped copy-on-write (pages are shared with the page cache until written to), like
+    // LiteRT's model loading: the magic number replacement of the LiteRT CompiledModel writes the new shapes into the
+    // model's flatbuffer in place (litert/runtime/magic_number_utils.cc). The file itself is never written.
+    private static MemoryMappedViewAccessor CreateCopyOnWriteView(MemoryMappedFile mmf, long offset, long length)
+    {
+        try
+        {
+            return mmf.CreateViewAccessor(offset, length, MemoryMappedFileAccess.CopyOnWrite);
+        }
+        catch
+        {
+            mmf.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -56,7 +73,7 @@ public sealed unsafe class FlatBufferModel : IDisposable
         if (offset < 0 || length < 0 || offset > info.Length || length > info.Length - offset)
             throw new ArgumentOutOfRangeException(nameof(offset), $"The range [{offset}, {offset + length}) is outside the {info.Length}-byte file.");
         var mmf = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-        var view = mmf.CreateViewAccessor(offset, length, MemoryMappedFileAccess.Read);
+        var view = CreateCopyOnWriteView(mmf, offset, length);
         byte* p = null;
         view.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
         p += view.PointerOffset;

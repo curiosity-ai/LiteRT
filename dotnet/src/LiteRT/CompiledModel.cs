@@ -35,6 +35,9 @@ public sealed unsafe class CompiledModel : IDisposable
         bool wantGpu = (acc & HardwareAccelerator.Gpu) != 0, cpuFallback = (acc & HardwareAccelerator.Cpu) != 0 || acc == HardwareAccelerator.None;
         if (wantGpu && options.Gpu.BufferStorageType == GpuOptions.StorageType.Texture2D)
             throw new LiteRtException(LiteRtStatus.ErrorUnsupported, "GPU texture storage is not implemented; use buffers.");
+        // Port of InitializeModel's ReplaceMagicNumbersIfAny: the magic numbers of the environment's configs are
+        // replaced in the model's flatbuffer before the interpreter is built from it.
+        MagicNumberUtils.ReplaceMagicNumbersIfAny(env, model);
         try
         {
             var resolver = new BuiltinOpResolver();

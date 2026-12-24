@@ -278,6 +278,23 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       `FlatBufferModel.BuildFromBuffer` / `VerifyAndBuildFromBuffer(byte*, long)` on caller-owned memory (no copy).
       Tests: `CompiledModelTests.DuplicatedTensorBuffersShareTheUnderlyingBuffer`, `SignatureQueriesByKey`,
       `FlatBufferModelFromCallerOwnedBuffer`
+- [x] Environment options and magic numbers (2026-12-24, for LiteRT-LM's MagicNumberConfigsHelper):
+      `EnvironmentOptions` (all `LiteRtEnvOptionTag` tags, `GetOption` / `TryGetOption`), `Environment.Create(options)`
+      / `GetOptions` (first value per tag, RuntimeAbiVersion refused), `MagicNumberConfig(s)` /
+      `MagicNumberVerification(s)` (+ `Create(n)` of litert_magic_number_options.h); port of
+      litert/runtime/magic_number_utils.cc (`MagicNumberUtils.ReplaceMagicNumbersIfAny`, run by `CompiledModel.Create`
+      like InitializeModel: tensor dims, RESHAPE / FILL / BROADCAST_TO / RANGE / SLICE shape parameters, composite
+      decompositions and `odml.cache_update` attributes (minimal FlexBuffers reader / MutateInt), written to the model's
+      flatbuffer in place; then the same / superset verifications against the test signatures). Model files are now
+      mapped copy-on-write for that. Tests (`MagicNumberUtilsTests`): the ReplaceMagicNumbersIfAny / TargetIsNotReplacedAgain
+      / GetMagicNumberReplacements cases of magic_number_utils_test.cc on upstream's `model_magic_test.tflite` (same
+      counts, e.g. 3206 values), and upstream's CompiledModel with magic numbers (`tools/golden/make_magic_number_golden.py`
+      drives the ai-edge-litert wheel's C API with ctypes): shapes of every signature after the replacement and the
+      prefill / decode outputs (XNNPACK, 1e-4) on `model_magic_test.tflite`, shapes on `magic_number_composite.tflite`
+      (whose odml.rms_norm XNNPACK runs natively; the output is checked against the decomposition)
+- [ ] `ComputeMagicNumberOverrides` and the shape specializations built on it (shape_specialization_utils.cc, the
+      `shape_specializations` compiler options, litert_compiled_model_shape_specialization_test)
+- [ ] XNNPACK's native `odml.rms_norm` composite (the port runs the decomposition)
 - [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /
       Run / Destroy over host-memory views of the tensors); upstream's `litert_custom_op_test` models in `tests/testdata`
 - [x] End-to-end golden models: small CNN, MLP, attention block (float / int8); MobileNetV2-style int8 network
@@ -976,6 +993,9 @@ transformer thread scaling. Benchmarks need warm-up (tiered JIT): the tool now w
   `CompiledModel.Run` binds 64-byte aligned buffers zero-copy and copies the others.
 - RFFT2D uses a radix-2 double-precision FFT instead of Ooura's `rdft2d` (third_party/fft2d, not in this
   repository); both compute in double and cast to float.
+- Model files are memory-mapped copy-on-write (pages stay shared with the page cache until the magic number
+  replacement writes to them); upstream's Windows path additionally keeps the unwritten pages of GPU / NPU models
+  read-only to save commit charge (`KeepModelBufferReadOnlyUntilWritten`), which the port does not do.
 - Unseeded random ops (seed = seed2 = 0) draw their seeds from .NET's `Random` rather than `std::mt19937_64`.
 - UNIQUE uses a hash map instead of `std::map` (only lookups are needed; identical results).
 - Hybrid input quantization follows the repository source, `TfLiteRound(offset + v * inv)`

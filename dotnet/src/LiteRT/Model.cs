@@ -131,5 +131,11 @@ public sealed class Model : IDisposable
         return new RankedTensorType((ElementType)TfLiteTypeExtensions.FromSchema(t.Type), new Layout(t.Shape.ToArray()));
     }
 
+    /// <summary>Port of <c>LiteRtModelT::FlatbufferModified</c>: whether the magic number replacement of a compiled
+    /// model wrote to the model's flatbuffer (its shapes then differ from the file's).</summary>
+    internal bool FlatbufferModified { get; private set; }
+
+    internal void MarkFlatbufferModified() => FlatbufferModified = true;
+
     public void Dispose() => FlatBuffer.Dispose();
 }

@@ -17,5 +17,8 @@
   <ItemGroup>
     <None Include="../golden/**" LinkBase="golden" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../testdata/**" LinkBase="testdata" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Upstream's magic number test models (litert/test/testdata). -->
+    <None Include="../../../litert/test/testdata/model_magic_test.tflite;../../../litert/test/testdata/magic_number_composite.tflite"
+          LinkBase="testdata/upstream" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

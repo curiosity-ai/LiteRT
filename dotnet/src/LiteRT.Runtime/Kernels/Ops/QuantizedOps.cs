@@ -1642,22 +1642,51 @@ internal static unsafe class QuantConv
     {
         sbyte* inB = a.In;
         int inH = a.InH, inW = a.InW, inC = a.InC, fc = a.Fc, fh = a.Fh, fw = a.Fw, kp = a.Kp, kg = a.Kg;
-        for (int r = 0; r < count; r++)
+        int n = fw * fc;
+        bool contiguousTaps = a.Dw == 1 && fc == inC && n <= 64 && Avx512BW.IsSupported;
+        var m = Vector512.LessThan(ByteIota, Vector512.Create((byte)Math.Min(n, 64)));
+        var m16 = m.GetLower().GetLower();
+        var xor = Vector512.Create(a.Xor);
+        // A whole 16-byte store per filter row when the taps fit: later rows overwrite the spill, and the last one's lands
+        // in the zero padding (rewritten below), the next output row or the GEMM scratch's spare bytes.
+        bool short16 = n <= 16 && Avx512BW.VL.IsSupported;
+        byte* inEnd = (byte*)inB + (long)inH * inW * inC;
+        long rowStride = (long)a.Dh * inW * inC;
+        var xor16 = Vector128.Create(a.Xor);
+        int oy = m0 / a.OutW, ox = m0 % a.OutW;
+        for (int r = 0; r < count; r++, ox++)
         {
-            int oy = (m0 + r) / a.OutW, ox = (m0 + r) % a.OutW;
+            if (ox == a.OutW) { ox = 0; oy++; }
             byte* dst = col + (long)r * kp;
             int iy0 = oy * a.Sh - a.PadH, ix0 = ox * a.Sw - a.PadW;
-            bool rowContiguous = a.Dw == 1 && fc == inC && ix0 >= 0 && ix0 + fw <= inW && fw * fc <= 64 && Avx512BW.IsSupported;
+            bool rowContiguous = contiguousTaps && ix0 >= 0 && ix0 + fw <= inW;
+            if (rowContiguous && short16 && iy0 >= 0 && iy0 + (fh - 1) * a.Dh < inH)
+            {
+                // Interior pixel with short tap rows: fh plain 16-byte copies.
+                byte* s0 = (byte*)(inB + ((long)iy0 * inW + ix0) * inC);
+                if (s0 + (fh - 1) * rowStride + 16 <= inEnd)
+                {
+                    for (int ky = 0; ky < fh; ky++) (Vector128.Load(s0 + ky * rowStride) ^ xor16).Store(dst + ky * n);
+                    for (int kk = kg; kk < kp; kk++) dst[kk] = 0;
+                    continue;
+                }
+            }
             for (int ky = 0; ky < fh; ky++)
             {
                 int iy = iy0 + ky * a.Dh;
                 if (rowContiguous && (uint)iy < (uint)inH)
                 {
                     // The fw taps of this row are fw·C contiguous input bytes: one masked copy.
-                    int n = fw * fc;
                     byte* s = (byte*)(inB + ((long)iy * inW + ix0) * inC);
-                    var m = Vector512.LessThan(ByteIota, Vector512.Create((byte)n));
-                    var v = Avx512BW.MaskLoad(s, m, Vector512<byte>.Zero) ^ Vector512.Create(a.Xor);
+                    if (short16)
+                    {
+                        // A plain 16-byte load while it stays inside the image (masked loads stall here); bytes past
+                        // the taps are spill, overwritten as above.
+                        var v16 = s + 16 <= inEnd ? Vector128.Load(s) : Avx512BW.VL.MaskLoad(s, m16, Vector128<byte>.Zero);
+                        (v16 ^ xor.GetLower().GetLower()).Store(dst + ky * n);
+                        continue;
+                    }
+                    var v = Avx512BW.MaskLoad(s, m, Vector512<byte>.Zero) ^ xor;
                     Avx512BW.MaskStore(dst + ky * n, m, v);
                     continue;
                 }
@@ -2491,6 +2520,7 @@ internal static unsafe class QuantActivations
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ApplyLut(byte* t, byte* src, byte* dst, long n)
     {
         long i = 0;
@@ -2508,7 +2538,86 @@ internal static unsafe class QuantActivations
                 Vector512.ConditionalSelect(mask, up, lo).Store(dst + i);
             }
         }
+        else if (Avx512BW.IsSupported && n >= 64) i = LutShuffle512(t, src, dst, n);
+        else if (Avx2.IsSupported && n >= 32) i = LutShuffle256(t, src, dst, n);
         for (; i < n; i++) dst[i] = t[src[i]];
+    }
+
+    // Port of XNNPACK's x8-lut avx512skx / avx2 vpshufb kernels (xnn_x8_lut_ukernel__avx512skx_vpshufb_u64), for CPUs
+    // without VBMI: sixteen 16-entry pshufb tables T'k, where pshufb returns 0 for a negative index. Index x − 16k
+    // (wrapping subtraction for k <= 8, saturating after) is in [0, 16) for the x's own block and negative or, for the
+    // blocks below, positive with the same low nibble; T'0 = T0, T'k = T(k−1) ^ Tk (k = 1..7), T'k = T(k−1) ^ Tk ^ T'(k−8)
+    // (k = 8..15) make the XOR of all lookups telescope to T(x >> 4)[x & 15]. Exact table lookups.
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long LutShuffle512(byte* t, byte* src, byte* dst, long n)
+    {
+        var tb = stackalloc Vector512<sbyte>[16];
+        Vector512<sbyte> prev = default;
+        for (int k = 0; k < 16; k++)
+        {
+            var tk = Avx512F.BroadcastVector128ToVector512((int*)(t + 16 * k)).AsSByte();
+            tb[k] = k == 0 ? tk : k < 8 ? prev ^ tk : prev ^ tk ^ tb[k - 8];
+            prev = tk;
+        }
+        var v0 = tb[0]; var v1 = tb[1]; var v2 = tb[2]; var v3 = tb[3]; var v4 = tb[4]; var v5 = tb[5]; var v6 = tb[6]; var v7 = tb[7];
+        var v8 = tb[8]; var v9 = tb[9]; var vA = tb[10]; var vB = tb[11]; var vC = tb[12]; var vD = tb[13]; var vE = tb[14]; var vF = tb[15];
+        var off = Vector512.Create((sbyte)16);
+        long i = 0;
+        for (; i <= n - 64; i += 64)
+        {
+            var x = Vector512.Load((sbyte*)src + i);
+            var y = Avx512BW.Shuffle(v0, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v1, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v2, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v3, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v4, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v5, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v6, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v7, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v8, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(v9, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vA, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vB, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vC, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vD, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vE, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vF, x);
+            y.Store((sbyte*)dst + i);
+        }
+        return i;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long LutShuffle256(byte* t, byte* src, byte* dst, long n)
+    {
+        var tb = stackalloc Vector256<sbyte>[16];
+        Vector256<sbyte> prev = default;
+        for (int k = 0; k < 16; k++)
+        {
+            var tk = Avx2.BroadcastVector128ToVector256((sbyte*)t + 16 * k);
+            tb[k] = k == 0 ? tk : k < 8 ? prev ^ tk : prev ^ tk ^ tb[k - 8];
+            prev = tk;
+        }
+        var off = Vector256.Create((sbyte)16);
+        long i = 0;
+        for (; i <= n - 32; i += 32)
+        {
+            var x = Vector256.Load((sbyte*)src + i);
+            var y = Avx2.Shuffle(tb[0], x);
+            for (int k = 1; k < 9; k++)
+            {
+                x = Avx2.Subtract(x, off);
+                y ^= Avx2.Shuffle(tb[k], x);
+            }
+            for (int k = 9; k < 16; k++)
+            {
+                x = Avx2.SubtractSaturate(x, off);
+                y ^= Avx2.Shuffle(tb[k], x);
+            }
+            y.Store((sbyte*)dst + i);
+        }
+        return i;
     }
 
     /// <summary>
@@ -2576,6 +2685,12 @@ internal static unsafe class QuantMean
                     int sum = Vector512.Sum(vs);
                     for (; i < r; i++) sum += src[i];
                     dst[0] = sum;
+                    continue;
+                }
+                if (Avx512F.IsSupported && inner >= 16 && inner <= int.MaxValue && !DisableColumnSums)
+                {
+                    // Columns summed in registers (64 per pass over the rows) instead of a load / add / store per row.
+                    SumColumns(src, r, inner, (int)inner, dst, add: false);
                     continue;
                 }
                 for (long j = 0; j < r; j++)
@@ -2698,6 +2813,9 @@ internal static unsafe class QuantMean
 
     /// <summary>A/B measurements: run int8 and float MEAN / SUM single-threaded.</summary>
     internal static bool DisableParallel;
+
+    /// <summary>Tests: the single-threaded int8 sum over contiguous axes adds row by row (no register-blocked columns).</summary>
+    [ThreadStatic] internal static bool DisableColumnSums;
 
     /// <summary>
     /// int8 MEAN / SUM of [R, inner] over R (e.g. a global average pool of an NHWC image) across the backend's threads:

@@ -4,11 +4,14 @@
 // are bit-exact with the reference kernel.
 //
 // Port note: upstream's optimized int8 depthwise (optimized/integer_ops/depthwise_conv*.h) is a
-// family of NEON / SSE micro-kernels. This port instead keeps, per worker, a small ring of
-// zero-padded input rows holding (x + input_offset) as int16 with horizontally adjacent taps already
-// paired in each int32 lane, so one vpdpwssd / vpmaddwd computes two taps for 16 channels and image
-// borders need no special casing (a zero (x + offset) contributes nothing, exactly like the
-// reference kernel skipping out-of-image taps).
+// family of NEON / SSE micro-kernels. This port instead keeps, per worker, a small ring of padded
+// input rows holding x as int16 with horizontally adjacent taps already paired in each int32 lane, so
+// one vpdpwssd / vpmaddwd computes two taps for 16 channels. The input offset is folded into the bias
+// (offset · Σw) and the padding holds the input zero point, so image borders need no special casing
+// (x + offset = 0 there contributes nothing, exactly like the reference kernel skipping out-of-image
+// taps). On AVX512-VNNI CPUs without AVX-VNNI (.NET has no vpdpwssd zmm there) a native row kernel
+// (VnniInt8.RunDepthwise, tools/vnni/gen_vnni.py) accumulates each output row and managed code
+// requantizes it.
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
@@ -23,22 +26,28 @@ internal static unsafe partial class QuantDepthwise
     /// <summary>Tests: disable the paired kernel (per thread) to compare it with the simpler paths.</summary>
     [ThreadStatic] internal static bool DisablePaired;
 
+    /// <summary>Tests: run the managed accumulation loops instead of the native vpdpwssd row kernel (per thread).</summary>
+    [ThreadStatic] internal static bool DisableNativeRows;
+
     /// <summary>State of the paired kernel, built in <see cref="PreparePaired"/>.</summary>
     public sealed class PairedData
     {
         /// <summary>Filter taps paired along x: lane = (ushort)f[kx] | f[kx + 1] &lt;&lt; 16, [fh, pairs, cp].</summary>
         public int[] Filter = [];
+        /// <summary><see cref="Filter"/> copied to a 64-byte aligned position (<see cref="FilterOff"/>) of a pinned array: the
+        /// kernels load whole cache lines.</summary>
+        public int[] FilterAligned = [];
+        public int FilterOff;
         public nint FilterSource;
         public Requantize.Params[] Quant = [];
         public int[] Bias = [];
-        /// <summary>Per-task scratch: ring of paired rows (int32 lanes) followed by one int16 staging row.</summary>
+        /// <summary>Sum of each channel's filter taps (the int16 values in <see cref="Filter"/>), for folding the input offset into the bias.</summary>
+        public int[] WSum = [];
+        /// <summary>Per-task scratch: ring of paired rows (int32 lanes), one row of accumulators (outW x 16), the padding row.</summary>
         public int[][] Scratch = [];
         public int[][] Tags = [];
         public bool UInt8;
     }
-
-    private static Vector512<short> PairIdx { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(
-        (short)0, 32, 1, 33, 2, 34, 3, 35, 4, 36, 5, 37, 6, 38, 7, 39, 8, 40, 9, 41, 10, 42, 11, 43, 12, 44, 13, 45, 14, 46, 15, 47); }
 
     private static void PreparePaired(TfLiteTensor filter, Data data)
     {
@@ -60,6 +69,15 @@ internal static unsafe partial class QuantDepthwise
                         int f1 = 2 * pi + 1 < fw ? Tap(2 * pi + 1) : 0;
                         pd.Filter[((long)y * pairs + pi) * cp + ch] = (ushort)(short)f0 | ((ushort)(short)f1 << 16);
                     }
+            pd.WSum = new int[cp];
+            for (long i = 0; i < pd.Filter.Length; i++)
+            {
+                int v = pd.Filter[i];
+                pd.WSum[i % cp] += (short)v + (v >> 16);
+            }
+            pd.FilterAligned = GC.AllocateArray<int>(pd.Filter.Length + 16, pinned: true);
+            fixed (int* fa = pd.FilterAligned) pd.FilterOff = (int)((64 - ((nint)fa & 63)) & 63) / 4;
+            pd.Filter.CopyTo(pd.FilterAligned, pd.FilterOff);
             pd.FilterSource = (nint)filter.Data;
             pd.UInt8 = data.UInt8;
         }
@@ -97,8 +115,9 @@ internal static unsafe partial class QuantDepthwise
                 int r0 = 0, r1 = A.TotalRows, b0 = 0, b1 = blocks;
                 if (A.ChannelSplit) { b0 = (int)(blocks * t / A.Tasks); b1 = (int)(blocks * (t + 1) / A.Tasks); }
                 else { r0 = (int)((long)A.TotalRows * t / A.Tasks); r1 = (int)((long)A.TotalRows * (t + 1) / A.Tasks); }
+                // 64-byte aligned rows (Scratch has 16 spare ints): zmm loads of a paired row never split cache lines.
                 fixed (int* s = Scratch[t]) fixed (int* tags = Tags[t])
-                    PairedRows(in A, s, tags, r0, r1, b0, b1);
+                    PairedRows(in A, (int*)(((nint)s + 63) & ~(nint)63), tags, r0, r1, b0, b1);
             }
         }
     }
@@ -117,7 +136,7 @@ internal static unsafe partial class QuantDepthwise
         int cs = 2 * dw % sw == 0 ? sw : 1;
         int pairW = ((outW - 1) * sw + 2 * (pairs - 1) * dw) / cs + 1;
         long rowInts = (long)pairW * cp;
-        long stageInts = ((long)((pairW - 1) * cs + 1 + dw) * cp + 1) / 2 + 16;
+        long accInts = (long)outW * 16; // native row kernel's accumulators
         int ring = (fh - 1) * dh + 1;
         int totalRows = batches * outH;
         int threads = ctx.EffectiveNumThreads;
@@ -142,7 +161,7 @@ internal static unsafe partial class QuantDepthwise
                 tasks = Math.Min(threads, blocksTotal);
             }
         }
-        long need = ring * rowInts + stageInts;
+        long need = ring * rowInts + accInts + rowInts + 16; // ring, accumulators, padding row
         if (need > int.MaxValue / 2) return false;
         if (pd.Scratch.Length < tasks)
         {
@@ -154,15 +173,23 @@ internal static unsafe partial class QuantDepthwise
             if (pd.Scratch[t] == null || pd.Scratch[t].Length < need) pd.Scratch[t] = new int[need];
             if (pd.Tags[t] == null || pd.Tags[t].Length < ring) pd.Tags[t] = new int[ring];
         }
-        Array.Clear(pd.Bias);
-        if (bs != null) new ReadOnlySpan<int>(bs, c).CopyTo(pd.Bias);
-        fixed (int* f = pd.Filter) fixed (int* b = pd.Bias) fixed (Requantize.Params* q = pd.Quant) fixed (float* scale = data.ScaleP)
+        // Rows hold the raw input (out-of-image taps = the input zero point, so x + offset = 0 there) and the bias
+        // absorbs offset · Σw: Σ (x + offset)·w = Σ x·w + offset·Σ w exactly (int32 wrap-around is associative).
+        fixed (int* pb = pd.Bias) fixed (int* ws = pd.WSum)
+        {
+            var vOff = Vector512.Create(inputOffset);
+            int ch = 0;
+            for (; ch + 16 <= c; ch += 16)
+                (vOff * Vector512.Load(ws + ch) + (bs != null ? Vector512.Load(bs + ch) : Vector512<int>.Zero)).Store(pb + ch);
+            for (; ch < cp; ch++) pb[ch] = (bs != null && ch < c ? bs[ch] : 0) + inputOffset * ws[ch];
+        }
+        fixed (int* fa = pd.FilterAligned) fixed (int* b = pd.Bias) fixed (Requantize.Params* q = pd.Quant) fixed (float* scale = data.ScaleP)
         {
             var task = new PairedTask
             {
                 A = new PairedArgs
                 {
-                    In = inp, Out = outp, Filter = f, Bias = b, Quant = q, Scale = scale, InH = inH, InW = inW, C = c, Cp = cp, Fh = fh, Pairs = pairs,
+                    In = inp, Out = outp, Filter = fa + pd.FilterOff, Bias = b, Quant = q, Scale = scale, InH = inH, InW = inW, C = c, Cp = cp, Fh = fh, Pairs = pairs,
                     OutH = outH, OutW = outW, Sh = sh, Sw = sw, Dh = dh, Dw = dw, PadH = pad.Height, PadW = pad.Width,
                     InputOffset = inputOffset, OutputOffset = outputOffset, ActMin = data.ActMin, ActMax = data.ActMax,
                     UInt8 = data.UInt8, Ring = ring, PairW = pairW, Cs = cs, RowInts = (int)rowInts, Tasks = tasks, TotalRows = totalRows,
@@ -178,45 +205,80 @@ internal static unsafe partial class QuantDepthwise
 
     /// <summary>Builds paired row <paramref name="iy"/> (may be outside the image) of batch <paramref name="b"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void BuildPairedRow(in PairedArgs a, int b, int iy, int* dst, short* stage, int ch0, int ch1)
+    private static void BuildPairedRow(in PairedArgs a, int b, int iy, int* dst, int ch0, int ch1)
     {
-        int cp = a.Cp, c = a.C, dw = a.Dw, pairW = a.PairW, cs = a.Cs;
-        int stageW = (pairW - 1) * cs + 1 + dw;
+        int cp = a.Cp, c = a.C, dw = a.Dw, pairW = a.PairW, cs = a.Cs, inW = a.InW, padW = a.PadW;
+        // Lane (j, ch) = v(x, ch) | v(x + dw, ch) << 16 with x = j·cs − pad, where v = the input as int16 and the input
+        // zero point outside the image (its x + offset is 0; the offset is folded into the bias).
+        short zp = (short)-a.InputOffset;
         if ((uint)iy >= (uint)a.InH)
         {
-            new Span<int>(dst, pairW * cp).Clear();
+            for (int xp = 0; xp < pairW; xp++) new Span<int>(dst + (long)xp * cp + ch0, ch1 - ch0).Fill((ushort)zp | (ushort)zp << 16);
             return;
         }
-        // One pass: lane (j, ch) = v(x, ch) | v(x + dw, ch) << 16 with x = j·cs − pad, where v = input + offset as
-        // int16, zero outside the image and in padded channels (so those taps contribute nothing).
-        sbyte* row = a.In + ((long)b * a.InH + iy) * a.InW * c;
-        var off = Vector256.Create((short)a.InputOffset);
-        bool u8 = a.UInt8;
-        int tail = c % 16;
-        var tailMask = Vector256.LessThan(Vector256.Create((short)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector256.Create((short)tail));
-        for (int xp = 0; xp < pairW; xp++)
+        sbyte* row = a.In + ((long)b * a.InH + iy) * inW * c;
+        bool u8 = a.UInt8, reuse = cs == dw;
+        int cFull = Math.Min(ch1, c & ~15);
+        int ch = ch0;
+        // 32 channels: vpmovsxbw zmm, qwords reordered so that vpunpck{l,h}wd (in-lane) yield channels 0-15 / 16-31.
+        var q32 = Vector512.Create(0L, 4, 1, 5, 2, 6, 3, 7);
+        var zp32 = Vector512.Create(zp);
+        for (; ch + 32 <= cFull; ch += 32)
         {
-            int ix0 = xp * cs - a.PadW, ix1 = ix0 + dw;
-            bool in0 = (uint)ix0 < (uint)a.InW, in1 = (uint)ix1 < (uint)a.InW;
-            sbyte* s0 = row + (long)ix0 * c, s1 = row + (long)ix1 * c;
-            int* d = dst + (long)xp * cp;
-            for (int ch = ch0; ch < ch1; ch += 16)
+            sbyte* s = row + ch;
+            int* d = dst + ch;
+            int ix = -padW;
+            var cur = Load32(s, ix, inW, c, u8, q32, zp32);
+            for (int xp = 0; xp < pairW; xp++, d += cp)
             {
-                bool part = ch + 16 > c;
-                var lo = in0 ? Widen(s0 + ch, part, c - ch, u8, off, tailMask) : Vector256<short>.Zero;
-                var hi = in1 ? Widen(s1 + ch, part, c - ch, u8, off, tailMask) : Vector256<short>.Zero;
-                Avx512BW.PermuteVar32x16x2(lo.ToVector512Unsafe(), PairIdx, hi.ToVector512Unsafe()).AsInt32().Store(d + ch);
+                ix = xp * cs - padW;
+                if (!reuse) cur = Load32(s, ix, inW, c, u8, q32, zp32);
+                var nxt = Load32(s, ix + dw, inW, c, u8, q32, zp32);
+                Avx512BW.UnpackLow(cur, nxt).AsInt32().Store(d);
+                Avx512BW.UnpackHigh(cur, nxt).AsInt32().Store(d + 16);
+                cur = nxt;
+            }
+        }
+        var zp16 = Vector256.Create(zp);
+        for (; ch < ch1; ch += 16)
+        {
+            sbyte* s = row + ch;
+            int* d = dst + ch;
+            bool part = ch + 16 > c;
+            int n = c - ch;
+            int ix = -padW;
+            var cur = Load16(s, ix, inW, c, u8, part, n, zp16);
+            for (int xp = 0; xp < pairW; xp++, d += cp)
+            {
+                ix = xp * cs - padW;
+                if (!reuse) cur = Load16(s, ix, inW, c, u8, part, n, zp16);
+                var nxt = Load16(s, ix + dw, inW, c, u8, part, n, zp16);
+                Avx2.UnpackLow(cur, nxt).AsInt32().Store(d);
+                Avx2.UnpackHigh(cur, nxt).AsInt32().Store(d + 8);
+                cur = nxt;
             }
         }
     }
 
-    /// <summary>16 channels as (x + offset) int16; a partial block loads only its <paramref name="n"/> channels and zeroes the rest.</summary>
+    /// <summary>32 channels of pixel <paramref name="ix"/> as int16 (zero point outside the image), qwords in <paramref name="q"/> order.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<short> Widen(sbyte* src, bool partial, int n, bool u8, Vector256<short> off, Vector256<short> tailMask)
+    private static Vector512<short> Load32(sbyte* s, int ix, int inW, int c, bool u8, Vector512<long> q, Vector512<short> zp)
     {
-        var raw = partial ? LoadPartial(src, n) : Vector128.Load(src);
-        var v = (u8 ? Avx2.ConvertToVector256Int16(raw.AsByte()) : Avx2.ConvertToVector256Int16(raw)) + off;
-        return partial ? v & tailMask : v;
+        if ((uint)ix >= (uint)inW) return zp;
+        var raw = Vector256.Load(s + (long)ix * c);
+        var v = u8 ? Avx512BW.ConvertToVector512Int16(raw.AsByte()) : Avx512BW.ConvertToVector512Int16(raw);
+        return Avx512F.PermuteVar8x64(v.AsInt64(), q).AsInt16();
+    }
+
+    /// <summary>16 channels of pixel <paramref name="ix"/> as int16, qwords ordered 0, 2, 1, 3; a partial block loads only its <paramref name="n"/> channels.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<short> Load16(sbyte* s, int ix, int inW, int c, bool u8, bool partial, int n, Vector256<short> zp)
+    {
+        if ((uint)ix >= (uint)inW) return zp;
+        sbyte* p = s + (long)ix * c;
+        var raw = partial ? LoadPartial(p, n) : Vector128.Load(p);
+        var v = u8 ? Avx2.ConvertToVector256Int16(raw.AsByte()) : Avx2.ConvertToVector256Int16(raw);
+        return Avx2.Permute4x64(v.AsInt64(), 0b11_01_10_00).AsInt16();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -231,7 +293,9 @@ internal static unsafe partial class QuantDepthwise
         int cp = a.Cp, c = a.C, fh = a.Fh, pairs = a.Pairs, outW = a.OutW, outH = a.OutH, ring = a.Ring, rowInts = a.RowInts;
         int sw = a.Sw, dh = a.Dh;
         long pxStride = (long)(sw / a.Cs) * cp, pairStep = 2L * a.Dw / a.Cs * cp;
-        short* stage = (short*)(scratch + (long)ring * rowInts);
+        int* accRow = scratch + (long)ring * rowInts;
+        // AVX512-VNNI without AVX-VNNI (no managed vpdpwssd zmm): the native row kernel accumulates, managed code requantizes.
+        bool native = VnniInt8.IsSupported && !AvxVnni.V512.IsSupported && !DisableNativeRows;
         for (int i = 0; i < ring; i++) tags[i] = -1;
         int** rows = stackalloc int*[fh];
         var outOff = Vector512.Create(a.OutputOffset);
@@ -246,18 +310,28 @@ internal static unsafe partial class QuantDepthwise
         int tail = c - (blocks - 1) * 16;
         var tailMask = Vector128.LessThan(Vector128.Create((sbyte)0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector128.Create((sbyte)tail));
         int paddedH = (outH - 1) * a.Sh + (fh - 1) * dh + 1;
+        // Rows above / below the image all read one padding row, built on first use.
+        int* padRow = accRow + (long)outW * 16;
+        bool padBuilt = false;
         for (int r = r0; r < r1; r++)
         {
             int b = r / outH, oy = r % outH;
             for (int ky = 0; ky < fh; ky++)
             {
                 int yp = oy * a.Sh + ky * dh;
+                if ((uint)(yp - a.PadH) >= (uint)a.InH)
+                {
+                    if (!padBuilt) BuildPairedRow(in a, b, -1, padRow, b0 * 16, b1 * 16);
+                    padBuilt = true;
+                    rows[ky] = padRow;
+                    continue;
+                }
                 int slot = yp % ring;
                 int key = b * paddedH + yp;
                 int* rp = scratch + (long)slot * rowInts;
                 if (tags[slot] != key)
                 {
-                    BuildPairedRow(in a, b, yp - a.PadH, rp, stage, b0 * 16, b1 * 16);
+                    BuildPairedRow(in a, b, yp - a.PadH, rp, b0 * 16, b1 * 16);
                     tags[slot] = key;
                 }
                 rows[ky] = rp;
@@ -272,6 +346,30 @@ internal static unsafe partial class QuantDepthwise
                 int* fb = a.Filter + c0;
                 bool partial = blk == blocks - 1 && tail < 16;
                 int ox = 0;
+                if (native)
+                {
+                    var da = new VnniInt8.DwArgs
+                    {
+                        Rows = rows, Filter = fb, Fh = fh, Pairs = pairs, PxStride = pxStride * 4, PairStep = pairStep * 4,
+                        FilterStep = cp * 4L, N = outW, Acc = accRow, X0 = c0 * 4L,
+                    };
+                    VnniInt8.RunDepthwise(&da);
+                    sbyte* o = orow + c0;
+                    if (!partial && fast && !a.UInt8)
+                        for (; ox + 4 <= outW; ox += 4, o += 4 * c)
+                        {
+                            int* ac = accRow + ox * 16;
+                            Requantize.StoreFp32x4(Vector512.Load(ac), Vector512.Load(ac + 16), Vector512.Load(ac + 32), Vector512.Load(ac + 48),
+                                bias, sc, fhi, zp16, mnb, o, o + c, o + 2 * c, o + 3 * c);
+                        }
+                    for (; ox < outW; ox++, o += c)
+                    {
+                        var v = Req(Vector512.Load(accRow + ox * 16), bias, in q, fast, sc, flo, fhi, outOff, mn, mx);
+                        if (!partial) StoreQ(o, v);
+                        else StoreMasked(o, v, tailMask);
+                    }
+                    continue;
+                }
                 // Eight outputs per step: eight independent vpdpwssd chains (four left the multiply loop latency-bound).
                 for (; ox <= outW - 8 && !partial; ox += 8)
                 {

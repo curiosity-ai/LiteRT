@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Generates vnni_gemm.s (AVX512-VNNI int8 GEMM micro-kernels, GNU as), assembles it and prints the machine code
-as a C# byte array plus the entry offsets for VnniInt8.cs.
+"""Generates vnni_gemm.s (AVX512-VNNI int8 GEMM micro-kernels and the int8 depthwise row kernel, GNU as), assembles
+it and prints the machine code as a C# byte array plus the entry offsets for VnniInt8.cs.
 
 Usage: python3 dotnet/tools/vnni/gen_vnni.py   (rewrites vnni_gemm.s next to this script, prints the C# snippet)
 """
@@ -27,6 +27,15 @@ HEADER = """\
 # acc[r][j] = sum_k a[r][k] * b[k][j] (u8 x s8 -> s32, vpdpbusd: exact, no saturation), the same int32
 # accumulators as the scalar tile. Panels are computed in groups (rows x group <= 16 accumulators in zmm0..15),
 # B k-quads of the group in zmm16..23, A k-quads broadcast into zmm24 / zmm25.
+#
+# void vnni_dw(const DwArgs* a)  rdi  (QuantDepthwisePaired.cs, int8 / uint8 DEPTHWISE_CONV_2D paired rows)
+#   DwArgs (8-byte fields): +0 rows (fh pointers to paired rows: int32 lane = x | x' << 16 per channel), +8 filter
+#   (paired taps of the channel block, [fh][pairs] at filterStep), +16 fh, +24 pairs, +32 pxStride (bytes between
+#   consecutive outputs in a paired row), +40 pairStep (bytes between consecutive pairs), +48 filterStep (bytes),
+#   +56 n (outputs), +64 acc (out: n x 16 int32), +72 x0 (byte offset of the channel block in every row).
+# acc[o] = sum_{ky, pi} vpdpwssd(row[ky] + x0 + o * pxStride + pi * pairStep, filter[ky][pi]) for 16 channels: the
+# int32 sums of the managed vpmaddwd + vpaddd loop (both wrap mod 2^32; the int16 products never overflow here).
+# Outputs in groups of 8 / 4 / 2 (independent chains), a last single output as two chains (even / odd ky).
 .intel_syntax noprefix
 .text
 """
@@ -86,6 +95,50 @@ def kernel(rows, groups):
     return o
 
 
+def dw_kernel():
+    o = [".globl vnni_dw", "vnni_dw:"]
+    for r in ["rbx", "rbp", "r12", "r13", "r14", "r15"]:
+        o.append(f"    push {r}")
+    o += ["    sub rsp, 8",
+          "    mov rax, [rdi + 16]",
+          "    mov [rsp], rax",  # fh (compared from memory: every register is in use)
+          "    mov r8, [rdi]", "    mov r9, [rdi + 8]", "    mov r11, [rdi + 24]", "    mov r12, [rdi + 32]",
+          "    lea r13, [r12 + r12 * 2]", "    mov r14, [rdi + 40]", "    mov r15, [rdi + 48]",
+          "    mov rbp, [rdi + 56]", "    mov rbx, [rdi + 64]", "    mov rax, [rdi + 72]"]
+    addr = ["[rdx]", "[rdx + r12]", "[rdx + r12 * 2]", "[rdx + r13]", "[r10]", "[r10 + r12]", "[r10 + r12 * 2]", "[r10 + r13]"]
+    groups = [8, 4, 2]
+    for gi, g in enumerate(groups):
+        lab = f".Ldw{g}"
+        nxt = f".Ldw{groups[gi + 1]}" if gi + 1 < len(groups) else ".Ldw1"
+        o += [f"{lab}:", f"    cmp rbp, {g}", f"    jb {nxt}"]
+        o += [f"    vpxord zmm{i}, zmm{i}, zmm{i}" for i in range(g)]
+        o += ["    mov rsi, r9", "    xor ecx, ecx", f"{lab}_ky:", "    mov rdx, [r8 + rcx * 8]", "    add rdx, rax"]
+        if g == 8:
+            o.append("    lea r10, [rdx + r12 * 4]")
+        o += ["    mov rdi, r11", f"{lab}_pi:", "    vmovdqu32 zmm16, [rsi]"]
+        o += [f"    vpdpwssd zmm{i}, zmm16, {addr[i]}" for i in range(g)]
+        o += ["    add rsi, r15", "    add rdx, r14"]
+        if g == 8:
+            o.append("    add r10, r14")
+        o += ["    dec rdi", f"    jnz {lab}_pi", "    inc rcx", "    cmp rcx, [rsp]", f"    jb {lab}_ky"]
+        o += [f"    vmovdqu32 [rbx + {64 * i}], zmm{i}" for i in range(g)]
+        o += [f"    add rbx, {64 * g}", f"    lea rax, [rax + r12 * {g}]", f"    sub rbp, {g}", f"    jmp {lab}"]
+    # One output left (n odd): two chains, even ky into zmm0, odd ky into zmm1.
+    o += [".Ldw1:", "    test rbp, rbp", "    jz .Ldw_done", "    vpxord zmm0, zmm0, zmm0", "    vpxord zmm1, zmm1, zmm1",
+          "    mov rsi, r9", "    xor ecx, ecx", ".Ldw1_ky:"]
+    for z, nx in [(0, ".Ldw1_end"), (1, None)]:
+        o += ["    mov rdx, [r8 + rcx * 8]", "    add rdx, rax", "    mov rdi, r11", f".Ldw1_pi{z}:",
+              "    vmovdqu32 zmm16, [rsi]", f"    vpdpwssd zmm{z}, zmm16, [rdx]", "    add rsi, r15", "    add rdx, r14",
+              "    dec rdi", f"    jnz .Ldw1_pi{z}", "    inc rcx", "    cmp rcx, [rsp]"]
+        o.append(f"    jae {nx}" if nx else "    jb .Ldw1_ky")
+    o += [".Ldw1_end:", "    vpaddd zmm0, zmm0, zmm1", "    vmovdqu32 [rbx], zmm0", ".Ldw_done:", "    vzeroupper",
+          "    add rsp, 8"]
+    for r in reversed(["rbx", "rbp", "r12", "r13", "r14", "r15"]):
+        o.append(f"    pop {r}")
+    o.append("    ret")
+    return o
+
+
 def main():
     for rows, groups in VARIANTS:
         assert all(rows * p <= 16 and p <= 8 for p in groups) and groups[-1] == 1
@@ -93,6 +146,7 @@ def main():
     lines = HEADER.splitlines()
     for rows, groups in VARIANTS:
         lines += kernel(rows, groups)
+    lines += dw_kernel()
     src = os.path.join(here, "vnni_gemm.s")
     with open(src, "w") as f:
         f.write("\n".join(lines) + "\n")
@@ -107,10 +161,14 @@ def main():
         parts = l.split()
         if len(parts) == 3 and parts[2].startswith("vnni_gemm_r"):
             offs[int(parts[2][len("vnni_gemm_r"):])] = int(parts[0], 16)
+        if len(parts) == 3 and parts[2] == "vnni_dw":
+            offs["dw"] = int(parts[0], 16)
     rows = [", ".join(f"0x{x:02X}" for x in code[i:i + 16]) for i in range(0, len(code), 16)]
     print("    private static ReadOnlySpan<byte> Code => [\n        " + ",\n        ".join(rows) + ",\n    ];")
     print("\n    /// <summary>Offsets of vnni_gemm_r8 / r4 / r2 / r1 in <see cref=\"Code\"/>.</summary>")
     print(f"    private const int Offset8 = 0x{offs[8]:X}, Offset4 = 0x{offs[4]:X}, Offset2 = 0x{offs[2]:X}, Offset1 = 0x{offs[1]:X};")
+    print("\n    /// <summary>Offset of vnni_dw in <see cref=\"Code\"/>.</summary>")
+    print(f"    private const int OffsetDw = 0x{offs['dw']:X};")
 
 
 if __name__ == "__main__":

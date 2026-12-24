@@ -597,9 +597,11 @@ public static unsafe class GemmInt8
         int* rs = needSums ? sums : null;
         byte* scratch = Scratch((long)MR * g.Kp);
         int lda = a.Lda, curRb = -1, kRows = 0;
+        // Block i = (row block rb, panel chunk ch), stepped without a 64-bit division per block.
+        int rb = (int)(start / chunks), ch = (int)(start % chunks) - 1;
         for (long i = start; i < end; i++)
         {
-            int rb = (int)(i / chunks), ch = (int)(i % chunks);
+            if (++ch == chunks) { ch = 0; rb++; }
             int m0 = rb * MR;
             int rows = Math.Min(MR, g.M - m0);
             if (rb != curRb)
@@ -652,7 +654,8 @@ public static unsafe class GemmInt8
         if (_scratchCap < bytes)
         {
             if (_scratch != null) NativeMemory.AlignedFree(_scratch);
-            _scratch = (byte*)NativeMemory.AlignedAlloc((nuint)bytes, 64);
+            // 64 spare bytes: A builders may store whole vectors past the last row's end (Im2Col).
+            _scratch = (byte*)NativeMemory.AlignedAlloc((nuint)bytes + 64, 64);
             _scratchCap = bytes;
         }
         return _scratch;

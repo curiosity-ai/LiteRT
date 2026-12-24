@@ -48,4 +48,22 @@ public class LutFusionTests
             if (name == "q_mul_swish_se") Assert.True(count >= 1, "the swish MUL is fused");
         }
     }
+
+    /// <summary>The vectorized 256-entry table lookup (VBMI vpermi2b, else XNNPACK's vpshufb XOR-telescoped tables at
+    /// 512 / 256 bits, then scalar) against the plain lookup: every byte value, every tail length.</summary>
+    [Fact]
+    public unsafe void TableLookupMatchesScalar()
+    {
+        var rng = new Random(7);
+        foreach (int n in new[] { 1, 31, 32, 63, 64, 65, 127, 256, 300, 1000, 4099 })
+        {
+            var lut = new byte[256];
+            rng.NextBytes(lut);
+            var src = new byte[n];
+            for (int i = 0; i < n; i++) src[i] = (byte)(i < 256 ? i * 97 + 13 : rng.Next(256));
+            var dst = new byte[n];
+            fixed (byte* s = src) fixed (byte* d = dst) LiteRT.Runtime.Kernels.Ops.QuantActivations.ApplyLut(lut, s, d, n);
+            for (int i = 0; i < n; i++) Assert.True(dst[i] == lut[src[i]], $"n={n} i={i} x={src[i]}: {dst[i]} vs {lut[src[i]]}");
+        }
+    }
 }

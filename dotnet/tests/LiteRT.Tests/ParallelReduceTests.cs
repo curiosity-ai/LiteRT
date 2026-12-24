@@ -104,6 +104,13 @@ public unsafe class ParallelReduceTests
                     var one = Run(dims, axes, int8, sum, keep, 1, exact, seed);
                     var four = Run(dims, axes, int8, sum, keep, 4, exact, seed);
                     Assert.Equal(one, four);
+                    if (int8)
+                    {
+                        // Register-blocked column sums (single thread) == the row-by-row accumulation.
+                        Runtime.Kernels.Ops.QuantMean.DisableColumnSums = true;
+                        try { Assert.Equal(Run(dims, axes, int8, sum, keep, 1, exact, seed), one); }
+                        finally { Runtime.Kernels.Ops.QuantMean.DisableColumnSums = false; }
+                    }
                     if (!int8 && dims.Length - 1 > axes.Max())
                         Assert.Equal(MemoryMarshal.AsBytes(FloatReference(dims, axes, sum, seed).AsSpan()).ToArray(), four);
                 }

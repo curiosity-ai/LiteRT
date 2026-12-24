@@ -891,10 +891,59 @@ Same 4-core Cascade Lake Xeon @ 2.8 GHz. Float is at parity with XNNPACK (0.87-1
 | q_efficientnet_b0 | 2181 | 3968 | 3055 | 2092 | 2849 | 2459 | 1407 | 2804 | 2230 |
 
   (float T=4 is noise: the float path is unchanged, mins 2732 / 2634 / 2588.) int8 went 1.4-2.0x -> 0.9-1.6x XNNPACK.
-- [ ] int8 DEPTHWISE_CONV_2D is now the largest int8 cost on this host: 40% of int8 MobileNetV2 T=1 (2.8 of 6.9 ms;
-  CONV_2D 3.9 ms). Candidate: a vpdpbusd depthwise kernel (taps in groups of 4 per channel).
-- [ ] q_efficientnet_b0 (1.4x XNNPACK at T=1) on this host: int8 MUL 1.15 ms (65 nodes, the swish / squeeze-excite
-  products), CONV_2D 1.15 ms, DEPTHWISE_CONV_2D 0.81 ms per invoke at T=1.
+- [x] int8 DEPTHWISE_CONV_2D / MUL / im2col / MEAN on this host (2026-12-24; profiles with perf + jitdump and XNNPACK's
+  own perf profile: XNNPACK spends 44% of mobilenet_v2_int8 T=1 in `qs8_qc8w_dwconv_9p32c__avx512skx_mul32`, i.e.
+  ~2.7 ms, more than the port's 2.3 ms once the row building was fixed; the remaining T=1 gap was elsewhere):
+  - Paired depthwise rows were not 64-byte aligned (managed `int[]` scratch and filter), so every zmm load of a paired
+    row split a cache line: rows are now aligned inside the scratch (16 spare ints) and the paired filter is copied to
+    a pinned, aligned array. This alone took mobilenet_v2_int8 T=1 from ~6.5 to ~5.75 ms.
+  - Row building: the input offset is folded into the bias (offset · Σw per channel, exact in wrapping int32) and the
+    padding holds the input zero point, so rows hold the raw input; 32 channels per step (vpmovsxbw zmm, vpermq to a
+    lane order where vpunpck{l,h}wd give channels 0-15 / 16-31; was 2 x vpmovsxbw ymm + 2 adds + vpermt2w per 16),
+    each widened pixel reused as the next pair's low tap when the pair step equals the dilation (stride 1), rows above /
+    below the image share one padding row per task (no fill per row). It is now bound by its stores (~11 elements per
+    cycle).
+  - Native accumulation: `vpdpwssd zmm` (AVX512-VNNI) is 1 uop vs vpmaddwd + vpaddd (measured 0.6 vs 1.2 cycles per
+    product here), but .NET exposes it only through `AvxVnni.V512` (false here). `tools/vnni/gen_vnni.py` now also
+    emits `vnni_dw` (outputs in groups of 8 / 4 / 2 independent chains, a last single output as two chains), called
+    once per output row and 16-channel block (`VnniInt8.RunDepthwise`); managed code requantizes the row from the
+    accumulators (XNNPACK fp32 or exact). Used when `VnniInt8.IsSupported && !AvxVnni.V512.IsSupported`.
+  - int8 MUL: the profile's MUL time was the fused swish table (MUL(x, LOGISTIC(x)) -> LUT): ApplyLut only had a VBMI
+    path (absent on Cascade Lake) and fell back to a scalar byte loop, 24% of q_efficientnet_b0 T=1. Ported XNNPACK's
+    x8-lut avx512skx / avx2 vpshufb kernels (16 XOR-telescoped 16-entry pshufb tables). The remaining int8 MUL (the
+    squeeze-excite channel broadcast) was already 512-bit (32 elements per step).
+  - im2col (first MobileNet conv, 9-byte tap rows): a 64-bit idiv per row, zmm masked load + masked store per filter
+    row; now incremental (oy, ox), interior pixels take fh plain 16-byte copies (spill lands in the row's padding / the
+    next row / 64 spare bytes of the GEMM scratch). 6.8% -> 4.5% of mobilenet_v2_int8 T=1. Also `RunVnniBlocks` did a
+    64-bit idiv per 8 x 128 block (~10% of its samples).
+  - int8 MEAN over contiguous axes (single-threaded squeeze-excite means): register-blocked column sums (`SumColumns`)
+    instead of a load / add / store of the int32 sums per input row: 17 means of q_efficientnet_b0 64-75 -> 42-46 us.
+  Outputs: the 38 extra-golden / benchmark model files (int8, hybrid, float), default and exact mode, T=1 and T=4, give the
+  same bytes as before (SHA-256 of the outputs), also with `DOTNET_EnableAVX512=0` for the int8 ones. Tests:
+  `Int8DepthwisePairedMatchesReference` (32-channel blocks + 16 remainder, split channel blocks, uint8, inputs -128 / 127 with
+  weights ±127; native and managed accumulation; a dropped vpdpwssd fails 16 of 19), `Int8Im2ColMatchesScalar` (new:
+  9 / 15 / 48 / 65-byte tap rows, dilation, channel groups, uint8), `LutFusionTests.TableLookupMatchesScalar` (new:
+  every byte value, tails), `ParallelReduceTests` (column sums == row-by-row sums). 16 interleaved rounds, median of
+  per-run medians, us, 4-core Cascade Lake Xeon @ 2.8 GHz (`base` = cbde97e):
+
+| Model | XNNPACK T=1 | base T=1 | port T=1 | XNNPACK T=2 | base T=2 | port T=2 | XNNPACK T=4 | base T=4 | port T=4 |
+|---|---|---|---|---|---|---|---|---|---|
+| mobilenet_v2 (float) | 9716 | 9706 | 9653 | 5139 | 4997 | 5030 | 3965 / 3565 | 4255 / 3890 | 4448 / 3644 |
+| mobilenet_v2_int8 | 6143 | 6631 | 5443 | 3269 | 3798 | 3131 | 2485 / 2274 | 3189 / 3386 | 2605 / 2740 |
+| q_resnet50 | 4330 | 3982 | 3969 | 3885 | 2745 | 2542 | 1910 / 1745 | 1980 / 1754 | 1813 / 1699 |
+| q_efficientnet_b0 | 2217 | 3176 | 2010 | 1604 | 2132 | 1306 | 1481 / 1361 | 2409 / 2101 | 1549 / 1349 |
+
+  (T=4: two 16-round runs; this VM was very noisy at T=4 during both, e.g. single runs up to 86 ms and float
+  mobilenet_v2, whose code did not change, 4448 vs 4255 in one and 3644 vs 3890 in the other; mins mobilenet_v2_int8
+  1747 / 1699 vs XNNPACK 1827 / 1838, q_efficientnet_b0 1098 / 946 vs 1342 / 1070.) int8 at T=1 / T=2 is now
+  0.65-0.96x XNNPACK on all three models.
+- [ ] Remaining int8 leads on this host: the GEMM epilogue (`RunVnniBlocks`' managed fp32 requantization of the
+  native kernel's accumulators) is ~18% of mobilenet_v2_int8 T=1 (the native vpdpbusd loops ~25%): moving it into the
+  native kernel (XNNPACK requantizes in registers) would save the accumulator store / reload; `ToUnsignedPadded`
+  (int8 -> u8 A rows for 1x1 convs, ~4%) could be folded into it as XNNPACK's vpxor on the broadcast A quads (but that
+  adds a uop per broadcast to the 8 x 2 panel loop). The depthwise row build is store-bound (pairs duplicate every
+  input value as int32 lanes). Subgraph::InvokeImpl's per-node overhead is ~3% of q_efficientnet_b0 T=1 (~380 nodes).
+  T=4 needs a quiet machine to rank.
 
 ## Real LLM check (2026-12-23)
 

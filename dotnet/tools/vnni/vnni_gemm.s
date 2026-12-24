@@ -10,6 +10,15 @@
 # acc[r][j] = sum_k a[r][k] * b[k][j] (u8 x s8 -> s32, vpdpbusd: exact, no saturation), the same int32
 # accumulators as the scalar tile. Panels are computed in groups (rows x group <= 16 accumulators in zmm0..15),
 # B k-quads of the group in zmm16..23, A k-quads broadcast into zmm24 / zmm25.
+#
+# void vnni_dw(const DwArgs* a)  rdi  (QuantDepthwisePaired.cs, int8 / uint8 DEPTHWISE_CONV_2D paired rows)
+#   DwArgs (8-byte fields): +0 rows (fh pointers to paired rows: int32 lane = x | x' << 16 per channel), +8 filter
+#   (paired taps of the channel block, [fh][pairs] at filterStep), +16 fh, +24 pairs, +32 pxStride (bytes between
+#   consecutive outputs in a paired row), +40 pairStep (bytes between consecutive pairs), +48 filterStep (bytes),
+#   +56 n (outputs), +64 acc (out: n x 16 int32), +72 x0 (byte offset of the channel block in every row).
+# acc[o] = sum_{ky, pi} vpdpwssd(row[ky] + x0 + o * pxStride + pi * pairStep, filter[ky][pi]) for 16 channels: the
+# int32 sums of the managed vpmaddwd + vpaddd loop (both wrap mod 2^32; the int16 products never overflow here).
+# Outputs in groups of 8 / 4 / 2 (independent chains), a last single output as two chains (even / odd ky).
 .intel_syntax noprefix
 .text
 .globl vnni_gemm_r8
@@ -551,6 +560,184 @@ vnni_gemm_r1:
     jmp .L1_1
 .L1_done:
     vzeroupper
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.globl vnni_dw
+vnni_dw:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov rax, [rdi + 16]
+    mov [rsp], rax
+    mov r8, [rdi]
+    mov r9, [rdi + 8]
+    mov r11, [rdi + 24]
+    mov r12, [rdi + 32]
+    lea r13, [r12 + r12 * 2]
+    mov r14, [rdi + 40]
+    mov r15, [rdi + 48]
+    mov rbp, [rdi + 56]
+    mov rbx, [rdi + 64]
+    mov rax, [rdi + 72]
+.Ldw8:
+    cmp rbp, 8
+    jb .Ldw4
+    vpxord zmm0, zmm0, zmm0
+    vpxord zmm1, zmm1, zmm1
+    vpxord zmm2, zmm2, zmm2
+    vpxord zmm3, zmm3, zmm3
+    vpxord zmm4, zmm4, zmm4
+    vpxord zmm5, zmm5, zmm5
+    vpxord zmm6, zmm6, zmm6
+    vpxord zmm7, zmm7, zmm7
+    mov rsi, r9
+    xor ecx, ecx
+.Ldw8_ky:
+    mov rdx, [r8 + rcx * 8]
+    add rdx, rax
+    lea r10, [rdx + r12 * 4]
+    mov rdi, r11
+.Ldw8_pi:
+    vmovdqu32 zmm16, [rsi]
+    vpdpwssd zmm0, zmm16, [rdx]
+    vpdpwssd zmm1, zmm16, [rdx + r12]
+    vpdpwssd zmm2, zmm16, [rdx + r12 * 2]
+    vpdpwssd zmm3, zmm16, [rdx + r13]
+    vpdpwssd zmm4, zmm16, [r10]
+    vpdpwssd zmm5, zmm16, [r10 + r12]
+    vpdpwssd zmm6, zmm16, [r10 + r12 * 2]
+    vpdpwssd zmm7, zmm16, [r10 + r13]
+    add rsi, r15
+    add rdx, r14
+    add r10, r14
+    dec rdi
+    jnz .Ldw8_pi
+    inc rcx
+    cmp rcx, [rsp]
+    jb .Ldw8_ky
+    vmovdqu32 [rbx + 0], zmm0
+    vmovdqu32 [rbx + 64], zmm1
+    vmovdqu32 [rbx + 128], zmm2
+    vmovdqu32 [rbx + 192], zmm3
+    vmovdqu32 [rbx + 256], zmm4
+    vmovdqu32 [rbx + 320], zmm5
+    vmovdqu32 [rbx + 384], zmm6
+    vmovdqu32 [rbx + 448], zmm7
+    add rbx, 512
+    lea rax, [rax + r12 * 8]
+    sub rbp, 8
+    jmp .Ldw8
+.Ldw4:
+    cmp rbp, 4
+    jb .Ldw2
+    vpxord zmm0, zmm0, zmm0
+    vpxord zmm1, zmm1, zmm1
+    vpxord zmm2, zmm2, zmm2
+    vpxord zmm3, zmm3, zmm3
+    mov rsi, r9
+    xor ecx, ecx
+.Ldw4_ky:
+    mov rdx, [r8 + rcx * 8]
+    add rdx, rax
+    mov rdi, r11
+.Ldw4_pi:
+    vmovdqu32 zmm16, [rsi]
+    vpdpwssd zmm0, zmm16, [rdx]
+    vpdpwssd zmm1, zmm16, [rdx + r12]
+    vpdpwssd zmm2, zmm16, [rdx + r12 * 2]
+    vpdpwssd zmm3, zmm16, [rdx + r13]
+    add rsi, r15
+    add rdx, r14
+    dec rdi
+    jnz .Ldw4_pi
+    inc rcx
+    cmp rcx, [rsp]
+    jb .Ldw4_ky
+    vmovdqu32 [rbx + 0], zmm0
+    vmovdqu32 [rbx + 64], zmm1
+    vmovdqu32 [rbx + 128], zmm2
+    vmovdqu32 [rbx + 192], zmm3
+    add rbx, 256
+    lea rax, [rax + r12 * 4]
+    sub rbp, 4
+    jmp .Ldw4
+.Ldw2:
+    cmp rbp, 2
+    jb .Ldw1
+    vpxord zmm0, zmm0, zmm0
+    vpxord zmm1, zmm1, zmm1
+    mov rsi, r9
+    xor ecx, ecx
+.Ldw2_ky:
+    mov rdx, [r8 + rcx * 8]
+    add rdx, rax
+    mov rdi, r11
+.Ldw2_pi:
+    vmovdqu32 zmm16, [rsi]
+    vpdpwssd zmm0, zmm16, [rdx]
+    vpdpwssd zmm1, zmm16, [rdx + r12]
+    add rsi, r15
+    add rdx, r14
+    dec rdi
+    jnz .Ldw2_pi
+    inc rcx
+    cmp rcx, [rsp]
+    jb .Ldw2_ky
+    vmovdqu32 [rbx + 0], zmm0
+    vmovdqu32 [rbx + 64], zmm1
+    add rbx, 128
+    lea rax, [rax + r12 * 2]
+    sub rbp, 2
+    jmp .Ldw2
+.Ldw1:
+    test rbp, rbp
+    jz .Ldw_done
+    vpxord zmm0, zmm0, zmm0
+    vpxord zmm1, zmm1, zmm1
+    mov rsi, r9
+    xor ecx, ecx
+.Ldw1_ky:
+    mov rdx, [r8 + rcx * 8]
+    add rdx, rax
+    mov rdi, r11
+.Ldw1_pi0:
+    vmovdqu32 zmm16, [rsi]
+    vpdpwssd zmm0, zmm16, [rdx]
+    add rsi, r15
+    add rdx, r14
+    dec rdi
+    jnz .Ldw1_pi0
+    inc rcx
+    cmp rcx, [rsp]
+    jae .Ldw1_end
+    mov rdx, [r8 + rcx * 8]
+    add rdx, rax
+    mov rdi, r11
+.Ldw1_pi1:
+    vmovdqu32 zmm16, [rsi]
+    vpdpwssd zmm1, zmm16, [rdx]
+    add rsi, r15
+    add rdx, r14
+    dec rdi
+    jnz .Ldw1_pi1
+    inc rcx
+    cmp rcx, [rsp]
+    jb .Ldw1_ky
+.Ldw1_end:
+    vpaddd zmm0, zmm0, zmm1
+    vmovdqu32 [rbx], zmm0
+.Ldw_done:
+    vzeroupper
+    add rsp, 8
     pop r15
     pop r14
     pop r13

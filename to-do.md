@@ -310,6 +310,13 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       port runs the decomposition)
 - [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /
       Run / Destroy over host-memory views of the tensors); upstream's `litert_custom_op_test` models in `tests/testdata`
+- [x] Gated delta net custom ops (2026-12-24, `LiteRT/Experimental/GatedDeltaNet`, port of
+      litert/experimental/custom_ops/gated_delta_net, registered by LiteRT-LM's compilation options): `gated_delta_update`
+      (recurrent; the chunked WY kernel too, used by tests like upstream) and `gdn_tril_inv` as `CustomOpKernel`s,
+      `RegisterGatedDeltaNetCustomOps(Options)` and the TFLite registrations (`TfLiteRegisterer`). Tests
+      (`GatedDeltaNetTests`): all cases of gated_delta_update_litert_custom_op_test.cc, and upstream's
+      gated_delta_update_impl.cc compiled with Eigen (`tools/golden/make_gated_delta_golden.py`): tril_inv bit for bit,
+      recurrent / chunked within 1e-5, and a model with both ops through CompiledModel and the TFLite resolver.
 - [x] End-to-end golden models: small CNN, MLP, attention block (float / int8); MobileNetV2-style int8 network
       (`q_e2e_mobilenet_v2`: inverted residuals, ReLU6, residual adds, pooling, softmax; bit-exact); decoder LLM block
       (`e2e_decoder` / `hybrid_e2e_decoder`: token + position embeddings, causal multi-head attention, GELU MLP, LM head);

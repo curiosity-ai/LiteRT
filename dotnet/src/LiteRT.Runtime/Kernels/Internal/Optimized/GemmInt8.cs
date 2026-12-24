@@ -400,6 +400,11 @@ public static unsafe class GemmInt8
             RunAmx(in g, in a, in epi, ctx);
             return;
         }
+        if ((ForcedTile == TileKind.Auto ? BestTile : ForcedTile) == TileKind.Avx512Vnni)
+        {
+            RunVnni(in g, in a, in epi, ctx);
+            return;
+        }
         int rowBlocks = (m + MR - 1) / MR;
         long tiles = (long)rowBlocks * g.Panels;
         long work = (long)m * n * w.Kp;
@@ -529,6 +534,90 @@ public static unsafe class GemmInt8
             if (p >= g.Panels) break;
             int n0 = p * Panel;
             epi.Apply(rows, Math.Min(Panel, g.N - n0), acc + j * PanelInts, m0, n0, rs);
+        }
+    }
+
+    /// <summary>Panels per native AVX512-VNNI kernel call (accumulators for 8 rows x VnniPanels panels on the stack).</summary>
+    private const int VnniPanels = 8;
+
+    /// <summary>Native AVX512-VNNI path (<see cref="VnniInt8"/>): blocks of 8 rows x up to VnniPanels panels, one kernel
+    /// call each (the managed / native transition is paid per block, not per 8 x 32 tile).</summary>
+    private static void RunVnni<TA, TEpi>(in Args g, in TA a, in TEpi epi, CpuBackendContext? ctx)
+        where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
+    {
+        int rowBlocks = (g.M + MR - 1) / MR;
+        int chunks = (g.Panels + VnniPanels - 1) / VnniPanels;
+        long blocks = (long)rowBlocks * chunks;
+        int threads = ctx?.EffectiveNumThreads ?? 1;
+        if (threads <= 1 || (long)g.M * g.N * g.Kp < (1 << 18) || blocks == 1)
+        {
+            RunVnniBlocks(in g, in a, in epi, 0, blocks);
+            return;
+        }
+        int tasks = (int)Math.Min(blocks, threads * 4L);
+        if (rowBlocks >= tasks)
+        {
+            var rtask = new VnniRowBlocksTask<TA, TEpi> { G = g, A = a, E = epi, Chunks = chunks };
+            ctx!.ExecuteRanges(tasks, rowBlocks, ref rtask);
+            return;
+        }
+        var task = new VnniBlocksTask<TA, TEpi> { G = g, A = a, E = epi };
+        ctx!.ExecuteRanges(tasks, blocks, ref task);
+    }
+
+    private struct VnniBlocksTask<TA, TEpi> : IRangeTask where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
+    {
+        public Args G;
+        public TA A;
+        public TEpi E;
+        public void Run(long start, long end) => RunVnniBlocks(in G, in A, in E, start, end);
+    }
+
+    private struct VnniRowBlocksTask<TA, TEpi> : IRangeTask where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
+    {
+        public Args G;
+        public TA A;
+        public TEpi E;
+        public int Chunks;
+        public void Run(long start, long end) => RunVnniBlocks(in G, in A, in E, start * Chunks, end * Chunks);
+    }
+
+    // SkipLocalsInit: the kernel writes every accumulator slot it computes before the epilogue reads it.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
+    private static void RunVnniBlocks<TA, TEpi>(in Args g, in TA a, in TEpi epi, long start, long end)
+        where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
+    {
+        if (start >= end) return;
+        const int Panel = PackedInt8Matrix.Panel;
+        int chunks = (g.Panels + VnniPanels - 1) / VnniPanels;
+        int* acc = stackalloc int[VnniPanels * VnniInt8.SlotInts];
+        int* sums = stackalloc int[MR];
+        byte** rowPtr = stackalloc byte*[MR];
+        bool needSums = epi.NeedsRowSums;
+        int* rs = needSums ? sums : null;
+        byte* scratch = Scratch((long)MR * g.Kp);
+        int lda = a.Lda, curRb = -1, kRows = 0;
+        for (long i = start; i < end; i++)
+        {
+            int rb = (int)(i / chunks), ch = (int)(i % chunks);
+            int m0 = rb * MR;
+            int rows = Math.Min(MR, g.M - m0);
+            if (rb != curRb)
+            {
+                byte* ap = a.Rows(m0, rows, scratch);
+                curRb = rb;
+                if (needSums) RowSums(ap, lda, rows, g.Kp, sums);
+                // Rows past the end alias the last row (their accumulators are never read).
+                kRows = VnniInt8.KernelRows(rows);
+                for (int r = 0; r < kRows; r++) rowPtr[r] = ap + (long)Math.Min(r, rows - 1) * lda;
+            }
+            int p0 = ch * VnniPanels, panels = Math.Min(VnniPanels, g.Panels - p0);
+            VnniInt8.Run(kRows, rowPtr, g.W + (long)p0 * g.Kp * Panel, g.Kp, panels, acc);
+            for (int j = 0; j < panels; j++)
+            {
+                int n0 = (p0 + j) * Panel;
+                epi.Apply(rows, Math.Min(Panel, g.N - n0), acc + j * VnniInt8.SlotInts, m0, n0, rs);
+            }
         }
     }
 
@@ -731,7 +820,7 @@ public static unsafe class GemmInt8
     }
 
     /// <summary>Which micro-tile computes the int32 accumulators (all produce identical integers).</summary>
-    internal enum TileKind { Auto, Amx, Vnni512, Vnni256, Bw512, Avx2, Vector128, Scalar }
+    internal enum TileKind { Auto, Amx, Vnni512, Avx512Vnni, Vnni256, Bw512, Avx2, Vector128, Scalar }
 
     /// <summary>Test hook: forces a tile implementation on the current thread (must be supported by the CPU;
     /// single-threaded runs only, since the GEMM's worker threads do not see it).</summary>
@@ -739,6 +828,7 @@ public static unsafe class GemmInt8
 
     private static readonly TileKind BestTile =
         AvxVnni.V512.IsSupported ? TileKind.Vnni512
+        : VnniInt8.IsSupported ? TileKind.Avx512Vnni
         : AvxVnni.IsSupported ? TileKind.Vnni256
         : Simd512.IsSupported ? TileKind.Bw512
         : Avx2.IsSupported ? TileKind.Avx2
@@ -749,6 +839,7 @@ public static unsafe class GemmInt8
     {
         TileKind.Amx => AmxInt8.IsSupported,
         TileKind.Vnni512 => AvxVnni.V512.IsSupported,
+        TileKind.Avx512Vnni => VnniInt8.IsSupported,
         TileKind.Vnni256 => AvxVnni.IsSupported,
         TileKind.Bw512 => Simd512.IsSupported,
         TileKind.Avx2 => Avx2.IsSupported,

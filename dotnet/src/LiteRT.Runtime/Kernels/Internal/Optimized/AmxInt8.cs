@@ -52,12 +52,6 @@ internal static unsafe partial class AmxInt8
     [LibraryImport("libc.so.6", EntryPoint = "syscall")]
     private static partial long Syscall(long number, long a1, long a2);
 
-    [LibraryImport("libc.so.6", EntryPoint = "mmap")]
-    private static partial nint Mmap(nint addr, nuint length, int prot, int flags, int fd, nint offset);
-
-    [LibraryImport("libc.so.6", EntryPoint = "mprotect")]
-    private static partial int Mprotect(nint addr, nuint length, int prot);
-
     private static delegate* unmanaged[SuppressGCTransition]<byte*, byte*, long, sbyte*, long, int*, long, long, long, void> Init()
     {
         try
@@ -69,12 +63,8 @@ internal static unsafe partial class AmxInt8
             if ((edx & AmxTile) == 0 || (edx & AmxInt8Bit) == 0) return null;
             const long SysArchPrctl = 158, ArchReqXcompPerm = 0x1023, XfeatureXtiledata = 18;
             if (Syscall(SysArchPrctl, ArchReqXcompPerm, XfeatureXtiledata) != 0) return null;
-            const int ProtRead = 1, ProtWrite = 2, ProtExec = 4, MapPrivate = 2, MapAnonymous = 0x20;
-            nuint size = 4096;
-            nint mem = Mmap(0, size, ProtRead | ProtWrite, MapPrivate | MapAnonymous, -1, 0);
-            if (mem == -1 || mem == 0) return null;
-            Code.CopyTo(new Span<byte>((void*)mem, (int)size));
-            if (Mprotect(mem, size, ProtRead | ProtExec) != 0) return null;
+            byte* mem = NativeCode.MapExecutable(Code);
+            if (mem == null) return null;
             return (delegate* unmanaged[SuppressGCTransition]<byte*, byte*, long, sbyte*, long, int*, long, long, long, void>)mem;
         }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)

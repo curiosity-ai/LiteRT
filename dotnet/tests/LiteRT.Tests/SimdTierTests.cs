@@ -191,12 +191,29 @@ public class AmxTests
         Assert.Equal(cpuHasAmx, GemmInt8.IsTileSupported(GemmInt8.TileKind.Amx));
     }
 
+    /// <summary>On Linux x64 CPUs with AVX512-VNNI (and the OS saving zmm state), the native vpdpbusd kernel is
+    /// available.</summary>
+    [Fact]
+    public void Avx512VnniIsUsedWhereAvailable()
+    {
+        bool cpuHasVnni = OperatingSystem.IsLinux() && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture ==
+                          System.Runtime.InteropServices.Architecture.X64 && File.Exists("/proc/cpuinfo") &&
+                          File.ReadAllText("/proc/cpuinfo").Contains(" avx512_vnni") &&
+                          System.Runtime.Intrinsics.X86.Avx512BW.IsSupported &&
+                          System.Environment.GetEnvironmentVariable("LITERT_DISABLE_AVX512VNNI") != "1";
+        Assert.Equal(cpuHasVnni, GemmInt8.IsTileSupported(GemmInt8.TileKind.Avx512Vnni));
+    }
+
     public static TheoryData<string, int, int, int, bool> TileShapes()
     {
         var d = new TheoryData<string, int, int, int, bool>();
         (int M, int N, int K, bool Extreme)[] shapes =
             [(1, 1, 1, false), (1, 40, 300, false), (2, 16, 64, false), (3, 33, 70, false), (4, 17, 5, false), (5, 31, 129, false),
-             (8, 48, 1152, false), (9, 100, 300, false), (17, 16, 16, false), (8, 32, 2048, true), (13, 20, 999, true)];
+             (8, 48, 1152, false), (9, 100, 300, false), (17, 16, 16, false), (8, 32, 2048, true), (13, 20, 999, true),
+             // Native AVX512-VNNI kernel: every row-kernel (8 / 4 / 2 / 1) with its panel groups (8, 4, 2, 1) and tails,
+             // more than one 8-panel chunk, K of one k-quad.
+             (1, 200, 64, false), (1, 1000, 260, true), (2, 129, 7, false), (2, 248, 516, true), (3, 70, 33, false),
+             (6, 300, 100, false), (7, 17, 4, true), (16, 513, 3, false), (24, 136, 777, true)];
         foreach (var kind in Enum.GetNames<GemmInt8.TileKind>())
             if (kind is not (nameof(GemmInt8.TileKind.Auto) or nameof(GemmInt8.TileKind.Scalar)))
                 foreach (var s in shapes) d.Add(kind, s.M, s.N, s.K, s.Extreme);
@@ -266,9 +283,23 @@ public class AmxTests
     [InlineData(40, 300, 40, 1)]
     [InlineData(70, 520, 200, 4)]
     [InlineData(17, 16, 16, 1)]
-    public unsafe void AmxGemmMatchesScalar(int m, int n, int k, int threads)
+    public void AmxGemmMatchesScalar(int m, int n, int k, int threads) => NativeGemmMatchesScalar(GemmInt8.TileKind.Amx, m, n, k, threads);
+
+    /// <summary>Native AVX512-VNNI accumulators equal the scalar tile's on random shapes (M, N, K tails; threads).</summary>
+    [Theory]
+    [InlineData(1, 1, 1, 1)]
+    [InlineData(5, 17, 70, 1)]
+    [InlineData(31, 33, 64, 1)]
+    [InlineData(47, 100, 300, 1)]
+    [InlineData(200, 96, 1152, 4)]
+    [InlineData(1, 1000, 512, 4)]
+    [InlineData(70, 520, 200, 4)]
+    [InlineData(3, 700, 30, 4)]
+    public void Avx512VnniGemmMatchesScalar(int m, int n, int k, int threads) => NativeGemmMatchesScalar(GemmInt8.TileKind.Avx512Vnni, m, n, k, threads);
+
+    private static unsafe void NativeGemmMatchesScalar(GemmInt8.TileKind tile, int m, int n, int k, int threads)
     {
-        if (!GemmInt8.IsTileSupported(GemmInt8.TileKind.Amx)) return;
+        if (!GemmInt8.IsTileSupported(tile)) return;
         var rng = new Random(m * 1000 + n * 10 + k);
         var w = new sbyte[n * k];
         for (int i = 0; i < w.Length; i++) w[i] = (sbyte)rng.Next(-128, 128);
@@ -296,7 +327,7 @@ public class AmxTests
             finally { GemmInt8.ForcedTile = GemmInt8.TileKind.Auto; }
             return (byte[])(Array)c;
         }
-        Assert.Equal(Run(GemmInt8.TileKind.Scalar), Run(GemmInt8.TileKind.Amx));
+        Assert.Equal(Run(GemmInt8.TileKind.Scalar), Run(tile));
     }
 }
 

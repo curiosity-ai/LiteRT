@@ -402,7 +402,8 @@ public static unsafe class GemmInt8
         }
         if ((ForcedTile == TileKind.Auto ? BestTile : ForcedTile) == TileKind.Avx512Vnni)
         {
-            RunVnni(in g, in a, in epi, ctx);
+            if (UnfusedRequant) RunVnni(in g, in a, new Unfused<TEpi> { E = epi }, ctx);
+            else RunVnni(in g, in a, in epi, ctx);
             return;
         }
         int rowBlocks = (m + MR - 1) / MR;
@@ -588,6 +589,15 @@ public static unsafe class GemmInt8
         where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
         if (start >= end) return;
+        if (typeof(TEpi) == typeof(RequantEpilogue))
+        {
+            ref readonly var re = ref Unsafe.As<TEpi, RequantEpilogue>(ref Unsafe.AsRef(in epi));
+            if (re.Stage.Scale != null)
+            {
+                RunVnniRequantBlocks(in g, in a, in re, start, end);
+                return;
+            }
+        }
         const int Panel = PackedInt8Matrix.Panel;
         int chunks = (g.Panels + VnniPanels - 1) / VnniPanels;
         int* acc = stackalloc int[VnniPanels * VnniInt8.SlotInts];
@@ -620,6 +630,103 @@ public static unsafe class GemmInt8
                 int n0 = (p0 + j) * Panel;
                 epi.Apply(rows, Math.Min(Panel, g.N - n0), acc + j * VnniInt8.SlotInts, m0, n0, rs);
             }
+        }
+    }
+
+    /// <summary>Test hook (current thread, like <see cref="ForcedTile"/>): true keeps the fp32 requantization of the native
+    /// AVX512-VNNI path in managed code (accumulator kernels + <see cref="OutputStage"/>) instead of the fused kernels.</summary>
+    [ThreadStatic] internal static bool UnfusedRequant;
+
+    /// <summary>Wraps an epilogue so that <see cref="RunVnniBlocks"/> does not recognise <see cref="RequantEpilogue"/>.</summary>
+    private struct Unfused<TEpi> : IInt8Epilogue where TEpi : struct, IInt8Epilogue
+    {
+        public TEpi E;
+        public readonly bool NeedsRowSums => E.NeedsRowSums;
+        public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums) => E.Apply(rows, cols, acc, m0, n0, rowSums);
+    }
+
+    /// <summary>
+    /// <see cref="RunVnniBlocks"/> for int8 output with fp32 (XNNPACK) requantization: the native kernels start the
+    /// accumulators at the bias, requantize in registers and store int8 (XNNPACK's qs8-qc8w-gemm avx512vnni epilogue), so
+    /// the int32 accumulators never go through memory; same integers as <see cref="OutputStageFp32"/>. Whole row blocks
+    /// are batched (A rows for up to 64 rows built at once, one kernel call per panel chunk loops over the batch's
+    /// 8-row blocks), so small layers (K, N of a few panels) do not pay a managed / native transition per 8 x 16 tile.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
+    private static void RunVnniRequantBlocks<TA>(in Args g, in TA a, in RequantEpilogue re, long start, long end)
+        where TA : struct, IInt8ASource
+    {
+        const int Panel = PackedInt8Matrix.Panel;
+        ref readonly var st = ref re.Stage;
+        int chunks = (g.Panels + VnniPanels - 1) / VnniPanels;
+        // Row blocks per batch: about 32 KB of A rows (L1-sized for small K), 1..8 blocks.
+        int batchBlocks = Math.Clamp(32768 / (g.Kp * MR), 1, 8);
+        VnniInt8.QArgs q;
+        q.PanelStride = (long)g.Kp * Panel;
+        q.Kp = g.Kp;
+        q.Lo = st.ActMin - st.OutputOffset;
+        q.Hi = st.ActMax - st.OutputOffset;
+        q.Zp = st.OutputOffset;
+        q.Pad = 0;
+        byte* scratch = Scratch((long)batchBlocks * MR * g.Kp);
+        int lda = a.Lda;
+        long ldc = re.Ldc;
+        long i = start;
+        while (i < end)
+        {
+            int rb, ch;
+            if (chunks == 1) { rb = (int)i; ch = 0; }
+            else { rb = (int)(i / chunks); ch = (int)(i - (long)rb * chunks); }
+            int nrb, chEnd;
+            if (ch == 0 && end - i >= chunks)
+            {
+                nrb = (int)Math.Min(batchBlocks, (end - i) / chunks);
+                chEnd = chunks;
+            }
+            else
+            {
+                nrb = 1;
+                chEnd = (int)Math.Min(chunks, ch + (end - i));
+            }
+            int m0 = rb * MR, rows = Math.Min(nrb * MR, g.M - m0);
+            byte* ap = a.Rows(m0, rows, scratch);
+            int full = rows / MR, tail = rows - full * MR;
+            sbyte* c0 = re.C + m0 * ldc;
+            for (int c = ch; c < chEnd; c++)
+            {
+                int p0 = c * VnniPanels, panels = Math.Min(VnniPanels, g.Panels - p0), n0 = p0 * Panel;
+                q.B = g.W + (long)p0 * g.Kp * Panel;
+                q.Panels = panels;
+                q.Bias = st.EffectiveBias + n0;
+                q.Scale = st.Scale + n0;
+                q.LastMask = (1 << Math.Min(Panel, g.N - (p0 + panels - 1) * Panel)) - 1;
+                if (full > 0)
+                {
+                    for (int r = 0; r < MR; r++)
+                    {
+                        q.Rows[r] = (long)(ap + r * lda);
+                        q.Out[r] = (long)(c0 + r * ldc + n0);
+                    }
+                    q.MBlocks = full;
+                    q.RowStride = (long)MR * lda;
+                    q.OutStride = MR * ldc;
+                    VnniInt8.RunRequant(MR, &q);
+                }
+                if (tail > 0)
+                {
+                    // Rows past the end alias the last row and its output row (they store the same bytes again).
+                    int kRows = VnniInt8.KernelRows(tail), t0 = full * MR;
+                    for (int r = 0; r < kRows; r++)
+                    {
+                        int rr = t0 + Math.Min(r, tail - 1);
+                        q.Rows[r] = (long)(ap + rr * lda);
+                        q.Out[r] = (long)(c0 + rr * ldc + n0);
+                    }
+                    q.MBlocks = 1;
+                    VnniInt8.RunRequant(kRows, &q);
+                }
+            }
+            i += (long)nrb * (chEnd - ch);
         }
     }
 

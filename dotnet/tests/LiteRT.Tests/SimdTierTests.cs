@@ -391,6 +391,90 @@ public class Fp32RequantizationTests
             Assert.Equal(want, c);
         }
     }
+
+    /// <summary>
+    /// The native AVX512-VNNI kernels with the fused fp32 epilogue (accumulators start at the bias, requantized in
+    /// registers, int8 stores) give the bytes of the accumulator kernels + managed <c>OutputStageFp32</c> and of the
+    /// formula: per-channel scales (exact .5 ties, tiny, saturating), ReLU6-style and full-range clamps, zero points
+    /// -128 / 0 / 127, column tails (masked last panel), several 8-panel chunks, row tails (aliased rows), batches of
+    /// row blocks, an output stride wider than N, int8 rows flipped by <see cref="FlipA"/> (K a multiple of 4 or not)
+    /// and threads.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1, 4, 1, 0, -128, 127, false)]
+    [InlineData(5, 17, 32, 1, -128, -128, 127, false)]
+    [InlineData(7, 3, 7, 1, 127, 0, 127, true)]
+    [InlineData(64, 16, 16, 1, 5, 5, 45, true)]
+    [InlineData(67, 40, 24, 1, -20, -20, 100, true)]
+    [InlineData(129, 300, 64, 1, 0, -128, 127, false)]
+    [InlineData(200, 97, 300, 4, -3, -3, 127, true)]
+    [InlineData(1000, 24, 32, 4, 10, -100, 120, true)]
+    [InlineData(13, 513, 1152, 4, -128, -128, -100, false)]
+    [InlineData(3, 130, 8, 1, 127, 120, 127, true)]
+    public unsafe void Avx512VnniFusedRequantMatchesManaged(int m, int n, int k, int threads, int zp, int actMin, int actMax, bool flip)
+    {
+        if (!GemmInt8.IsTileSupported(GemmInt8.TileKind.Avx512Vnni)) return;
+        var rng = new Random(m * 131 + n * 17 + k + zp);
+        var w = new sbyte[n * k];
+        for (int i = 0; i < w.Length; i++) w[i] = (sbyte)rng.Next(-128, 128);
+        using var packed = new PackedInt8Matrix();
+        fixed (sbyte* wp = w) packed.Pack(wp, n, k, k);
+        var x = new sbyte[m * k];
+        for (int i = 0; i < x.Length; i++) x[i] = rng.Next(16) == 0 ? (sbyte)-128 : (sbyte)rng.Next(-128, 128);
+        var a = new byte[m * packed.Kp];
+        for (int r = 0; r < m; r++) for (int c = 0; c < k; c++) a[r * packed.Kp + c] = (byte)(x[r * k + c] ^ 0x80);
+        var bias = new int[n];
+        var effBias = new int[n];
+        var scale = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            bias[i] = rng.Next(-20000, 20000);
+            effBias[i] = bias[i] - 128 * packed.RowSums[i];
+            scale[i] = (i % 5) switch
+            {
+                0 => 0.5f, 1 => 0.25f, 2 => (float)(rng.NextDouble() * 1e-4), 3 => (float)(rng.NextDouble() * 0.02), _ => 3.0f,
+            };
+        }
+        int ldc = n + 3;
+        var want = new sbyte[m * ldc];
+        for (int r = 0; r < m; r++)
+            for (int j = 0; j < n; j++)
+            {
+                int acc = bias[j];
+                for (int c = 0; c < k; c++) acc += x[r * k + c] * w[j * k + c];
+                float f = MathF.Round((float)acc * scale[j], MidpointRounding.ToEven);
+                want[r * ldc + j] = (sbyte)Math.Clamp((long)f + zp, actMin, actMax);
+            }
+        sbyte[] Run(bool unfused)
+        {
+            var c = new sbyte[m * ldc];
+            using var ctx = new CpuBackendContext { MaxNumThreads = threads };
+            GemmInt8.ForcedTile = GemmInt8.TileKind.Avx512Vnni;
+            GemmInt8.UnfusedRequant = unfused;
+            try
+            {
+                fixed (byte* ap = a) fixed (sbyte* xp = x) fixed (sbyte* cp = c) fixed (int* bp = effBias) fixed (float* sp = scale)
+                {
+                    var stage = new Int8OutputStage { EffectiveBias = bp, Scale = sp, OutputOffset = zp, ActMin = actMin, ActMax = actMax };
+                    if (flip)
+                    {
+                        var src = new FlipA { Src = xp, LdSrc = k, K = k, Kp = packed.Kp, Xor = 0x80 };
+                        GemmInt8.Run(m, n, in src, packed, in stage, cp, ldc, ctx);
+                    }
+                    else GemmInt8.Run(m, n, ap, packed.Kp, packed, in stage, cp, ldc, ctx);
+                }
+            }
+            finally
+            {
+                GemmInt8.ForcedTile = GemmInt8.TileKind.Auto;
+                GemmInt8.UnfusedRequant = false;
+            }
+            return c;
+        }
+        var managed = Run(true);
+        Assert.Equal(want, managed);
+        Assert.Equal(managed, Run(false));
+    }
 }
 
 public class HybridQuantizeTests

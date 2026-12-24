@@ -937,13 +937,48 @@ Same 4-core Cascade Lake Xeon @ 2.8 GHz. Float is at parity with XNNPACK (0.87-1
   mobilenet_v2, whose code did not change, 4448 vs 4255 in one and 3644 vs 3890 in the other; mins mobilenet_v2_int8
   1747 / 1699 vs XNNPACK 1827 / 1838, q_efficientnet_b0 1098 / 946 vs 1342 / 1070.) int8 at T=1 / T=2 is now
   0.65-0.96x XNNPACK on all three models.
-- [ ] Remaining int8 leads on this host: the GEMM epilogue (`RunVnniBlocks`' managed fp32 requantization of the
-  native kernel's accumulators) is ~18% of mobilenet_v2_int8 T=1 (the native vpdpbusd loops ~25%): moving it into the
-  native kernel (XNNPACK requantizes in registers) would save the accumulator store / reload; `ToUnsignedPadded`
-  (int8 -> u8 A rows for 1x1 convs, ~4%) could be folded into it as XNNPACK's vpxor on the broadcast A quads (but that
-  adds a uop per broadcast to the 8 x 2 panel loop). The depthwise row build is store-bound (pairs duplicate every
-  input value as int32 lanes). Subgraph::InvokeImpl's per-node overhead is ~3% of q_efficientnet_b0 T=1 (~380 nodes).
-  T=4 needs a quiet machine to rank.
+- [x] Fused fp32 requantization in the native AVX512-VNNI GEMM (2026-12-24). New `vnni_q_r8 / r4 / r2 / r1`
+  kernels (`tools/vnni/gen_vnni.py`, `VnniInt8.RunRequant`, `GemmInt8.RunVnniRequantBlocks`) for int8 output with the
+  default (XNNPACK fp32) requantization, like XNNPACK's qs8-qc8w-gemm avx512vnni kernels: the accumulators start at
+  the effective bias, the epilogue converts, scales by the per-channel scale, clamps to [actMin − zp, actMax − zp] in
+  float, rounds (vcvtps2dq, half to even), adds the zero point and stores int8 with vpmovsdb (masked on the last
+  panel), so the int32 accumulators never go through memory. One call loops over the 8-row blocks of a batch (A rows
+  for up to 64 rows / ~32 KB built at once), which mattered as much as the fusion itself: fused alone, with one call
+  per 8 rows, was ~3% on mobilenet_v2_int8 T=1 (small 1x1 layers: K = 16-32 and one or two panels per call, so the
+  managed / native transition and the kernel prologue cost about as much as the dot products); batched it is ~13%.
+  Exact mode, uint8 and the hybrid / int32 epilogues keep the accumulator kernels. Outputs: the 46 extra-golden /
+  benchmark model files, default and exact mode, T=1 and T=4, give the same bytes as before (SHA-256 of the outputs).
+  Test: `Fp32RequantizationTests.Avx512VnniFusedRequantMatchesManaged` (fused == accumulator kernels + managed
+  `OutputStageFp32` == the formula; per-channel scales with .5 ties / tiny / saturating values, ReLU6-style and
+  full-range clamps, zero points -128 / 0 / 127, column tails, several 8-panel chunks, row tails, row batches, ldc > N,
+  `FlipA` sources, threads; test hook `GemmInt8.UnfusedRequant`); dropping vmaxps for one row of the 4-row kernel fails
+  3 tests. Interleaved rounds (16 at T=1 / T=2, 24 at T=4), median of per-run medians / min of per-run mins, us,
+  4-core Cascade Lake Xeon @ 2.8 GHz (`base` = f903fe8):
+
+| Model | XNNPACK T=1 | base T=1 | port T=1 | XNNPACK T=2 | base T=2 | port T=2 | XNNPACK T=4 | base T=4 | port T=4 |
+|---|---|---|---|---|---|---|---|---|---|
+| mobilenet_v2_int8 | 6099 / 5675 | 5492 / 5075 | 4746 / 4424 | 5312 / 3029 | 5230 / 2959 | 4586 / 2639 | 1977 / 1636 | 2580 / 1512 | 2268 / 1346 |
+| q_resnet50 | 4338 / 3975 | 3968 / 3475 | 3816 / 3460 | 4034 / 2202 | 3598 / 2277 | 2808 / 2144 | 1623 / 1275 | 1642 / 1045 | 1666 / 1018 |
+| q_efficientnet_b0 | 2277 / 1910 | 2095 / 1644 | 1870 / 1496 | 2177 / 1295 | 1606 / 1202 | 1651 / 1141 | 1350 / 979 | 1346 / 828 | 1276 / 778 |
+| mobilenet_v2 (float) | 9929 / 8933 | 9878 / 8845 | 10206 / 8920 | 5197 / 4568 | 5186 / 4533 | 5208 / 4621 | 3128 / 2550 | 3753 / 2476 | 3704 / 2477 |
+
+  (Float code is unchanged: its spread is this VM's noise. T=2 / T=4 medians were very noisy, e.g. XNNPACK's T=2 median
+  1.75x its min; the mins improve 1-11% on all three int8 models at every thread count.)
+  Tried and reverted:
+  - Folding `ToUnsignedPadded` (int8 -> u8 A rows of 1x1 convolutions) into the fused kernel as XNNPACK does
+    (`vpxord zmm, sign, dword bcst [a]` instead of the broadcast, A read in place when K is a multiple of 4): slower
+    than the copy (mobilenet_v2_int8 T=1 medians 5154 vs 5058 us, q_resnet50 3940 vs 3854, q_efficientnet_b0 2039 vs
+    2019, 12 rounds): the xor is one more vector ALU uop per broadcast in the 8 x 2-panel loop, which is ALU bound;
+    the copy (~4-5%) is a streaming load / xor / store. Untried alternative: pack the weights as u8 (w + 128) and use
+    the raw s8 rows as vpdpbusd's broadcast memory operand, correcting with −128·Σ_k a per row (row sums are one
+    vpsadbw pass per row, no copy), at the cost of a second packed weight copy.
+  - Batch sizes of 8 / 16 / 64 KB of A rows and 16-block batches: within noise of 32 KB / 8 blocks.
+- [ ] Remaining int8 leads on this host: the depthwise row build is store-bound (pairs duplicate every input value as
+  int32 lanes). Subgraph::InvokeImpl's self time (~3% of q_efficientnet_b0 T=1, ~380 nodes) is almost all two cache
+  misses per node (perf annotate: `node.Inputs.Length` and `tensor.Delegate` loads of the input-staleness check):
+  the kernels evict the node / tensor objects from L2, and the kernel's own Eval would take the same misses if the
+  check were skipped, so there is nothing cheap to gain there. The accumulator path (exact mode, uint8, hybrid) still
+  calls the native kernel per 8-row block.
 
 ## Real LLM check (2026-12-23)
 

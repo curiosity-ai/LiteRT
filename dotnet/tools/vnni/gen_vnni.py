@@ -28,6 +28,17 @@ HEADER = """\
 # accumulators as the scalar tile. Panels are computed in groups (rows x group <= 16 accumulators in zmm0..15),
 # B k-quads of the group in zmm16..23, A k-quads broadcast into zmm24 / zmm25.
 #
+# void vnni_q_r<R>(QArgs* a)  rdi  (fused fp32 requantization, int8 output; R in 8 / 4 / 2 / 1)
+#   QArgs (8-byte fields): +0 b, +8 panelStride, +16 kp, +24 nPanels (as above), +32 bias (int32 per column, at the
+#   first column), +40 scale (float per column), +48 lastMask (low 16 bits: valid columns of the last panel), +56 lo
+#   (float, actMin - zp), +60 hi (float, actMax - zp), +64 zp (int32), +72 mBlocks (>= 1 blocks of R rows), +80
+#   rowStride / +88 outStride (bytes added to every row / output pointer after each block), +96 rows[8] ((x + 128)
+#   A row pointers), +160 out[8] (int8 output row pointers at the first column). Rows past the valid ones alias a
+#   valid row and its output row. The kernel advances rows[], out[] and counts mBlocks down in place.
+# out[r][j] = cvt_rne(min(max((float)(bias[j] + sum_k a[r][k] * b[k][j]) * scale[j], lo), hi)) + zp (vpmovsdb store,
+# masked on the last panel): the integers of Requantize.StageFp32 / StoreFp32x4, i.e. XNNPACK's qs8-qc8w fp32
+# epilogue; the accumulators start at the bias and never go through memory.
+#
 # void vnni_dw(const DwArgs* a)  rdi  (QuantDepthwisePaired.cs, int8 / uint8 DEPTHWISE_CONV_2D paired rows)
 #   DwArgs (8-byte fields): +0 rows (fh pointers to paired rows: int32 lane = x | x' << 16 per channel), +8 filter
 #   (paired taps of the channel block, [fh][pairs] at filterStep), +16 fh, +24 pairs, +32 pxStride (bytes between
@@ -95,6 +106,102 @@ def kernel(rows, groups):
     return o
 
 
+# Fused requantizing kernels (XNNPACK's qs8-qc8w-gemm avx512vnni fp32 epilogue): one QArgs* argument (rdi), 8-byte
+# fields; see HEADER. Accumulators start at the bias, the epilogue requantizes in registers and stores int8.
+Q_B, Q_STRIDE, Q_KP, Q_NP, Q_BIAS, Q_SCALE, Q_LASTMASK, Q_LO, Q_HI, Q_ZP = 0, 8, 16, 24, 32, 40, 48, 56, 60, 64
+Q_MB, Q_RSTRIDE, Q_OSTRIDE, Q_ROWS, Q_OUT = 72, 80, 88, 96, 160
+
+
+def qkernel(rows, groups):
+    name = f"vnni_q_r{rows}"
+    tag = f"q{rows}"
+    o = [f".globl {name}", f"{name}:"]
+    for r in ["rbx", "rbp", "r12", "r13", "r14", "r15"]:
+        o.append(f"    push {r}")
+    o += ["    sub rsp, 8",  # [rsp]: columns done (group base)
+          "    mov rcx, rdi",
+          f"    mov rdx, [rcx + {Q_STRIDE}]", f"    mov r8, [rcx + {Q_KP}]",
+          f"    vbroadcastss zmm26, dword ptr [rcx + {Q_LO}]", f"    vbroadcastss zmm27, dword ptr [rcx + {Q_HI}]",
+          f"    vpbroadcastd zmm28, dword ptr [rcx + {Q_ZP}]", "    kxnorw k2, k2, k2"]
+    if max(groups) > 2:
+        o.append("    lea r13, [rdx + rdx * 2]")
+    # Row-block loop: MBlocks blocks of R rows, rows[] / out[] advanced by RowStride / OutStride (in QArgs) per block.
+    o.append(f".L{tag}_m:")
+    for r in range(rows):
+        o.append(f"    mov {ROWREG[r]}, [rcx + {Q_ROWS + 8 * r}]")
+    o += [f"    mov rsi, [rcx + {Q_B}]", f"    mov r9, [rcx + {Q_NP}]", "    mov qword ptr [rsp], 0"]
+    for gi, p in enumerate(groups):
+        lab = f".L{tag}_{p}"
+        nxt = f".L{tag}_{groups[gi + 1]}" if gi + 1 < len(groups) else f".L{tag}_next"
+        o.append(f"{lab}:")
+        o.append(f"    cmp r9, {p}")
+        o.append(f"    jb {nxt}")
+        # k1: mask of the group's last panel (the call's last panel when r9 == p, else all 16 columns).
+        o += ["    mov edi, 0xFFFF", f"    cmp r9, {p}", f"    cmove edi, dword ptr [rcx + {Q_LASTMASK}]", "    kmovw k1, edi",
+              "    mov rax, [rsp]", f"    mov rdi, [rcx + {Q_BIAS}]"]
+        for j in range(p):
+            k = "k1" if j == p - 1 else "k2"
+            o.append(f"    vmovdqu32 zmm{16 + j}{{{k}}}{{z}}, [rdi + rax * 4 + {64 * j}]")
+        for r in range(rows):
+            for j in range(p):
+                o.append(f"    vmovdqa32 zmm{r * p + j}, zmm{16 + j}")
+        o.append("    xor eax, eax")
+        o.append("    mov rdi, rsi")
+        if p > 4:
+            o.append("    lea r15, [rsi + rdx * 4]")
+        o.append(f"{lab}_k:")
+        for j in range(p):
+            base = "rdi" if j < 4 else "r15"
+            off = ["", " + rdx * 1", " + rdx * 2", " + r13 * 1"][j % 4]
+            o.append(f"    vmovdqu32 zmm{16 + j}, [{base}{off}]")
+        for r in range(rows):
+            a = 24 + (r & 1)
+            o.append(f"    vpbroadcastd zmm{a}, [{ROWREG[r]} + rax]")
+            for j in range(p):
+                o.append(f"    vpdpbusd zmm{r * p + j}, zmm{a}, zmm{16 + j}")
+        o.append("    add rax, 4")
+        o.append("    add rdi, 64")
+        if p > 4:
+            o.append("    add r15, 64")
+        o.append("    cmp rax, r8")
+        o.append(f"    jb {lab}_k")
+        # Epilogue: out = cvt_rne(min(max((float)acc * scale, lo), hi)) + zp, stored as int8.
+        o += ["    mov rax, [rsp]", f"    mov rdi, [rcx + {Q_SCALE}]"]
+        for j in range(p):
+            k = "k1" if j == p - 1 else "k2"
+            o.append(f"    vmovups zmm{16 + j}{{{k}}}{{z}}, [rdi + rax * 4 + {64 * j}]")
+        for r in range(rows):
+            for j in range(p):
+                z = r * p + j
+                o += [f"    vcvtdq2ps zmm{z}, zmm{z}", f"    vmulps zmm{z}, zmm{z}, zmm{16 + j}",
+                      f"    vmaxps zmm{z}, zmm{z}, zmm26", f"    vminps zmm{z}, zmm{z}, zmm27",
+                      f"    vcvtps2dq zmm{z}, zmm{z}", f"    vpaddd zmm{z}, zmm{z}, zmm28"]
+        for r in range(rows):
+            o.append(f"    mov rdi, [rcx + {Q_OUT + 8 * r}]")
+            o.append("    add rdi, rax")
+            for j in range(p):
+                k = "k1" if j == p - 1 else "k2"
+                o.append(f"    vpmovsdb [rdi + {16 * j}]{{{k}}}, zmm{r * p + j}")
+        o.append(f"    add qword ptr [rsp], {16 * p}")
+        o.append("    add rsi, rdx" if p == 1 else f"    lea rsi, [rsi + rdx * {p}]")
+        o.append(f"    sub r9, {p}")
+        o.append(f"    jmp {lab}")
+    o.append(f".L{tag}_next:")
+    o.append(f"    mov rdi, [rcx + {Q_RSTRIDE}]")
+    for r in range(rows):
+        o.append(f"    add [rcx + {Q_ROWS + 8 * r}], rdi")
+    o.append(f"    mov rdi, [rcx + {Q_OSTRIDE}]")
+    for r in range(rows):
+        o.append(f"    add [rcx + {Q_OUT + 8 * r}], rdi")
+    o += [f"    dec qword ptr [rcx + {Q_MB}]", f"    jnz .L{tag}_m"]
+    o.append("    vzeroupper")
+    o.append("    add rsp, 8")
+    for r in reversed(["rbx", "rbp", "r12", "r13", "r14", "r15"]):
+        o.append(f"    pop {r}")
+    o.append("    ret")
+    return o
+
+
 def dw_kernel():
     o = [".globl vnni_dw", "vnni_dw:"]
     for r in ["rbx", "rbp", "r12", "r13", "r14", "r15"]:
@@ -146,6 +253,8 @@ def main():
     lines = HEADER.splitlines()
     for rows, groups in VARIANTS:
         lines += kernel(rows, groups)
+    for rows, groups in VARIANTS:
+        lines += qkernel(rows, groups)
     lines += dw_kernel()
     src = os.path.join(here, "vnni_gemm.s")
     with open(src, "w") as f:
@@ -161,12 +270,16 @@ def main():
         parts = l.split()
         if len(parts) == 3 and parts[2].startswith("vnni_gemm_r"):
             offs[int(parts[2][len("vnni_gemm_r"):])] = int(parts[0], 16)
+        if len(parts) == 3 and parts[2].startswith("vnni_q"):
+            offs[parts[2]] = int(parts[0], 16)
         if len(parts) == 3 and parts[2] == "vnni_dw":
             offs["dw"] = int(parts[0], 16)
     rows = [", ".join(f"0x{x:02X}" for x in code[i:i + 16]) for i in range(0, len(code), 16)]
     print("    private static ReadOnlySpan<byte> Code => [\n        " + ",\n        ".join(rows) + ",\n    ];")
     print("\n    /// <summary>Offsets of vnni_gemm_r8 / r4 / r2 / r1 in <see cref=\"Code\"/>.</summary>")
     print(f"    private const int Offset8 = 0x{offs[8]:X}, Offset4 = 0x{offs[4]:X}, Offset2 = 0x{offs[2]:X}, Offset1 = 0x{offs[1]:X};")
+    print("\n    /// <summary>Offsets of vnni_q_r8 / r4 / r2 / r1 in <see cref=\"Code\"/>.</summary>")
+    print("    private const int " + ", ".join(f"OffsetQ{r} = 0x{offs[f'vnni_q_r{r}']:X}" for r in (8, 4, 2, 1)) + ";")
     print("\n    /// <summary>Offset of vnni_dw in <see cref=\"Code\"/>.</summary>")
     print(f"    private const int OffsetDw = 0x{offs['dw']:X};")
 

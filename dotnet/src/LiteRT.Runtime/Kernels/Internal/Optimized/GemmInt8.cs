@@ -397,6 +397,17 @@ public unsafe struct RawInt32Epilogue : IInt8Epilogue
     public readonly bool NeedsRowSums => RowCoef != 0;
     public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
     {
+        if (Output == Kind.Int32 && cols == 16)
+        {
+            // Full panel: 16 int32 per row (integer adds, the same values as the loop below).
+            var eb = Vector512.Load(EffectiveBias + n0);
+            for (int r = 0; r < rows; r++)
+            {
+                int rc = rowSums == null ? 0 : unchecked(RowCoef * rowSums[r]);
+                (Vector512.Load(acc + r * 16) + eb + Vector512.Create(rc)).Store((int*)C + (long)(m0 + r) * Ldc + n0);
+            }
+            return;
+        }
         for (int r = 0; r < rows; r++)
         {
             int rc = rowSums == null ? 0 : unchecked(RowCoef * rowSums[r]);

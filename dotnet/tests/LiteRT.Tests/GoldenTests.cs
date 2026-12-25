@@ -65,6 +65,7 @@ public class GoldenTests(ITestOutputHelper output)
                            || ((string)c[0]).StartsWith("xnn_f32_", StringComparison.Ordinal)
                            || ((string)c[0]).StartsWith("xnn_qb4w_", StringComparison.Ordinal)
                            || ((string)c[0]).StartsWith("xnn_qd8_conv_", StringComparison.Ordinal)
+                           || ((string)c[0]).StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal)
                            || (string)c[0] == "fc_int4_blockwise");
 
     /// <summary>
@@ -89,8 +90,11 @@ public class GoldenTests(ITestOutputHelper output)
         // kernels round differently (see FullyConnectedQb4w), so other ISAs get the float tolerance.
         if (name.StartsWith("xnn_qb4w_", StringComparison.Ordinal) || name == "fc_int4_blockwise")
             bitExact = FullyConnectedQb4w.Current == FullyConnectedQb4w.Variant.Avx512Vnni;
-        // Dynamically quantized CONV_2D: exact integer sums and an FMA epilogue (FusedMultiplyAdd on every tier).
-        if (name.StartsWith("xnn_qd8_conv_", StringComparison.Ordinal)) bitExact = true;
+        // Dynamically quantized CONV_2D / TRANSPOSE_CONV: exact integer sums and an FMA epilogue (FusedMultiplyAdd on
+        // every tier). The *_builtin TRANSPOSE_CONV case is not delegated: the port's builtin hybrid kernel agrees with
+        // upstream's within the float tolerance only (its float accumulation differs in the last bits).
+        if (name.StartsWith("xnn_qd8_conv_", StringComparison.Ordinal) || name.StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal))
+            bitExact = !name.EndsWith("_builtin", StringComparison.Ordinal);
         if (System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && name.StartsWith("xnn_f32_", StringComparison.Ordinal)
             && !NeonSameAsX86XnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal)))
             bitExact = false;

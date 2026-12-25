@@ -3,6 +3,7 @@
 // dynamic_update_slice,embedding_lookup,add_n,broadcast_args,local_response_norm,atan2,
 // matrix_diag,matrix_set_diag,reverse_sequence,segment_sum,unsorted_segment,bucketize}.cc.
 using System.Numerics;
+using System.Runtime.Intrinsics;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -47,8 +48,15 @@ public static unsafe partial class TransposeConvKernel
         // int8 path: HWOI int8 weights for GemmInt8, effective bias ((input_offset − 128) · Σ_ic w), int32 col.
         public Internal.Optimized.PackedInt8Matrix? PackedI8;
         public ScratchBuffer EffBias, ColI32;
+        // Hybrid (float input, int8 filter): per-channel filter scales, quantized input images, int32 accumulators.
+        public float[]? HybridScales;
+        /// <summary>Default mode, delegated node: XNNPACK's qd8-f32-qc8w deconvolution; else transpose_conv.cc EvalHybrid.</summary>
+        public bool XnnHybrid;
+        public ScratchBuffer HybridInput, HybridAcc;
         public void Dispose()
         {
+            HybridInput.Free();
+            HybridAcc.Free();
             PackedI8?.Dispose();
             EffBias.Free();
             ColI32.Free();
@@ -78,7 +86,8 @@ public static unsafe partial class TransposeConvKernel
             EnsureEq(NumDimensions(weights), 4);
             Ensure(outShape.Type is TfLiteType.Int32);
             bool int8 = input.Type == TfLiteType.Int8 && weights.Type == TfLiteType.Int8;
-            EnsureMsg(int8 || (input.Type == TfLiteType.Float32 && weights.Type == TfLiteType.Float32),
+            bool hybrid = input.Type == TfLiteType.Float32 && weights.Type == TfLiteType.Int8;
+            EnsureMsg(int8 || hybrid || (input.Type == TfLiteType.Float32 && weights.Type == TfLiteType.Float32),
                 $"TRANSPOSE_CONV: {input.Type.GetName()} x {weights.Type.GetName()} is not supported yet by the C# port.");
             EnsureEq(input.Dims[3], weights.Dims[3]);
             var biasT = hasBias ? GetInput(c, n, 3) : null;
@@ -98,7 +107,7 @@ public static unsafe partial class TransposeConvKernel
                 // filter on dimension 0) as xnn_deconvolution2d_nhwc_qs8_qc8w: exact int32 sums requantized in fp32
                 // with s_in · s_w[c] / s_out (compute_scale_params, which rejects scales >= 256).
                 d.Fp32Scales = null;
-                if (!c.CpuBackendContext.ExactRequantization && IsConstantTensor(outShape) && IsConstantTensor(weights) &&
+                if (!c.CpuBackendContext.ExactRequantization && XnnTakes(pp, outShape, weights, biasT) &&
                     weights.Quantization.Affine is { } wa && (wa.Scale.Length == 1 || wa.QuantizedDimension == 0) &&
                     Array.TrueForAll(wa.ZeroPoint, z => z == 0))
                 {
@@ -106,6 +115,21 @@ public static unsafe partial class TransposeConvKernel
                     Internal.Optimized.Requantize.Fp32Scales(input, weights, output, 0, fs);
                     if (Array.TrueForAll(fs, v => v < 256.0f)) d.Fp32Scales = fs;
                 }
+            }
+            else if (hybrid)
+            {
+                // transpose_conv.cc Prepare (hybrid): per-tensor scales are expanded to one per output channel.
+                output.Type = TfLiteType.Float32;
+                if (biasT != null) EnsureTypesEq(biasT.Type, TfLiteType.Float32);
+                var d = (OpData)n.UserData!;
+                int oc = weights.Dims[0];
+                var wa = weights.Quantization.Affine;
+                EnsureMsg(wa != null && (wa.Scale.Length == 1 || wa.Scale.Length == oc), "TRANSPOSE_CONV: hybrid filters need per-tensor or per-channel scales.");
+                d.HybridScales = wa!.Scale.Length == oc ? (float[])wa.Scale.Clone() : Enumerable.Repeat(wa.Scale[0], oc).ToArray();
+                // The XNNPACK delegate runs it dynamically quantized (VisitTransposeConvNode: a qdint8 value per batch image,
+                // a qcint8 filter, then xnn_define_deconvolution_2d), which the default mode reproduces.
+                d.XnnHybrid = !c.CpuBackendContext.ExactRequantization && XnnTakes((TfLiteTransposeConvParams)n.BuiltinData!, outShape, weights, biasT) &&
+                    Array.TrueForAll(wa.ZeroPoint, z => z == 0) && wa.Scale.Length > 0 && Array.TrueForAll(wa.Scale, v => v > 0 && float.IsNormal(v));
             }
             else output.Type = TfLiteType.Float32;
             return DynamicShape.Prepare(c, output, IsConstantOrPersistentTensor(outShape), () => OutShape(outShape));
@@ -131,6 +155,11 @@ public static unsafe partial class TransposeConvKernel
             if (input.Type == TfLiteType.Int8)
             {
                 EvalInt8(c, data, input, weights, bias, output, p);
+                return TfLiteStatus.Ok;
+            }
+            if (weights.Type == TfLiteType.Int8)
+            {
+                EvalHybrid(c, data, input, weights, bias, output, p);
                 return TfLiteStatus.Ok;
             }
             int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2];
@@ -200,6 +229,122 @@ public static unsafe partial class TransposeConvKernel
                         }
                     }
                 }
+        }
+    }
+
+    /// <summary>
+    /// The XNNPACK delegate's conditions for TRANSPOSE_CONV (VisitTransposeConvNode): static output shape and filter, a
+    /// static bias if any, a fused activation it can express as an output range, and CalculateTransposeConvPaddings
+    /// (VALID: the kernel fits the output; SAME: strides no larger than the kernel).
+    /// </summary>
+    private static bool XnnTakes(TfLiteTransposeConvParams p, TfLiteTensor outShape, TfLiteTensor weights, TfLiteTensor? bias)
+    {
+        if (!IsConstantTensor(outShape) || !IsConstantTensor(weights) || (bias != null && !IsConstantTensor(bias))) return false;
+        if (p.Activation is not (TfLiteFusedActivation.None or TfLiteFusedActivation.Relu or TfLiteFusedActivation.ReluN1To1
+            or TfLiteFusedActivation.Relu6)) return false;
+        int[] os = OutShape(outShape);
+        if (os.Length != 4 || weights.Dims.Length != 4) return false;
+        int kh = weights.Dims[1], kw = weights.Dims[2];
+        return p.Padding == TfLitePadding.Valid ? kh <= os[1] && kw <= os[2] : kh >= p.StrideHeight && kw >= p.StrideWidth;
+    }
+
+    /// <summary>
+    /// Hybrid TRANSPOSE_CONV (float input, int8 filter). Default mode, delegated nodes: XNNPACK's qd8-f32-qc8w
+    /// deconvolution: each batch image quantized like xnn_compute_f32_qx8_convert (Qd8.QuantizeImage), exact int32 sums
+    /// Σ (q − zp)·w (missing taps read XNNPACK's zero-point buffer: they add nothing), then
+    /// fma(float(Σ) · inv_scale, filter_scale[c], bias[c]) clamped to the activation range. Otherwise transpose_conv.cc
+    /// EvalHybrid: AsymmetricQuantizeFloats per batch image and reference_ops::HybridTransposeConv, which adds every tap
+    /// as float((q − offset)·w) · scale[c] · scaling_factor in its loop order before the bias and the clamp.
+    /// </summary>
+    private static void EvalHybrid(TfLiteContext c, OpData d, TfLiteTensor input, TfLiteTensor weights, TfLiteTensor? bias,
+        TfLiteTensor output, TfLiteTransposeConvParams p)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int outC = weights.Dims[0], fh = weights.Dims[1], fw = weights.Dims[2];
+        int outH = output.Dims[1], outW = output.Dims[2];
+        int imageSize = inH * inW * inC;
+        long outImage = (long)outH * outW * outC;
+        float* x = (float*)input.Data;
+        sbyte* w = (sbyte*)weights.Data;
+        float* o = (float*)output.Data;
+        float* bd = bias != null ? (float*)bias.Data : null;
+        float[] scales = d.HybridScales!;
+        CalculateActivationRange(p.Activation, out float min, out float max);
+        byte* q = d.HybridInput.Get<byte>(Math.Max(imageSize, 1));
+        if (d.XnnHybrid)
+        {
+            int* acc = d.HybridAcc.Get<int>(Math.Max(outImage, 1));
+            for (int b = 0; b < batches; b++)
+            {
+                Qd8.QuantizeImage(x + (long)b * imageSize, imageSize, q, c.CpuBackendContext, out int zp, out float inv);
+                int i0 = 0;
+                for (; i0 + 32 <= imageSize; i0 += 32) (Vector256.Load(q + i0) ^ Vector256.Create((byte)0x80)).Store(q + i0); // q + 128 -> q
+                for (; i0 < imageSize; i0++) q[i0] ^= 0x80;
+                new Span<int>(acc, checked((int)outImage)).Clear();
+                TransposeConvInt8Gemm(c, d, (sbyte*)q, w, IsConstantTensor(weights), acc, 1, inH, inW, inC, outH, outW, outC, fh, fw, -zp, p);
+                fixed (float* sc = scales) Qd8Epilogue(acc, o + b * outImage, outH * outW, outC, inv, sc, bd, min, max);
+            }
+            return;
+        }
+        new Span<float>(o, checked((int)(batches * outImage))).Clear();
+        for (int b = 0; b < batches; b++)
+        {
+            HybridUtil.QuantizeRow(x + (long)b * imageSize, imageSize, q, imageSize, asymmetric: true, out float sf, out int offset);
+            float* ob = o + b * outImage;
+            for (int iy = 0; iy < inH; iy++)
+                for (int ix = 0; ix < inW; ix++)
+                    for (int ic = 0; ic < inC; ic++)
+                    {
+                        int ox0 = ix * p.StrideWidth - d.Padding.Width, oy0 = iy * p.StrideHeight - d.Padding.Height;
+                        int iv = (sbyte)(q[((long)iy * inW + ix) * inC + ic] ^ 0x80) - offset;
+                        for (int ky = 0; ky < fh; ky++)
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int oy = oy0 + ky, ox = ox0 + kx;
+                                if ((uint)ox >= (uint)outW || (uint)oy >= (uint)outH) continue;
+                                float* dst = ob + ((long)oy * outW + ox) * outC;
+                                for (int oc = 0; oc < outC; oc++)
+                                {
+                                    int a = iv * w[(((long)oc * fh + ky) * fw + kx) * inC + ic];
+                                    dst[oc] += a * scales[oc] * sf;
+                                }
+                            }
+                    }
+        }
+        long total = batches * outImage;
+        for (long i = 0; i < total; i++)
+        {
+            float v = o[i];
+            if (bd != null) v += bd[i % outC];
+            o[i] = ActivationFunctionWithMinMax(v, min, max);
+        }
+    }
+
+    /// <summary>out[p, c] = clamp(fma(float(acc[p, c]) · inv, scale[c], bias[c] or 0)), the qd8-f32-qc8w epilogue.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static void Qd8Epilogue(int* acc, float* o, int pixels, int outC, float inv, float* scale, float* bias, float min, float max)
+    {
+        var vinv = Vector512.Create(inv);
+        var vmin = Vector512.Create(min);
+        var vmax = Vector512.Create(max);
+        bool v512 = Simd512.IsSupported;
+        for (int px = 0; px < pixels; px++)
+        {
+            int* a = acc + (long)px * outC;
+            float* d = o + (long)px * outC;
+            int ch = 0;
+            if (v512)
+                for (; ch + 16 <= outC; ch += 16)
+                {
+                    var v = Vector512.FusedMultiplyAdd(Vector512.ConvertToSingle(Vector512.Load(a + ch)) * vinv, Vector512.Load(scale + ch),
+                        bias != null ? Vector512.Load(bias + ch) : Vector512<float>.Zero);
+                    Vector512.Min(Vector512.Max(v, vmin), vmax).Store(d + ch);
+                }
+            for (; ch < outC; ch++)
+            {
+                float v = MathF.FusedMultiplyAdd((float)a[ch] * inv, scale[ch], bias != null ? bias[ch] : 0f);
+                d[ch] = MathF.Min(MathF.Max(v, min), max);
+            }
         }
     }
 

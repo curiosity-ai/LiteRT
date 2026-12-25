@@ -721,9 +721,22 @@ CPU: closing the XNNPACK gap (in progress)
 - [ ] Not delegated, builtin optimized arithmetic not reproduced: int8 CONV_2D with int4 filters goes through ruy,
       whose x86 kernels round the second stage half up (seen on uint8 1x1 convolutions: SRDHM then a round-half-up
       shift); the port's exact stage rounds it half away (reference_ops), so ties differ by one step.
-- [ ] TRANSPOSE_CONV with float input and int8 filter: the delegate takes it (VisitTransposeConvNode,
-      dynamically_quantized: per-image qdint8 input, qd8-f32-qc8w deconvolution); the port does not support the node at
-      all yet (neither the builtin hybrid kernel nor XNNPACK's).
+- [x] Hybrid TRANSPOSE_CONV (float input, int8 filter; 2026-12-25; was unsupported). Default mode, where the delegate
+      takes it (VisitTransposeConvNode, dynamically_quantized: static output shape / filter / bias, int8 per-tensor or
+      dimension-0 scales with zero points 0, an activation it can express, CalculateTransposeConvPaddings: VALID kernel
+      within the output, SAME strides no larger than the kernel; `TransposeConvKernel.XnnTakes`, now also applied to the
+      int8 node's fp32 path): XNNPACK's qd8-f32-qc8w deconvolution, i.e. one qdint8 parameter set per batch image
+      (`Qd8.QuantizeImage`), exact int32 sums Σ (q − zp)·w through the int8 TransposeConvV2 GEMM + scatter, and
+      fma(float(Σ) · inv_scale, filter_scale[c], bias[c]) clamped. Otherwise (and in exact mode) transpose_conv.cc
+      EvalHybrid: AsymmetricQuantizeFloats per image and reference_ops::HybridTransposeConv's float scatter. Goldens
+      `xnn_qd8_tconv_*` (`tools/golden/make_xnn_qd8_tconv_golden.py`: SAME / VALID, strides 1-3, batches, per-tensor,
+      no bias, activations) match `output_xnnpack_0` bit for bit on every tier; `*_builtin` (SAME, stride 3 > kernel 2,
+      checked not delegated) matches upstream's builtin kernel within the float tolerance (2.4e-6: its float
+      accumulation differs in the last bits; the port's loop order is the repository's, also when quantizing with the
+      wheel's rounding, so the wheel's build must order or contract it differently). `RawInt32Epilogue` stores full
+      16-column int32 panels with one vector add (the per-element switch was most of the int8 TransposeConvV2's time).
+      [1,32,32,64] -> 32 channels, 3x3 stride 2, T=1: 388 us (XNNPACK 336-348), T=4: 357 us (XNNPACK 130: the port's
+      scatter and epilogue are single-threaded).
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue

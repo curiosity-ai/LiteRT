@@ -14,6 +14,11 @@ public sealed unsafe class CompiledModel : IDisposable
     private readonly Interpreter _interpreter;
     private readonly DefaultErrorReporter _errors = new();
     private readonly SignatureRunner[] _runners;
+    // Runners of the selected signatures (all of them without a selection): the only ones allocated.
+    private readonly SignatureRunner[] _activeRunners;
+    // Port of active_subgraph_indices_ / selected_signature_keys_ (InitializeActiveSubgraphs).
+    private int[] _activeSubgraphIndices = [];
+    private readonly HashSet<string> _selectedSignatureKeys = new(StringComparer.Ordinal);
     private bool _needsAllocate = true;
     // Per (subgraph, tensor index): the memory currently bound as a custom allocation.
     private readonly Dictionary<(Subgraph, int), (nint Ptr, long Bytes)> _bound = [];
@@ -35,16 +40,28 @@ public sealed unsafe class CompiledModel : IDisposable
         bool wantGpu = (acc & HardwareAccelerator.Gpu) != 0, cpuFallback = (acc & HardwareAccelerator.Cpu) != 0 || acc == HardwareAccelerator.None;
         if (wantGpu && options.Gpu.BufferStorageType == GpuOptions.StorageType.Texture2D)
             throw new LiteRtException(LiteRtStatus.ErrorUnsupported, "GPU texture storage is not implemented; use buffers.");
+        // The selected signatures (RuntimeOptions::SetSelectedSignatures). Port note: upstream also prunes the model to
+        // them before applying compiler plugins (NPU), which the port does not have.
+        var selectedKeys = options.Runtime.SelectedSignatureKeys;
         // "Add" mode shape specializations. They are resolved here because they depend on the magic numbers of the
         // model, which ReplaceMagicNumbersIfAny replaces. Port note: upstream first rejects models compiled for NPU
-        // (dispatch ops), which the port cannot load anyway, and new signatures that are not selected
-        // (RuntimeOptions::SetSelectedSignatures, not ported).
+        // (dispatch ops), which the port cannot load anyway.
         List<SubgraphWithSpecializedShapes>? specializations = null;
         if (options.Compiler.HasShapeSpecializations)
         {
             MagicNumberConfigs? configs = env.FindOption(EnvironmentOptions.Tag.MagicNumberConfigs, out var configsOption)
                 ? configsOption as MagicNumberConfigs : null;
             specializations = ShapeSpecializationUtils.BuildSubgraphsWithSpecializedShapes(model, configs, options.Compiler.ShapeSpecializations);
+            // A new signature that is not selected could never be used. Checked here, before the model is changed and
+            // the interpreter is built.
+            foreach (var specialization in specializations)
+            {
+                string key = specialization.Subgraph.SignatureKey;
+                if (selectedKeys.Count > 0 && !selectedKeys.Contains(key))
+                    throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument,
+                        $"Shape specialization '{key}' adds a signature that is not selected. Add it to the selected signatures or " +
+                        "remove the shape specialization.");
+            }
             if (specializations.Count == 0) specializations = null;
         }
         // Port of InitializeModel's ReplaceMagicNumbersIfAny: the magic numbers of the environment's configs are
@@ -58,10 +75,16 @@ public sealed unsafe class CompiledModel : IDisposable
             var builder = new InterpreterBuilder(model.FlatBuffer, resolver, _errors).SetNumThreads(options.Cpu.NumThreads);
             if (specializations != null) builder.SetSubgraphSpecializations(specializations.Select(sp => sp.Subgraph));
             _interpreter = builder.Build();
-            _interpreter.ApplyOptions(new InterpreterOptions { ExactRequantization = options.Cpu.ExactRequantization });
-            // Constants stored in external weight files are bound before the first AllocateTensors.
+            _interpreter.ApplyOptions(new InterpreterOptions
+            {
+                ExactRequantization = options.Cpu.ExactRequantization,
+                DisableDelegateClustering = options.Runtime.DisableDelegateClustering ?? false,
+            });
             try
             {
+                // InitializeRuntime: the active subgraphs, once the interpreter is built.
+                InitializeActiveSubgraphs(selectedKeys);
+                // Constants stored in external weight files are bound before the first AllocateTensors.
                 _externalWeights = ExternalWeightLoader.Create(model, options);
                 _externalWeights?.Bind(_interpreter);
             }
@@ -93,14 +116,78 @@ public sealed unsafe class CompiledModel : IDisposable
             }
         }
         _runners = new SignatureRunner[model.NumSignatures];
+        var activeRunners = new List<SignatureRunner>();
         for (int i = 0; i < model.NumSignatures; i++)
         {
             var sig = model.GetSignature(i);
             _runners[i] = _interpreter.GetSignatureRunner(sig.Key == Model.DefaultSignatureKey ? null : sig.Key)
                           ?? throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Signature '{sig.Key}' not found.");
+            if (IsSignatureActive(sig.Key)) activeRunners.Add(_runners[i]);
         }
+        _activeRunners = [.. activeRunners];
         AllocateIfNeeded();
     }
+
+    /// <summary>
+    /// Port of <c>LiteRtCompiledModelT::InitializeActiveSubgraphs</c>: without selected signatures every subgraph is
+    /// active; otherwise the subgraphs of the selected signatures (a model without SignatureDefs selects its main
+    /// subgraph with <see cref="Model.DefaultSignatureKey"/>). Unknown keys are rejected.
+    /// </summary>
+    /// <remarks>Port note: upstream also activates the callees of selected subgraphs that hold NPU dispatch ops (the
+    /// call graph is only recorded for NPU); the port has no dispatch ops. Callees of control-flow ops are prepared by
+    /// their callers either way.</remarks>
+    private void InitializeActiveSubgraphs(IReadOnlyList<string> selectedKeys)
+    {
+        _selectedSignatureKeys.Clear();
+        int numSubgraphs = _interpreter.SubgraphsSize;
+        if (selectedKeys.Count == 0)
+        {
+            _activeSubgraphIndices = new int[numSubgraphs];
+            for (int i = 0; i < numSubgraphs; i++) _activeSubgraphIndices[i] = i;
+            return;
+        }
+        var roots = new SortedSet<int>();
+        var defs = _interpreter.SignatureDefs;
+        bool hasSignatureDefs = defs.Count > 0;
+        foreach (string signatureKey in selectedKeys)
+        {
+            int subgraphIndex = -1;
+            if (!hasSignatureDefs && signatureKey == Model.DefaultSignatureKey) subgraphIndex = 0;
+            else
+            {
+                // Interpreter::GetSubgraphIndexFromSignature.
+                foreach (var def in defs)
+                    if (def.SignatureKey == signatureKey)
+                    {
+                        subgraphIndex = def.SubgraphIndex;
+                        break;
+                    }
+            }
+            if (subgraphIndex < 0)
+                throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Unknown selected signature key: {signatureKey}.");
+            if (subgraphIndex >= numSubgraphs)
+                throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument,
+                    $"Selected signature '{signatureKey}' references invalid subgraph index {subgraphIndex}.");
+            _selectedSignatureKeys.Add(signatureKey);
+            roots.Add(subgraphIndex);
+        }
+        _activeSubgraphIndices = [.. roots];
+    }
+
+    private bool IsSignatureActive(string signatureKey) =>
+        _selectedSignatureKeys.Count == 0 || _selectedSignatureKeys.Contains(signatureKey);
+
+    /// <summary>Port of <c>LiteRtCompiledModelT::ValidateSignatureIsActive</c>.</summary>
+    private void ValidateSignatureIsActive(string signatureKey)
+    {
+        if (!IsSignatureActive(signatureKey))
+            throw new LiteRtException(LiteRtStatus.ErrorNotFound,
+                $"Signature '{signatureKey}' was not selected when the compiled model was created.");
+    }
+
+    /// <summary>The indices of the subgraphs this compiled model prepares (upstream <c>active_subgraph_indices_</c>),
+    /// in model order.</summary>
+    internal IReadOnlyList<int> ActiveSubgraphIndices => _activeSubgraphIndices;
 
     /// <summary>Port of <c>CheckSpecializationsFullyDelegated</c>: a new signature whose composite decompositions use
     /// a specialized magic number must be fully delegated (only an accelerator that implements the composite ops may
@@ -182,7 +269,7 @@ public sealed unsafe class CompiledModel : IDisposable
             : new LiteRT.Gpu.GpuDelegate(new LiteRT.Gpu.GpuDelegateOptions { AllowNonGpuDevices = o.AllowNonGpuDevices });
         if (failure == null)
         {
-            var s = _interpreter.ModifyGraphWithDelegate(gpu);
+            var s = _interpreter.ModifyGraphWithDelegate(gpu, _activeSubgraphIndices);
             if (s != TfLiteStatus.Ok) failure = $"The GPU delegate was not applied ({s}).{Details()}";
             else if (gpu.DelegatedNodes.Count == 0) failure = "No operation of the model is supported by the GPU accelerator.";
         }
@@ -232,15 +319,21 @@ public sealed unsafe class CompiledModel : IDisposable
     private void AllocateIfNeeded()
     {
         if (!_needsAllocate) return;
-        foreach (var r in _runners.DistinctBy(r => r.Subgraph)) Check(r.AllocateTensors(), "AllocateTensors");
+        foreach (var r in _activeRunners.DistinctBy(r => r.Subgraph)) Check(r.AllocateTensors(), "AllocateTensors");
         _needsAllocate = false;
     }
 
     private static RankedTensorType TypeOf(TfLiteTensor t) => new((ElementType)t.Type, new Layout((int[])t.Dims.Clone()));
 
-    private SignatureRunner Runner(int signatureIndex) =>
-        (uint)signatureIndex < (uint)_runners.Length ? _runners[signatureIndex]
-            : throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, $"Signature index {signatureIndex} out of range.");
+    private SignatureRunner Runner(int signatureIndex)
+    {
+        if ((uint)signatureIndex >= (uint)_runners.Length)
+            throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, $"Signature index {signatureIndex} out of range.");
+        // Every API that reaches a signature's runner checks that the signature was selected (GetSignatureRunner,
+        // ValidateSignatureIsActive).
+        if (_selectedSignatureKeys.Count > 0) ValidateSignatureIsActive(_model.GetSignature(signatureIndex).Key);
+        return _runners[signatureIndex];
+    }
 
     /// <summary>
     /// Port of <c>CompiledModel::GetInputTensorType(signature_index, input_index)</c>: the type of the model's signature
@@ -410,6 +503,7 @@ public sealed unsafe class CompiledModel : IDisposable
     {
         if ((uint)signatureIndex >= (uint)_runners.Length)
             throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, "Signature index is out of range of signature keys");
+        ValidateSignatureIsActive(_model.GetSignature(signatureIndex).Key);
         var r = _runners[signatureIndex];
         if ((uint)inputIndex >= (uint)r.InputCount) throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, "Input index out of range");
         var tensor = r.InputTensor(inputIndex);

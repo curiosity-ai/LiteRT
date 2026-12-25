@@ -309,8 +309,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       magic numbers are replaced, `InterpreterBuilder.SetSubgraphSpecializations`, CheckSpecializationsFullyDelegated,
       the new signatures appended with the interpreter's shapes). Tests (`ShapeSpecializationTests`): every case of
       shape_specialization_utils_test.cc but AppendCopiesQuantization (the port's signature types carry no
-      quantization), litert_compiled_model_shape_specialization_test.cc but NewSignatureMustBeSelected (no
-      RuntimeOptions::SetSelectedSignatures) and RejectsModelCompiledForNpu, and the compiler options' argument checks.
+      quantization), litert_compiled_model_shape_specialization_test.cc but NewSignatureMustBeSelected (ported with
+      RuntimeOptions, see below) and RejectsModelCompiledForNpu, and the compiler options' argument checks.
 - [x] `Model` / `Signature` fidelity (2026-12-25, model_load.cc UnpackSignatures, flatbuffer_tools.cc AsDynamicShape):
       a signature's inputs / outputs are its subgraph's, in the subgraph's order (not the SignatureDef's), named by their
       SignatureDef alias or, when it does not list them (or gives an empty name), by the tensor's name; its checks
@@ -348,7 +348,32 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       ResizeInputTensorWithDynamicModel, ResizeInputTensorNonStrictAllowsStaticShapes, EmptyInputResizeAndRunTransitions,
       EmptyInputAutomaticResizeTransitions, SignatureAccessorsInvalidContext's type / requirement checks, Basic, plus the
       resize and auto-resize error paths.
-- [ ] RuntimeOptions (`SetSelectedSignatures`) and the other CompilerOptions (input-shape refinements)
+- [x] RuntimeOptions and the other CompilerOptions (2026-12-25, litert_runtime_options.h / litert_compiler_options.h with
+      the checks of litert/c/options/*.cc; values kept instead of TOML): `Options.Runtime` (`RuntimeOptions`: Set/Get
+      EnableProfiling, ErrorReporterMode, CompressQuantizationZeroPoints, DisableDelegateClustering, NotFound when unset;
+      `SetSelectedSignatures`: non-empty, unique non-empty keys, copied). compiled_model.cc's selection: shape
+      specializations whose new signature is not selected are rejected before the model changes;
+      InitializeActiveSubgraphs (unknown keys InvalidArgument; `Model.DefaultSignatureKey` selects the main subgraph of a
+      model without SignatureDefs); only the selected signatures' subgraphs are allocated / prepared and delegated (new
+      `Interpreter.ModifyGraphWithDelegate(delegate, activeSubgraphIndices)`, port of the interpreter.h overload); every
+      CompiledModel API that reaches a runner (buffer requirements, layouts, Create*Buffer(s), resizes, Run / RunAsync)
+      throws NotFound "Signature 'k' was not selected when the compiled model was created." (ValidateSignatureIsActive);
+      the model's view (keys, names, tensor types) stays. DisableDelegateClustering reaches the subgraphs through the new
+      `InterpreterOptions.DisableDelegateClustering`. `CompilerOptions`: Set/Get PartitionStrategy (`CompilerPartitionStrategy`),
+      DummyOption, MaxPartitions, RejectPartialCompilation; `AddPositionalInputShape` / `AddTensorInputShape` /
+      `AddSignatureInputShape` kept as upstream's encoded entries (they only take effect with compiler plugins, so the port
+      ignores them, as upstream does on CPU / GPU). Tests (`SignatureSelectionTests`, `RuntimeOptionsTests`,
+      `CompilerOptionsTests`): litert_runtime_options_test.cc (cc and c), litert_compiler_options_test.cc (cc and c, the
+      entries instead of the TOML), litert_compiled_model_test.cc's CpuRuntimeSignatureSelectionStillExecutes, the
+      selection checks on model_magic_test.tflite, interpreter_test.cc's three ModifyGraphWithDelegate active-subgraph
+      cases, and litert_compiled_model_shape_specialization_test.cc's NewSignatureMustBeSelected.
+      Not ported (no effect in the port): EnableProfiling (no CompiledModel profiler), ErrorReporterMode (errors always go
+      in the exceptions), CompressQuantizationZeroPoints (InterpreterBuilder memory optimization), the SHLO composite
+      inlining upstream turns on when runtime options are present (no STABLEHLO_COMPOSITE support), the NPU-only parts
+      (model pruning, call-graph closure of dispatch subgraphs, expected dispatch function names).
+- [ ] `RuntimeOptions` effects not ported yet: `CompressQuantizationZeroPoints` (interpreter_builder.cc stores identical
+      per-channel zero points once; needs every per-channel kernel to accept one zero point) and `EnableProfiling`
+      (a CompiledModel profiler / `GetProfiler`)
 - [x] XNNPACK's native lowering of the `odml.rms_norm` and `odml.swiglu` composites (2026-12-24,
       `Kernels/Ops/OdmlComposites.cs`, port of xnnpack_delegate.cc's VisitRmsNormCompositeNode / VisitSwigluCompositeNode):
       the default mode runs them as XNNPACK does (rsum2 · 1/n + eps, XNNPACK's rsqrt, x · inv_rms · weight with broadcast

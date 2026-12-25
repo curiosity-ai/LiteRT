@@ -29,6 +29,10 @@ public sealed class InterpreterOptions
         }
     }
 
+    /// <summary>Port of <c>SetDisableDelegateClustering</c>: delegates partition the graph without clustering
+    /// independent nodes (<c>Subgraph::DisableDelegateClustering</c>).</summary>
+    public bool DisableDelegateClustering { get; set; }
+
     /// <summary>
     /// Port note (no upstream equivalent): requantize int8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / SUB / MUL
     /// outputs with the reference kernels' fixed-point MultiplyByQuantizedMultiplier, bit-exact with

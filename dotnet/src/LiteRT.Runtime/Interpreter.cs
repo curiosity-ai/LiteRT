@@ -95,10 +95,41 @@ public sealed class Interpreter : IDisposable
     /// <summary>Port of <c>Interpreter::ModifyGraphWithDelegate</c>: applies the delegate to every subgraph.</summary>
     public TfLiteStatus ModifyGraphWithDelegate(TfLiteDelegate @delegate)
     {
-        var status = TfLiteStatus.Ok;
-        foreach (var sg in _subgraphs)
+        var all = new int[_subgraphs.Count];
+        for (int i = 0; i < all.Length; i++) all[i] = i;
+        return ModifyGraphWithDelegate(@delegate, all);
+    }
+
+    /// <summary>
+    /// Port of <c>Interpreter::ModifyGraphWithDelegate(delegate, active_subgraph_indices)</c>
+    /// (ModifyGraphWithDelegateImpl): applies the delegate only to the given subgraphs. The whole list is validated
+    /// before any subgraph is modified; duplicates are ignored and subgraphs are visited in model order. Callee subgraphs
+    /// are not added.
+    /// </summary>
+    /// <remarks>Port note: upstream also skips validation subgraphs and subgraphs marked delegation-skippable, which the
+    /// port does not have.</remarks>
+    public TfLiteStatus ModifyGraphWithDelegate(TfLiteDelegate @delegate, IReadOnlyList<int> activeSubgraphIndices)
+    {
+        if (activeSubgraphIndices.Count == 0)
         {
-            status = sg.ModifyGraphWithDelegate(@delegate);
+            _errorReporter.Report("Active subgraph indices must not be empty.");
+            return TfLiteStatus.ApplicationError;
+        }
+        var active = new bool[_subgraphs.Count];
+        foreach (int index in activeSubgraphIndices)
+        {
+            if (index < 0 || index >= _subgraphs.Count)
+            {
+                _errorReporter.Report($"Active subgraph index {index} is out of range.");
+                return TfLiteStatus.ApplicationError;
+            }
+            active[index] = true;
+        }
+        var status = TfLiteStatus.Ok;
+        for (int i = 0; i < _subgraphs.Count; i++)
+        {
+            if (!active[i]) continue;
+            status = _subgraphs[i].ModifyGraphWithDelegate(@delegate);
             if (status != TfLiteStatus.Ok) break;
         }
         // Delegate-specific errors can be recovered from by restoring the interpreter to its original state.

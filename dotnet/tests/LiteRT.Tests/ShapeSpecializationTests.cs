@@ -3,8 +3,7 @@
 // CompiledModel), on upstream's model_magic_test.tflite, magic_number_composite.tflite and
 // simple_add_dynamic_shape{,_signature}.tflite.
 // Not ported: AppendCopiesQuantization (the port's signature types carry no quantization parameters; the interpreter's
-// tensors keep them), NewSignatureMustBeSelected (no RuntimeOptions::SetSelectedSignatures in the port) and
-// RejectsModelCompiledForNpu (no NPU-compiled model support). Upstream's in-memory edits of a tensor's layout are
+// tensors keep them) and RejectsModelCompiledForNpu (no NPU-compiled model support). Upstream's in-memory edits of a tensor's layout are
 // writes to the model's flatbuffer here, and "a subgraph of its own" becomes "types of its own".
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -584,6 +583,35 @@ public sealed class ShapeSpecializationTests
         var output = outputs[0].ToArray<float>();
         for (int i = 0; i < numElements; i++) Assert.Equal(2 * input[i], output[i]);
         foreach (var b in inputs.Concat(outputs)) b.Dispose();
+    }
+
+    [Fact]
+    public void NewSignatureMustBeSelected()
+    {
+        List<(string Name, int[] Dims)> shapes = [("arg0", [2, 128, 4]), ("arg1", [2, 128, 4])];
+
+        // Selecting only the source leaves the new signature without any use.
+        {
+            var options = CpuOptions();
+            options.Compiler.AddShapeSpecialization("serving_default", "batch_2", shapes);
+            options.Runtime.SetSelectedSignatures(["serving_default"]);
+            using var model = Model.CreateFromFile(TestModel("simple_add_dynamic_shape_signature.tflite"));
+            Assert.Equal(LiteRtStatus.ErrorInvalidArgument, StatusOf(() => CompiledModel.Create(Environment.Create(), model, options).Dispose()));
+            // The model was not changed.
+            Assert.Equal(1, model.NumSignatures);
+        }
+
+        // The new signature can be selected by its key, even without its source.
+        {
+            var options = CpuOptions();
+            options.Compiler.AddShapeSpecialization("serving_default", "batch_2", shapes);
+            options.Runtime.SetSelectedSignatures(["batch_2"]);
+            using var model = Model.CreateFromFile(TestModel("simple_add_dynamic_shape_signature.tflite"));
+            using var compiled = CompiledModel.Create(Environment.Create(), model, options);
+            AssertShapes(shapes, InputShapes(compiled, "batch_2"));
+            Assert.Single(RunSignature(compiled, "batch_2"));
+            Assert.Equal(LiteRtStatus.ErrorNotFound, StatusOf(() => RunSignature(compiled, "serving_default")));
+        }
     }
 
     [Fact]

@@ -908,8 +908,14 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     public IReadOnlyList<TfLiteDelegate> DelegatesApplied => _delegatesApplied;
     public bool HasDelegates => _delegatesApplied.Count > 0;
 
-    /// <summary>Upstream <c>DisableDelegateClustering</c> / <c>DisableDelegateNodeFusion</c> (InterpreterOptions).</summary>
-    public bool DisableDelegateClustering { get; set; }
+    /// <summary>Upstream <c>DisableDelegateClustering</c> / <c>DisableDelegateNodeFusion</c> (InterpreterOptions). Port note:
+    /// settable on the subgraph too; clustering is disabled when either the subgraph or its options disable it.</summary>
+    public bool DisableDelegateClustering
+    {
+        get => _disableDelegateClustering || (_options?.DisableDelegateClustering ?? false);
+        set => _disableDelegateClustering = value;
+    }
+    private bool _disableDelegateClustering;
     public bool DisableDelegateNodeFusion { get; set; }
 
     /// <summary>Port of <c>IsFullyDelegated</c>.</summary>

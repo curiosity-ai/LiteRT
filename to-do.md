@@ -834,7 +834,7 @@ CPU: closing the XNNPACK gap (in progress)
         (was off by 2.4e-7), `while_keras_lstm_{last,relu,seq}`, `tanh`, `logistic`, `gelu_approx`
         (`GoldenTests.ExactBitExactCases`).
       * Approximate GELU in exact mode: reference_ops::Gelu's Eigen expression (`GeluApproxEigenOp`: ptanh_float, the
-        expression's order); the erfc form is not ported (its Eigen erfc). With it and the float FC, LiteRT-LM's
+        expression's order); the erfc form is not ported (its Eigen erfc; ported since, see "HARD_SWISH and exact GELU"). With it and the float FC, LiteRT-LM's
         executor goldens (fake_gemma4 and test_lm prefill / decode, 12 greedy steps, top-20 logits) match upstream's
         builtin kernels exactly in exact mode (that test allows 5e-3 / 2e-2; the FC change alone moved fake_gemma4's
         step 11 from within 5e-3 to 6e-3, the GELU change fixed it).
@@ -867,7 +867,7 @@ CPU: closing the XNNPACK gap (in progress)
         Sapphire Rapids host, f_nasnet_mobile differs from the Cascade Lake recording in 546 / 1056 values,
         f_resnet50 1791 / 2048, f_densenet121 640 / 1024, f_convnext_tiny 709 / 768. Against the same-host
         recordings exact mode is bit-exact on f_nasnet_mobile, f_resnet50 and f_densenet121 at 1 and 4 threads
-        (f_convnext_tiny: 1 value, its erfc GELU / layer norm; f_mobilenet_v3_small: hard-swish etc.). With the old
+        (f_convnext_tiny: 1 value, its erfc GELU; f_mobilenet_v3_small: hard-swish; both fixed since). With the old
         recordings, h_nasnet_mobile now passes (MatchesUpstream and MultiThreaded): extra-golden failures 5 -> 3
         (only the int8 transformer).
       * Goldens `exact_f32_conv` / `exact_f32_depthwise` (`tools/golden/make_exact_conv_golden.py`, recorded with
@@ -898,6 +898,36 @@ CPU: closing the XNNPACK gap (in progress)
       kernels a Cascade Lake host runs): T=1 int8 239 -> 226, hybrid 284 -> 236; T=4 int8 73 -> 70, hybrid 95 -> 82.
       On this host the port is ~3x ahead of XNNPACK at both thread counts (the 15-25% gap was measured on Cascade
       Lake, not re-measurable here).
+- [x] Extra goldens re-recorded on this host (2026-12-25): 4-core Intel Xeon Sapphire Rapids @ 2.1 GHz (AMX, 48 KiB
+      L1d per core, lscpu), `tools/golden/record_extra_golden.py` over the models and inputs of the previous set (output_*
+      = BUILTIN_WITHOUT_DEFAULT_DELEGATES / BUILTIN_REF for quantized models, output_opt_* = builtin optimized,
+      output_xnnpack_* = AUTO for quantized and h_ models; BUILTIN_REF aborts on mobilenet_v2_int8 again). Before the
+      HARD_SWISH / GELU work below, exact mode at 1 and 4 threads was bit-exact with it on 18 of 22 models: all q_ / int8
+      ones, all h_ but h_mobilenet_v3_small (260 / 576 values off, hard-swish), f_densenet121, f_efficientnet_b0,
+      f_nasnet_mobile, f_resnet50 and mobilenet_v2, not f_convnext_tiny (1 / 768, GELU), f_mobilenet_v3_small (528 / 576,
+      hard-swish) or the float benchmark transformer (30654 / 32768, GELU); after it, all 22 are bit-exact at 1 and 4
+      threads. The Golden filter passes except the known 3 int8 transformer failures (±1-step checks against
+      upstream's optimized kernels, see "Validation status") on both this set and the Cascade Lake one, against
+      which the f_ convolution models (L1-dependent gebp depth blocks) stay at the float tolerance.
+- [x] HARD_SWISH and exact GELU bit-exact in exact mode (2026-12-25; op-by-op comparison of f_mobilenet_v3_small and
+      f_convnext_tiny with upstream's builtin kernels, every intermediate tensor kept on both sides):
+      * HARD_SWISH: optimized_ops::HardSwish's NEON loop (x86 builds: USE_NEON through NEON_2_SSE) rounds
+        (x · 1/6) · min(6, max(0, x + 3)) for the first size / 4 · 4 values and the scalar tail's x · min(..) · 1/6 for
+        the rest (`HardSwishNeonOp`; the port used the tail's order everywhere: 12624 / 36864 values off in the first
+        layer).
+      * GELU (approximate = false): reference_ops::Gelu's Eigen expression 0.5 · x · (x · -M_SQRT1_2).erfc() with
+        generic_fast_erfc (clamp ±11, odd [11/0] polynomial for |x| ≤ 1, exp(-x²) · P(1/x²) / (x · Q(1/x²)) with
+        twoprod_low by Veltkamp splitting and pexp_float otherwise, no FMA), packetOp on the aligned packets and the
+        scalar operator (the same function with std::exp) on the head / tail (`EigenMath.GeluErfcAssign`; the port used
+        a .NET erf). Checked on 2^21 values (uniform ±20 and log-uniform magnitudes) against the wheel: identical.
+      * The layer-norm ops (MEAN, SQUARED_DIFFERENCE, SUB / SQUARE, ADD, RSQRT, MUL) already matched; with these two
+        f_mobilenet_v3_small, h_mobilenet_v3_small, f_convnext_tiny and the float benchmark transformer are bit-exact.
+      * Goldens `exact_f32_{hard_swish,gelu,layer_norm}` (`tools/golden/make_exact_act_golden.py`: tails of 0-3
+        values, sizes below one packet, both erfc branches and whole small packets, the clamp; Keras-style layer
+        norms over last axes of 96, 37, 768 and 3) and the existing `gelu`, `hard_swish`, `mean`, `mean_keepdims`,
+        `squared_difference`, `rsqrt`, `sqrt`, `square`, `add`, `sub_broadcast`, `mul`, `div`, `softmax`,
+        `softmax_3d` are in the exact bit-exact set (`GoldenTests.ExactBitExactCases`), passing on every tier at 1
+        and 4 threads. Default mode is unchanged (XNNPACK's kernels).
 - [x] XNNPACK's requantizing QUANTIZE (2026-12-25): int8 -> int8 and uint8 -> uint8 with per-tensor quantization and
       s_in / s_out (float) in [2^-8, 2^7] (VisitUnaryNode; mixed int8 <-> uint8 and other ratios stay builtin, checked not
       delegated) run by default as xnn_unary_convert's qs8 / qu8 vcvt micro-kernel: xnn_init_qs8_cvt_scalar_params'
@@ -1590,7 +1620,9 @@ paths disagree by 2.5 on the top logit).
   run at 1 and 4 threads. All pass. Integer/bool outputs are compared bit-exactly.
 - Extra (uncommitted) goldens via `LITERT_EXTRA_GOLDEN_DIR`: Keras applications with random
   weights (MobileNetV3Small, EfficientNetB0, ResNet50, DenseNet121, NASNetMobile, ConvNeXtTiny)
-  in float, dynamic-range and int8 form. All float and int8 variants pass (int8 bit-exact);
+  in float, dynamic-range and int8 form, plus generated benchmark MobileNetV2 / transformer models (float and int8);
+  the current set was recorded on a Sapphire Rapids host (see Phase 4: in exact mode every model is bit-exact with it
+  at 1 and 4 threads). All float and int8 variants pass (int8 bit-exact);
   all hybrid variants pass (ResNet50, DenseNet121, ConvNeXt, EfficientNet bit-exact in exact mode since the hybrid
   ops quantize like upstream's x86 builds; NASNet since exact mode reproduces the float CONV_2D / DEPTHWISE_CONV_2D,
   2026-12-25).
@@ -1613,7 +1645,7 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 3849 passing (AVX-512, AVX2, AVX and SSE tiers).
+- `dotnet test` → 3978 passing (AVX-512, AVX2, AVX and SSE tiers).
 
 ## Performance status (CPU)
 
@@ -1714,8 +1746,9 @@ transformer thread scaling. Benchmarks need warm-up (tiered JIT): the tool now w
   pexp_float, Eigen sums, `1/sum` multiply, upstream's thread split), LOGISTIC (scalar_logistic_op packetOp /
   scalar op by alignment), EXP / LOG / SIN / COS (libm, no `Vector.*`), float BATCH_MATMUL (non-FMA left-to-right
   sum). This is upstream's x86-64 build (Eigen for baseline SSE, no FMA); upstream's Arm builds fuse `pmadd` and use
-  ruy for float GEMM, which the port does not reproduce. Other float transcendental ops (TANH, GELU's erf, ...) still
-  use .NET/SIMD implementations within the golden tolerance.
+  ruy for float GEMM, which the port does not reproduce. TANH, both GELU forms and HARD_SWISH follow the builtin
+  kernels too (see Phase 4); other float transcendental ops (ELU's expm1, ...) still use .NET/SIMD implementations
+  within the golden tolerance.
 - The LiteRT C# API throws `LiteRtException` instead of returning `Expected<T>`;
   `CompiledModel.Run` binds 64-byte aligned buffers zero-copy and copies the others.
 - RFFT2D uses a radix-2 double-precision FFT instead of Ooura's `rdft2d` (third_party/fft2d, not in this

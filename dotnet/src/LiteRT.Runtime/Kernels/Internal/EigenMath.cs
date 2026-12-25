@@ -1,5 +1,6 @@
 // Port of the Eigen packet math the builtin kernels reach through optimized_ops (Eigen/src/Core/arch/Default/
-// GenericPacketMathFunctions.h: pexp_float, pldexp_fast, pldexp_generic), as upstream's x86-64 builds compile it:
+// GenericPacketMathFunctions.h: pexp_float, pldexp_fast, pldexp_generic, ptanh_float, twoprod_low;
+// unsupported/Eigen/src/SpecialFunctions/SpecialFunctionsImpl.h: generic_fast_erfc), as upstream's x86-64 builds compile it:
 // 4-lane SSE packets without FMA, so pmadd(a, b, c) is a rounded multiply followed by a rounded add.
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -217,5 +218,131 @@ internal static unsafe class EigenMath
         var e = p * Vector.AsVectorSingle(Vector.ShiftLeft(Vector.ConvertToInt32(biased), 23));
         e *= e;
         return Vector.ConditionalSelect(zeroMask, Vector<float>.Zero, e / (one + e));
+    }
+
+    // generic_fast_erfc<float> (unsupported/Eigen/src/SpecialFunctions/SpecialFunctionsImpl.h).
+    private const float ErfcClamp = 11.0f;
+    private const float EA0 = 5.61802298761904239654541015625e-04f, EA1 = -4.91381669417023658752441406250e-03f,
+        EA2 = 2.67075151205062866210937500000e-02f, EA3 = -1.12800106406211853027343750000e-01f,
+        EA4 = 3.76122951507568359375000000000e-01f, EA5 = -1.12837910652160644531250000000e+00f;
+    private const float EG0 = 1.0208116471767425537109375e-01f, EG1 = 4.2920666933059692382812500e-01f,
+        EG2 = 3.2379078865051269531250000e-01f, EG3 = 5.3971976041793823242187500e-02f;
+    private const float ED0 = 1.7251677811145782470703125e-02f, ED1 = 3.9137163758277893066406250e-01f,
+        ED2 = 1.0000000000000000000000000e+00f, ED3 = 6.2173241376876831054687500e-01f,
+        ED4 = 9.5662862062454223632812500e-02f;
+    private const float Sqrt1_2 = 0.70710678118654752440f;
+
+    /// <summary>
+    /// <c>y = 0.5 · x · (x · -M_SQRT1_2).erfc()</c> (reference_ops::Gelu, exact form) as Eigen assigns it: the
+    /// erfc packetOp (generic_fast_erfc on 4-lane packets, pexp_float) on the 16-byte aligned packets of
+    /// <paramref name="y"/>, the scalar operator (the same function with std::exp) on the head and the tail.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void GeluErfcAssign(float* x, float* y, long size)
+    {
+        nuint addr = (nuint)y;
+        long alignedStart = addr % sizeof(float) != 0 ? size : Math.Min((long)((4 - (addr / sizeof(float) & 3)) & 3), size);
+        long alignedEnd = alignedStart + (size - alignedStart) / 4 * 4;
+        for (long i = 0; i < alignedStart; i++) y[i] = GeluErfcScalar(x[i]);
+        long j = alignedStart;
+        int w = Vector<float>.Count;
+        var half = new Vector<float>(0.5f);
+        var c = new Vector<float>(-Sqrt1_2);
+        for (; j + w <= alignedEnd; j += w)
+        {
+            var v = Vector.Load(x + j);
+            (half * v * PErfc(v * c)).Store(y + j);
+        }
+        for (; j < alignedEnd; j++) y[j] = 0.5f * x[j] * PErfc(x[j] * -Sqrt1_2, packet: true);
+        for (long i = alignedEnd; i < size; i++) y[i] = GeluErfcScalar(x[i]);
+    }
+
+    /// <summary>The scalar operator of the GELU expression: 0.5 · x · numext::erfc(x · -M_SQRT1_2).</summary>
+    public static float GeluErfcScalar(float x) => 0.5f * x * PErfc(x * -Sqrt1_2, packet: false);
+
+    /// <summary>
+    /// generic_fast_erfc&lt;float&gt; on one value, without FMA (pmadd = rounded multiply, rounded add; twoprod_low by
+    /// Veltkamp splitting; preciprocal = 1 / x). <paramref name="packet"/>: pexp is pexp_float (packetOp lanes), else
+    /// std::exp (the scalar operator).
+    /// </summary>
+    public static float PErfc(float xIn, bool packet)
+    {
+        float x = MathF.Min(MathF.Max(xIn, -ErfcClamp), ErfcClamp);
+        float x2 = x * x;
+        float p = EA0 * x2 + EA1;
+        p = p * x2 + EA2;
+        p = p * x2 + EA3;
+        p = p * x2 + EA4;
+        p = p * x2 + EA5;
+        float small = x * p + 1.0f;
+        if (!(1.0f < x2)) return small;
+        float xLo = TwoProdLowSquare(x, x2);
+        float e = packet ? PExp(-x2) : MathF.Exp(-x2);
+        float z = e - e * xLo;
+        float q2 = 1.0f / x2;
+        float num = EG0 * q2 + EG1;
+        num = num * q2 + EG2;
+        num = num * q2 + EG3;
+        float den = ED0 * q2 + ED1;
+        den = den * q2 + ED2;
+        den = den * q2 + ED3;
+        den = den * q2 + ED4;
+        den = x * den;
+        float r = num / den;
+        float two = x < 0.0f ? 2.0f : 0.0f;
+        return z * r + two;
+    }
+
+    private static float TwoProdLowSquare(float x, float xx)
+    {
+        // veltkamp_splitting (shift 12) and twoprod_low(x, x, xx) with non-fused pmadd.
+        float g = 4097.0f * x;
+        float rho = x - g;
+        float hi = rho + g;
+        float lo = x - hi;
+        float pl = hi * hi + -xx;
+        pl = hi * lo + pl;
+        pl = lo * hi + pl;
+        pl = lo * lo + pl;
+        return pl;
+    }
+
+    /// <summary>generic_fast_erfc&lt;float&gt; on packets (pexp_float), lanes independent.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector<float> PErfc(Vector<float> xIn)
+    {
+        var x = Vector.Min(Vector.Max(xIn, new Vector<float>(-ErfcClamp)), new Vector<float>(ErfcClamp));
+        var x2 = x * x;
+        var one = Vector<float>.One;
+        var p = new Vector<float>(EA0) * x2 + new Vector<float>(EA1);
+        p = p * x2 + new Vector<float>(EA2);
+        p = p * x2 + new Vector<float>(EA3);
+        p = p * x2 + new Vector<float>(EA4);
+        p = p * x2 + new Vector<float>(EA5);
+        var small = x * p + one;
+        var large = Vector.LessThan(one, x2);
+        if (Vector.EqualsAll(large, Vector<int>.Zero)) return small;
+        var g = new Vector<float>(4097.0f) * x;
+        var rho = x - g;
+        var hi = rho + g;
+        var lo = x - hi;
+        var pl = hi * hi + -x2;
+        pl = hi * lo + pl;
+        pl = lo * hi + pl;
+        pl = lo * lo + pl;
+        var e = PExp(-x2);
+        var z = e - e * pl;
+        var q2 = one / x2;
+        var num = new Vector<float>(EG0) * q2 + new Vector<float>(EG1);
+        num = num * q2 + new Vector<float>(EG2);
+        num = num * q2 + new Vector<float>(EG3);
+        var den = new Vector<float>(ED0) * q2 + new Vector<float>(ED1);
+        den = den * q2 + new Vector<float>(ED2);
+        den = den * q2 + new Vector<float>(ED3);
+        den = den * q2 + new Vector<float>(ED4);
+        den = x * den;
+        var r = num / den;
+        var two = Vector.ConditionalSelect(Vector.LessThan(x, Vector<float>.Zero), new Vector<float>(2.0f), Vector<float>.Zero);
+        return Vector.ConditionalSelect(large, z * r + two, small);
     }
 }

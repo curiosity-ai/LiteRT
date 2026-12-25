@@ -131,7 +131,8 @@ public class GoldenTests(ITestOutputHelper output)
     /// are quantized like upstream's x86 tensor_utils (NeonSymmetricQuantizeFloats / NeonAsymmetricQuantizeFloats; the
     /// <c>exact_f32_hybrid_*</c> goldens target its differences from the portable functions), SVDF, and the float /
     /// hybrid RNN and LSTM families, float FULLY_CONNECTED, TANH and LOGISTIC (Eigen's tanh / logistic, the
-    /// NEON_2_SSE dot products of RnnBatchStep, Eigen's GEMV / GEMM order for lstm_eval and FULLY_CONNECTED).
+    /// NEON_2_SSE dot products of RnnBatchStep, Eigen's GEMV / GEMM order for lstm_eval and FULLY_CONNECTED), HARD_SWISH,
+    /// GELU and the elementwise / reduction ops of a layer norm.
     /// </summary>
     private static readonly HashSet<string> ExactBitExactCases =
     [
@@ -141,6 +142,9 @@ public class GoldenTests(ITestOutputHelper output)
         "lstm_batch1", "lstm_last", "lstm_seq", "lstm_variants", "lstm_basic", "bidirectional_lstm", "e2e_lstm",
         "lstm_hybrid_batch1", "hybrid_lstm_last", "hybrid_lstm_seq", "hybrid_bidirectional_lstm", "hybrid_e2e_lstm",
         "hybrid_quant_lstm", "while_keras_lstm_last", "while_keras_lstm_relu", "while_keras_lstm_seq", "tanh", "logistic", "gelu_approx",
+        // HARD_SWISH (the NEON loop's rounding), exact GELU (Eigen's erfc) and the layer-norm ops.
+        "gelu", "hard_swish", "mean", "mean_keepdims", "squared_difference", "rsqrt", "sqrt", "square", "add",
+        "sub_broadcast", "mul", "div", "softmax", "softmax_3d",
     ];
 
     /// <summary>

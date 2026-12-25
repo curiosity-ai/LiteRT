@@ -125,6 +125,30 @@ public readonly struct HardSwishOp : IUnaryOp<float>
     }
 }
 
+/// <summary>
+/// optimized_ops::HardSwish's NEON loop (x86 builds define USE_NEON through NEON_2_SSE): (in · 1/6) ·
+/// min(6, max(0, in + 3)), a different rounding from the scalar tail's in · min(..) · 1/6 (<see cref="HardSwishOp"/>),
+/// which only runs on the last size mod 4 elements.
+/// </summary>
+public readonly struct HardSwishNeonOp : IUnaryOp<float>
+{
+    public static float Invoke(float x)
+    {
+        float t = x + 3f;
+        t = 0f > t ? 0f : t;     // vmaxq_f32(zero, t) = _mm_max_ps(zero, t)
+        t = 6f < t ? 6f : t;     // vminq_f32(six, t) = _mm_min_ps(six, t)
+        return x * (1.0f / 6.0f) * t;
+    }
+    public static Vector<float> Invoke(Vector<float> x)
+    {
+        var t = x + new Vector<float>(3f);
+        t = Vector.ConditionalSelect(Vector.GreaterThan(Vector<float>.Zero, t), Vector<float>.Zero, t);
+        var six = new Vector<float>(6f);
+        t = Vector.ConditionalSelect(Vector.LessThan(six, t), six, t);
+        return x * new Vector<float>(1.0f / 6.0f) * t;
+    }
+}
+
 public readonly struct EluOp : IUnaryOp<float>
 {
     public static float Invoke(float x) => x < 0f ? MathUtil.Expm1(x) : x;
@@ -347,6 +371,16 @@ public static class ActivationsKernel
                 QuantActivationsExtra.HardSwish(q, GetInput(c, n, 0), GetOutput(c, n, 0));
                 return TfLiteStatus.Ok;
             }
+            if (c.CpuBackendContext.ExactRequantization && GetInput(c, n, 0).Type == TfLiteType.Float32)
+            {
+                // optimized_ops::HardSwish: the NEON loop over whole 4-lane packets, then the scalar tail.
+                var x = GetInput(c, n, 0).AsReadOnlySpan<float>();
+                var y = GetOutput(c, n, 0).AsSpan<float>();
+                int body = x.Length & ~3;
+                Elementwise.Unary<float, HardSwishNeonOp>(x[..body], y[..body], c.CpuBackendContext);
+                for (int i = body; i < x.Length; i++) y[i] = HardSwishOp.Invoke(x[i]);
+                return TfLiteStatus.Ok;
+            }
             return Unary<HardSwishOp>(c, n, "HARD_SWISH", XnnUnary.HardSwish);
         },
     };
@@ -379,6 +413,14 @@ public static class ActivationsKernel
             var p = (TfLiteGeluParams)n.BuiltinData!;
             // XNNPACK: approximate -> xnn_unary_approxgelu, else xnn_unary_gelu.
             if (p.Approximate && c.CpuBackendContext.ExactRequantization) return Unary<GeluApproxEigenOp>(c, n, "GELU");
+            if (!p.Approximate && c.CpuBackendContext.ExactRequantization)
+            {
+                // reference_ops::Gelu: Eigen's erfc expression (generic_fast_erfc, see EigenMath.GeluErfcAssign).
+                var input = GetInput(c, n, 0);
+                if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "GELU");
+                unsafe { EigenMath.GeluErfcAssign((float*)input.Data, (float*)GetOutput(c, n, 0).Data, input.NumElements); }
+                return TfLiteStatus.Ok;
+            }
             return p.Approximate ? Unary<GeluApproxOp>(c, n, "GELU", XnnUnary.ApproxGelu) : Unary<GeluOp>(c, n, "GELU", XnnUnary.Gelu);
         });
 

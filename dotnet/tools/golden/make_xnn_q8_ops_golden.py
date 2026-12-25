@@ -6,7 +6,9 @@ uint8 lookup-table activations, which the port's default mode computes with XNNP
   (float)acc * (s_in * s_w / s_out), round half to even, output range from xnn_qu8_quantize);
 - uint8 ADD / SUB (qu8-vadd: the qs8 integer scheme) and MUL (qu8-vmul fp32);
 - int8 / uint8 LOGISTIC, TANH and int8 ELU: 256-entry tables from XNNPACK's reference unary kernels (dequantize,
-  the float function, x * (1 / s_out) + zp, nearbyint).
+  the float function, x * (1 / s_out) + zp, nearbyint);
+- int8 -> int8 / uint8 -> uint8 QUANTIZE (requantization): the qs8 / qu8 vcvt micro-kernels (cases marked _nodel are
+  not delegated and record the builtin kernels).
 
 Usage: make_xnn_q8_ops_golden.py <golden_dir> [name_filter]   (venv with ai-edge-litert, numpy)
 
@@ -133,6 +135,21 @@ def unary_case(op, shape, dt, qin, qout):
     return build
 
 
+def requant_case(shape, din, dout, qin, qout, chain=None):
+    def build():
+        m = HandModel()
+        x = m.input("x", list(shape), din, quant=qin)
+        o = m.tensor("o", list(shape), dout, quant=qout)
+        m.op("QUANTIZE", [x], [o])
+        if chain is not None:  # a second QUANTIZE consuming the first
+            o2 = m.tensor("o2", list(shape), dout, quant=chain)
+            m.op("QUANTIZE", [o], [o2])
+            o = o2
+        m.output(o)
+        return m.build(), [(shape, din)]
+    return build
+
+
 I8, U8 = np.int8, np.uint8
 CASES = {
     # uint8 convolutions (qu8 IGEMM / GEMM, qu8 DWCONV)
@@ -175,6 +192,31 @@ CASES = {
     "i8_dw_int4_c20": int4_dw_case((1, 9, 9, 20), 3, 1, "SAME", "NONE", 0.05, -2, 0.2, 3),
     "i8_dw_int4_c40_s2": int4_dw_case((2, 8, 8, 40), 3, 2, "SAME", "RELU", 0.03, 5, 0.1, -10),
     "i8_dw_int4_dm2_c6": int4_dw_case((1, 6, 6, 6), 3, 1, "VALID", "NONE", 0.05, -2, 0.2, 3, mult=2),
+    # requantizing QUANTIZE (qs8 / qu8 vcvt: 16-bit multiplier with a pre-shift, asr 15); (256,) = every input value
+    "i8_requant_half": requant_case((3, 1000), I8, I8, (0.05, -3), (0.1, 5)),
+    "i8_requant_half_all": requant_case((256,), I8, I8, (0.05, -3), (0.1, 5)),
+    "i8_requant_third_all": requant_case((256,), I8, I8, (0.03, 7), (0.09, -11)),
+    "i8_requant_up_all": requant_case((256,), I8, I8, (0.1, 0), (0.04, -100)),
+    "i8_requant_100_all": requant_case((256,), I8, I8, (1.0, 1), (0.01, 2)),
+    "i8_requant_min_all": requant_case((256,), I8, I8, (2.0 ** -4, 9), (2.0 ** 4, -128)),
+    "i8_requant_max_all": requant_case((256,), I8, I8, (2.0, 0), (2.0 ** -6, 3)),
+    "i8_requant_same_scale_all": requant_case((256,), I8, I8, (0.05, 10), (0.05, -20)),
+    "i8_requant_odd_all": requant_case((256,), I8, I8, (0.0123, -77), (0.0711, 33)),
+    "u8_requant_half": requant_case((2, 517), U8, U8, (0.05, 128), (0.1, 100)),
+    "u8_requant_half_all": requant_case((256,), U8, U8, (0.05, 128), (0.1, 100)),
+    "u8_requant_up_all": requant_case((256,), U8, U8, (0.02, 0), (0.007, 255)),
+    "u8_requant_odd_all": requant_case((256,), U8, U8, (0.0123, 177), (0.0711, 33)),
+    "u8_requant_64_all": requant_case((256,), U8, U8, (0.75, 120), (0.01, 128)),
+    # two QUANTIZE in a row: XNNPACK fuses the chain into one lookup table (xnn_subgraph_fuse_unary_quantized_into_lut)
+    "i8_requant_chain_all": requant_case((256,), I8, I8, (0.05, -3), (0.1, 5), chain=(0.03, 1)),
+    # not delegated (mixed types, scale ratio above 128): builtin optimized kernels
+    "i8_u8_requant_nodel_all": requant_case((256,), I8, U8, (0.05, 0), (0.05, 128)),
+    "u8_i8_requant_nodel_all": requant_case((256,), U8, I8, (0.05, 128), (0.07, -5)),
+    "i8_requant_200_nodel_all": requant_case((256,), I8, I8, (2.0, 0), (0.01, 0)),
+    # not delegated with rounding ties: optimized_ops::Requantize (NEON loop, half up, for the first size / 16 * 16 values)
+    "i8_u8_requant_half_nodel": requant_case((3, 101), I8, U8, (0.05, 0), (0.1, 128)),
+    "u8_i8_requant_half_nodel_all": requant_case((256,), U8, I8, (0.05, 128), (0.1, -5)),
+    "i8_u8_requant_third_nodel_all": requant_case((256,), I8, U8, (0.03, 7), (0.09, 120)),
 }
 
 
@@ -197,7 +239,7 @@ def main():
         for shape, dt in ins:
             info = np.iinfo(dt)
             x = rng.integers(info.min, info.max + 1, shape).astype(dt)
-            if len(shape) == 1 and shape[0] == 256:
+            if len(shape) == 1 and shape[0] == 256 and dt in (np.int8, np.uint8):
                 x = np.arange(info.min, info.max + 1).astype(dt)  # every table entry
             xs.append(x)
         if filt not in name:
@@ -205,7 +247,7 @@ def main():
         builtin, _ = run(model, xs, litert.OpResolverType.BUILTIN_REF)
         opt, _ = run(model, xs, litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES)
         xnn, delegated = run(model, xs, litert.OpResolverType.AUTO)
-        if not delegated and "_int4_" not in name:
+        if not delegated and "_int4_" not in name and "_nodel" not in name:
             print(name, "NOT delegated: skipped")
             continue
         base = os.path.join(out, f"xnn_q8_{name}")

@@ -750,6 +750,22 @@ CPU: closing the XNNPACK gap (in progress)
       411 -> 414 (333); T=4 float 623 -> 197 (365), int8 3001 -> 149 (138), hybrid 379 -> 160 (218).
 - [ ] TRANSPOSE_CONV at T=1: int8 / hybrid ~15-25% behind XNNPACK (its deconvolution is a subconvolution IGEMM
       without the [in_pixels, taps · oc] int32 col buffer the port writes and re-reads).
+- [x] XNNPACK's requantizing QUANTIZE (2026-12-25): int8 -> int8 and uint8 -> uint8 with per-tensor quantization and
+      s_in / s_out (float) in [2^-8, 2^7] (VisitUnaryNode; mixed int8 <-> uint8 and other ratios stay builtin, checked not
+      delegated) run by default as xnn_unary_convert's qs8 / qu8 vcvt micro-kernel: xnn_init_qs8_cvt_scalar_params'
+      16-bit multiplier with a pre-shift of up to 7 bits, out = clamp(asr((zp_out << 15) − M·zp_in + 2^14 + x·M, 15))
+      (`QuantizeKernel.XnnCvtParams` / `XnnRequantize`: the AVX2 kernel's int16 vpmulhrsw form on AVX-512BW / AVX2,
+      threaded in 64-element chunks; scalar elsewhere). It differs from reference_ops::Requantize on ties (rounds half
+      up). Two QUANTIZE in a row (which XNNPACK fuses into one lookup table) give the same integers as two vcvt passes.
+      Goldens `xnn_q8_*requant*` (`make_xnn_q8_ops_golden.py`: every input value, ratios 2^-8, 1/3, 0.17, 0.5, 1, 2.5,
+      75, 100, 128, a chain, six not delegated) match `output_xnnpack_0` bit for bit; `XnnRequantizeTests` checks the
+      SIMD / threaded loops against the scalar kernel. [1,128,128,64] int8: T=1 12.5 ms -> 96 us (XNNPACK 85), T=4
+      12.5 ms -> 33 us (XNNPACK 24-34).
+      Not delegated int8 / uint8 -> int8 / uint8 requantizations (mixed types, other ratios) run optimized_ops::Requantize
+      by default: its NEON loop (NEON_2_SSE: vqrdmulh, rounding shift half up) for the first size / 16 · 16 values, then
+      MultiplyByQuantizedMultiplier (`xnn_q8_*_nodel*` goldens, incl. ties: i8_u8_requant_third_nodel_all).
+- [ ] Exact mode's reference_ops::Requantize (and the NEON-rounded default path for not delegated nodes) is scalar
+      with a type switch per value: 12 ms per million values.
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue

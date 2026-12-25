@@ -295,7 +295,8 @@ public static unsafe class QuantizeKernel
             // vqrdmulh and rounding shift, both half up).
             int inZp = input.Params.ZeroPoint;
             long neonEnd = data.Neon ? count / 16 * 16 : 0;
-            for (long i = 0; i < count; i++)
+            long vecDone = RequantizeVec(input, output, count, data.Neon, inZp, data.Multiplier, data.Shift, zp, min, max);
+            for (long i = vecDone; i < count; i++)
             {
                 int v = (i < neonEnd
                     ? QuantMean.MultiplyByQuantizedMultiplierNeon(Load(input, i) - inZp, data.Multiplier, data.Shift)
@@ -305,6 +306,58 @@ public static unsafe class QuantizeKernel
             return TfLiteStatus.Ok;
         },
     };
+
+    /// <summary>
+    /// The scalar requantization loop above (reference_ops::Requantize's MultiplyByQuantizedMultiplier, or with
+    /// <paramref name="neon"/> optimized_ops::Requantize's NEON loop: vqrdmulh, then a rounding shift half up) for the
+    /// leading multiple of 16 elements, 16 lanes at a time; returns how many were done (0 without AVX-512).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static long RequantizeVec(TfLiteTensor input, TfLiteTensor output, long count, bool neon, int inZp, int multiplier,
+        int shift, int zp, int min, int max)
+    {
+        if (!Requantize.IsSupported || !Avx512BW.IsSupported) return 0;
+        TfLiteType it = input.Type, ot = output.Type;
+        if (it is not (TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16) || ot is not (TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16))
+            return 0;
+        int ls = Math.Max(shift, 0), rs = Math.Max(-shift, 0);
+        var vm = Vector512.Create(multiplier);
+        var vls = Vector512.Create(ls);
+        var vrs = Vector512.Create(rs);
+        var vInZp = Vector512.Create(inZp);
+        var vzp = Vector512.Create(zp);
+        var vmin = Vector512.Create(min);
+        var vmax = Vector512.Create(max);
+        var one = Vector512<int>.One;
+        var vrs1 = Vector512.Create(Math.Max(rs - 1, 0)).AsUInt32();
+        long n = count / 16 * 16;
+        for (long i = 0; i < n; i += 16)
+        {
+            Vector512<int> x = it switch
+            {
+                TfLiteType.Int8 => Avx512F.ConvertToVector512Int32(Vector128.Load((sbyte*)input.Data + i)),
+                TfLiteType.UInt8 => Avx512F.ConvertToVector512Int32(Vector128.Load(input.Data + i)),
+                _ => Avx512F.ConvertToVector512Int32(Vector256.Load((short*)input.Data + i)),
+            } - vInZp;
+            Vector512<int> v;
+            if (neon)
+            {
+                // vqrdmulh of (x << ls) is SaturatingRoundingDoublingHighMul (no saturation: multiplier > 0, i.e. the
+                // right-shift-free Apply); vrshl by −rs: floor((h + 2^(rs−1)) / 2^rs) = (h >> rs) + bit rs − 1 of h.
+                var h = Requantize.Apply(x, vm, vls, Vector512<int>.Zero);
+                v = rs == 0 ? h : Avx512F.ShiftRightArithmeticVariable(h, vrs.AsUInt32()) + (Avx512F.ShiftRightArithmeticVariable(h, vrs1) & one);
+            }
+            else v = Requantize.Apply(x, vm, vls, vrs);
+            v = Vector512.Min(Vector512.Max(v + vzp, vmin), vmax);
+            switch (ot)
+            {
+                case TfLiteType.Int8: Avx512F.ConvertToVector128SByte(v).Store((sbyte*)output.Data + i); break;
+                case TfLiteType.UInt8: Avx512F.ConvertToVector128Byte(v).Store(output.Data + i); break;
+                default: Avx512F.ConvertToVector256Int16(v).Store((short*)output.Data + i); break;
+            }
+        }
+        return n;
+    }
 
     /// <summary>
     /// Vectorized reference_ops::AffineQuantize to int8 for the leading multiple of 16 elements; returns how

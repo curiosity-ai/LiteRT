@@ -816,8 +816,11 @@ CPU: closing the XNNPACK gap (in progress)
       Not delegated int8 / uint8 -> int8 / uint8 requantizations (mixed types, other ratios) run optimized_ops::Requantize
       by default: its NEON loop (NEON_2_SSE: vqrdmulh, rounding shift half up) for the first size / 16 · 16 values, then
       MultiplyByQuantizedMultiplier (`xnn_q8_*_nodel*` goldens, incl. ties: i8_u8_requant_third_nodel_all).
-- [ ] Exact mode's reference_ops::Requantize (and the NEON-rounded default path for not delegated nodes) is scalar
-      with a type switch per value: 12 ms per million values.
+- [x] QUANTIZE's integer requantization (exact mode's reference_ops::Requantize and the NEON-rounded default path for
+      not delegated nodes) runs 16 lanes at a time on AVX-512 (`QuantizeKernel.RequantizeVec`: Requantize.Apply, or for
+      the NEON loop vqrdmulh = SRDHM then (h >> rs) + bit rs − 1 of h; int8 / uint8 / int16 in and out; the scalar loop
+      does the rest and other ISAs). `QuantizeRequantizeVecTests` checks it against the scalar loop, both roundings,
+      ties, every type pair. 2^20 int8 values (ratio 1/3): 6.5 -> 0.46 ms (reference), 7.4 -> 0.43 ms (NEON).
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue
@@ -1515,7 +1518,7 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 3843 passing (AVX-512, AVX2, AVX and SSE tiers).
+- `dotnet test` → 3849 passing (AVX-512, AVX2, AVX and SSE tiers).
 
 ## Performance status (CPU)
 

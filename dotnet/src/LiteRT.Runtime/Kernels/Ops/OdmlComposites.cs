@@ -1,7 +1,9 @@
-// Port of XNNPACK's native lowering of two STABLEHLO_COMPOSITE ops (tflite/delegates/xnnpack/xnnpack_delegate.cc:
-// VisitRmsNormCompositeNode, VisitSwigluCompositeNode). Upstream's default CPU path (XNNPACK) replaces an
-// odml.rms_norm / odml.swiglu composite by its own subgraph of XNNPACK ops and never runs the decomposition; the
-// builtin kernels (exact mode here) run the decomposition subgraph (stablehlo_composite.cc, IfKernel).
+// Port of XNNPACK's native lowering of three STABLEHLO_COMPOSITE ops (tflite/delegates/xnnpack/xnnpack_delegate.cc:
+// VisitRmsNormCompositeNode, VisitSwigluCompositeNode, VisitScaledDotAttentionCompositeNode / VisitDotAttentionNode).
+// Upstream's default CPU path (XNNPACK) replaces an odml.rms_norm / odml.swiglu / odml.scaled_dot_product_attention
+// composite by its own subgraph of XNNPACK ops and never runs the decomposition; the builtin kernels (exact mode here)
+// run the decomposition subgraph (stablehlo_composite.cc, IfKernel). XNNPACK lowers the custom op
+// odml.scaled_dot_product_attention the same way (OdmlSdpaCustomKernel).
 //
 // odml.rms_norm: x_sq = square(x); mean_sq = mean(x_sq, -1, keep_dims) (fused by XNNPACK into reduce_mean_squared:
 // f32 rsum2 · 1/n); mean_eps = mean_sq + eps; inv_rms = rsqrt(mean_eps); out = x · inv_rms [· weight]. FP16 tensors
@@ -9,12 +11,16 @@
 // x · inv_rms in FP32 first.
 // odml.swiglu: gate, up = even_split(x, -1) (or the two inputs); act = gate · sigmoid(gate) (silu), approxgelu(gate)
 // (gelu_tanh, gelu_pytorch_tanh) or gelu(gate); out = act · up.
+// odml.scaled_dot_product_attention: q [B, T, N, H], k / v [B, S, G, H], optional mask: q · scale (the "scale"
+// attribute, else 1 / sqrt(H)); logits [B, N, T, S] = bmm(q, kᵀ) (per KV group for GQA, a fully connected layer for MQA);
+// with "logit_cap": tanh(logits / cap) · cap; mask + logits; softmax; bmm(probs, v) transposed to [B, T, N, H]. Every
+// dot product is one multiply-add chain from zero in order (XNNPACK's GEMM micro-kernels), so the port computes it
+// directly instead of materializing the transposes.
 //
 // Port note: the delegate checks the node when it is delegated (the model's shapes); the port does the same checks in
 // Init, on the shapes the model was built with, and keeps the result. Later resizes reshape the lowered ops like
 // XNNPACK's reshape (output = input shape, or the halved last dimension for the split form). Messages leave out
-// upstream's node index. FP16 swiglu is not lowered (XNNPACK's f16 sigmoid / GELU kernels are not ported): its
-// decomposition runs.
+// upstream's node index. FP16 swiglu runs XNNPACK's f16 kernels (XnnHalfUnary).
 using System.Runtime.CompilerServices;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
@@ -22,7 +28,7 @@ using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
 
-internal static unsafe class OdmlComposites
+internal static unsafe partial class OdmlComposites
 {
     private const int XnnMaxTensorDims = 6; // XNN_MAX_TENSOR_DIMS
 
@@ -44,6 +50,7 @@ internal static unsafe class OdmlComposites
         {
             "odml.rms_norm" => RmsNorm.Check(c, n, p.Attributes, out reason),
             "odml.swiglu" => Swiglu.Check(c, n, p.Attributes, out reason),
+            "odml.scaled_dot_product_attention" => Sdpa.Check(c, n, p.Attributes, out reason),
             _ => null,
         };
     }
@@ -301,13 +308,17 @@ internal static unsafe class OdmlComposites
         public GluActivation Activation = GluActivation.Silu;
         public bool HasSecondInput;
         private float[] _scratch = [];
+        private Half[] _scratch16 = [];
 
         /// <summary>VisitSwigluCompositeNode's checks (subgraph == nullptr).</summary>
         public static Swiglu? Check(TfLiteContext c, TfLiteNode n, byte[] attributes, out string? reason)
         {
             reason = CheckNode(c, n, attributes, out var activation, out bool hasSecondInput);
-            if (reason == null && GetInput(c, n, 0).Type == TfLiteType.Float16)
-                reason = "Port note: FP16 odml.swiglu is not lowered (XNNPACK's f16 kernels are not ported)";
+            // Port note: x86 XNNPACK has an f16 sigmoid only with AVX2; without it the f16 subgraph cannot be created and
+            // upstream's delegate fails, so the port runs the decomposition.
+            if (reason == null && GetInput(c, n, 0).Type == TfLiteType.Float16 && activation == GluActivation.Silu &&
+                !XnnHalfUnary.SigmoidSupported)
+                reason = "Port note: no XNNPACK f16 sigmoid on this machine (AVX2)";
             return reason == null ? new Swiglu { Activation = activation, HasSecondInput = hasSecondInput } : null;
         }
 
@@ -401,6 +412,11 @@ internal static unsafe class OdmlComposites
             var output = GetOutput(c, n, 0);
             int count = _scratch.Length;
             if (count == 0) return;
+            if (input0.Type == TfLiteType.Float16)
+            {
+                EvalHalf(c, n, input0, output, count);
+                return;
+            }
             int gate = output.Dims[^1], rows = count / gate;
             float* x = (float*)input0.Data, o = (float*)output.Data;
             float* up = HasSecondInput ? (float*)GetInput(c, n, 1).Data : null;
@@ -442,6 +458,44 @@ internal static unsafe class OdmlComposites
                     {
                         var row = act.Slice(r * gate, gate);
                         System.Numerics.Tensors.TensorPrimitives.Multiply(row, new ReadOnlySpan<float>(x + (long)r * 2 * gate + gate, gate), row);
+                    }
+            }
+        }
+
+        /// <summary>FLOAT16 tensors: XNNPACK's f16 subgraph (even split, f16 activation kernels, f16 multiplies).</summary>
+        private void EvalHalf(TfLiteContext c, TfLiteNode n, TfLiteTensor input0, TfLiteTensor output, int count)
+        {
+            int gate = output.Dims[^1], rows = count / gate;
+            Half* x = (Half*)input0.Data, o = (Half*)output.Data;
+            Half* up = HasSecondInput ? (Half*)GetInput(c, n, 1).Data : null;
+            if (_scratch16.Length != count) _scratch16 = new Half[count];
+            fixed (Half* g = _scratch16)
+            {
+                if (!HasSecondInput)
+                    for (int r = 0; r < rows; r++)
+                        Buffer.MemoryCopy(x + (long)r * 2 * gate, g + (long)r * gate, gate * 2L, gate * 2L);
+                Half* gp = HasSecondInput ? x : g;
+                var gs = new ReadOnlySpan<Half>(gp, count);
+                var act = new Span<Half>(o, count);
+                switch (Activation)
+                {
+                    case GluActivation.Silu:
+                        XnnHalfUnary.Sigmoid(gs, act);
+                        XnnHalfUnary.Multiply(gs, act, act);
+                        break;
+                    case GluActivation.GeluTanh:
+                        XnnHalfUnary.ApproxGelu(gs, act);
+                        break;
+                    default:
+                        XnnHalfUnary.Gelu(gs, act);
+                        break;
+                }
+                if (HasSecondInput) XnnHalfUnary.Multiply(act, new ReadOnlySpan<Half>(up, count), act);
+                else
+                    for (int r = 0; r < rows; r++)
+                    {
+                        var row = act.Slice(r * gate, gate);
+                        XnnHalfUnary.Multiply(row, new ReadOnlySpan<Half>(x + (long)r * 2 * gate + gate, gate), row);
                     }
             }
         }

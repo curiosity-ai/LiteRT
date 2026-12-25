@@ -116,6 +116,8 @@ public class GoldenTests(ITestOutputHelper output)
         "xnn_f32_mean_", "xnn_f32_sum_squared_", "xnn_f32_rms_norm_", "xnn_f32_layer_norm_", "xnn_f32_variance_",
         // XNNPACK's odml.rms_norm lowering (rsum2, rsqrt) and odml.swiglu with silu (sigmoid).
         "xnn_f32_odml_rms_norm_", "xnn_f32_odml_swiglu_silu_",
+        // XNNPACK's odml.scaled_dot_product_attention lowering (softmax).
+        "xnn_f32_odml_sdpa_",
     ];
 
     /// <summary>xnn_f32_ goldens whose kernel is the same SIMD template on NEON (with FMA) as on x86.</summary>

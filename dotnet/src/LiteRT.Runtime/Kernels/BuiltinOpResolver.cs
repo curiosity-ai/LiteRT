@@ -24,6 +24,9 @@ public sealed partial class BuiltinOpResolver : MutableOpResolver
         // Port note: upstream runs the MediaPipe custom ops through the XNNPACK delegate (its default CPU path); the
         // port has no XNNPACK delegate, so their kernels are registered here.
         MediaPipeOps.AddMediaPipeOps(this);
+        // Port note: likewise the custom op odml.scaled_dot_product_attention, which XNNPACK lowers itself (exact mode:
+        // the genai reference kernel, upstream's GenAIOpsRegisterer).
+        AddCustom(OdmlSdpaCustomKernel.CustomName, OdmlSdpaCustomKernel.Register());
 
         Add(BuiltinOperator.Add, AddKernel.Register());
         Add(BuiltinOperator.Sub, SubKernel.Register());

@@ -316,14 +316,38 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       `xnn_f32_odml_*` (real decompositions; bit for bit XNNPACK on AVX-512, `tools/golden/make_odml_composite_golden.py`),
       `OdmlCompositeTests` (odml_rms_norm_test.cc and odml_swiglu_test.cc on upstream's models, outputs of the wheel's
       XNNPACK; FP16 bit for bit). `magic_number_composite.tflite` now matches upstream's CompiledModel output directly.
-      Not ported: FORCE_FP16 (no such delegate flag in the port; its 3 test cases), FP16 odml.swiglu (XNNPACK's f16
-      sigmoid / GELU kernels; the decomposition runs).
+      Not ported: FORCE_FP16 (no such delegate flag in the port; its 3 test cases; see below).
+- [x] FP16 odml.swiglu (2026-12-25): XNNPACK's f16 subgraph (`XnnHalfUnary`: the AVX2 f16 sigmoid rr1_p2_rcp with
+      vrcpps, the f16 / f32-accumulation tanh GELU rational 6/4 (FMA variant on AVX-512, mul + add on AVX), the scalar f16
+      GELU rational 6/4 with every operation rounded to f16, f16 multiplies). Without AVX2 x86 XNNPACK has no f16
+      sigmoid, so silu runs the decomposition there. Goldens `odml_composites/swiglu_fp16_*`
+      (`tools/golden/make_odml_swiglu_f16_golden.py`: clamp-range, large and special inputs), bit for bit the wheel's.
+- [ ] XNNPACK's FORCE_FP16 flag (TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16, `CpuOptions::SetXNNPackFlags`): upstream
+      then runs every delegated FLOAT32 tensor as FP16 (internal fp16 values, converts at the partition boundary, fp32
+      blocklisted weights, XNNPACK's f16 kernels for every op: f16 GEMM / convolution rounding each step to f16, f16
+      elementwise, the fp16 composites). Needs those f16 kernels for the whole default-mode op set; LiteRT-LM's CPU
+      executor never sets it (it sets DYNAMIC_FULLY_CONNECTED | ENABLE_LATEST_OPERATORS).
 - [x] FLOAT16 SUB / DIV / RELU in the default mode (2026-12-24, for LiteRT-LM's LiteRtLogitMaskRunner graphs): the
       builtin kernels have no 16-bit path, XNNPACK runs them (f16 -> f32 op -> f16; fused activations clamp with
       maxps / minps). `HalfDispatch.WithXnnHalf`; exact mode keeps the builtin refusal. Golden `xnn_f16/binary_unary`
       (`tools/golden/make_xnn_f16_golden.py`, the wheel's AUTO path, special values), `XnnFloat16OpsTests` bit for bit.
-- [ ] XNNPACK's `odml.scaled_dot_product_attention` lowering (VisitDotAttentionNode: a fused attention subgraph; the
-      port runs the decomposition)
+- [x] XNNPACK's `odml.scaled_dot_product_attention` lowering (2026-12-25, `Kernels/Ops/OdmlSdpa.cs`, port of
+      VisitScaledDotAttentionCompositeNode / VisitDotAttentionNode) for the STABLEHLO_COMPOSITE and the custom op of that
+      name (`OdmlSdpaCustomKernel`, registered by BuiltinOpResolver like the MediaPipe ops): q · scale ("scale" read
+      through XNNPACK's FloatPointer, so a 64-bit double gives its low half; else 1 / sqrt(H)), the MHA / GQA / MQA
+      batch matrix multiplies as the packed GEMM's FMA chains per head (decode: probs · v streamed without packing),
+      optional logit cap (XNNPACK's tanh), mask + logits, XNNPACK's softmax. The delegate's checks (types, head and
+      sequence dimensions, rank 4, heads divisible) and the shapes its subgraph cannot reshape run in Init; rejected nodes
+      run the decomposition. Exact mode runs the decomposition, or for the custom op the genai reference kernel
+      (`tflite/experimental/genai/sdpa.cc`, ported with its in-place query scaling and its wrong results for several
+      query positions). Goldens: `xnn_f32_odml_sdpa_*` (real decompositions, 9 shapes incl. GQA prefill, MQA, logit cap,
+      no mask, batch 2, full mask, decode with 256 positions) and `odml_composites/sdpa_*` (upstream's three
+      odml_sdpa_composite_*.tflite.bin, ODMLSDPATester's custom-op cases, prefill / no-scale / double-scale custom ops;
+      `tools/golden/make_odml_sdpa_golden.py`, reference via the wheel's GenAIOpsRegisterer). Bit for bit XNNPACK on
+      AVX-512; the genai reference bit for bit on every tier. Tests: odml_sdpa_test.cc (`OdmlCompositeTests.Sdpa*`).
+      Speed vs. XNNPACK ([16 heads, 8 KV groups, 128, 2048 positions], 4 threads): decode 1.7-2.5 vs 2.6-2.8 ms,
+      prefill of 64 positions 10.4-11 vs 6.1-14 ms (1 thread: 22 vs 27 ms).
+- [ ] The other genai custom ops (`odml.update_kv_cache`, `odml.update_external_kv_cache`; XNNPACK does not take them)
 - [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /
       Run / Destroy over host-memory views of the tensors); upstream's `litert_custom_op_test` models in `tests/testdata`
 - [x] Gated delta net custom ops (2026-12-24, `LiteRT/Experimental/GatedDeltaNet`, port of

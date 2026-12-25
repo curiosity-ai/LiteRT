@@ -1,6 +1,6 @@
 // Minimal reader for FlexBuffers (flatbuffers/flexbuffers.h), the format of custom op options
 // (Operator.custom_options with CustomOptionsFormat.FLEXBUFFERS). Supports what kernels read:
-// GetRoot(...).AsMap()[key] with AsInt32 / AsInt64 / AsFloat / AsBool / AsString / AsIntVector / IsNull, the type tests
+// GetRoot(...).AsMap()[key] with AsInt32 / AsInt64 / AsFloat / AsFloatPointer / AsBool / AsString / AsIntVector / IsNull, the type tests
 // IsMap / IsInt / IsNumeric / IsString, Map.Keys, and flexbuffers::VerifyBuffer (flexbuffers::Verifier without the
 // reuse tracker, which VerifyBuffer leaves off by default).
 using System.Buffers.Binary;
@@ -82,6 +82,16 @@ public static class FlexBuffers
         };
 
         public float AsFloat() => (float)AsDouble();
+
+        /// <summary>
+        /// The FloatPointer specialization of flexbuffers::Reference::As (tflite/delegates/xnnpack/flexbuffers_util.h):
+        /// for a float, inline or indirect, the four bytes at the value's slot read as a float, whatever the width (a
+        /// 64-bit double gives its low half, an indirect float its offset); null for anything else.
+        /// </summary>
+        public float? AsFloatPointer() =>
+            _b != null && Type is Type.Float or Type.IndirectFloat && pos >= 0 && pos + 4 <= _b.Length
+                ? BinaryPrimitives.ReadSingleLittleEndian(_b.AsSpan(pos))
+                : null;
 
         public bool AsBool() => Type == Type.Bool ? ReadUInt(_b, pos, parentWidth) != 0 : AsInt64() != 0;
 

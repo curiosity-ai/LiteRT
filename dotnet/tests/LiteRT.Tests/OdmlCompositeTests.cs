@@ -1,12 +1,15 @@
-// Ports of tflite/delegates/xnnpack/odml_rms_norm_test.cc and odml_swiglu_test.cc: XNNPACK's lowering of the
-// odml.rms_norm / odml.swiglu STABLEHLO_COMPOSITE ops (OdmlComposites), which the port's default mode runs like
+// Ports of tflite/delegates/xnnpack/odml_rms_norm_test.cc, odml_swiglu_test.cc and odml_sdpa_test.cc: XNNPACK's
+// lowering of the odml.rms_norm / odml.swiglu / odml.scaled_dot_product_attention STABLEHLO_COMPOSITE ops
+// (OdmlComposites) and of the odml.scaled_dot_product_attention custom op, which the port's default mode runs like
 // upstream's default CPU path. The models are upstream's (dummy decompositions), built by
 // tools/golden/make_odml_composite_golden.py into tests/golden/odml_composites with the ai-edge-litert wheel's XNNPACK
 // outputs (output_xnnpack_0). Upstream's "delegated into one XNNPACK partition" check becomes "the composite is
 // lowered" and ExpectRejectedByDelegate / ExpectNotDelegated become "the decomposition runs", with upstream's message.
+// The SDPA models (tools/golden/make_odml_sdpa_golden.py) also record output_0: the decomposition (builtin kernels) or,
+// for the custom op, the genai reference kernel (GenAIOpsRegisterer), which ODMLSDPATester compares XNNPACK against.
 // The xnn_f32_odml_* goldens (real decompositions) are compared by GoldenTests.
 // Not ported: ForceFP16WithWeight3D, ForceFP16WithoutWeight2D, ForceFp16SiluAndGeluTanh (the port has no
-// TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16).
+// TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16). FP16 swiglu goldens: tools/golden/make_odml_swiglu_f16_golden.py.
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
 using LiteRT.Runtime.Kernels.Ops;
@@ -36,7 +39,16 @@ public sealed class OdmlCompositeTests
                 for (int i = 0; i < Interpreter.Inputs.Count; i++) Io[$"input_{i}"].Data.CopyTo(Interpreter.InputTensor(i).AsBytes());
         }
 
-        public (bool Lowered, string? Failure) Lowering => IfKernel.CompositeLowering(Interpreter.PrimarySubgraph.NodeAndRegistration(0).node);
+        public (bool Lowered, string? Failure) Lowering
+        {
+            get
+            {
+                var (node, registration) = Interpreter.PrimarySubgraph.NodeAndRegistration(0);
+                return registration.CustomName == OdmlSdpaCustomKernel.CustomName
+                    ? OdmlSdpaCustomKernel.Lowering(node)
+                    : IfKernel.CompositeLowering(node);
+            }
+        }
 
         public void Invoke() => Assert.Equal(TfLiteStatus.Ok, Interpreter.Invoke());
 
@@ -190,6 +202,52 @@ public sealed class OdmlCompositeTests
         AssertMatchesXnnpack(r, y, avx512Only: activation == "silu");
     }
 
+    /// <summary>FLOAT16 odml.swiglu (tools/golden/make_odml_swiglu_f16_golden.py: normal, clamp-range, large and special
+    /// inputs): XNNPACK's f16 subgraph, bit for bit the wheel's (the AVX2 f16 sigmoid's vrcpps estimate matches on this
+    /// machine; the tanh GELU's FMA variant on AVX-512), and close to the activation in float.</summary>
+    [Theory]
+    [InlineData("swiglu_fp16_silu_2x4x96", "silu", false)]
+    [InlineData("swiglu_fp16_silu_two_3x37", "silu", true)]
+    [InlineData("swiglu_fp16_gelu_tanh_4x80", "gelu_tanh", false)]
+    [InlineData("swiglu_fp16_gelu_pytorch_tanh_two_5x23", "gelu_pytorch_tanh", true)]
+    [InlineData("swiglu_fp16_gelu_3x70", "gelu", false)]
+    [InlineData("swiglu_fp16_gelu_two_2x41", "gelu", true)]
+    public void SwigluFP16MatchesXnnpack(string name, string activation, bool twoInputs)
+    {
+        using var r = new Run(name);
+        if (activation == "silu" && !LiteRT.Runtime.Kernels.Internal.Optimized.XnnHalfUnary.SigmoidSupported)
+        {
+            Assert.False(r.Lowering.Lowered);
+            return;
+        }
+        Assert.Equal((true, null), r.Lowering);
+        r.Invoke();
+        var actual = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(r.Interpreter.OutputTensor(0).AsBytes()).ToArray();
+        var expected = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(r.Io["output_xnnpack_0"].Data).ToArray();
+        var x = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(r.Io["input_0"].Data).ToArray();
+        var u = twoInputs ? System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(r.Io["input_1"].Data).ToArray() : null;
+        int gate = r.Interpreter.OutputTensor(0).Dims[^1];
+        bool bitExact = activation != "gelu_tanh" && activation != "gelu_pytorch_tanh" || System.Runtime.Intrinsics.X86.Avx512F.IsSupported;
+        for (int i = 0; i < actual.Length; i++)
+        {
+            int row = i / gate, col = i % gate;
+            float g = twoInputs ? (float)x[i] : (float)x[row * 2 * gate + col];
+            float up = twoInputs ? (float)u![i] : (float)x[row * 2 * gate + gate + col];
+            float want = Activation(g, activation) * up;
+            // The interpolations clamp |x| (3.26 for the tanh GELU): beyond that they leave the activation.
+            if (float.IsFinite(want) && Math.Abs(want) < 1000f && Math.Abs(g) <= 3.2f)
+                Assert.True(Math.Abs((float)actual[i] - want) <= 1e-2f * Math.Abs(want) + 3e-3f * Math.Max(1f, Math.Abs(up)),
+                    $"{name} [{i}]: {actual[i]} vs {want}");
+            if (bitExact) Assert.True(BitConverter.HalfToUInt16Bits(actual[i]) == BitConverter.HalfToUInt16Bits(expected[i]),
+                $"{name} [{i}]: 0x{BitConverter.HalfToUInt16Bits(actual[i]):x4} vs XNNPACK 0x{BitConverter.HalfToUInt16Bits(expected[i]):x4} (x {g}, up {up})");
+            // Off AVX-512 the tanh GELU is the f16c kernel (no FMA, clamp 3.2695 instead of 3.2637): compare within the
+            // interpolation range.
+            else if (Math.Abs(g) <= 3.2f && float.IsFinite((float)expected[i]))
+                Assert.True(Math.Abs((float)actual[i] - (float)expected[i]) <= 4e-3f * Math.Max(1f, Math.Abs((float)expected[i])),
+                    $"{name} [{i}]: {actual[i]} vs XNNPACK {expected[i]}");
+        }
+    }
+
     [Fact]
     public void SwigluDynamicReshape()
     {
@@ -221,6 +279,103 @@ public sealed class OdmlCompositeTests
         r.Invoke();
     }
 
+    // ------------------------------------------------------------------ odml_sdpa_test.cc
+
+    /// <summary>ODMLSDPATester::Test's tolerance: epsilon · max(|reference| · 20, 1).</summary>
+    private static void AssertNearReference(float[] reference, float[] actual, string what)
+    {
+        Assert.Equal(reference.Length, actual.Length);
+        for (int i = 0; i < reference.Length; i++)
+            Assert.True(Math.Abs(reference[i] - actual[i]) <= 1.1920929e-07f * Math.Max(Math.Abs(reference[i]) * 20.0f, 1.0f),
+                $"{what} [{i}]: {actual[i]} vs {reference[i]}");
+    }
+
+    /// <summary>SDPATest.CompareWithTFLiteReference on upstream's composite models and the tester's custom-op models
+    /// (batch 1, one query position, 64 positions, 32 query heads, 1 / 32 / 4 KV heads, head dim 4).</summary>
+    [Theory]
+    [InlineData("sdpa_odml_sdpa_composite_mqa")]
+    [InlineData("sdpa_odml_sdpa_composite_mha")]
+    [InlineData("sdpa_odml_sdpa_composite_gqa")]
+    [InlineData("sdpa_CustomOpMQA")]
+    [InlineData("sdpa_CustomOpMHA")]
+    [InlineData("sdpa_CustomOpGQA")]
+    public void SdpaCompareWithTFLiteReference(string name)
+    {
+        foreach (int threads in new[] { 1, 4 })
+        {
+            using var r = new Run(name, threads: threads);
+            Assert.Equal((true, null), r.Lowering);
+            r.Invoke();
+            var y = r.Output();
+            AssertNearReference(r.Io["output_0"].AsFloat(), y, name);
+            AssertMatchesXnnpack(r, y, avx512Only: true);
+        }
+    }
+
+    /// <summary>The custom op in exact mode runs the genai reference kernel (sdpa.cc): bit for bit the wheel's, including
+    /// its results for several query positions (it reads the transposed query as untransposed) and its in-place scaling
+    /// of the query input.</summary>
+    [Theory]
+    [InlineData("sdpa_CustomOpMQA")]
+    [InlineData("sdpa_CustomOpMHA")]
+    [InlineData("sdpa_CustomOpGQA")]
+    [InlineData("sdpa_CustomOpGQAPrefill")]
+    [InlineData("sdpa_CustomOpNoScale")]
+    [InlineData("sdpa_CustomOpDoubleScale")]
+    public void SdpaCustomOpExactModeRunsTheGenAiReference(string name)
+    {
+        using var r = new Run(name, exact: true);
+        Assert.False(r.Lowering.Lowered);
+        r.Invoke();
+        Assert.Equal(r.Io["output_0"].AsFloat(), r.Output());
+        var q = r.Io["input_0"].AsFloat();
+        var scaled = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(r.Interpreter.InputTensor(0).AsBytes()).ToArray();
+        float scale = name.Contains("DoubleScale") ? 0.1f : 1.0f / MathF.Sqrt(r.Interpreter.InputTensor(0).Dims[3]);
+        for (int i = 0; i < q.Length; i++) Assert.Equal(q[i] * scale, scaled[i]);
+    }
+
+    /// <summary>More custom-op cases in the default mode: several query positions (where XNNPACK, unlike the reference
+    /// kernel, computes attention), no scale attribute (1 / sqrt(H)), and a scale stored as a 64-bit double, which XNNPACK
+    /// reads through a float pointer (its low half).</summary>
+    [Theory]
+    [InlineData("sdpa_CustomOpGQAPrefill")]
+    [InlineData("sdpa_CustomOpNoScale")]
+    [InlineData("sdpa_CustomOpDoubleScale")]
+    public void SdpaCustomOpMatchesXnnpack(string name)
+    {
+        foreach (int threads in new[] { 1, 4 })
+        {
+            using var r = new Run(name, threads: threads);
+            Assert.Equal((true, null), r.Lowering);
+            r.Invoke();
+            AssertMatchesXnnpack(r, r.Output(), avx512Only: true);
+        }
+        if (name.Contains("DoubleScale"))
+        {
+            long bits = BitConverter.DoubleToInt64Bits(0.1);
+            float low = BitConverter.Int32BitsToSingle((int)bits);
+            var attributes = LiteRT.Runtime.Kernels.Internal.FlexBuffers.GetRoot(DoubleScaleAttributes());
+            Assert.Equal(low, attributes.AsMap()["scale"].AsFloatPointer());
+            Assert.Equal(0.1, attributes.AsMap()["scale"].AsDouble());
+        }
+    }
+
+    /// <summary>A flexbuffer map {"scale": 0.1} with the value stored as a double (as make_odml_sdpa_golden.py writes it).</summary>
+    private static byte[] DoubleScaleAttributes()
+    {
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(Dir, "sdpa_CustomOpDoubleScale.tflite"));
+        return model.Model.Subgraphs[0].Operators[0].CustomOptions.ToArray();
+    }
+
+    [Fact]
+    public void SdpaCompositeExactModeRunsTheDecomposition()
+    {
+        using var r = new Run("sdpa_odml_sdpa_composite_gqa", exact: true);
+        Assert.False(r.Lowering.Lowered);
+        r.Invoke();
+        AssertNearReference(r.Io["output_0"].AsFloat(), r.Output(), "decomposition");
+    }
+
     private static void AssertMatchesXnnpack(Run r, float[] y, bool avx512Only)
     {
         var expected = r.Io["output_xnnpack_0"].AsFloat();
@@ -242,6 +397,7 @@ public sealed class OdmlCompositeTests
         foreach (var file in Directory.EnumerateFiles(Dir, "*.tflite"))
         {
             using var model = FlatBufferModel.BuildFromFile(file);
+            if (Path.GetFileName(file).StartsWith("sdpa_CustomOp", StringComparison.Ordinal)) continue;
             var op = model.Model.Subgraphs[0].Operators[0].BuiltinOptions2AsStableHLOCompositeOptions;
             var attributes = op.CompositeAttributes.ToArray();
             bool malformed = file.Contains("Malformed");

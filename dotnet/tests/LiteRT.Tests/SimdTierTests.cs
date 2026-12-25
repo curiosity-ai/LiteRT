@@ -159,6 +159,64 @@ public class SimdTierTests
         for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
     }
 
+    /// <summary>
+    /// TRANSPOSE_CONV (float, int8, hybrid) with its col2im scatter and epilogue threaded over output rows equals the
+    /// single-threaded reference scatter in upstream's input order with the scalar epilogue, bit for bit (float sums
+    /// included: each output element receives its taps in the same order).
+    /// </summary>
+    [Theory]
+    [InlineData("transpose_conv")]
+    [InlineData("transpose_conv_valid")]
+    [InlineData("q_transpose_conv")]
+    [InlineData("xnn_q8_tconv_same_s2_i8")]
+    [InlineData("xnn_q8_tconv_same_s2_nobias_i8")]
+    [InlineData("xnn_q8_tconv_valid_s1_b2_i8")]
+    [InlineData("xnn_qd8_tconv_s1_valid_b2_c6_oc5_relu")]
+    [InlineData("xnn_qd8_tconv_s2_same_c8_oc12")]
+    [InlineData("xnn_qd8_tconv_s2_same_k4_c16_oc6_nobias")]
+    [InlineData("xnn_qd8_tconv_s2_valid_pertensor_c4_oc8_relu6")]
+    [InlineData("xnn_qd8_tconv_s3_same_k3_c20_oc16")]
+    public void TransposeConvThreadedScatterMatchesReference(string model)
+    {
+        if (!File.Exists(Path.Combine(GoldenTests.GoldenDir, model + ".tflite"))) return;
+        byte[][] RunFloat(int threads, int seed)
+        {
+            using var m = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, model + ".tflite"));
+            using var it = new InterpreterBuilder(m, new BuiltinOpResolver()).SetNumThreads(threads).Build();
+            Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+            var rng = new Random(seed);
+            for (int i = 0; i < it.Inputs.Count; i++)
+            {
+                var t = it.InputTensor(i);
+                if (t.Type == TfLiteType.Float32)
+                    foreach (ref float v in t.AsSpan<float>()) v = (float)(rng.NextDouble() * 4 - 2);
+                else rng.NextBytes(t.AsBytes());
+            }
+            Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+            var outs = new byte[it.Outputs.Count][];
+            for (int o = 0; o < outs.Length; o++) outs[o] = it.OutputTensor(o).AsBytes().ToArray();
+            return outs;
+        }
+        for (int seed = 1; seed <= 3; seed++)
+        {
+            byte[][] expected;
+            try
+            {
+                Runtime.Kernels.Ops.TransposeConvKernel.ForceReference = true;
+                expected = RunFloat(1, seed);
+            }
+            finally { Runtime.Kernels.Ops.TransposeConvKernel.ForceReference = false; }
+            byte[][] got;
+            try
+            {
+                Runtime.Kernels.Ops.TransposeConvKernel.ScatterMinWorkOverride = 1;
+                got = RunFloat(4, seed);
+            }
+            finally { Runtime.Kernels.Ops.TransposeConvKernel.ScatterMinWorkOverride = 0; }
+            for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
+        }
+    }
+
     /// <summary>uint8 DEPTHWISE_CONV_2D (depth multiplier 2) equals the reference loop bit for bit.</summary>
     [Fact]
     public void UInt8DepthwiseMatchesReference()

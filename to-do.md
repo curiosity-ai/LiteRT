@@ -737,6 +737,19 @@ CPU: closing the XNNPACK gap (in progress)
       16-column int32 panels with one vector add (the per-element switch was most of the int8 TransposeConvV2's time).
       [1,32,32,64] -> 32 channels, 3x3 stride 2, T=1: 388 us (XNNPACK 336-348), T=4: 357 us (XNNPACK 130: the port's
       scatter and epilogue are single-threaded).
+- [x] TRANSPOSE_CONV col2im threaded (2026-12-25, `Kernels/Ops/TransposeConvScatter.cs`; float, int8 and the
+      delegated hybrid path): each output row gathers the col taps that land in it (input rows ascending, then input
+      columns ascending: every output element receives its taps in upstream's Col2im order, so float sums are
+      unchanged) and runs its epilogue (bias + clamp, fp32 / fixed-point requantization, qd8) in the same task; rows run
+      in parallel (2 tasks per thread). The int8 epilogue no longer divides a 64-bit index per element and requantizes
+      16 / 8 lanes at a time (`Requantize.StageFp32`); int8 accumulators are one image of native scratch. Reference:
+      `ForceReference` runs the input-order scatter on one thread and the scalar epilogue;
+      `TransposeConvThreadedScatterMatchesReference` checks every TRANSPOSE_CONV golden at T=4 with the threaded path
+      forced, bit for bit (reversing the input-row order fails the float cases). [1,32,32,64] -> 32, 3x3 stride 2
+      (medians, interleaved, XNNPACK in brackets): T=1 float 848 -> 577 us (936), int8 2480 -> 378 (331), hybrid
+      411 -> 414 (333); T=4 float 623 -> 197 (365), int8 3001 -> 149 (138), hybrid 379 -> 160 (218).
+- [ ] TRANSPOSE_CONV at T=1: int8 / hybrid ~15-25% behind XNNPACK (its deconvolution is a subconvolution IGEMM
+      without the [in_pixels, taps · oc] int32 col buffer the port writes and re-reads).
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue

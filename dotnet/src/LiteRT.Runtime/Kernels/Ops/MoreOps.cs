@@ -164,16 +164,13 @@ public static unsafe partial class TransposeConvKernel
             }
             int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2];
             float* o = (float*)output.Data;
-            TransposeConvV2(c, data, (float*)input.Data, (float*)weights.Data, IsConstantTensor(weights), o, batches, inH, inW, inC,
-                outH, outW, outC, fh, fw, p);
             CalculateActivationRange(p.Activation, out float min, out float max);
-            long total = output.NumElements;
-            float* bd = bias != null ? (float*)bias.Data : null;
-            for (long i = 0; i < total; i++)
+            var epi = new ScatterArgs
             {
-                float v = o[i] + (bd != null ? bd[i % outC] : 0f);
-                o[i] = ActivationFunctionWithMinMax(v, min, max);
-            }
+                Kind = ScatterEpilogue.Float, FBias = bias != null ? (float*)bias.Data : null, Min = min, Max = max,
+            };
+            TransposeConvV2(c, data, (float*)input.Data, (float*)weights.Data, IsConstantTensor(weights), o, batches, inH, inW, inC,
+                outH, outW, outC, fh, fw, p, epi);
             return TfLiteStatus.Ok;
         },
     };
@@ -187,7 +184,8 @@ public static unsafe partial class TransposeConvKernel
     /// </summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static void TransposeConvV2(TfLiteContext c, OpData d, float* input, float* weights, bool constWeights, float* output,
-        int batches, int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, TfLiteTransposeConvParams p)
+        int batches, int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, TfLiteTransposeConvParams p,
+        ScatterArgs epi)
     {
         int taps = fh * fw;
         int n = taps * outC;
@@ -204,32 +202,22 @@ public static unsafe partial class TransposeConvKernel
         }
         long rows = (long)inH * inW;
         float* col = d.Col.Get<float>(rows * n);
-        new Span<float>(output, checked((int)((long)batches * outH * outW * outC))).Clear();
+        SetGeometry(ref epi, d, col, inH, inW, outH, outW, outC, fh, fw, p);
         for (int b = 0; b < batches; b++)
         {
             Internal.Optimized.Gemm.Run((int)rows, n, inC, input + (long)b * rows * inC, inC, d.Packed, col, n, null,
                 float.NegativeInfinity, float.PositiveInfinity, c.CpuBackendContext);
-            float* ob = output + (long)b * outH * outW * outC;
-            for (int iy = 0; iy < inH; iy++)
-                for (int ix = 0; ix < inW; ix++)
-                {
-                    int oy0 = iy * p.StrideHeight - d.Padding.Height;
-                    int ox0 = ix * p.StrideWidth - d.Padding.Width;
-                    float* cr = col + ((long)iy * inW + ix) * n;
-                    for (int y = 0; y < fh; y++)
-                    {
-                        int oy = oy0 + y;
-                        if ((uint)oy >= (uint)outH) continue;
-                        for (int x = 0; x < fw; x++)
-                        {
-                            int ox = ox0 + x;
-                            if ((uint)ox >= (uint)outW) continue;
-                            var dst = new Span<float>(ob + ((long)oy * outW + ox) * outC, outC);
-                            System.Numerics.Tensors.TensorPrimitives.Add(dst, new ReadOnlySpan<float>(cr + (y * fw + x) * outC, outC), dst);
-                        }
-                    }
-                }
+            epi.Acc = output + (long)b * outH * outW * outC;
+            RunScatter(c.CpuBackendContext, ref epi);
         }
+    }
+
+    private static void SetGeometry(ref ScatterArgs a, OpData d, void* col, int inH, int inW, int outH, int outW, int outC, int fh, int fw,
+        TfLiteTransposeConvParams p)
+    {
+        a.Col = col;
+        a.InH = inH; a.InW = inW; a.OutH = outH; a.OutW = outW; a.OutC = outC; a.Fh = fh; a.Fw = fw;
+        a.Sh = p.StrideHeight; a.Sw = p.StrideWidth; a.PadH = d.Padding.Height; a.PadW = d.Padding.Width;
     }
 
     /// <summary>
@@ -274,15 +262,18 @@ public static unsafe partial class TransposeConvKernel
         if (d.XnnHybrid)
         {
             int* acc = d.HybridAcc.Get<int>(Math.Max(outImage, 1));
+            fixed (float* sc = scales)
             for (int b = 0; b < batches; b++)
             {
                 Qd8.QuantizeImage(x + (long)b * imageSize, imageSize, q, c.CpuBackendContext, out int zp, out float inv);
                 int i0 = 0;
                 for (; i0 + 32 <= imageSize; i0 += 32) (Vector256.Load(q + i0) ^ Vector256.Create((byte)0x80)).Store(q + i0); // q + 128 -> q
                 for (; i0 < imageSize; i0++) q[i0] ^= 0x80;
-                new Span<int>(acc, checked((int)outImage)).Clear();
-                TransposeConvInt8Gemm(c, d, (sbyte*)q, w, IsConstantTensor(weights), acc, 1, inH, inW, inC, outH, outW, outC, fh, fw, -zp, p);
-                fixed (float* sc = scales) Qd8Epilogue(acc, o + b * outImage, outH * outW, outC, inv, sc, bd, min, max);
+                var epi = new ScatterArgs
+                {
+                    Kind = ScatterEpilogue.Qd8, Acc = acc, Out = o + b * outImage, Inv = inv, Scales = sc, FBias = bd, Min = min, Max = max,
+                };
+                TransposeConvInt8Gemm(c, d, (sbyte*)q, w, IsConstantTensor(weights), 1, inH, inW, inC, outH, outW, outC, fh, fw, -zp, p, epi, 0);
             }
             return;
         }
@@ -357,8 +348,9 @@ public static unsafe partial class TransposeConvKernel
     /// <see cref="Internal.Optimized.GemmInt8"/> (exact int32), scatter-added (integer addition: any order gives
     /// the reference int32 accumulator bit for bit).
     /// </summary>
-    private static void TransposeConvInt8Gemm(TfLiteContext c, OpData d, sbyte* x, sbyte* w, bool constWeights, int* acc, int batches,
-        int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, int inOff, TfLiteTransposeConvParams p)
+    private static void TransposeConvInt8Gemm(TfLiteContext c, OpData d, sbyte* x, sbyte* w, bool constWeights, int batches,
+        int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, int inOff, TfLiteTransposeConvParams p,
+        ScatterArgs epi, long outImageBytes)
     {
         int taps = fh * fw, n = taps * outC;
         d.PackedI8 ??= new Internal.Optimized.PackedInt8Matrix();
@@ -375,33 +367,18 @@ public static unsafe partial class TransposeConvKernel
         for (int j = 0; j < n; j++) eb[j] = unchecked((inOff - 128) * d.PackedI8.RowSums[j]);
         long rows = (long)inH * inW;
         int* col = d.ColI32.Get<int>(rows * n);
+        SetGeometry(ref epi, d, col, inH, inW, outH, outW, outC, fh, fw, p);
+        byte* out0 = (byte*)epi.Out;
         for (int b = 0; b < batches; b++)
         {
             var a = new Internal.Optimized.FlipA { Src = x + b * rows * inC, LdSrc = inC, K = inC, Kp = d.PackedI8.Kp, Xor = 0x80 };
-            var epi = new Internal.Optimized.RawInt32Epilogue
+            var gemmEpi = new Internal.Optimized.RawInt32Epilogue
             {
                 Output = Internal.Optimized.RawInt32Epilogue.Kind.Int32, EffectiveBias = eb, RowCoef = 0, C = col, Ldc = n,
             };
-            Internal.Optimized.GemmInt8.Run(checked((int)rows), n, in a, d.PackedI8, in epi, c.CpuBackendContext);
-            int* ob = acc + (long)b * outH * outW * outC;
-            for (int iy = 0; iy < inH; iy++)
-                for (int ix = 0; ix < inW; ix++)
-                {
-                    int oy0 = iy * p.StrideHeight - d.Padding.Height, ox0 = ix * p.StrideWidth - d.Padding.Width;
-                    int* cr = col + ((long)iy * inW + ix) * n;
-                    for (int ky = 0; ky < fh; ky++)
-                    {
-                        int oy = oy0 + ky;
-                        if ((uint)oy >= (uint)outH) continue;
-                        for (int kx = 0; kx < fw; kx++)
-                        {
-                            int ox = ox0 + kx;
-                            if ((uint)ox >= (uint)outW) continue;
-                            var dst = new Span<int>(ob + ((long)oy * outW + ox) * outC, outC);
-                            System.Numerics.Tensors.TensorPrimitives.Add(dst, new ReadOnlySpan<int>(cr + (ky * fw + kx) * outC, outC), dst);
-                        }
-                    }
-                }
+            Internal.Optimized.GemmInt8.Run(checked((int)rows), n, in a, d.PackedI8, in gemmEpi, c.CpuBackendContext);
+            epi.Out = out0 + b * outImageBytes;
+            RunScatter(c.CpuBackendContext, ref epi);
         }
     }
 
@@ -412,64 +389,60 @@ public static unsafe partial class TransposeConvKernel
         int outC = weights.Dims[0], fh = weights.Dims[1], fw = weights.Dims[2];
         int outH = output.Dims[1], outW = output.Dims[2];
         long total = output.NumElements;
-        if (d.Scratch.Length < total) d.Scratch = new int[total];
-        var scratch = d.Scratch.AsSpan(0, (int)total);
-        scratch.Clear();
+        long outImage = (long)outH * outW * outC;
         int inOff = -input.Params.ZeroPoint, outOff = output.Params.ZeroPoint;
         sbyte* x = (sbyte*)input.Data;
         sbyte* w = (sbyte*)weights.Data;
-        if (!ForceReference)
-        {
-            fixed (int* sp = scratch) TransposeConvInt8Gemm(c, d, x, w, IsConstantTensor(weights), sp, batches, inH, inW, inC, outH, outW, outC, fh, fw, inOff, p);
-        }
-        else
-        for (int b = 0; b < batches; b++)
-            for (int iy = 0; iy < inH; iy++)
-                for (int ix = 0; ix < inW; ix++)
-                    for (int ic = 0; ic < inC; ic++)
-                    {
-                        int oy0 = iy * p.StrideHeight - d.Padding.Height, ox0 = ix * p.StrideWidth - d.Padding.Width;
-                        int iv = x[(((long)b * inH + iy) * inW + ix) * inC + ic] + inOff;
-                        for (int ky = 0; ky < fh; ky++)
-                        {
-                            int oy = oy0 + ky;
-                            if ((uint)oy >= (uint)outH) continue;
-                            for (int kx = 0; kx < fw; kx++)
-                            {
-                                int ox = ox0 + kx;
-                                if ((uint)ox >= (uint)outW) continue;
-                                long ob = (((long)b * outH + oy) * outW + ox) * outC;
-                                for (int oc = 0; oc < outC; oc++)
-                                    scratch[(int)(ob + oc)] += iv * w[(((long)oc * fh + ky) * fw + kx) * inC + ic];
-                            }
-                        }
-                    }
-        int* bs = bias != null ? (int*)bias.Data : null;
-        sbyte* o = (sbyte*)output.Data;
-        if (d.Fp32Scales is { } fs)
-        {
-            for (long i = 0; i < total; i++)
-            {
-                int oc = (int)(i % outC);
-                int acc = scratch[(int)i] + (bs != null ? bs[oc] : 0);
-                o[i] = (sbyte)Internal.Optimized.Requantize.Fp32Scalar(acc, fs[oc], outOff, d.ActMin, d.ActMax);
-            }
-            return;
-        }
         // optimized_ops::Quantize: upstream's x86 builds run its NEON path (NEON_2_SSE) for the first outC / 8 · 8
         // channels, the scalar MultiplyByQuantizedMultiplier for the rest.
-        int neonChannels = outC / 8 * 8;
-        for (long i = 0; i < total; i++)
+        fixed (int* mult = d.Mult, shift = d.Shift)
+        fixed (float* fs = d.Fp32Scales)
         {
-            int oc = (int)(i % outC);
-            int acc = scratch[(int)i];
-            if (bs != null) acc += bs[oc];
-            acc = (oc < neonChannels
-                ? QuantMean.MultiplyByQuantizedMultiplierNeon(acc, d.Mult![oc], d.Shift![oc])
-                : Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.Mult![oc], d.Shift![oc])) + outOff;
-            acc = Math.Max(acc, d.ActMin);
-            acc = Math.Min(acc, d.ActMax);
-            o[i] = (sbyte)acc;
+            var epi = new ScatterArgs
+            {
+                Kind = d.Fp32Scales != null ? ScatterEpilogue.Int8Fp32 : ScatterEpilogue.Int8Fixed,
+                Out = output.Data, IBias = bias != null ? (int*)bias.Data : null, OutOff = outOff, ActMin = d.ActMin, ActMax = d.ActMax,
+                Scales = fs, Mult = mult, Shift = shift, NeonChannels = outC / 8 * 8,
+            };
+            if (!ForceReference)
+            {
+                epi.Acc = d.HybridAcc.Get<int>(Math.Max(outImage, 1));
+                TransposeConvInt8Gemm(c, d, x, w, IsConstantTensor(weights), batches, inH, inW, inC, outH, outW, outC, fh, fw, inOff, p,
+                    epi, outImage);
+                return;
+            }
+            // reference_integer_ops::TransposeConv (int8, per-channel): int32 scatter, then requantize.
+            if (d.Scratch.Length < total) d.Scratch = new int[total];
+            var scratch = d.Scratch.AsSpan(0, (int)total);
+            scratch.Clear();
+            for (int b = 0; b < batches; b++)
+                for (int iy = 0; iy < inH; iy++)
+                    for (int ix = 0; ix < inW; ix++)
+                        for (int ic = 0; ic < inC; ic++)
+                        {
+                            int oy0 = iy * p.StrideHeight - d.Padding.Height, ox0 = ix * p.StrideWidth - d.Padding.Width;
+                            int iv = x[(((long)b * inH + iy) * inW + ix) * inC + ic] + inOff;
+                            for (int ky = 0; ky < fh; ky++)
+                            {
+                                int oy = oy0 + ky;
+                                if ((uint)oy >= (uint)outH) continue;
+                                for (int kx = 0; kx < fw; kx++)
+                                {
+                                    int ox = ox0 + kx;
+                                    if ((uint)ox >= (uint)outW) continue;
+                                    long ob = (((long)b * outH + oy) * outW + ox) * outC;
+                                    for (int oc = 0; oc < outC; oc++)
+                                        scratch[(int)(ob + oc)] += iv * w[(((long)oc * fh + ky) * fw + kx) * inC + ic];
+                                }
+                            }
+                        }
+            epi.OutC = outC;
+            epi.ScalarOnly = true;
+            fixed (int* sp = scratch)
+            {
+                epi.Acc = sp;
+                EpilogueRows(in epi, 0, checked((int)(total / outC)));
+            }
         }
     }
 }

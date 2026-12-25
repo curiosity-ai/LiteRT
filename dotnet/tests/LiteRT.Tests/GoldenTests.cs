@@ -129,12 +129,18 @@ public class GoldenTests(ITestOutputHelper output)
     /// <summary>
     /// Other goldens whose builtin kernels exact mode reproduces bit for bit: dynamic-range (hybrid) ops, whose inputs
     /// are quantized like upstream's x86 tensor_utils (NeonSymmetricQuantizeFloats / NeonAsymmetricQuantizeFloats; the
-    /// <c>exact_f32_hybrid_*</c> goldens target its differences from the portable functions), and SVDF.
+    /// <c>exact_f32_hybrid_*</c> goldens target its differences from the portable functions), SVDF, and the float /
+    /// hybrid RNN and LSTM families, float FULLY_CONNECTED, TANH and LOGISTIC (Eigen's tanh / logistic, the
+    /// NEON_2_SSE dot products of RnnBatchStep, Eigen's GEMV / GEMM order for lstm_eval and FULLY_CONNECTED).
     /// </summary>
     private static readonly HashSet<string> ExactBitExactCases =
     [
         "hybrid_fc", "hybrid_fc_zero_row", "hybrid_conv", "sparse_fc_hybrid", "fc_int4_hybrid", "fc_int4_blockwise",
         "fc_blockwise_v2_drq", "q_batch_matmul_mixed", "embedding_lookup_quant", "hybrid_svdf", "svdf",
+        "rnn", "sequence_rnn", "bidirectional_rnn", "hybrid_rnn", "hybrid_bidirectional_rnn",
+        "lstm_batch1", "lstm_last", "lstm_seq", "lstm_variants", "lstm_basic", "bidirectional_lstm", "e2e_lstm",
+        "lstm_hybrid_batch1", "hybrid_lstm_last", "hybrid_lstm_seq", "hybrid_bidirectional_lstm", "hybrid_e2e_lstm",
+        "hybrid_quant_lstm", "while_keras_lstm_last", "while_keras_lstm_relu", "while_keras_lstm_seq", "tanh", "logistic", "gelu_approx",
     ];
 
     /// <summary>

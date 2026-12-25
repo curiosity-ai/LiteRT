@@ -12,6 +12,8 @@ public static unsafe class FullyConnectedKernel
     private sealed class OpData : IDisposable
     {
         public readonly PackedMatrix Packed = new();
+        /// <summary>Exact mode, float: scratch of <see cref="EigenGemm"/>.</summary>
+        public readonly NativeScratch EigenScratch = new();
         public bool PackedIsConstant;
         public nint PackedSource;
         public QuantGemmData? Quant;
@@ -35,6 +37,7 @@ public static unsafe class FullyConnectedKernel
         public void Dispose()
         {
             Packed.Dispose();
+            EigenScratch.Dispose();
             Quant?.Dispose();
             Hybrid?.Dispose();
             Qd8?.Dispose();
@@ -423,6 +426,24 @@ public static unsafe class FullyConnectedKernel
         int n = filter.Dims[0];
         int m = (int)(input.NumElements / k);
         CalculateActivationRange(p.Activation, out float min, out float max);
+        if (context.CpuBackendContext.ExactRequantization)
+        {
+            // optimized_ops::FullyConnected: cpu_backend_gemm, which x86 builds run on Eigen, then BiasAndClamp (or the
+            // clamp alone).
+            float* o = (float*)output.Data;
+            EigenGemm.Run((float*)filter.Data, (float*)input.Data, o, n, k, m, data.EigenScratch, context.CpuBackendContext);
+            float* bp = bias != null ? (float*)bias.Data : null;
+            long total = (long)m * n;
+            if (bp != null)
+            {
+                for (long i = 0; i < total; i++) o[i] = ActivationFunctionWithMinMax(o[i] + bp[i % n], min, max);
+            }
+            else
+            {
+                for (long i = 0; i < total; i++) o[i] = MathF.Max(MathF.Min(o[i], max), min);
+            }
+            return TfLiteStatus.Ok;
+        }
         if (!data.PackedIsConstant && m <= 4 && (long)n * k < (1L << 20))
         {
             // Port note: runtime weights with a few input rows (e.g. weights from a DEQUANTIZE of fp16 constants)

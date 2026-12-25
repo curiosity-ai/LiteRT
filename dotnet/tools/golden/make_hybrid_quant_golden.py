@@ -16,8 +16,8 @@ Rows are 40 or 43 values long (a vectorized part and a 3-value tail).
 
 Writes exact_f32_hybrid_<op>.tflite / .npz (input_<i>, output_<i> from the builtin kernels,
 BUILTIN_WITHOUT_DEFAULT_DELEGATES; output_xnnpack_<i> from OpResolverType.AUTO; `invokes` for stateful cases), checked
-bit for bit in exact mode by GoldenTests.ExactModeFloatKernelsAreBitExact, and hybrid_quant_lstm (LSTM: its sigmoid /
-tanh are not bit-exact in the port, so it has the usual tolerance).
+bit for bit in exact mode by GoldenTests.ExactModeFloatKernelsAreBitExact, and hybrid_quant_lstm (LSTM; in
+GoldenTests.ExactBitExactCases since the port's tanh / sigmoid are Eigen's).
 """
 import os
 import sys
@@ -164,8 +164,8 @@ def batch_matmul_model():
 
 
 def rnn_model():
-    """RNN, UNIDIRECTIONAL_SEQUENCE_RNN, BIDIRECTIONAL_SEQUENCE_RNN and SVDF with int8 weights, ReLU (their tanh /
-    sigmoid differ from the port's in the last bits; ReLU keeps the outputs bit-exact), three invokes."""
+    """RNN, UNIDIRECTIONAL_SEQUENCE_RNN, BIDIRECTIONAL_SEQUENCE_RNN and SVDF with int8 weights, ReLU, three invokes
+    (make_exact_rnn_lstm_golden.py has the tanh variants)."""
     m, xs, outs = HandModel(), [], []
     n_in = 43
     for i, asym in enumerate([False, True]):

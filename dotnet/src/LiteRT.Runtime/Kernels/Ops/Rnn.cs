@@ -1,6 +1,7 @@
 // Ports of tflite/kernels/basic_rnn.cc, unidirectional_sequence_rnn.cc, bidirectional_sequence_rnn.cc
 // (float paths) and tflite/kernels/internal/kernel_utils.cc RnnBatchStep.
 using System.Numerics.Tensors;
+using System.Runtime.Intrinsics;
 using LiteRT.Runtime.Kernels.Internal;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
@@ -37,9 +38,98 @@ internal static unsafe class RnnUtil
     }
 
     /// <summary>
-    /// kernel_utils::RnnBatchStep (float): out = act(bias + W·x + Waux·aux + R·h); h = out.
-    /// Port note: each output is one fused dot-product chain per weight row (TensorPrimitives.Dot) rather
-    /// than three batched matrix products; the float sums differ only in rounding order.
+    /// NeonMatrixBatchVectorMultiplyAccumulate (float, one batch row): result[r] += four lane sums of m[r,·]·v over
+    /// the first cols / 4 · 4 values (mulps + addps), the lanes added in order (AccumulateNeonLane on x86), then each
+    /// remaining product added to result[r] in turn. Four rows run side by side (their sums are independent).
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    internal static void NeonMatVecAccumulate(float* matrix, int rows, int cols, float* v, float* result)
+    {
+        int post = cols & ~3;
+        int r = 0;
+        for (; r + 8 <= rows; r += 8)
+        {
+            // Eight rows side by side (independent add chains).
+            float* m0 = matrix + (long)r * cols;
+            long cs = cols;
+            Vector128<float> a0 = default, a1 = default, a2 = default, a3 = default, a4 = default, a5 = default, a6 = default, a7 = default;
+            for (int c = 0; c < post; c += 4)
+            {
+                var x = Vector128.Load(v + c);
+                float* p = m0 + c;
+                a0 += Vector128.Load(p) * x;
+                a1 += Vector128.Load(p + cs) * x;
+                a2 += Vector128.Load(p + 2 * cs) * x;
+                a3 += Vector128.Load(p + 3 * cs) * x;
+                a4 += Vector128.Load(p + 4 * cs) * x;
+                a5 += Vector128.Load(p + 5 * cs) * x;
+                a6 += Vector128.Load(p + 6 * cs) * x;
+                a7 += Vector128.Load(p + 7 * cs) * x;
+            }
+            Finish(a0, m0, cols, post, v, result + r);
+            Finish(a1, m0 + cs, cols, post, v, result + r + 1);
+            Finish(a2, m0 + 2 * cs, cols, post, v, result + r + 2);
+            Finish(a3, m0 + 3 * cs, cols, post, v, result + r + 3);
+            Finish(a4, m0 + 4 * cs, cols, post, v, result + r + 4);
+            Finish(a5, m0 + 5 * cs, cols, post, v, result + r + 5);
+            Finish(a6, m0 + 6 * cs, cols, post, v, result + r + 6);
+            Finish(a7, m0 + 7 * cs, cols, post, v, result + r + 7);
+        }
+        for (; r + 4 <= rows; r += 4)
+        {
+            float* m0 = matrix + (long)r * cols, m1 = m0 + cols, m2 = m1 + cols, m3 = m2 + cols;
+            var a0 = System.Runtime.Intrinsics.Vector128<float>.Zero;
+            var a1 = a0;
+            var a2 = a0;
+            var a3 = a0;
+            for (int c = 0; c < post; c += 4)
+            {
+                var x = System.Runtime.Intrinsics.Vector128.Load(v + c);
+                a0 += System.Runtime.Intrinsics.Vector128.Load(m0 + c) * x;
+                a1 += System.Runtime.Intrinsics.Vector128.Load(m1 + c) * x;
+                a2 += System.Runtime.Intrinsics.Vector128.Load(m2 + c) * x;
+                a3 += System.Runtime.Intrinsics.Vector128.Load(m3 + c) * x;
+            }
+            float r0 = result[r] + (a0[0] + a0[1] + a0[2] + a0[3]);
+            float r1 = result[r + 1] + (a1[0] + a1[1] + a1[2] + a1[3]);
+            float r2 = result[r + 2] + (a2[0] + a2[1] + a2[2] + a2[3]);
+            float r3 = result[r + 3] + (a3[0] + a3[1] + a3[2] + a3[3]);
+            for (int c = post; c < cols; c++)
+            {
+                r0 += m0[c] * v[c];
+                r1 += m1[c] * v[c];
+                r2 += m2[c] * v[c];
+                r3 += m3[c] * v[c];
+            }
+            result[r] = r0;
+            result[r + 1] = r1;
+            result[r + 2] = r2;
+            result[r + 3] = r3;
+        }
+        for (; r < rows; r++)
+        {
+            float* m0 = matrix + (long)r * cols;
+            var a0 = System.Runtime.Intrinsics.Vector128<float>.Zero;
+            for (int c = 0; c < post; c += 4)
+                a0 += System.Runtime.Intrinsics.Vector128.Load(m0 + c) * System.Runtime.Intrinsics.Vector128.Load(v + c);
+            float r0 = result[r] + (a0[0] + a0[1] + a0[2] + a0[3]);
+            for (int c = post; c < cols; c++) r0 += m0[c] * v[c];
+            result[r] = r0;
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static void Finish(Vector128<float> acc, float* row, int cols, int post, float* v, float* result)
+    {
+        float r0 = *result + (acc[0] + acc[1] + acc[2] + acc[3]);
+        for (int c = post; c < cols; c++) r0 += row[c] * v[c];
+        *result = r0;
+    }
+
+    /// <summary>
+    /// kernel_utils::RnnBatchStep (float): out = bias, += W·x, += Waux·aux, += R·h (tensor_utils::
+    /// MatrixBatchVectorMultiplyAccumulate, which x86 builds run as NeonMatrixBatchVectorMultiplyAccumulate), then the
+    /// activation; h = out.
     /// </summary>
     public static void BatchStep(float* input, float* inputWeights, float* auxInput, float* auxWeights, float* recurrentWeights,
         float* bias, int inputSize, int auxInputSize, int numUnits, int batchSize, int outputLeadingDim,
@@ -47,19 +137,15 @@ internal static unsafe class RnnUtil
     {
         for (int k = 0; k < batchSize; k++)
         {
-            var x = new ReadOnlySpan<float>(input + (long)k * inputSize, inputSize);
-            var h = new ReadOnlySpan<float>(hidden + (long)k * numUnits, numUnits);
             float* o = output + (long)k * outputLeadingDim;
-            for (int u = 0; u < numUnits; u++)
-            {
-                float acc = bias[u] + TensorPrimitives.Dot(new ReadOnlySpan<float>(inputWeights + (long)u * inputSize, inputSize), x);
-                if (auxInputSize > 0)
-                    acc += TensorPrimitives.Dot(new ReadOnlySpan<float>(auxWeights + (long)u * auxInputSize, auxInputSize),
-                        new ReadOnlySpan<float>(auxInput + (long)k * auxInputSize, auxInputSize));
-                acc += TensorPrimitives.Dot(new ReadOnlySpan<float>(recurrentWeights + (long)u * numUnits, numUnits), h);
-                o[u] = acc;
-            }
+            new ReadOnlySpan<float>(bias, numUnits).CopyTo(new Span<float>(o, numUnits));
+            NeonMatVecAccumulate(inputWeights, numUnits, inputSize, input + (long)k * inputSize, o);
         }
+        if (auxInputSize > 0)
+            for (int k = 0; k < batchSize; k++)
+                NeonMatVecAccumulate(auxWeights, numUnits, auxInputSize, auxInput + (long)k * auxInputSize, output + (long)k * outputLeadingDim);
+        for (int k = 0; k < batchSize; k++)
+            NeonMatVecAccumulate(recurrentWeights, numUnits, numUnits, hidden + (long)k * numUnits, output + (long)k * outputLeadingDim);
         for (int k = 0; k < batchSize; k++)
         {
             float* o = output + (long)k * outputLeadingDim;

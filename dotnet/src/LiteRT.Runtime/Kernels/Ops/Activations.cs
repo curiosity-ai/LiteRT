@@ -154,6 +154,23 @@ public readonly struct GeluApproxOp : IUnaryOp<float>
     }
 }
 
+/// <summary>
+/// Exact mode: reference_ops::Gelu (approximate), the Eigen expression
+/// <c>0.5 · x · (1 + (sqrt(2/π) · (x + 0.044715 · x.cube())).tanh())</c> as x86 builds evaluate it (cube = x·x·x, tanh
+/// = ptanh_float, products and sums in the expression's order; every lane on its own).
+/// </summary>
+public readonly struct GeluApproxEigenOp : IUnaryOp<float>
+{
+    private const float SqrtTwoOverPi = (float)(1.12837916709551257390 * 0.70710678118654752440); // M_2_SQRTPI · M_SQRT1_2
+    private const float C = 0.044715f;
+    public static float Invoke(float x) => 0.5f * x * (1f + Internal.EigenMath.PTanh(SqrtTwoOverPi * (x + C * (x * x * x))));
+    public static Vector<float> Invoke(Vector<float> x)
+    {
+        var inner = new Vector<float>(SqrtTwoOverPi) * (x + new Vector<float>(C) * (x * x * x));
+        return new Vector<float>(0.5f) * x * (Vector<float>.One + Internal.EigenMath.PTanh(inner));
+    }
+}
+
 internal sealed class LeakyReluOpData { public float Alpha; public QuantActivationsExtra.LeakyReluData? Quant; public byte[]? Lut; }
 
 /// <summary>Port of tflite/kernels/activations.cc (float paths).</summary>
@@ -343,10 +360,13 @@ public static class ActivationsKernel
         var input = GetInput(c, n, 0);
         var output = GetOutput(c, n, 0);
         if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "TANH");
-        // Port note: upstream's default CPU path runs float TANH through XNNPACK's rational 9/8 kernel; exact mode
-        // keeps .NET's vectorized tanh (within the float tolerance of the builtin kernel's Eigen tanh).
-        if (c.CpuBackendContext.ExactRequantization
-            || !XnnUnary.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext))
+        // Upstream's default CPU path runs float TANH through XNNPACK's rational 9/8 kernel; exact mode runs the
+        // builtin kernel's optimized_ops::Tanh (Eigen's ptanh_float, one thread).
+        if (c.CpuBackendContext.ExactRequantization)
+        {
+            unsafe { EigenMath.TanhAssign((float*)input.Data, (float*)output.Data, input.NumElements); }
+        }
+        else if (!XnnUnary.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext))
             TensorPrimitives.Tanh(input.AsReadOnlySpan<float>(), output.AsSpan<float>());
         return TfLiteStatus.Ok;
     });
@@ -358,6 +378,7 @@ public static class ActivationsKernel
         {
             var p = (TfLiteGeluParams)n.BuiltinData!;
             // XNNPACK: approximate -> xnn_unary_approxgelu, else xnn_unary_gelu.
+            if (p.Approximate && c.CpuBackendContext.ExactRequantization) return Unary<GeluApproxEigenOp>(c, n, "GELU");
             return p.Approximate ? Unary<GeluApproxOp>(c, n, "GELU", XnnUnary.ApproxGelu) : Unary<GeluOp>(c, n, "GELU", XnnUnary.Gelu);
         });
 

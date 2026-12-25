@@ -114,6 +114,59 @@ internal static unsafe class EigenMath
         for (long i = alignedEnd; i < size; i++) y[i] = LogisticScalar(x[i]);
     }
 
+    private const float TanhClamp = 7.90738964080810547f;
+    private const float TA0 = 1.394553628e-8f, TA1 = 2.102733560e-5f, TA2 = 3.520756727e-3f, TA3 = 1.340216100e-1f;
+    private const float TB0 = 8.015776984e-7f, TB1 = 3.326951409e-4f, TB2 = 2.597254514e-2f, TB3 = 4.673548340e-1f;
+
+    /// <summary>
+    /// <c>y = x.array().tanh()</c> (tensor_utils::ApplyTanhToVector, optimized_ops::Tanh): ptanh_float, Eigen's [9/8]
+    /// rational approximation, built without FMA (clamp ±7.90738964). numext::tanh&lt;float&gt; (EIGEN_FAST_MATH) is
+    /// the same function, so the head / tail of the assignment need no special case.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void TanhAssign(float* x, float* y, long size)
+    {
+        long j = 0;
+        int w = Vector<float>.Count;
+        for (; j + w <= size; j += w) PTanh(Vector.Load(x + j)).Store(y + j);
+        for (; j < size; j++) y[j] = PTanh(x[j]);
+    }
+
+    /// <summary>ptanh_float on one lane.</summary>
+    public static float PTanh(float a)
+    {
+        float x = MathF.Max(MathF.Min(a, TanhClamp), -TanhClamp);
+        float x2 = x * x;
+        float x3 = x2 * x;
+        float p = TA0 * x2 + TA1;
+        p = p * x2 + TA2;
+        p = p * x2 + TA3;
+        float q = TB0 * x2 + TB1;
+        q = q * x2 + TB2;
+        q = q * x2 + TB3;
+        q = q * x2 + 1.0f;
+        p = x3 * p + x;
+        return p / q;
+    }
+
+    /// <summary>ptanh_float (no FMA: the JIT does not contract a·b + c).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector<float> PTanh(Vector<float> a)
+    {
+        var x = Vector.Max(Vector.Min(a, new Vector<float>(TanhClamp)), new Vector<float>(-TanhClamp));
+        var x2 = x * x;
+        var x3 = x2 * x;
+        var p = new Vector<float>(TA0) * x2 + new Vector<float>(TA1);
+        p = p * x2 + new Vector<float>(TA2);
+        p = p * x2 + new Vector<float>(TA3);
+        var q = new Vector<float>(TB0) * x2 + new Vector<float>(TB1);
+        q = q * x2 + new Vector<float>(TB2);
+        q = q * x2 + new Vector<float>(TB3);
+        q = q * x2 + Vector<float>.One;
+        p = x3 * p + x;
+        return p / q;
+    }
+
     private const float LogisticExpHi = 16.6355324f;
     private const float L2 = 0.49999141693115234375f, L3 = 0.16666877269744873046875f, L4 = 4.1898667812347412109375e-2f,
         L5 = 8.33471305668354034423828125e-3f;

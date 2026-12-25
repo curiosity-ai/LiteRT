@@ -796,10 +796,57 @@ CPU: closing the XNNPACK gap (in progress)
       NASNet still differs (its float CONV_2D / DEPTHWISE_CONV_2D layers are not bit-exact, and their last-bit
       differences flip input quantizations of the later hybrid layers). QuantizeRow speed (median ns, AVX-512):
       1024 values 340 -> 288 (sym), 377 -> 335 (asym); 150528: 44.9 -> 44.1 us; AVX2 tier 4096 values 15.2 -> 1.4 us.
-- [ ] Hybrid LSTM / RNN with tanh / sigmoid are not bit-exact in exact mode: the quantized products match (with ReLU,
-      `exact_f32_hybrid_rnn_svdf`), the float parts do not (activations; RnnBatchStep's float path and lstm_eval's
-      float products use TensorPrimitives.Dot rather than the NEON_2_SSE lane order). `hybrid_quant_lstm` is off by
-      up to 2.4e-7 (the portable quantizer: 0.02).
+- [x] Float and hybrid RNN / LSTM families, float FULLY_CONNECTED, TANH bit-exact in exact mode (2026-12-25):
+      * tensor_utils::ApplyTanhToVector / ApplySigmoidToVector are Eigen maps (`.tanh()` / `.logistic()`). The wheel is
+        built for baseline SSE without FMA (its Eigen code is non-VEX movaps / mulps; the clamp constant in the binary is
+        ptanh_float's non-FMA ±7.90738964): `EigenMath.TanhAssign` / `PTanh` port ptanh_float (Eigen's [9/8] rational,
+        x + x³·p(x²) over q(x²); numext::tanh is the same function, so no head / tail split), checked bit for bit on
+        65536 values against the wheel's TANH; LstmEvalFloat.ApplyActivationToVector now uses it and
+        `EigenMath.LogisticAssign` (packetOp on the destination's 16-byte aligned packets) for every caller (LSTM,
+        RNN, SVDF, hybrid FC, sparse / blockwise FC). Float TANH in exact mode: optimized_ops::Tanh (was .NET's tanh).
+      * The hybrid LSTM gates live in a 64-byte aligned buffer laid out like EvalHybrid's scratch_buffer ([input,]
+        cell, forget, output gate; batch-major steps at + b · n_cell; CalculateLstmOutputHybrid's scratch0 is the cell
+        gate): the gates were a managed array, so the logistic's packet / scalar split moved with the GC's alignment
+        (`hybrid_quant_lstm` passed at 1 thread and failed at 4).
+      * Float RnnBatchStep: bias, then each MatrixBatchVectorMultiplyAccumulate is NeonMatrixBatchVectorMultiplyAccumulate
+        (`RnnUtil.NeonMatVecAccumulate`: result += four lane sums added in order, then each tail product; eight rows
+        side by side) — x86 builds have no __AVX2__, so not the Avx2 variant. Used in both modes (XNNPACK does not
+        take RNNs).
+      * Float lstm_eval MatrixBatchVectorMultiplyAccumulate and FULLY_CONNECTED (exact mode) run optimized_ops::
+        FullyConnected as x86 builds do: cpu_backend_gemm without TFLITE_WITH_RUY is Eigen (the float custom GEMV is
+        ruy-only), `Internal/Optimized/EigenGemm.cs`: one batch = general_matrix_vector_product<RowMajor> (one packet
+        accumulator per row, predux (a0 + a2) + (a1 + a3), tail products, 0 + cc), a 1x1 result = dot (redux: two
+        packet accumulators), one unit = the transposed GEMV, k + m + n < 20 = the coefficient-based product (redux per
+        output, assigned), otherwise gebp (mr 8, nr 4 without FMA: rows in 8-groups, one 4-group, singles; a 4-row
+        group × 4 columns splits even / odd depths below depth & ~7, a single row × 4 columns splits depth mod 4 below
+        depth & ~3, everything else sums in depth order; depth blocks from evaluateProductBlockingSizesHeuristic with
+        the L1 size Eigen reads from cpuid leaf 4: no split up to k = 680 with a 32 KiB L1, 1016 with 48 KiB), then
+        BiasAndClamp / cwiseMin/Max. Rows / columns are split across threads (sums unchanged). The basic LSTM kernel
+        (optimized_ops::LstmCell): the same FC, then its Eigen gate expressions, whose slice-vectorized assignment
+        takes the logistic packetOp from each column's first 16-byte boundary of the destination (both modes).
+      * Goldens `exact_f32_{tanh,fully_connected,rnn_act,hybrid_rnn_act,lstm_act,hybrid_lstm_act}`
+        (`tools/golden/make_exact_rnn_lstm_golden.py`: tanh RNN / sequence RNN / bidirectional RNN with aux inputs,
+        LSTM with peephole / projection / layer norm / CIFG / clips at 1-5 batches, sequence and bidirectional LSTM,
+        basic LSTM; FC shapes for every GEMV / gebp / lazy-product case; the schema has no sigmoid fused activation,
+        so sigmoid is the gates') are bit-exact on every tier at 1 and 4 threads, and so are now `rnn`,
+        `sequence_rnn`, `bidirectional_rnn`, `hybrid_rnn`, `hybrid_bidirectional_rnn`, `lstm_batch1`, `lstm_last`,
+        `lstm_seq`, `lstm_variants`, `lstm_basic`, `bidirectional_lstm`, `e2e_lstm`, `lstm_hybrid_batch1`,
+        `hybrid_lstm_last`, `hybrid_lstm_seq`, `hybrid_bidirectional_lstm`, `hybrid_e2e_lstm`, `hybrid_quant_lstm`
+        (was off by 2.4e-7), `while_keras_lstm_{last,relu,seq}`, `tanh`, `logistic`, `gelu_approx`
+        (`GoldenTests.ExactBitExactCases`).
+      * Approximate GELU in exact mode: reference_ops::Gelu's Eigen expression (`GeluApproxEigenOp`: ptanh_float, the
+        expression's order); the erfc form is not ported (its Eigen erfc). With it and the float FC, LiteRT-LM's
+        executor goldens (fake_gemma4 and test_lm prefill / decode, 12 greedy steps, top-20 logits) match upstream's
+        builtin kernels exactly in exact mode (that test allows 5e-3 / 2e-2; the FC change alone moved fake_gemma4's
+        step 11 from within 5e-3 to 6e-3, the GELU change fixed it).
+        `EigenOrderTests` checks EigenGemm, PTanh and NeonMatVecAccumulate against scalar transcriptions (mutating
+        a gebp pattern, the lazy-product threshold or predux fails the goldens). Of the 503 float goldens, 430 are now
+        bit-exact in exact mode (the rest: convolutions, depthwise, transpose conv, GELU / ELU / hard-swish,
+        resize, string ops and a few others not checked).
+      * Speed (Sapphire Rapids host, medians): ApplyActivationToVector tanh 1024 values 4.4 -> 0.5 us, logistic
+        5.1 -> 1.0 us (8192: 4.0 -> 7.1 us); float RnnBatchStep 64x64 17 -> 1.0 us, 256x128 x4 batches 60-160 -> 35
+        us, 1024x512 240 -> 280 us. Exact-mode EigenGemm vs the port's GEMM: GEMV 4096x4096 2.8 ms (same), 1024x1024x64
+        3.1 ms vs 1.2 ms, 64x576x3136 4.1 vs 2.0 ms (T=1). Default-mode FC / LSTM GEMMs are unchanged.
 - [ ] TRANSPOSE_CONV at T=1: int8 / hybrid ~15-25% behind XNNPACK (its deconvolution is a subconvolution IGEMM
       without the [in_pixels, taps · oc] int32 col buffer the port writes and re-reads).
 - [x] XNNPACK's requantizing QUANTIZE (2026-12-25): int8 -> int8 and uint8 -> uint8 with per-tensor quantization and

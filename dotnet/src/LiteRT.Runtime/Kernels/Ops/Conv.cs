@@ -403,17 +403,10 @@ public static unsafe class ConvKernel
                     p.DilationHeightFactor, p.DilationWidthFactor, data.Padding.Height, data.Padding.Width, outH, outW,
                     gemmIn + b * rows * k, ctx);
         }
-        EigenGemm.Run(w, gemmIn, outData, outC, k, checked((int)pixels), data.EigenScratch, IsConstantTensor(filter), ctx);
+        // cpu_backend_gemm then BiasAndClamp (applied per gebp tile).
+        EigenGemm.Run(w, gemmIn, outData, outC, k, checked((int)pixels), data.EigenScratch, IsConstantTensor(filter), ctx, biasData, min, max);
         long total = pixels * outC;
-        if (biasData != null)
-        {
-            for (long px = 0; px < pixels; px++)
-            {
-                float* o = outData + px * outC;
-                for (int c = 0; c < outC; c++) o[c] = ActivationFunctionWithMinMax(o[c] + biasData[c], min, max);
-            }
-        }
-        else
+        if (biasData == null)
         {
             for (long i = 0; i < total; i++) outData[i] = MathF.Max(MathF.Min(outData[i], max), min);
         }

@@ -431,14 +431,11 @@ public static unsafe class FullyConnectedKernel
             // optimized_ops::FullyConnected: cpu_backend_gemm, which x86 builds run on Eigen, then BiasAndClamp (or the
             // clamp alone).
             float* o = (float*)output.Data;
-            EigenGemm.Run((float*)filter.Data, (float*)input.Data, o, n, k, m, data.EigenScratch, IsConstantTensor(filter), context.CpuBackendContext);
             float* bp = bias != null ? (float*)bias.Data : null;
+            EigenGemm.Run((float*)filter.Data, (float*)input.Data, o, n, k, m, data.EigenScratch, IsConstantTensor(filter), context.CpuBackendContext,
+                bp, min, max);
             long total = (long)m * n;
-            if (bp != null)
-            {
-                for (long i = 0; i < total; i++) o[i] = ActivationFunctionWithMinMax(o[i] + bp[i % n], min, max);
-            }
-            else
+            if (bp == null)
             {
                 for (long i = 0; i < total; i++) o[i] = MathF.Max(MathF.Min(o[i], max), min);
             }

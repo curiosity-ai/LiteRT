@@ -928,6 +928,36 @@ CPU: closing the XNNPACK gap (in progress)
         `squared_difference`, `rsqrt`, `sqrt`, `square`, `add`, `sub_broadcast`, `mul`, `div`, `softmax`,
         `softmax_3d` are in the exact bit-exact set (`GoldenTests.ExactBitExactCases`), passing on every tier at 1
         and 4 threads. Default mode is unchanged (XNNPACK's kernels).
+- [x] Exact-mode float CONV_2D / FULLY_CONNECTED / DEPTHWISE_CONV_2D speed (2026-12-25, same Sapphire Rapids host;
+      outputs unchanged bit for bit: every extra-golden model and `exact_f32_*` golden as before, `EigenOrderTests`
+      scalar transcriptions incl. new shapes for every kernel path below and the fused epilogue):
+      * `EigenGemm` packs gebp's rows in groups of 16 ([k][16], the last 8-row group [k][8]): on AVX-512 a 16-row group
+        is one zmm per column, twelve then eight columns side by side (independent depth-ordered chains, mulps + addps
+        as before), fewer than eight columns as two 256-bit halves (eight chains); a software prefetch on the 256-bit
+        path (one 64-byte line per depth: with one interleaved stream instead of two, the hardware prefetcher fell
+        behind on lhs panels from L3).
+      * The tail rows (the 4-row group and single rows) run as one more tile of each column chunk, right after its
+        16-row groups (as a separate pass their partial-line stores missed L1: 2x slower), their packed panels are kept
+        for a constant lhs, and on AVX-512 eight columns at a time with lanes [rows × even / odd depth × two columns]
+        (4-row group) and [rows × depth mod 4] (single rows, a new [k / 4][4][4] panel; Eigen's (c0 + c1) + (c2 + c3)
+        by in-lane permutes).
+      * Column chunks narrow (multiples of 4, at least 12) when 64-column chunks leave threads idle.
+      * BiasAndClamp (conv / FC exact mode) was a scalar pass (19% of f_nasnet_mobile's exact-mode time): now the
+        same per-element formula vectorized (maxps / minps with the clamp first equal ActivationFunctionWithMinMax incl.
+        NaN and -0) and applied per gebp tile (`EigenGemm.Run(..., bias, min, max)`; other product shapes: a
+        threaded pass).
+      * Exact-mode depthwise: 16-channel vectors on AVX-512 (four outputs side by side and the edge pixels), the
+        channel tail as one more vector overlapping the previous one (the same per-channel sums stored again) instead
+        of scalar code (channel counts 11, 22, 44 in f_nasnet_mobile).
+      * `EigenGemm` alone, T=1, median us old -> new: 88x88x196 50 -> 44, 176x1056x49 294 -> 229, 44x44x784 71 -> 54,
+        44x264x784 353 -> 283, 11x32x3136 97 -> 57, 128x1152x64 292 -> 238, 512x4608x4 398 -> 375, 13x300x21 12 -> 5.6
+        (21 conv / FC shapes: 4375 -> 3664 us; T=4 1374 -> 1108). Whole models, exact mode, best of 2 medians, before ->
+        after (default mode unchanged): f_nasnet_mobile T=1 45.6 -> 30.3 ms, T=4 26.1 -> 12.5 (default 26.5 / 10.5);
+        f_resnet50 20.1 -> 16.3-19.1, 7.8 -> 4.7; f_densenet121 14.6 -> 11.6, 7.3 -> 4.0; f_efficientnet_b0 6.4 -> 5.3,
+        4.6 -> 3.4. Without FMA the 512-bit kernels can gain at most ~1.33x over 256-bit ones on this core (two
+        512-bit FP ports vs three 256-bit), which the 16-row groups now reach; the 8-row group stays 256-bit (two columns
+        per zmm would need a shuffle per product).
+      * Left: exact-mode AVERAGE_POOL_2D (~7% of f_nasnet_mobile), the depthwise edge pixels (~8%), the 8-row group.
 - [x] XNNPACK's requantizing QUANTIZE (2026-12-25): int8 -> int8 and uint8 -> uint8 with per-tensor quantization and
       s_in / s_out (float) in [2^-8, 2^7] (VisitUnaryNode; mixed int8 <-> uint8 and other ratios stay builtin, checked not
       delegated) run by default as xnn_unary_convert's qs8 / qu8 vcvt micro-kernel: xnn_init_qs8_cvt_scalar_params'
@@ -1645,7 +1675,7 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 3978 passing (AVX-512, AVX2, AVX and SSE tiers).
+- `dotnet test` → 3985 passing (AVX-512, AVX2, AVX and SSE tiers).
 
 ## Performance status (CPU)
 

@@ -108,6 +108,9 @@ public unsafe class EigenOrderTests
         [1, 1, 1], [1, 7, 1], [1, 9, 1], [13, 1, 1], [15, 43, 1], [64, 300, 1], [1, 21, 5], [1, 3, 17],
         [6, 5, 3], [4, 4, 4], [2, 3, 13], [15, 43, 6], [12, 8, 7], [21, 600, 9], [33, 17, 11], [9, 1, 30],
         [48, 64, 48], [19, 2000, 5],
+        // 16-row groups (12- / 8-column blocks, then 4-column and single columns), the 8-row group, 4-row group and
+        // single rows in 8-column blocks, depth blocks, narrower column chunks for threads.
+        [44, 300, 37], [36, 1500, 29], [11, 33, 100], [32, 50, 13], [27, 1030, 21], [64, 128, 200], [22, 22, 70],
     ];
 
     [Theory]
@@ -128,6 +131,17 @@ public unsafe class EigenOrderTests
                     float want = Expected(lhs, rhs, i, j, m, k, n);
                     Assert.True(BitConverter.SingleToInt32Bits(want) == BitConverter.SingleToInt32Bits(dst[j * m + i]),
                         $"[{m},{k},{n}] T={threads} ({i},{j}): {dst[j * m + i]:R} != {want:R}");
+                }
+            // With the BiasAndClamp epilogue (per gebp tile): the product, + bias, then the clamp.
+            var bias = Random(r, m, 0.5f);
+            var dst2 = new float[m * n];
+            fixed (float* l = lhs, rh = rhs, d = dst2, bp = bias) EigenGemm.Run(l, rh, d, m, k, n, scratch, true, ctx, bp, -0.75f, 0.5f);
+            for (int j = 0; j < n; j++)
+                for (int i = 0; i < m; i++)
+                {
+                    float want = LiteRT.Runtime.Kernels.KernelUtil.ActivationFunctionWithMinMax(dst[j * m + i] + bias[i], -0.75f, 0.5f);
+                    Assert.True(BitConverter.SingleToInt32Bits(want) == BitConverter.SingleToInt32Bits(dst2[j * m + i]),
+                        $"[{m},{k},{n}] T={threads} bias ({i},{j}): {dst2[j * m + i]:R} != {want:R}");
                 }
         }
     }

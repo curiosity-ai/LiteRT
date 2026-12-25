@@ -207,8 +207,12 @@ public static unsafe class DepthwiseConvKernel
                     // Four outputs whose taps all lie inside the row run side by side (independent chains).
                     if (ox + 4 <= outW && ox * sw - padW >= 0 && (ox + 3) * sw - padW + dw * (fw - 1) < inW)
                     {
-                        DwFour(inB, fData, bData, dstRow + (long)ox * outC, iy0, kyStart, kyEnd, ox * sw - padW, inW, inC, fw, outC, sw,
-                            dh, dw, lo, hi, actMin, actMax);
+                        if (Vector512.IsHardwareAccelerated && outC >= 16)
+                            DwFour512(inB, fData, bData, dstRow + (long)ox * outC, iy0, kyStart, kyEnd, ox * sw - padW, inW, inC, fw, outC,
+                                sw, dh, dw, actMin, actMax);
+                        else
+                            DwFour(inB, fData, bData, dstRow + (long)ox * outC, iy0, kyStart, kyEnd, ox * sw - padW, inW, inC, fw, outC, sw,
+                                dh, dw, lo, hi, actMin, actMax);
                         ox += 4;
                         continue;
                     }
@@ -217,18 +221,40 @@ public static unsafe class DepthwiseConvKernel
                     while (kxStart < fw && ix0 + dw * kxStart < 0) kxStart++;
                     while (kxEnd > kxStart && ix0 + dw * (kxEnd - 1) >= inW) kxEnd--;
                     float* dst = dstRow + (long)ox * outC;
-                    int c = 0;
-                    for (; c + wv <= outC; c += wv)
+                    if (Vector512.IsHardwareAccelerated && outC >= 16)
                     {
-                        var acc = bData != null ? Vector.Load(bData + c) : Vector<float>.Zero;
+                        var lo16 = Vector512.Create(actMin);
+                        var hi16 = Vector512.Create(actMax);
+                        for (int c16 = 0; c16 < outC; c16 += 16)
+                        {
+                            // The last vector overlaps the previous one (the same per-channel sums are stored again).
+                            int cc = Math.Min(c16, outC - 16);
+                            var acc = bData != null ? Vector512.Load(bData + cc) : Vector512<float>.Zero;
+                            for (int ky = kyStart; ky < kyEnd; ky++)
+                            {
+                                float* inRow = inB + (long)(iy0 + dh * ky) * inW * inC + cc;
+                                float* fRow = fData + (long)ky * fw * outC + cc;
+                                for (int kx = kxStart; kx < kxEnd; kx++)
+                                    acc += Vector512.Load(inRow + (long)(ix0 + dw * kx) * inC) * Vector512.Load(fRow + (long)kx * outC);
+                            }
+                            Vector512.Max(lo16, Vector512.Min(hi16, acc)).Store(dst + cc);
+                        }
+                        ox++;
+                        continue;
+                    }
+                    int c = 0;
+                    for (; c < outC && outC >= wv; c += wv)
+                    {
+                        int cc = Math.Min(c, outC - wv);
+                        var acc = bData != null ? Vector.Load(bData + cc) : Vector<float>.Zero;
                         for (int ky = kyStart; ky < kyEnd; ky++)
                         {
-                            float* inRow = inB + (long)(iy0 + dh * ky) * inW * inC + c;
-                            float* fRow = fData + (long)ky * fw * outC + c;
+                            float* inRow = inB + (long)(iy0 + dh * ky) * inW * inC + cc;
+                            float* fRow = fData + (long)ky * fw * outC + cc;
                             for (int kx = kxStart; kx < kxEnd; kx++)
                                 acc += Vector.Load(inRow + (long)(ix0 + dw * kx) * inC) * Vector.Load(fRow + (long)kx * outC);
                         }
-                        Vector.Max(lo, Vector.Min(hi, acc)).Store(dst + c);
+                        Vector.Max(lo, Vector.Min(hi, acc)).Store(dst + cc);
                     }
                     for (; c < outC; c++) dst[c] = Scalar(inB, fData, bData, c, c, iy0, ix0, kyStart, kyEnd, inW, inC, fw, outC, dh, dw, actMin, actMax);
                     ox++;
@@ -259,8 +285,10 @@ public static unsafe class DepthwiseConvKernel
         int wv = Vector<float>.Count;
         long px = (long)sw * inC;
         int c = 0;
-        for (; c + wv <= outC; c += wv)
+        for (; c < outC && outC >= wv; c += wv)
         {
+            // The last vector overlaps the previous one (the same per-channel sums are stored again).
+            c = Math.Min(c, outC - wv);
             var bias = bData != null ? Vector.Load(bData + c) : Vector<float>.Zero;
             Vector<float> a0 = bias, a1 = bias, a2 = bias, a3 = bias;
             for (int ky = kyStart; ky < kyEnd; ky++)
@@ -304,6 +332,40 @@ public static unsafe class DepthwiseConvKernel
             dst[outC + c] = MathF.Max(actMin, MathF.Min(actMax, a1));
             dst[2L * outC + c] = MathF.Max(actMin, MathF.Min(actMax, a2));
             dst[3L * outC + c] = MathF.Max(actMin, MathF.Min(actMax, a3));
+        }
+    }
+
+    /// <summary><see cref="DwFour"/> with 16-channel vectors (outC &gt;= 16; the last vector overlaps).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DwFour512(float* inB, float* fData, float* bData, float* dst, int iy0, int kyStart, int kyEnd, int ix0, int inW,
+        int inC, int fw, int outC, int sw, int dh, int dw, float actMin, float actMax)
+    {
+        var lo = Vector512.Create(actMin);
+        var hi = Vector512.Create(actMax);
+        long px = (long)sw * inC;
+        for (int c16 = 0; c16 < outC; c16 += 16)
+        {
+            int c = Math.Min(c16, outC - 16);
+            var bias = bData != null ? Vector512.Load(bData + c) : Vector512<float>.Zero;
+            Vector512<float> a0 = bias, a1 = bias, a2 = bias, a3 = bias;
+            for (int ky = kyStart; ky < kyEnd; ky++)
+            {
+                float* inRow = inB + (long)(iy0 + dh * ky) * inW * inC + (long)ix0 * inC + c;
+                float* fRow = fData + (long)ky * fw * outC + c;
+                for (int kx = 0; kx < fw; kx++)
+                {
+                    var f = Vector512.Load(fRow + (long)kx * outC);
+                    float* p = inRow + (long)dw * kx * inC;
+                    a0 += Vector512.Load(p) * f;
+                    a1 += Vector512.Load(p + px) * f;
+                    a2 += Vector512.Load(p + 2 * px) * f;
+                    a3 += Vector512.Load(p + 3 * px) * f;
+                }
+            }
+            Vector512.Max(lo, Vector512.Min(hi, a0)).Store(dst + c);
+            Vector512.Max(lo, Vector512.Min(hi, a1)).Store(dst + outC + c);
+            Vector512.Max(lo, Vector512.Min(hi, a2)).Store(dst + 2L * outC + c);
+            Vector512.Max(lo, Vector512.Min(hi, a3)).Store(dst + 3L * outC + c);
         }
     }
 

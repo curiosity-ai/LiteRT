@@ -242,10 +242,65 @@ public sealed unsafe class CompiledModel : IDisposable
         (uint)signatureIndex < (uint)_runners.Length ? _runners[signatureIndex]
             : throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, $"Signature index {signatureIndex} out of range.");
 
-    public RankedTensorType GetInputTensorType(int signatureIndex, int inputIndex) => TypeOf(Runner(signatureIndex).InputTensor(inputIndex));
-    public RankedTensorType GetOutputTensorType(int signatureIndex, int outputIndex) => TypeOf(Runner(signatureIndex).OutputTensor(outputIndex));
+    /// <summary>
+    /// Port of <c>CompiledModel::GetInputTensorType(signature_index, input_index)</c>: the type of the model's signature
+    /// input (FetchSignatureInputTensorTypeByIndex), not the interpreter's current shape: a dynamic dimension stays -1
+    /// after a resize. <see cref="GetInputTensorLayout"/> gives the current shape.
+    /// </summary>
+    public RankedTensorType GetInputTensorType(int signatureIndex, int inputIndex) => _model.GetInputTensorType(signatureIndex, inputIndex);
 
-    public RankedTensorType GetInputTensorType(string inputName, int signatureIndex = 0) => TypeOf(NamedInput(signatureIndex, inputName));
+    /// <summary>Port of <c>CompiledModel::GetOutputTensorType(signature_index, output_index)</c>: the model's type (see
+    /// <see cref="GetInputTensorType(int, int)"/>); <see cref="GetOutputTensorLayouts"/> gives the current shapes.</summary>
+    public RankedTensorType GetOutputTensorType(int signatureIndex, int outputIndex) => _model.GetOutputTensorType(signatureIndex, outputIndex);
+
+    /// <summary>Port of <c>CompiledModel::GetInputTensorType(signature_index, input_name)</c>: by the signature's input
+    /// names, then by the graph tensor names.</summary>
+    public RankedTensorType GetInputTensorType(int signatureIndex, string inputName) => _model.GetInputTensorType(signatureIndex, inputName);
+
+    /// <summary>Port of <c>CompiledModel::GetOutputTensorType(signature_index, output_name)</c>: by the signature's output
+    /// names only (unlike Model::GetOutputTensorType, no graph tensor name fallback).</summary>
+    public RankedTensorType GetOutputTensorType(int signatureIndex, string outputName)
+    {
+        var names = ModelSignature(signatureIndex).OutputNames;
+        for (int i = 0; i < names.Count; i++)
+            if (names[i] == outputName) return _model.GetOutputTensorType(signatureIndex, i);
+        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Output tensor not found: {outputName}");
+    }
+
+    /// <summary>Port of <c>CompiledModel::GetInputTensorType(input_name)</c> (default signature).</summary>
+    public RankedTensorType GetInputTensorType(string inputName, int signatureIndex = 0) => GetInputTensorType(signatureIndex, inputName);
+
+    /// <summary>Port of <c>CompiledModel::GetOutputTensorType(output_name)</c> (default signature).</summary>
+    public RankedTensorType GetOutputTensorType(string outputName, int signatureIndex = 0) => GetOutputTensorType(signatureIndex, outputName);
+
+    /// <summary>
+    /// Port of <c>CompiledModel::GetInputTensorLayout</c> (LiteRtCompiledModelT::GetInputTensorLayout): the input's
+    /// current shape, reflecting the latest <see cref="ResizeInputTensor(int, int, ReadOnlySpan{int})"/>; a tensor without
+    /// dims reports its shape signature.
+    /// </summary>
+    public Layout GetInputTensorLayout(int signatureIndex, int inputIndex)
+    {
+        var r = Runner(signatureIndex);
+        if ((uint)inputIndex >= (uint)r.InputCount) throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, "Input index out of range");
+        var t = r.InputTensor(inputIndex);
+        var dims = t.Dims.Length == 0 && t.DimsSignature is { Length: > 0 } signature ? signature : t.Dims;
+        return new Layout((int[])dims.Clone());
+    }
+
+    /// <summary>
+    /// Port of <c>CompiledModel::GetOutputTensorLayouts</c> (LiteRtCompiledModelT::GetOutputTensorShapes): the current
+    /// shapes of the signature's outputs, after allocating the tensors when a resize is pending or
+    /// <paramref name="updateAllocation"/> asks for it.
+    /// </summary>
+    public IReadOnlyList<Layout> GetOutputTensorLayouts(int signatureIndex, bool updateAllocation = false)
+    {
+        var r = Runner(signatureIndex);
+        if (_needsAllocate) AllocateIfNeeded();
+        else if (updateAllocation) Check(r.AllocateTensors(), "AllocateTensors");
+        var layouts = new Layout[r.OutputCount];
+        for (int i = 0; i < layouts.Length; i++) layouts[i] = new Layout((int[])r.OutputTensor(i).Dims.Clone());
+        return layouts;
+    }
 
     /// <summary>Port of <c>CompiledModel::GetSignatureKeys</c>: the keys of the model's signatures, in order.</summary>
     public IReadOnlyList<string> GetSignatureKeys() => _model.Signatures.Select(s => s.Key).ToArray();
@@ -272,66 +327,121 @@ public sealed unsafe class CompiledModel : IDisposable
         return Enumerable.Range(0, r.OutputCount).Select(i => TensorBuffer.CreateManaged(TypeOf(r.OutputTensor(i)))).ToArray();
     }
 
-    private TfLiteTensor NamedInput(string signatureKey, string inputName) => NamedInput(_model.GetSignatureIndex(signatureKey), inputName);
-
-    private TfLiteTensor NamedOutput(string signatureKey, string outputName) => NamedOutput(_model.GetSignatureIndex(signatureKey), outputName);
-
-    /// <summary>The input named <paramref name="inputName"/> by the model's signature (CompiledModel::GetInputTensorType
-    /// by name: the signature names first, then the graph tensor names).</summary>
-    private TfLiteTensor NamedInput(int signatureIndex, string inputName)
-    {
-        var r = Runner(signatureIndex);
-        var names = ModelSignature(signatureIndex).InputNames;
-        for (int i = 0; i < names.Count; i++) if (names[i] == inputName) return r.InputTensor(i);
-        for (int i = 0; i < r.InputCount; i++) if (r.InputTensor(i).Name == inputName) return r.InputTensor(i);
-        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Input '{inputName}' not found in signature '{r.SignatureKey}'.");
-    }
-
-    private TfLiteTensor NamedOutput(int signatureIndex, string outputName)
-    {
-        var r = Runner(signatureIndex);
-        var names = ModelSignature(signatureIndex).OutputNames;
-        for (int i = 0; i < names.Count; i++) if (names[i] == outputName) return r.OutputTensor(i);
-        for (int i = 0; i < r.OutputCount; i++) if (r.OutputTensor(i).Name == outputName) return r.OutputTensor(i);
-        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Output '{outputName}' not found in signature '{r.SignatureKey}'.");
-    }
-
     /// <summary>Port of <c>CompiledModel::GetInputTensorType(signature_key, input_name)</c>.</summary>
-    public RankedTensorType GetInputTensorType(string signatureKey, string inputName)
-    {
-        AllocateIfNeeded();
-        return TypeOf(NamedInput(signatureKey, inputName));
-    }
+    public RankedTensorType GetInputTensorType(string signatureKey, string inputName) =>
+        GetInputTensorType(_model.GetSignatureIndex(signatureKey), inputName);
 
     /// <summary>Port of <c>CompiledModel::GetOutputTensorType(signature_key, output_name)</c>.</summary>
-    public RankedTensorType GetOutputTensorType(string signatureKey, string outputName)
+    public RankedTensorType GetOutputTensorType(string signatureKey, string outputName) =>
+        GetOutputTensorType(_model.GetSignatureIndex(signatureKey), outputName);
+
+    /// <summary>Port of <c>CompiledModel::CreateInputBuffer(signature_key, input_name)</c> (CreateInputOutputBuffer): the
+    /// model's element type with the input's current layout.</summary>
+    public TensorBuffer CreateInputBuffer(string signatureKey, string inputName) =>
+        CreateInputBuffer(_model.GetSignatureIndex(signatureKey), inputName);
+
+    /// <summary>Port of <c>CompiledModel::CreateInputBuffer(input_name)</c> (default signature).</summary>
+    public TensorBuffer CreateInputBuffer(string inputName) => CreateInputBuffer(0, inputName);
+
+    private TensorBuffer CreateInputBuffer(int signatureIndex, string inputName)
     {
-        AllocateIfNeeded();
-        return TypeOf(NamedOutput(signatureKey, outputName));
+        var type = GetInputTensorType(signatureIndex, inputName);
+        int index = FindInputIndex(signatureIndex, inputName);
+        return TensorBuffer.CreateManaged(new RankedTensorType(type.ElementType, GetInputTensorLayout(signatureIndex, index)));
     }
 
-    /// <summary>Port of <c>CompiledModel::CreateInputBuffer(signature_key, input_name)</c>.</summary>
-    public TensorBuffer CreateInputBuffer(string signatureKey, string inputName) => TensorBuffer.CreateManaged(GetInputTensorType(signatureKey, inputName));
+    /// <summary>Port of <c>CompiledModel::CreateOutputBuffer(signature_key, output_name)</c> (CreateInputOutputBuffer): the
+    /// model's element type with the output's current layout (allocating first when the model's shape is rank 0 or
+    /// dynamic, so Prepare computes it).</summary>
+    public TensorBuffer CreateOutputBuffer(string signatureKey, string outputName) =>
+        CreateOutputBuffer(_model.GetSignatureIndex(signatureKey), outputName);
 
-    /// <summary>Port of <c>CompiledModel::CreateOutputBuffer(signature_key, output_name)</c>.</summary>
-    public TensorBuffer CreateOutputBuffer(string signatureKey, string outputName) => TensorBuffer.CreateManaged(GetOutputTensorType(signatureKey, outputName));
+    /// <summary>Port of <c>CompiledModel::CreateOutputBuffer(output_name)</c> (default signature).</summary>
+    public TensorBuffer CreateOutputBuffer(string outputName) => CreateOutputBuffer(0, outputName);
+
+    private TensorBuffer CreateOutputBuffer(int signatureIndex, string outputName)
+    {
+        var type = GetOutputTensorType(signatureIndex, outputName);
+        int index = FindOutputIndex(signatureIndex, outputName);
+        var dims = type.Layout.Dimensions;
+        bool needsAllocationUpdate = dims.Length == 0 || Array.IndexOf(dims, -1) >= 0;
+        var layouts = GetOutputTensorLayouts(signatureIndex, needsAllocationUpdate);
+        return TensorBuffer.CreateManaged(new RankedTensorType(type.ElementType, layouts[index]));
+    }
 
     public TensorBuffer[] CreateInputBuffers(string signatureKey) => CreateInputBuffers(_model.GetSignatureIndex(signatureKey));
     public TensorBuffer[] CreateOutputBuffers(string signatureKey) => CreateOutputBuffers(_model.GetSignatureIndex(signatureKey));
 
-    /// <summary>Port of <c>CompiledModel::ResizeInputTensor</c>.</summary>
-    public void ResizeInputTensor(int signatureIndex, int inputIndex, ReadOnlySpan<int> dims)
-    {
-        var r = Runner(signatureIndex);
-        if ((uint)inputIndex >= (uint)r.InputCount) throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, "Input index out of range");
-        // Bound buffers may be too small for the new shapes: park them in (unbounded) staging memory
-        // until the next Run binds buffers of the right size.
-        foreach (var key in _bound.Keys.Where(k => k.Item1 == r.Subgraph).ToList()) MoveToStaging(key.Item1, key.Item2);
-        Check(r.Subgraph.ResizeInputTensor(r.InputTensorIndex(inputIndex), dims), "ResizeInputTensor");
-        _needsAllocate = true;
-    }
+    /// <summary>
+    /// Port of <c>CompiledModel::ResizeInputTensor</c> (LiteRtCompiledModelT::ResizeInputTensorImpl, strict mode): the new
+    /// shape must have the shape signature's rank, keep its static dimensions and the input must have a dynamic one.
+    /// </summary>
+    public void ResizeInputTensor(int signatureIndex, int inputIndex, ReadOnlySpan<int> dims) =>
+        ResizeInputTensorImpl(signatureIndex, inputIndex, dims, strictMode: true);
 
     public void ResizeInputTensor(int inputIndex, ReadOnlySpan<int> dims) => ResizeInputTensor(0, inputIndex, dims);
+
+    /// <summary>Port of <c>CompiledModel::ResizeInputTensor(signature_index, input_name, dims)</c>.</summary>
+    public void ResizeInputTensor(int signatureIndex, string inputName, ReadOnlySpan<int> dims) =>
+        ResizeInputTensor(signatureIndex, FindInputIndex(signatureIndex, inputName), dims);
+
+    /// <summary>Port of <c>CompiledModel::ResizeInputTensor(signature_name, input_name, dims)</c>.</summary>
+    public void ResizeInputTensor(string signatureKey, string inputName, ReadOnlySpan<int> dims) =>
+        ResizeInputTensor(_model.GetSignatureIndex(signatureKey), inputName, dims);
+
+    /// <summary>Port of <c>CompiledModel::ResizeInputTensor(input_name, dims)</c> (default signature).</summary>
+    public void ResizeInputTensor(string inputName, ReadOnlySpan<int> dims) => ResizeInputTensor(0, inputName, dims);
+
+    /// <summary>Port of <c>CompiledModel::ResizeInputTensorNonStrict</c>: any shape, like tflite's ResizeInputTensor.</summary>
+    public void ResizeInputTensorNonStrict(int signatureIndex, int inputIndex, ReadOnlySpan<int> dims) =>
+        ResizeInputTensorImpl(signatureIndex, inputIndex, dims, strictMode: false);
+
+    public void ResizeInputTensorNonStrict(int inputIndex, ReadOnlySpan<int> dims) => ResizeInputTensorNonStrict(0, inputIndex, dims);
+
+    public void ResizeInputTensorNonStrict(int signatureIndex, string inputName, ReadOnlySpan<int> dims) =>
+        ResizeInputTensorNonStrict(signatureIndex, FindInputIndex(signatureIndex, inputName), dims);
+
+    public void ResizeInputTensorNonStrict(string signatureKey, string inputName, ReadOnlySpan<int> dims) =>
+        ResizeInputTensorNonStrict(_model.GetSignatureIndex(signatureKey), inputName, dims);
+
+    public void ResizeInputTensorNonStrict(string inputName, ReadOnlySpan<int> dims) => ResizeInputTensorNonStrict(0, inputName, dims);
+
+    private void ResizeInputTensorImpl(int signatureIndex, int inputIndex, ReadOnlySpan<int> dims, bool strictMode)
+    {
+        if ((uint)signatureIndex >= (uint)_runners.Length)
+            throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, "Signature index is out of range of signature keys");
+        var r = _runners[signatureIndex];
+        if ((uint)inputIndex >= (uint)r.InputCount) throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, "Input index out of range");
+        var tensor = r.InputTensor(inputIndex);
+        if (dims.IsEmpty) throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "New shape must not be empty.");
+        foreach (int d in dims)
+            if (d < 0) throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Dimensions must be nonnegative.");
+        // Fast path: nothing to do if the runtime shape already matches the request.
+        if (dims.SequenceEqual(tensor.Dims)) return;
+        var signatureShape = tensor.DimsSignature is { Length: > 0 } sig ? sig : tensor.Dims;
+        if (strictMode)
+        {
+            if (signatureShape.Length != dims.Length)
+                throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "New shape rank does not match current shape rank.");
+            bool hasDynamicShape = false;
+            for (int i = 0; i < dims.Length; i++)
+            {
+                if (signatureShape[i] == -1) hasDynamicShape = true;
+                else if (signatureShape[i] != dims[i])
+                    throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "New shape is not compatible with current shape.");
+            }
+            if (!hasDynamicShape) throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Tensor does not have a dynamic shape.");
+        }
+        // Bound buffers may be too small for the new shapes: park them in (unbounded) staging memory
+        // until the next Run binds buffers of the right size (upstream: ClearCustomAllocations).
+        foreach (var key in _bound.Keys.Where(k => k.Item1 == r.Subgraph).ToList()) MoveToStaging(key.Item1, key.Item2);
+        if (r.Subgraph.ResizeInputTensor(r.InputTensorIndex(inputIndex), dims) != TfLiteStatus.Ok)
+        {
+            _errors.Clear();
+            throw new LiteRtException(LiteRtStatus.ErrorRuntimeFailure, "Failed to resize input tensor");
+        }
+        _needsAllocate = true;
+    }
 
     /// <summary>Port of <c>CompiledModel::Run(signature_index, inputs, outputs)</c>.</summary>
     public void Run(int signatureIndex, IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs) =>
@@ -344,6 +454,16 @@ public sealed unsafe class CompiledModel : IDisposable
             throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Expected {r.InputCount} inputs, got {inputs.Count}.");
         if (outputs.Count != r.OutputCount)
             throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Expected {r.OutputCount} outputs, got {outputs.Count}.");
+        // Automatic shape detection for input tensors (LiteRtCompiledModelT::RegisterBuffer): an input buffer whose
+        // layout differs from a dynamic input's shape resizes it; any other mismatch is an error.
+        for (int i = 0; i < inputs.Count; i++)
+        {
+            var t = r.InputTensor(i);
+            var bufferShape = inputs[i].TensorType.Layout.Dimensions;
+            if (InputTensorNeedsResize(t, bufferShape)) AutoResizeInput(r, i, bufferShape);
+            else if (!t.Dims.AsSpan().SequenceEqual(bufferShape))
+                throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Input tensor shape mismatch");
+        }
         AllocateIfNeeded();
         long startTicks = Stopwatch.GetTimestamp();
         // Bind buffers (no-op when they are already bound from the previous Run).
@@ -403,6 +523,46 @@ public sealed unsafe class CompiledModel : IDisposable
 
     public void Run(IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs) => Run(0, inputs, outputs);
 
+    // A separate method: a lambda capturing RunCore's locals would allocate its closure on every Run.
+    private void AutoResizeInput(SignatureRunner r, int inputIndex, ReadOnlySpan<int> shape)
+    {
+        foreach (var key in _bound.Keys.Where(k => k.Item1 == r.Subgraph).ToList()) MoveToStaging(key.Item1, key.Item2);
+        if (r.Subgraph.ResizeInputTensor(r.InputTensorIndex(inputIndex), shape) == TfLiteStatus.Ok) _needsAllocate = true;
+        else _errors.Clear(); // upstream logs "Automatic resize failed" and goes on
+    }
+
+    /// <summary>
+    /// Port of <c>LiteRtCompiledModelT::InputTensorNeedsResize</c>: false when the shapes match (or either is empty),
+    /// true when the input has dynamic dimensions the new shape is compatible with; throws otherwise.
+    /// </summary>
+    private static bool InputTensorNeedsResize(TfLiteTensor tensor, ReadOnlySpan<int> newShape)
+    {
+        var current = tensor.Dims;
+        if (current.Length == 0 || newShape.IsEmpty) return false;
+        if (newShape.SequenceEqual(current)) return false;
+        string name = tensor.Name ?? "<unnamed>";
+        if (tensor.DimsSignature is not { Length: > 0 } signature)
+            throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Cannot auto-resize tensor {name}: no dims_signature exists");
+        if (Array.IndexOf(signature, -1) < 0)
+            throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Cannot auto-resize tensor {name}: no dynamic dimensions found");
+        if (signature.Length != newShape.Length)
+            throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument,
+                $"Cannot auto-resize tensor {name}: rank mismatch (current: {signature.Length}, new: {newShape.Length})");
+        for (int i = 0; i < signature.Length; i++)
+        {
+            if (signature[i] != -1)
+            {
+                if (signature[i] != newShape[i])
+                    throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument,
+                        $"Cannot auto-resize tensor {name}: static dimension mismatch at index {i} (current: {signature[i]}, new: {newShape[i]})");
+            }
+            else if (newShape[i] < 0)
+                throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument,
+                    $"Cannot auto-resize tensor {name}: invalid dimension size {newShape[i]} at index {i}");
+        }
+        return true;
+    }
+
     /// <summary>
     /// Port of <c>CompiledModel::RunAsync</c>. On the CPU the model runs synchronously (after waiting for the
     /// input buffers' events); the return value is upstream's <c>async</c> out-parameter: true when an output
@@ -445,6 +605,10 @@ public sealed unsafe class CompiledModel : IDisposable
     public TensorBufferRequirements GetOutputBufferRequirements(int signatureIndex, string outputName) =>
         GetOutputBufferRequirements(signatureIndex, FindOutputIndex(signatureIndex, outputName));
 
+    /// <summary>Port of <c>CompiledModel::GetOutputBufferRequirements(signature_name, output_name)</c>.</summary>
+    public TensorBufferRequirements GetOutputBufferRequirements(string signatureKey, string outputName) =>
+        GetOutputBufferRequirements(_model.GetSignatureIndex(signatureKey), outputName);
+
     public TensorBufferRequirements GetOutputBufferRequirements(int outputIndex) => GetOutputBufferRequirements(0, outputIndex);
 
     public TensorBufferRequirements GetOutputBufferRequirements(string outputName) => GetOutputBufferRequirements(0, outputName);
@@ -476,7 +640,7 @@ public sealed unsafe class CompiledModel : IDisposable
     private static int IndexOf(IReadOnlyList<string> names, string name, string what)
     {
         for (int i = 0; i < names.Count; i++) if (names[i] == name) return i;
-        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"No {what} named '{name}'.");
+        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Failed to find {what}: {name}");
     }
 
     public void Run(string signatureKey, IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs) =>

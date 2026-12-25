@@ -16,7 +16,7 @@ public class CompiledModelTests
     public void RunMatchesUpstream(string name) => RunAndCompare(name, null);
 
     /// <summary>Model::GetInputTensorType / GetOutputTensorType (from the flatbuffer) agree with the compiled model's
-    /// tensors, by index and by name.</summary>
+    /// types and, for these static models, with its interpreter's layouts, by index and by name.</summary>
     [Theory]
     [InlineData("e2e_cnn")]
     [InlineData("e2e_attention")]
@@ -32,6 +32,7 @@ public class CompiledModelTests
             Assert.Equal(expected.ElementType, model.GetInputTensorType(0, i).ElementType);
             Assert.Equal(expected.Layout.Dimensions, model.GetInputTensorType(0, i).Layout.Dimensions);
             Assert.Equal(expected.Layout.Dimensions, model.GetInputTensorType(0, sig.InputNames[i]).Layout.Dimensions);
+            Assert.Equal(expected.Layout, compiled.GetInputTensorLayout(0, i));
         }
         for (int i = 0; i < sig.OutputNames.Count; i++)
         {
@@ -39,6 +40,7 @@ public class CompiledModelTests
             Assert.Equal(expected.ElementType, model.GetOutputTensorType(0, i).ElementType);
             Assert.Equal(expected.Layout.Dimensions, model.GetOutputTensorType(0, i).Layout.Dimensions);
             Assert.Equal(expected.Layout.Dimensions, model.GetOutputTensorType(0, sig.OutputNames[i]).Layout.Dimensions);
+            Assert.Equal(expected.Layout, compiled.GetOutputTensorLayouts(0)[i]);
         }
         Assert.Throws<LiteRtException>(() => model.GetInputTensorType(0, sig.InputNames.Count));
         Assert.Throws<LiteRtException>(() => model.GetOutputTensorType(0, "no such output"));
@@ -173,8 +175,10 @@ public class CompiledModelTests
         using var env = Environment.Create();
         using var model = Model.CreateFromFile(Golden("add.tflite"));
         using var compiled = CompiledModel.Create(env, model);
-        compiled.ResizeInputTensor(0, [1, 3, 4, 5]);
-        compiled.ResizeInputTensor(1, [1, 3, 4, 5]);
+        // add.tflite has static shapes: only the non-strict resize accepts new ones.
+        Assert.Throws<LiteRtException>(() => compiled.ResizeInputTensor(0, [1, 3, 4, 5]));
+        compiled.ResizeInputTensorNonStrict(0, [1, 3, 4, 5]);
+        compiled.ResizeInputTensorNonStrict(1, [1, 3, 4, 5]);
         var inputs = compiled.CreateInputBuffers();
         var outputs = compiled.CreateOutputBuffers();
         Assert.Equal([1, 3, 4, 5], outputs[0].TensorType.Layout.Dimensions);
@@ -384,8 +388,8 @@ public class CompiledModelTests
         using var compiled = CompiledModel.Create(env, model);
         foreach (var shape in new[] { new[] { 1, 2, 2, 2 }, [2, 3, 4, 5], [1, 1, 1, 3] })
         {
-            compiled.ResizeInputTensor(0, shape);
-            compiled.ResizeInputTensor(1, shape);
+            compiled.ResizeInputTensorNonStrict(0, shape);
+            compiled.ResizeInputTensorNonStrict(1, shape);
             var inputs = compiled.CreateInputBuffers();
             var outputs = compiled.CreateOutputBuffers();
             int n = shape.Aggregate(1, (a, b) => a * b);

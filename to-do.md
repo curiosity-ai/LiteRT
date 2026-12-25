@@ -327,8 +327,27 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       Tests (`ModelSignatureTests`): litert_model_test.cc's SimpleModelSignature / CcSignatureTest Basic + Lookup,
       model_file_test.cc's ReverseSignature / RejectsInvalidSignatureTensorIndex, edited models from
       `tools/golden/make_signature_test_models.py` (partial SignatureDef, invalid indices, no has_rank).
-      Remaining deviation: `CompiledModel.Get{Input,Output}TensorType` report the interpreter's current shapes, upstream
-      the model's type (-1 for a dynamic dimension even after a resize).
+      (The remaining deviation, CompiledModel's tensor types, is fixed: see the next item.)
+- [x] `CompiledModel` tensor types, layouts and resizes (2026-12-25, litert_compiled_model.h, compiled_model.cc):
+      `Get{Input,Output}TensorType` report the model's signature type (FetchSignature*TensorTypeByIndex: -1 for a
+      dynamic dimension whatever the input was resized to; outputs by name match the signature's names only, with
+      upstream's "Input/Output tensor not found" / "index out of bounds" errors); new `GetInputTensorLayout` /
+      `GetOutputTensorLayouts(updateAllocation)` give the interpreter's current shapes; `CreateInputBuffer` /
+      `CreateOutputBuffer` by name combine the model's element type with the current layout (CreateInputOutputBuffer,
+      allocating first for rank-0 / dynamic outputs); buffer requirements stay the interpreter tensor's.
+      `ResizeInputTensor` is strict like ResizeInputTensorImpl (non-empty, nonnegative dims; same-shape fast path; the
+      shape signature's rank and static dims; a dynamic dim required) and has the by-name overloads; new
+      `ResizeInputTensorNonStrict` (any shape). `Run` auto-resizes a dynamic input to its buffer's layout and rejects a
+      mismatching one (RegisterBuffer / InputTensorNeedsResize, with upstream's messages). `FindInputIndex` /
+      `FindOutputIndex` errors read "Failed to find input/output: name"; new `GetOutputBufferRequirements(key, name)`,
+      `GetOutputTensorType(name)`, `CreateInput/OutputBuffer(name)`. Public API behaviour change: tensor types of
+      dynamic models, strict resizes of static inputs (use the non-strict variant), Run with buffers whose layout
+      differs from the input's shape. Tests (`CompiledModelShapeTests`, upstream simple_model.tflite /
+      dynamic_add_model.tflite): ResizeInputTensorReflectsInCreatedInputBufferForSignature,
+      CreateOutputBuffersDoesNotAllocateUnknownOutputLayouts (without the white-box arena check),
+      ResizeInputTensorWithDynamicModel, ResizeInputTensorNonStrictAllowsStaticShapes, EmptyInputResizeAndRunTransitions,
+      EmptyInputAutomaticResizeTransitions, SignatureAccessorsInvalidContext's type / requirement checks, Basic, plus the
+      resize and auto-resize error paths.
 - [ ] RuntimeOptions (`SetSelectedSignatures`) and the other CompilerOptions (input-shape refinements)
 - [x] XNNPACK's native lowering of the `odml.rms_norm` and `odml.swiglu` composites (2026-12-24,
       `Kernels/Ops/OdmlComposites.cs`, port of xnnpack_delegate.cc's VisitRmsNormCompositeNode / VisitSwigluCompositeNode):

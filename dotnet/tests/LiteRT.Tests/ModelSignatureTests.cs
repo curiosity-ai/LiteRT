@@ -97,9 +97,10 @@ public sealed class ModelSignatureTests
             Assert.Equal([-1, 128, 4], model.GetInputTensorType(0, 0).Layout.Dimensions);
             Assert.Equal([-1, 128, 4], model.GetInputTensorType(0, "arg1").Layout.Dimensions);
             Assert.Equal([-1, 128, 4], model.GetOutputTensorType(0, 0).Layout.Dimensions);
-            // The compiled model's tensors have the interpreter's shapes.
+            // The compiled model reports the model's types; its layouts are the interpreter's shapes.
             using var compiled = CompiledModel.Create(Environment.Create(), model, HardwareAccelerator.Cpu);
-            Assert.Equal([1, 128, 4], compiled.GetInputTensorType(0, 0).Layout.Dimensions);
+            Assert.Equal([-1, 128, 4], compiled.GetInputTensorType(0, 0).Layout.Dimensions);
+            Assert.Equal([1, 128, 4], compiled.GetInputTensorLayout(0, 0).Dimensions);
         }
         using (var model = Model.CreateFromFile(Edited("dynamic_shape_without_rank.tflite")))
         {

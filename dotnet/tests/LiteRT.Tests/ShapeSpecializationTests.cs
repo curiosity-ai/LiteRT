@@ -457,7 +457,7 @@ public sealed class ShapeSpecializationTests
     {
         int index = compiled.Model.GetSignatureIndex(signatureKey);
         var names = compiled.GetSignatureInputNames(signatureKey);
-        return [.. names.Select((n, i) => (n, compiled.GetInputTensorType(index, i).Layout.Dimensions))];
+        return [.. names.Select((n, i) => (n, compiled.GetInputTensorLayout(index, i).Dimensions))];
     }
 
     /// <summary>The names and dims of the inputs (or outputs) of a signature as the model's signature reports them.</summary>

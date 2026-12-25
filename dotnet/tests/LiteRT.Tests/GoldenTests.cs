@@ -56,6 +56,7 @@ public class GoldenTests(ITestOutputHelper output)
     [InlineData("hybrid_fc")]
     [InlineData("hybrid_fc_zero_row")]
     [InlineData("hybrid_e2e_decoder")]
+    [InlineData("hybrid_conv")]
     [InlineData("sparse_fc_hybrid")]
     public void DynamicQuantizationMatchesXnnpack(string name) => RunCase(name, numThreads: 2, exact: false, againstXnnpack: true);
 
@@ -63,13 +64,14 @@ public class GoldenTests(ITestOutputHelper output)
         Cases().Where(c => ((string)c[0]).StartsWith("avg_pool_xnn_", StringComparison.Ordinal)
                            || ((string)c[0]).StartsWith("xnn_f32_", StringComparison.Ordinal)
                            || ((string)c[0]).StartsWith("xnn_qb4w_", StringComparison.Ordinal)
+                           || ((string)c[0]).StartsWith("xnn_qd8_conv_", StringComparison.Ordinal)
                            || (string)c[0] == "fc_int4_blockwise");
 
     /// <summary>
     /// Float kernels that the default mode runs in XNNPACK's arithmetic match upstream's default CPU path bit for bit:
     /// AVERAGE_POOL_2D (9-tap passes, TF SAME pixelwise divisors, separable decomposition), the FULLY_CONNECTED /
     /// CONV_2D GEMMs (one FMA chain per output starting at the bias), the unary / softmax micro-kernels and the
-    /// blockwise int4 FULLY_CONNECTED (qdu8-f32-qb4w).
+    /// blockwise int4 FULLY_CONNECTED (qdu8-f32-qb4w) and the dynamically quantized CONV_2D (qd8-f32-qc8w).
     /// </summary>
     [Theory]
     [MemberData(nameof(XnnBitExactCases))]
@@ -87,6 +89,8 @@ public class GoldenTests(ITestOutputHelper output)
         // kernels round differently (see FullyConnectedQb4w), so other ISAs get the float tolerance.
         if (name.StartsWith("xnn_qb4w_", StringComparison.Ordinal) || name == "fc_int4_blockwise")
             bitExact = FullyConnectedQb4w.Current == FullyConnectedQb4w.Variant.Avx512Vnni;
+        // Dynamically quantized CONV_2D: exact integer sums and an FMA epilogue (FusedMultiplyAdd on every tier).
+        if (name.StartsWith("xnn_qd8_conv_", StringComparison.Ordinal)) bitExact = true;
         if (System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && name.StartsWith("xnn_f32_", StringComparison.Ordinal)
             && !NeonSameAsX86XnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal)))
             bitExact = false;

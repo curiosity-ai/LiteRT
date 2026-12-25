@@ -852,6 +852,20 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       checks every runnable variant's kernel against a scalar reference. Speed (median, interleaved with the wheel):
       M=1 2048x2048 bs 32: T=1 ~82-105 us vs XNNPACK 81-94 (builtin path before: 6.5 ms), T=4 24 vs 26; M=1 2048x8192
       bs 128: T=1 432 vs 409, T=4 154 vs 203; M=64 2048x2048: T=1 4.1 ms vs 2.2 (before: 411 ms), T=4 1.7 vs 0.8-1.1
+- [x] XNNPACK's dynamically quantized CONV_2D (2026-12-25, `Kernels/Ops/ConvQd8.cs`): float32 input with a constant
+      int8 filter (per-tensor or per-channel on dimension 0, zero points 0) and a constant float32 bias runs by default as
+      the delegate's qd8 convolution (VisitConv2DNode): one set of qd8 parameters per batch image (num_nonbatch_dims 3),
+      padding taps at the image's zero point (XNNPACK's zero buffer), exact int32 sums, fma(float(Σ)·inv_scale, scale,
+      bias); 1x1 / stride 1 / ungrouped convolutions become XNNPACK's fully connected node and are quantized per pixel
+      (xnn_define_convolution_2d's rewrite). Nodes the delegate leaves out (no bias, int4 filters) and DEPTHWISE_CONV_2D
+      (not taken dynamically quantized) keep the builtin hybrid kernels, as does exact mode. Goldens `xnn_qd8_conv_*`
+      (`tools/golden/make_xnn_qd8_conv_golden.py`: SAME / VALID, strides, dilation, groups, per-tensor, the 1x1 rewrite
+      and its ic + oc = 2 exception) match `output_xnnpack_0` bit for bit on every tier; `ConvQd8Tests` checks the
+      im2col / GEMM path against a direct scalar loop; `hybrid_conv` now matches XNNPACK to float tolerance. The qd8 row
+      quantizer (also the FULLY_CONNECTED path's) now uses one vminps / vmaxps pass and vcvtps2dq (65k values: min / max
+      53 -> 4 us, quantize 34 -> 10 us), and the qd8 epilogues store masked last panels in SIMD. Interleaved vs the
+      previous builtin-arithmetic default (T=1): h_resnet50 4.74 vs 5.25 ms (XNNPACK 4.51), h_efficientnet_b0 4.24 vs
+      4.27 (4.47), h_mobilenet_v3_small 0.54 vs 0.51 (0.66): per-pixel quantization of the 1x1 layers costs ~35 ns a row
 - [ ] Blockwise int4 FULLY_CONNECTED prefill (M >= 4) at ~1.8-2x XNNPACK: vpmaddubsw + vpaddw per 64 weight bytes and
       row vs one vpdpbusd (port 0 bound); a native vpdpbusd kernel like VnniInt8 (tools/vnni) would close it. The AVX2
       tier's c8 kernel (XNNPACK's avx2 layout, one row at a time) is not tuned either

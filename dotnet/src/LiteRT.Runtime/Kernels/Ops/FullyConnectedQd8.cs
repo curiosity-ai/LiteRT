@@ -10,6 +10,7 @@
 // kept for InterpreterOptions.ExactRequantization = true, like the int8 requantization default.
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Runtime.InteropServices;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -48,17 +49,123 @@ internal static unsafe class Qd8
     /// </summary>
     public static void QuantizeRow(float* x, int n, byte* dst, int kp, out int zeroPoint, out float invScale)
     {
-        float mn = float.PositiveInfinity, mx = float.NegativeInfinity;
-        var span = new ReadOnlySpan<float>(x, n);
-        if (n > 0)
+        MinMax(x, n, out float mn, out float mx);
+        QuantizationParams(mn, mx, out float scale, out zeroPoint, out invScale);
+        QuantizeWith(x, n, dst, scale, zeroPoint);
+        for (int i = n; i < kp; i++) dst[i] = 0;
+    }
+
+    /// <summary>xnn_f32_rminmax: min / max of n values (±infinity for n = 0).</summary>
+    /// <remarks>Port note: one pass with vminps / vmaxps like XNNPACK's rminmax kernels (System.Numerics.Tensors'
+    /// IEEE Min / Max took ~14x longer); min and max are exact in any order, so only NaN inputs could differ.</remarks>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void MinMax(float* x, int n, out float mn, out float mx)
+    {
+        mn = float.PositiveInfinity;
+        mx = float.NegativeInfinity;
+        int i = 0;
+        if (Avx.IsSupported && n >= 8)
         {
+            var a = Vector256.Create(float.PositiveInfinity);
+            var b = Vector256.Create(float.NegativeInfinity);
+            if (Simd512.IsSupported && n >= 32)
+            {
+                var a0 = Vector512.Create(float.PositiveInfinity);
+                var a1 = a0;
+                var b0 = Vector512.Create(float.NegativeInfinity);
+                var b1 = b0;
+                for (; i + 32 <= n; i += 32)
+                {
+                    var v0 = Vector512.Load(x + i);
+                    var v1 = Vector512.Load(x + i + 16);
+                    a0 = Avx512F.Min(a0, v0);
+                    a1 = Avx512F.Min(a1, v1);
+                    b0 = Avx512F.Max(b0, v0);
+                    b1 = Avx512F.Max(b1, v1);
+                }
+                a0 = Avx512F.Min(a0, a1);
+                b0 = Avx512F.Max(b0, b1);
+                a = Avx.Min(a0.GetLower(), a0.GetUpper());
+                b = Avx.Max(b0.GetLower(), b0.GetUpper());
+            }
+            for (; i + 8 <= n; i += 8)
+            {
+                var v = Vector256.Load(x + i);
+                a = Avx.Min(a, v);
+                b = Avx.Max(b, v);
+            }
+            var m = Sse.Min(a.GetLower(), a.GetUpper());
+            m = Sse.Min(m, Sse.Shuffle(m, m, 0x4E));
+            mn = Sse.Min(m, Sse.Shuffle(m, m, 0xB1)).ToScalar();
+            var h = Sse.Max(b.GetLower(), b.GetUpper());
+            h = Sse.Max(h, Sse.Shuffle(h, h, 0x4E));
+            mx = Sse.Max(h, Sse.Shuffle(h, h, 0xB1)).ToScalar();
+        }
+        else if (n > 0)
+        {
+            var span = new ReadOnlySpan<float>(x, n);
             mn = System.Numerics.Tensors.TensorPrimitives.Min(span);
             mx = System.Numerics.Tensors.TensorPrimitives.Max(span);
+            return;
         }
-        QuantizationParams(mn, mx, out float scale, out zeroPoint, out invScale);
+        for (; i < n; i++)
+        {
+            mn = MathF.Min(mn, x[i]);
+            mx = MathF.Max(mx, x[i]);
+        }
+    }
+
+    /// <summary><c>q = lrintf(clamp(x * scale, -128 - zp, 127 - zp)) + zp</c>, written as q + 128.</summary>
+    /// <remarks>vcvtps2dq rounds half to even like lrintf (the default MXCSR mode); the clamped values fit a byte.</remarks>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void QuantizeWith(float* x, int n, byte* dst, float scale, int zeroPoint)
+    {
         float lo = -128 - zeroPoint, hi = 127 - zeroPoint;
         int i = 0;
-        if (Vector256.IsHardwareAccelerated && n >= 32)
+        if (Simd512.IsSupported && n >= 16)
+        {
+            var vs = Vector512.Create(scale);
+            var vlo = Vector512.Create(lo);
+            var vhi = Vector512.Create(hi);
+            var vz = Vector512.Create(zeroPoint + 128);
+            for (; i + 16 <= n; i += 16)
+            {
+                var v = Avx512F.Min(Avx512F.Max(Vector512.Load(x + i) * vs, vlo), vhi);
+                Avx512F.ConvertToVector128Byte(Avx512F.ConvertToVector512Int32(v) + vz).Store(dst + i);
+            }
+        }
+        else if (Avx2.IsSupported && n >= 32)
+        {
+            var vs = Vector256.Create(scale);
+            var vlo = Vector256.Create(lo);
+            var vhi = Vector256.Create(hi);
+            var vz = Vector256.Create(zeroPoint + 128);
+            var order = Vector256.Create(0, 4, 1, 5, 2, 6, 3, 7);
+            for (; i + 32 <= n; i += 32)
+            {
+                var q0 = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i) * vs, vlo), vhi)) + vz;
+                var q1 = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i + 8) * vs, vlo), vhi)) + vz;
+                var q2 = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i + 16) * vs, vlo), vhi)) + vz;
+                var q3 = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i + 24) * vs, vlo), vhi)) + vz;
+                var b = Avx2.PackUnsignedSaturate(Avx2.PackSignedSaturate(q0, q1), Avx2.PackSignedSaturate(q2, q3));
+                Avx2.PermuteVar8x32(b.AsInt32(), order).AsByte().Store(dst + i);
+            }
+        }
+        if (Avx2.IsSupported && n - i >= 8)
+        {
+            // Tails of 8 (and the Avx2 path's last 8..31): vcvtps2dq, then packs to the low 8 bytes.
+            var vs = Vector256.Create(scale);
+            var vlo = Vector256.Create(lo);
+            var vhi = Vector256.Create(hi);
+            var vz = Vector256.Create(zeroPoint + 128);
+            for (; i + 8 <= n; i += 8)
+            {
+                var q = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i) * vs, vlo), vhi)) + vz;
+                var w = Sse2.PackSignedSaturate(q.GetLower(), q.GetUpper());
+                *(ulong*)(dst + i) = Sse2.PackUnsignedSaturate(w, w).AsUInt64().ToScalar();
+            }
+        }
+        else if (!Avx2.IsSupported && Vector256.IsHardwareAccelerated && n >= 32)
         {
             var vs = Vector256.Create(scale);
             var vlo = Vector256.Create(lo);
@@ -77,7 +184,60 @@ internal static unsafe class Qd8
             float v = MathF.Min(MathF.Max(x[i] * scale, lo), hi);
             dst[i] = (byte)((int)MathF.Round(v, MidpointRounding.ToEven) + zeroPoint + 128);
         }
-        for (; i < kp; i++) dst[i] = 0;
+    }
+
+    /// <summary>
+    /// <see cref="QuantizeRow"/> of a whole conv input image (XNNPACK's per-batch convert, num_nonbatch_dims = 3),
+    /// split across threads: per-chunk min / max (exact in any order), then every chunk quantized with the
+    /// parameters of the whole range, so the bytes are those of the single-threaded call.
+    /// </summary>
+    public static void QuantizeImage(float* x, int n, byte* dst, CpuBackendContext ctx, out int zeroPoint, out float invScale)
+    {
+        int threads = ctx.EffectiveNumThreads;
+        if (threads <= 1 || n < 1 << 16)
+        {
+            QuantizeRow(x, n, dst, n, out zeroPoint, out invScale);
+            return;
+        }
+        float* mins = stackalloc float[threads];
+        float* maxs = stackalloc float[threads];
+        var mm = new MinMaxTask { X = x, N = n, Chunks = threads, Mins = mins, Maxs = maxs };
+        ctx.ExecuteRanges(threads, threads, ref mm);
+        float mn = mins[0], mx = maxs[0];
+        for (int t = 1; t < threads; t++) { mn = MathF.Min(mn, mins[t]); mx = MathF.Max(mx, maxs[t]); }
+        QuantizationParams(mn, mx, out float scale, out zeroPoint, out invScale);
+        var qt = new QuantizeChunksTask { X = x, Dst = dst, N = n, Chunks = threads, Scale = scale, Zp = zeroPoint };
+        ctx.ExecuteRanges(threads, threads, ref qt);
+    }
+
+    private struct MinMaxTask : IRangeTask
+    {
+        public float* X, Mins, Maxs;
+        public int N, Chunks;
+        public readonly void Run(long start, long end)
+        {
+            for (long t = start; t < end; t++)
+            {
+                int a = (int)((long)N * t / Chunks), b = (int)((long)N * (t + 1) / Chunks);
+                MinMax(X + a, b - a, out Mins[t], out Maxs[t]);
+            }
+        }
+    }
+
+    private struct QuantizeChunksTask : IRangeTask
+    {
+        public float* X;
+        public byte* Dst;
+        public int N, Chunks, Zp;
+        public float Scale;
+        public readonly void Run(long start, long end)
+        {
+            for (long t = start; t < end; t++)
+            {
+                int a = (int)((long)N * t / Chunks), b = (int)((long)N * (t + 1) / Chunks);
+                QuantizeWith(X + a, b - a, Dst + a, Scale, Zp);
+            }
+        }
     }
 
     /// <summary><c>lrintf(clamp(x * scale, lo, hi)) + zp + 128</c> for 8 floats (round half to even, like lrintf).</summary>
@@ -106,6 +266,24 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
     {
+        if (Simd512.IsSupported)
+        {
+            // 16 columns per register (masked for a last panel), the scalar loop's operations per element.
+            var mask = Qd8Vec.Mask(cols);
+            var rs = Avx512F.MaskLoad(RowSums + n0, mask, Vector512<int>.Zero);
+            var fs = Avx512F.MaskLoad(FilterScales + n0, mask.AsSingle(), Vector512<float>.Zero);
+            var b = Bias != null ? Avx512F.MaskLoad(Bias + n0, mask.AsSingle(), Vector512<float>.Zero) : Vector512<float>.Zero;
+            var lo = Vector512.Create(ActMin);
+            var hi = Vector512.Create(ActMax);
+            for (int r = 0; r < rows; r++)
+            {
+                int row = m0 + r;
+                var dot = Vector512.Load(acc + r * 16) - rs * Vector512.Create(ZeroPoints[row] + 128);
+                var v = Vector512.FusedMultiplyAdd(Vector512.ConvertToSingle(dot) * Vector512.Create(InvScales[row]), fs, b);
+                Qd8Vec.Store(Result + (long)row * Ldc + n0, Vector512.Min(Vector512.Max(v, lo), hi), mask, cols);
+            }
+            return;
+        }
         for (int r = 0; r < rows; r++)
         {
             int row = m0 + r;
@@ -113,15 +291,6 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
             int off = ZeroPoints[row] + 128;
             float* res = Result + (long)row * Ldc + n0;
             int* ar = acc + r * 16;
-            if (Simd512.IsSupported && cols == 16)
-            {
-                var dot = Vector512.Load(ar) - Vector512.Load(RowSums + n0) * Vector512.Create(off);
-                var v = Vector512.ConvertToSingle(dot) * Vector512.Create(inv);
-                var b = Bias != null ? Vector512.Load(Bias + n0) : Vector512<float>.Zero;
-                v = Vector512.FusedMultiplyAdd(v, Vector512.Load(FilterScales + n0), b);
-                Vector512.Min(Vector512.Max(v, Vector512.Create(ActMin)), Vector512.Create(ActMax)).Store(res);
-                continue;
-            }
             for (int j = 0; j < cols; j++)
             {
                 int n = n0 + j;
@@ -130,6 +299,21 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
                 res[j] = MathF.Min(MathF.Max(v, ActMin), ActMax);
             }
         }
+    }
+}
+
+/// <summary>Masked 16-column helpers of the qd8 epilogues.</summary>
+internal static unsafe class Qd8Vec
+{
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector512<int> Mask(int cols) =>
+        Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(cols));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Store(float* dst, Vector512<float> v, Vector512<int> mask, int cols)
+    {
+        if (cols == 16) v.Store(dst);
+        else Avx512F.MaskStore(dst, mask.AsSingle(), v);
     }
 }
 
@@ -172,9 +356,11 @@ internal static unsafe class FullyConnectedQd8
     }
 
     /// <summary>Packs the (unpacked, int8) filter and its per-output-channel scales.</summary>
-    public static void Prepare(TfLiteTensor int8Filter, Data d)
+    public static void Prepare(TfLiteTensor int8Filter, Data d) => Prepare(int8Filter, int8Filter.Dims[0], int8Filter.Dims[1], d);
+
+    /// <summary><see cref="Prepare(TfLiteTensor, Data)"/> for a filter read as [units, cols] (e.g. a 1x1 CONV_2D filter).</summary>
+    public static void Prepare(TfLiteTensor int8Filter, int units, int cols, Data d)
     {
-        int units = int8Filter.Dims[0], cols = int8Filter.Dims[1];
         var a = int8Filter.Quantization.Affine;
         d.FilterScales = new float[units];
         if (a != null && a.Scale.Length == units) a.Scale.AsSpan().CopyTo(d.FilterScales);

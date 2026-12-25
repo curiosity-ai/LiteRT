@@ -20,6 +20,8 @@ public static unsafe class ConvKernel
         public nint PackedSource;
         public QuantConv.Data? Quant;
         public HybridConv.Data? Hybrid;
+        /// <summary>XNNPACK's dynamically quantized convolution (ConvQd8), the default for hybrid nodes it takes.</summary>
+        public ConvQd8.Data? Qd8;
         public int[]? Int16Mult, Int16Shift;
         public int ActMin, ActMax;
         public bool Int16Acc32;
@@ -38,6 +40,7 @@ public static unsafe class ConvKernel
             foreach (var p in Packed) p.Dispose();
             Quant?.Dispose();
             Hybrid?.Dispose();
+            Qd8?.Dispose();
         }
     }
 
@@ -133,6 +136,18 @@ public static unsafe class ConvKernel
             node.Temporaries = [];
             return context.ResizeTensor(output, [input.Dims[0], dh, dw, filter.Dims[0]]);
         }
+        if (input.Type == TfLiteType.Float32 && filter.Type is TfLiteType.Int8 or TfLiteType.Int4 &&
+            ConvQd8.Applies(context, p, input, filter, bias, output, data.Groups))
+        {
+            data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
+                p.DilationWidthFactor, input.Dims[1], input.Dims[2], filter.Dims[1], filter.Dims[2], p.Padding, out int qh, out int qw);
+            data.Qd8 ??= new ConvQd8.Data();
+            ConvQd8.Prepare(p, filter, data.Groups, data.Qd8);
+            node.Temporaries = [];
+            return context.ResizeTensor(output, [input.Dims[0], qh, qw, filter.Dims[0]]);
+        }
+        data.Qd8?.Dispose();
+        data.Qd8 = null;
         if (input.Type == TfLiteType.Float32 && filter.Type is TfLiteType.Int8 or TfLiteType.Int4)
         {
             // Hybrid (dynamic-range quantized) convolution.
@@ -266,6 +281,11 @@ public static unsafe class ConvKernel
                 DepthwiseConvKernel.DepthwiseConvFloat(input, data.DwFilter!, bias, output, data.DwParams, data.Padding, data.DwMultiplier,
                     dmin, dmax, context.CpuBackendContext);
             }
+            return TfLiteStatus.Ok;
+        }
+        if (data.Qd8 != null)
+        {
+            ConvQd8.Eval(context, p, data.Padding, input, filter, bias!, output, data.Qd8);
             return TfLiteStatus.Ok;
         }
         if (input.Type == TfLiteType.Float32 && filter.Type != TfLiteType.Float32)

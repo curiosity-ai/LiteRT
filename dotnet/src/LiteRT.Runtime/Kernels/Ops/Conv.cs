@@ -183,7 +183,8 @@ public static unsafe class ConvKernel
             }
             data.Quant ??= new QuantConv.Data();
             QuantConv.Prepare(input, filter, bias, output, p, data.Groups, data.Quant,
-                !context.CpuBackendContext.ExactRequantization && !PackedDispatch.UnpackedFilter);
+                !context.CpuBackendContext.ExactRequantization && !PackedDispatch.UnpackedFilter,
+                ruy: !context.CpuBackendContext.ExactRequantization && PackedDispatch.UnpackedFilter);
             node.Temporaries = [];
             return TfLiteStatus.Ok;
         }

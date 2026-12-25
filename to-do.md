@@ -718,9 +718,18 @@ CPU: closing the XNNPACK gap (in progress)
       rest; `QuantDepthwise.Data.NeonChannels`, per-lane Requantize.Params without the half-away correction in the paired
       path). Goldens `xnn_q8_i8_dw_int4_*` (dm 1 / 2, 20 / 40 / 6 channels) and q_conv_int4 outputs 0 and 2 now match
       upstream's default path bit for bit.
-- [ ] Not delegated, builtin optimized arithmetic not reproduced: int8 CONV_2D with int4 filters goes through ruy,
-      whose x86 kernels round the second stage half up (seen on uint8 1x1 convolutions: SRDHM then a round-half-up
-      shift); the port's exact stage rounds it half away (reference_ops), so ties differ by one step.
+- [x] int8 CONV_2D with int4 filters (not delegated) requantizes like upstream's builtin optimized kernel (2026-12-25):
+      optimized_integer_ops::ConvPerChannel reaches ruy through cpu_backend_gemm, whose x86 kernels
+      (kernel_avx512.cc / kernel_avx2_fma.cc at the pinned ruy) compute t = ((acc << ls) · m + 2^30) >> 31 and a
+      half-up rounding shift (with an overflow value that the combined shift also gives), where reference_ops rounds
+      the second stage half away from zero. `RuyRequantEpilogue` (default mode; exact mode and grouped convolutions,
+      which run reference_integer_ops upstream, keep the reference stage), vectorized as one 64-bit shift
+      (`Requantize.ApplyRuy`). Goldens `xnn_q8_i8_conv_int4_*` (`make_xnn_q8_ops_golden.py`: 3x3, 1x1, stride 2,
+      power-of-two scales for many ties, a grouped one) match upstream's default path bit for bit (dropping the ruy
+      stage fails 3 of them); `RuyRequantTests` checks the vector path (wrapping left shifts, right shifts to 31, the
+      overflow branch) against the scalar one. [1,56,56,64] -> 64 int4 (us, before / after, upstream builtin): 3x3
+      T=1 837 / 829 (2910), T=4 344 / 265 (1193); 1x1 T=1 153 / 144 (355), T=4 46 / 41 (126).
+      Not covered: a single output pixel (cpu_backend_gemm's CustomGemv, NEON_2_SSE on x86).
 - [x] Hybrid TRANSPOSE_CONV (float input, int8 filter; 2026-12-25; was unsupported). Default mode, where the delegate
       takes it (VisitTransposeConvNode, dynamically_quantized: static output shape / filter / bias, int8 per-tensor or
       dimension-0 scales with zero points 0, an activation it can express, CalculateTransposeConvPaddings: VALID kernel

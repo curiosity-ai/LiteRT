@@ -8,7 +8,8 @@ uint8 lookup-table activations, which the port's default mode computes with XNNP
 - int8 / uint8 LOGISTIC, TANH and int8 ELU: 256-entry tables from XNNPACK's reference unary kernels (dequantize,
   the float function, x * (1 / s_out) + zp, nearbyint);
 - int8 -> int8 / uint8 -> uint8 QUANTIZE (requantization): the qs8 / qu8 vcvt micro-kernels (cases marked _nodel are
-  not delegated and record the builtin kernels).
+  not delegated and record the builtin kernels);
+- not delegated: int8 DEPTHWISE_CONV_2D / CONV_2D with int4 filters (builtin optimized kernels).
 
 Usage: make_xnn_q8_ops_golden.py <golden_dir> [name_filter]   (venv with ai-edge-litert, numpy)
 
@@ -124,6 +125,30 @@ def int4_dw_case(shape, k, stride, pad, act, sin, zin, sout, zout, mult=1):
     return build
 
 
+def int4_conv_case(shape, oc, k, stride, pad, act, sin, zin, sout, zout, groups=1, ws=None, bias=500):
+    # int8 CONV_2D with an int4 per-channel filter: the delegate rejects it, so upstream's default path is the builtin
+    # optimized kernel (optimized_integer_ops::ConvPerChannel: cpu_backend_gemm, i.e. ruy's requantization on x86;
+    # grouped convolutions run the reference kernel). Power-of-two scales make rounding ties common.
+    def build():
+        m = HandModel()
+        x = m.input("x", list(shape), np.int8, quant=(sin, zin))
+        wsc = (rng.random(oc) * 0.1 + 0.02).astype(np.float32) if ws is None else np.full(oc, ws, np.float32)
+        w = m.packed_const("w", rng.integers(-8, 8, (oc, k, k, shape[3] // groups)), "INT4", quant=(wsc, [0] * oc, 0))
+        b = m.const("b", rng.integers(-bias, bias + 1, oc).astype(np.int32), quant=(sin * wsc, [0] * oc, 0))
+        oh = -(-shape[1] // stride) if pad == "SAME" else (shape[1] - k) // stride + 1
+        ow = -(-shape[2] // stride) if pad == "SAME" else (shape[2] - k) // stride + 1
+        o = m.tensor("o", [shape[0], oh, ow, oc], np.int8, quant=(sout, zout))
+        opt = fb.Conv2DOptionsT()
+        opt.padding = getattr(fb.Padding, pad)
+        opt.strideH = opt.strideW = stride
+        opt.dilationHFactor = opt.dilationWFactor = 1
+        opt.fusedActivationFunction = getattr(A, act)
+        m.op("CONV_2D", [x, w, b], [o], "Conv2DOptions", opt)
+        m.output(o)
+        return m.build(), [(shape, np.int8)]
+    return build
+
+
 def unary_case(op, shape, dt, qin, qout):
     def build():
         m = HandModel()
@@ -217,6 +242,18 @@ CASES = {
     "i8_u8_requant_half_nodel": requant_case((3, 101), I8, U8, (0.05, 0), (0.1, 128)),
     "u8_i8_requant_half_nodel_all": requant_case((256,), U8, I8, (0.05, 128), (0.1, -5)),
     "i8_u8_requant_third_nodel_all": requant_case((256,), I8, U8, (0.03, 7), (0.09, 120)),
+    # int8 CONV_2D with int4 filters (not delegated: ruy's requantization), incl. power-of-two scales (rounding ties)
+    "i8_conv_int4_3x3_c24": int4_conv_case((1, 10, 10, 24), 20, 3, 1, "SAME", "NONE", 0.05, -2, 0.2, 3),
+    "i8_conv_int4_1x1_c40_relu": int4_conv_case((2, 7, 7, 40), 33, 1, 1, "SAME", "RELU", 0.03, 5, 0.1, -10),
+    "i8_conv_int4_s2_valid_relu6": int4_conv_case((1, 11, 11, 8), 16, 3, 2, "VALID", "RELU6", 0.04, 1, 0.05, -128),
+    "i8_conv_int4_pow2_ties": int4_conv_case((1, 9, 9, 16), 24, 3, 1, "SAME", "NONE", 2.0 ** -4, 3, 2.0 ** 2, -1,
+                                             ws=2.0 ** -3, bias=3000),
+    "i8_conv_int4_pow2_ties_1x1": int4_conv_case((1, 12, 12, 32), 17, 1, 1, "SAME", "NONE", 2.0 ** -3, -7, 2.0 ** 1, 2,
+                                                 ws=2.0 ** -2, bias=3000),
+    "i8_conv_int4_pow2_ties_up": int4_conv_case((1, 8, 8, 4), 8, 3, 1, "SAME", "NONE", 2.0 ** -1, 0, 2.0 ** -4, 0,
+                                                ws=2.0 ** -1, bias=10),
+    "i8_conv_int4_grouped_ties": int4_conv_case((1, 8, 8, 16), 8, 3, 1, "SAME", "NONE", 2.0 ** -4, 3, 2.0 ** 2, -1,
+                                                groups=2, ws=2.0 ** -3, bias=3000),
 }
 
 

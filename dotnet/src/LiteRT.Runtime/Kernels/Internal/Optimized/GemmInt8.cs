@@ -380,6 +380,65 @@ public unsafe struct UInt8RequantEpilogue : IInt8Epilogue
 }
 
 /// <summary>
+/// int8 output requantized the way ruy's x86 kernels do it (kernel_avx512.cc / kernel_avx2_fma.cc), which upstream's
+/// builtin optimized int8 kernels reach through cpu_backend_gemm: <c>a = acc &lt;&lt; max(shift, 0)</c> (wrapping), then
+/// <c>t = (a · m + 2^30) &gt;&gt; 31</c> in 64 bits, then a rounding right shift by max(−shift, 0), half up, that returns
+/// <c>2^(31 − rs)</c> when t + nudge would pass INT32_MAX; zero point, clamp. reference_ops' MultiplyByQuantizedMultiplier
+/// rounds the second stage half away from zero instead.
+/// </summary>
+public unsafe struct RuyRequantEpilogue : IInt8Epilogue
+{
+    public Int8OutputStage Stage;
+    public sbyte* C;
+    public int Ldc;
+
+    public readonly bool NeedsRowSums => false;
+
+    /// <summary>One value of ruy's fixed-point multiplier.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Multiply(int x, int multiplier, int shift)
+    {
+        int ls = Math.Max(shift, 0), rs = Math.Max(-shift, 0);
+        long t = ((long)unchecked(x << ls) * multiplier + (1L << 30)) >> 31;
+        if (rs > 0)
+        {
+            long nudge = 1L << (rs - 1);
+            t = t > 0x7fffffffL - nudge ? 1L << (31 - rs) : (t + nudge) >> rs;
+        }
+        return unchecked((int)t);
+    }
+
+    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
+    {
+        ref readonly var st = ref Stage;
+        if (Requantize.IsSupported && Avx512BW.VL.IsSupported && st.LeftShift != null)
+        {
+            var m32 = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(cols));
+            var bm = Avx512F.ConvertToVector128SByte(m32);
+            var bias = Avx512F.MaskLoad(st.EffectiveBias + n0, m32, Vector512<int>.Zero);
+            var q = Requantize.Prepare(Avx512F.MaskLoad(st.Multiplier + n0, m32, Vector512<int>.Zero),
+                Avx512F.MaskLoad(st.LeftShift + n0, m32, Vector512<int>.Zero), Avx512F.MaskLoad(st.RightShift + n0, m32, Vector512<int>.Zero));
+            var off = Vector512.Create(st.OutputOffset);
+            var mn = Vector512.Create(st.ActMin);
+            var mx = Vector512.Create(st.ActMax);
+            for (int r = 0; r < rows; r++)
+            {
+                var v = Requantize.ApplyRuy(Vector512.Load(acc + r * 16) + bias, in q) + off;
+                Avx512BW.VL.MaskStore(C + (long)(m0 + r) * Ldc + n0, bm, Avx512F.ConvertToVector128SByte(Vector512.Min(Vector512.Max(v, mn), mx)));
+            }
+            return;
+        }
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < cols; j++)
+            {
+                int n = n0 + j;
+                int v = Multiply(unchecked(acc[r * 16 + j] + st.EffectiveBias[n]), st.Multiplier[n], st.Shift[n]) + st.OutputOffset;
+                C[(long)(m0 + r) * Ldc + n] = (sbyte)Math.Min(Math.Max(v, st.ActMin), st.ActMax);
+            }
+    }
+}
+
+/// <summary>
 /// Raw int32 / float output of int8 BATCH_MATMUL: <c>v = acc + RowCoef·Σ_k Â[m, k] + EffectiveBias[n]</c>
 /// (the reference accumulator, see <see cref="UInt8RequantEpilogue"/>), stored as int32, or as
 /// <c>(float)(v · Scale)</c> in float32 / float16.

@@ -1637,6 +1637,8 @@ internal sealed unsafe class QuantGemmData : IDisposable
     public int RowCoef;
     /// <summary>uint8 FULLY_CONNECTED in exact mode: reference_ops::FullyConnected's double-scale rounding.</summary>
     public bool ReferenceUInt8;
+    /// <summary>int8 output requantized like ruy (<see cref="RuyRequantEpilogue"/>).</summary>
+    public bool Ruy;
 
     /// <summary>Packs uint8 weights as (w − 128) int8.</summary>
     public void PackUInt8(byte* w, int n, int k, int ldw)
@@ -1850,8 +1852,11 @@ internal static unsafe class QuantConv
         public void Dispose() { foreach (var g in Groups) g.Dispose(); }
     }
 
+    /// <param name="ruy">Default mode, int4 filters (not delegated): upstream's builtin optimized kernel,
+    /// optimized_integer_ops::ConvPerChannel, requantizes in ruy (cpu_backend_gemm on x86); grouped convolutions run
+    /// reference_integer_ops::ConvPerChannel there.</param>
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
-        TfLiteConvParams p, int groups, Data data, bool fastRequantization)
+        TfLiteConvParams p, int groups, Data data, bool fastRequantization, bool ruy = false)
     {
         bool u8 = input.Type == TfLiteType.UInt8;
         EnsureMsg((input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8) || (u8 && filter.Type == TfLiteType.UInt8),
@@ -1889,6 +1894,7 @@ internal static unsafe class QuantConv
             // Default mode: XNNPACK's qs8 / qc8w and qu8 "minmax-fp32" convolutions.
             gd.SetFastScale(fastRequantization, input, filter, output, g * cg, cg);
             if (fastRequantization) XnnActivationRangeQuantized(p.Activation, output, ref gd.ActMin, ref gd.ActMax);
+            gd.Ruy = ruy && !fastRequantization && groups == 1 && !u8;
         }
     }
 
@@ -1920,10 +1926,12 @@ internal static unsafe class QuantConv
                 {
                     var stage = gd.Stage(eb, m, s, ls, rs);
                     var u8epi = new UInt8RequantEpilogue { Stage = stage, RowCoef = gd.RowCoef, C = (byte*)outB, Ldc = outC };
+                    var ruyEpi = new RuyRequantEpilogue { Stage = stage, C = outB, Ldc = outC };
                     if (pointwise)
                     {
                         var src = new FlipA { Src = inB, LdSrc = inC, K = inC, Kp = kp, Xor = xor };
                         if (u8) GemmInt8.Run(rows, cg, in src, gd.Packed, in u8epi, ctx);
+                        else if (gd.Ruy) GemmInt8.Run(rows, cg, in src, gd.Packed, in ruyEpi, ctx);
                         else GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
                     }
                     else
@@ -1935,6 +1943,7 @@ internal static unsafe class QuantConv
                             PadH = pad.Height, PadW = pad.Width, OutW = outW, Kg = kg, Kp = kp, PadValue = padValue, Xor = xor,
                         };
                         if (u8) GemmInt8.Run(rows, cg, in src, gd.Packed, in u8epi, ctx);
+                        else if (gd.Ruy) GemmInt8.Run(rows, cg, in src, gd.Packed, in ruyEpi, ctx);
                         else GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
                     }
                 }

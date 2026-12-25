@@ -53,8 +53,13 @@ public static unsafe partial class TransposeConvKernel
         /// <summary>Default mode, delegated node: XNNPACK's qd8-f32-qc8w deconvolution; else transpose_conv.cc EvalHybrid.</summary>
         public bool XnnHybrid;
         public ScratchBuffer HybridInput, HybridAcc;
+        /// <summary>The integer paths' subconvolutions (TransposeConvSubConv.cs).</summary>
+        public SubConvPlan? SubConv;
+        public ScratchBuffer SubConvInput;
         public void Dispose()
         {
+            SubConv?.Dispose();
+            SubConvInput.Free();
             HybridInput.Free();
             HybridAcc.Free();
             PackedI8?.Dispose();
@@ -274,7 +279,11 @@ public static unsafe partial class TransposeConvKernel
                 {
                     Kind = ScatterEpilogue.Qd8, Acc = acc, Out = o + b * outImage, Inv = inv, Scales = sc, FBias = bd, Min = min, Max = max,
                 };
-                TransposeConvInt8Gemm(c, d, (sbyte*)q, w, IsConstantTensor(weights), 1, inH, inW, inC, outH, outW, outC, fh, fw, -zp, p, epi, 0);
+                if (ForceReference)
+                    TransposeConvInt8Gemm(c, d, (sbyte*)q, w, IsConstantTensor(weights), 1, inH, inW, inC, outH, outW, outC, fh, fw, -zp, p, epi, 0);
+                else
+                    TransposeConvInt8SubConv(c, d, (sbyte*)q, w, IsConstantTensor(weights), 1, inH, inW, inC, outH, outW, outC, fh, fw, -zp, p,
+                        in epi, 0);
             }
             return;
         }
@@ -345,7 +354,8 @@ public static unsafe partial class TransposeConvKernel
     [ThreadStatic] internal static bool ForceReference;
 
     /// <summary>
-    /// int8 TransposeConvV2 (optimized_integer_ops): per-pixel tap sums Σ_ic (x + input_offset)·w from
+    /// The input-pixel GEMM path (int8 with AMX at one thread, and the hybrid XNNPACK-style kernel under
+    /// ForceReference; see TransposeConvSubConv.cs for the default): int8 TransposeConvV2 (optimized_integer_ops): per-pixel tap sums Σ_ic (x + input_offset)·w from
     /// <see cref="Internal.Optimized.GemmInt8"/> (exact int32), scatter-added (integer addition: any order gives
     /// the reference int32 accumulator bit for bit).
     /// </summary>
@@ -405,11 +415,21 @@ public static unsafe partial class TransposeConvKernel
                 Out = output.Data, IBias = bias != null ? (int*)bias.Data : null, OutOff = outOff, ActMin = d.ActMin, ActMax = d.ActMax,
                 Scales = fs, Mult = mult, Shift = shift, NeonChannels = outC / 8 * 8,
             };
-            if (!ForceReference)
+            // Port note: with AMX at one thread the input-pixel GEMM (K = input channels, N = taps x output channels: wide
+            // AMX tiles) plus the scatter is faster for int8 than the subconvolutions (N = output channels per phase):
+            // [1,32,32,64] -> 32, 3x3 stride 2: 185 vs 202 us; elsewhere the subconvolutions win (no AMX: 229 -> 222 us
+            // at T=1, 70 -> 60 at T=4; AMX T=4: 65 -> 60).
+            if (!ForceReference && Internal.Optimized.AmxInt8.IsSupported && c.CpuBackendContext.EffectiveNumThreads == 1)
             {
                 epi.Acc = d.HybridAcc.Get<int>(Math.Max(outImage, 1));
                 TransposeConvInt8Gemm(c, d, x, w, IsConstantTensor(weights), batches, inH, inW, inC, outH, outW, outC, fh, fw, inOff, p,
                     epi, outImage);
+                return;
+            }
+            if (!ForceReference)
+            {
+                TransposeConvInt8SubConv(c, d, x, w, IsConstantTensor(weights), batches, inH, inW, inC, outH, outW, outC, fh, fw, inOff, p,
+                    in epi, outImage);
                 return;
             }
             // reference_integer_ops::TransposeConv (int8, per-channel): int32 scatter, then requantize.

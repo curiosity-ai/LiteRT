@@ -878,8 +878,26 @@ CPU: closing the XNNPACK gap (in progress)
         Exact mode only (default mode unchanged), Sapphire Rapids, median us, before (FMA kernels, not faithful) ->
         after: f_nasnet_mobile T=1 23130 -> 45575, T=4 9625 -> 24933; f_resnet50 15852 -> 20916, 3484 -> 7745;
         f_densenet121 6226 -> 14765, 3495 -> 7369.
-- [ ] TRANSPOSE_CONV at T=1: int8 / hybrid ~15-25% behind XNNPACK (its deconvolution is a subconvolution IGEMM
-      without the [in_pixels, taps · oc] int32 col buffer the port writes and re-reads).
+- [x] Integer TRANSPOSE_CONV as subconvolutions (2026-12-25, `Kernels/Ops/TransposeConvSubConv.cs`; int8 in both modes
+      and the dynamically quantized hybrid path of default mode): output pixels with the same (y + pad) mod stride_h,
+      (x + pad) mod stride_w take their taps from one sub-kernel (ky ≡ (y + pad) mod stride_h, kx likewise), so each
+      phase is one GemmInt8 of its output pixels × (ky, kx descending, ic) against the packed sub-kernel, its epilogue
+      (`SubConvEpilogue`: the fp32 / fixed-point int8 requantizations and qd8's fma) writing the output directly; no
+      [in_pixels, taps · oc] int32 col buffer, no scatter. A rows are copies of input rows: the images are padded once
+      per call with the zero point ((x + 128) form, margins from the taps' reach), so a tap row of nx taps is nx
+      adjacent input pixels; phases without taps (stride > kernel) get the epilogue of zero sums. Integer sums, so
+      bit-identical to the reference kernel (exact mode) and to XNNPACK (default): the int8 / qd8 goldens and
+      `SimdTierTests.Int8TransposeConvGemmMatchesReference` / `TransposeConvThreadedScatterMatchesReference` (the
+      reference scatter vs the subconvolutions at 4 threads) pass on every tier. All phases share one dispatch of
+      bands of output rows (by phase, threads wrote the same cache lines: T=4 int8 76 -> 98 us), and the padded copy
+      is built in parallel (serially it cost ~20 us at T=4). Port note: with AMX at one thread the old input-pixel
+      GEMM (N = taps · oc: wide AMX tiles) plus scatter stays faster for int8 (185 vs 202 us) and is kept there; the
+      hybrid path keeps it for ForceReference. [1,32,32,64] -> 32, 3x3 stride 2, Sapphire Rapids host, medians of 5
+      interleaved runs (XNNPACK in brackets, it does not use AMX here): T=1 int8 197 -> 191 (639, same path), hybrid
+      268 -> 213 (643); T=4 int8 76 -> 70 (236), hybrid 86 -> 86 (251); without AMX (LITERT_DISABLE_AMX=1, the VNNI
+      kernels a Cascade Lake host runs): T=1 int8 239 -> 226, hybrid 284 -> 236; T=4 int8 73 -> 70, hybrid 95 -> 82.
+      On this host the port is ~3x ahead of XNNPACK at both thread counts (the 15-25% gap was measured on Cascade
+      Lake, not re-measurable here).
 - [x] XNNPACK's requantizing QUANTIZE (2026-12-25): int8 -> int8 and uint8 -> uint8 with per-tensor quantization and
       s_in / s_out (float) in [2^-8, 2^7] (VisitUnaryNode; mixed int8 <-> uint8 and other ratios stay builtin, checked not
       delegated) run by default as xnn_unary_convert's qs8 / qu8 vcvt micro-kernel: xnn_init_qs8_cvt_scalar_params'

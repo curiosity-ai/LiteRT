@@ -311,10 +311,24 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       shape_specialization_utils_test.cc but AppendCopiesQuantization (the port's signature types carry no
       quantization), litert_compiled_model_shape_specialization_test.cc but NewSignatureMustBeSelected (no
       RuntimeOptions::SetSelectedSignatures) and RejectsModelCompiledForNpu, and the compiler options' argument checks.
-- [ ] `Model` types of dynamic dimensions: the port reports a tensor's flatbuffer shape (1), upstream's LiteRtTensorT
-      layout the shape signature (-1); LiteRT-LM's port reads these types, so changing it needs a pass there. Also the
-      port lists signature inputs in SignatureDef order, upstream (judging by shape_specialization_utils_test.cc's
-      "input 0 is x" on magic_number_composite.tflite) in another order: check against LiteRtSignatureT.
+- [x] `Model` / `Signature` fidelity (2026-12-25, model_load.cc UnpackSignatures, flatbuffer_tools.cc AsDynamicShape):
+      a signature's inputs / outputs are its subgraph's, in the subgraph's order (not the SignatureDef's), named by their
+      SignatureDef alias or, when it does not list them (or gives an empty name), by the tensor's name; its checks
+      (subgraph index, more names than subgraph tensors, tensor indices) throw InvalidArgument / InvalidFlatbuffer. A
+      ranked tensor (`has_rank`) with a dynamic dimension reports its shape signature (-1), others the flatbuffer shape.
+      New `Model.GetSignatureKeys` / `GetSignatureInputNames` / `GetSignatureOutputNames`, `Get{Input,Output}TensorType
+      (signature key, name)`; by-name lookups fall back to the graph tensor names, with upstream's messages.
+      `SignatureRunner` now follows tflite's: `InputNames` / `OutputNames` are the SignatureDef's sorted names
+      (input_names()), `SubgraphInputNames` / `SubgraphOutputNames` (subgraph_input_names()) and the index accessors /
+      counts the subgraph's order; CompiledModel's index-based APIs (Create*Buffers, buffer requirements, tensor types,
+      Run, ResizeInputTensor) follow it like compiled_model.cc, and its name-based ones resolve names against the model's
+      signature (FindInputIndex), then tensor names. Public API behaviour change: index order of signatures whose
+      SignatureDef order differs from the subgraph's, `SignatureRunner.InputNames` order, -1 in `Model` layouts.
+      Tests (`ModelSignatureTests`): litert_model_test.cc's SimpleModelSignature / CcSignatureTest Basic + Lookup,
+      model_file_test.cc's ReverseSignature / RejectsInvalidSignatureTensorIndex, edited models from
+      `tools/golden/make_signature_test_models.py` (partial SignatureDef, invalid indices, no has_rank).
+      Remaining deviation: `CompiledModel.Get{Input,Output}TensorType` report the interpreter's current shapes, upstream
+      the model's type (-1 for a dynamic dimension even after a resize).
 - [ ] RuntimeOptions (`SetSelectedSignatures`) and the other CompilerOptions (input-shape refinements)
 - [x] XNNPACK's native lowering of the `odml.rms_norm` and `odml.swiglu` composites (2026-12-24,
       `Kernels/Ops/OdmlComposites.cs`, port of xnnpack_delegate.cc's VisitRmsNormCompositeNode / VisitSwigluCompositeNode):

@@ -5,8 +5,7 @@
 // Not ported: AppendCopiesQuantization (the port's signature types carry no quantization parameters; the interpreter's
 // tensors keep them), NewSignatureMustBeSelected (no RuntimeOptions::SetSelectedSignatures in the port) and
 // RejectsModelCompiledForNpu (no NPU-compiled model support). Upstream's in-memory edits of a tensor's layout are
-// writes to the model's flatbuffer here, and "a subgraph of its own" becomes "types of its own". The port's signatures
-// list their inputs in SignatureDef order (magic_number_composite's "scale" before "x"), so inputs are found by name.
+// writes to the model's flatbuffer here, and "a subgraph of its own" becomes "types of its own".
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using LiteRT.Runtime;
@@ -314,7 +313,9 @@ public sealed class ShapeSpecializationTests
     {
         var model = CompositeModel();
         var signature = model.GetSignature("serving_default");
-        int x = signature.Inputs.First(i => i.Name == "x").Index;
+        // Input 0 is "x": signature inputs are in the subgraph's order.
+        Assert.Equal("x", signature.InputNames[0]);
+        int x = signature.Inputs[0].Index;
         var shape = model.FlatBuffer.Model.Subgraphs[signature.SubgraphIndex].Tensors[x].Shape;
         Unsafe.AsRef(in MemoryMarshal.GetReference(shape)) = dim;
         Assert.Equal(dim, Dims(model, signature, x)[0]);
@@ -565,13 +566,9 @@ public sealed class ShapeSpecializationTests
         var outputShapes = SignatureShapes(compiled, "batch_2", inputs: false);
         Assert.Single(outputShapes);
         Assert.Equal([2, 128, 4], outputShapes[0].Dims);
-        // Port note: the port's Model types report a tensor's flatbuffer shape (1 for a dynamic dimension), upstream's
-        // the layout (-1): the source's layout is checked on the flatbuffer.
         var sourceShapes = SignatureShapes(compiled, "serving_default", inputs: true);
         Assert.Equal(2, sourceShapes.Count);
-        Assert.NotEqual(shapes[0].Dims, sourceShapes[0].Dims);
-        var source = compiled.Model.GetSignature("serving_default");
-        Assert.Equal([-1, 128, 4], Dims(compiled.Model, source, source.Inputs[0].Index).ToArray());
+        Assert.Equal([-1, 128, 4], sourceShapes[0].Dims);
 
         // Both inputs are filled alike, so the output is twice the input.
         var inputs = compiled.CreateInputBuffers("batch_2");

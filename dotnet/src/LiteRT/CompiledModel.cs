@@ -245,8 +245,7 @@ public sealed unsafe class CompiledModel : IDisposable
     public RankedTensorType GetInputTensorType(int signatureIndex, int inputIndex) => TypeOf(Runner(signatureIndex).InputTensor(inputIndex));
     public RankedTensorType GetOutputTensorType(int signatureIndex, int outputIndex) => TypeOf(Runner(signatureIndex).OutputTensor(outputIndex));
 
-    public RankedTensorType GetInputTensorType(string inputName, int signatureIndex = 0) =>
-        TypeOf(Runner(signatureIndex).InputTensor(inputName) ?? throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Input '{inputName}' not found."));
+    public RankedTensorType GetInputTensorType(string inputName, int signatureIndex = 0) => TypeOf(NamedInput(signatureIndex, inputName));
 
     /// <summary>Port of <c>CompiledModel::GetSignatureKeys</c>: the keys of the model's signatures, in order.</summary>
     public IReadOnlyList<string> GetSignatureKeys() => _model.Signatures.Select(s => s.Key).ToArray();
@@ -273,13 +272,29 @@ public sealed unsafe class CompiledModel : IDisposable
         return Enumerable.Range(0, r.OutputCount).Select(i => TensorBuffer.CreateManaged(TypeOf(r.OutputTensor(i)))).ToArray();
     }
 
-    private TfLiteTensor NamedInput(string signatureKey, string inputName) =>
-        Runner(_model.GetSignatureIndex(signatureKey)).InputTensor(inputName)
-        ?? throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Input '{inputName}' not found in signature '{signatureKey}'.");
+    private TfLiteTensor NamedInput(string signatureKey, string inputName) => NamedInput(_model.GetSignatureIndex(signatureKey), inputName);
 
-    private TfLiteTensor NamedOutput(string signatureKey, string outputName) =>
-        Runner(_model.GetSignatureIndex(signatureKey)).OutputTensor(outputName)
-        ?? throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Output '{outputName}' not found in signature '{signatureKey}'.");
+    private TfLiteTensor NamedOutput(string signatureKey, string outputName) => NamedOutput(_model.GetSignatureIndex(signatureKey), outputName);
+
+    /// <summary>The input named <paramref name="inputName"/> by the model's signature (CompiledModel::GetInputTensorType
+    /// by name: the signature names first, then the graph tensor names).</summary>
+    private TfLiteTensor NamedInput(int signatureIndex, string inputName)
+    {
+        var r = Runner(signatureIndex);
+        var names = ModelSignature(signatureIndex).InputNames;
+        for (int i = 0; i < names.Count; i++) if (names[i] == inputName) return r.InputTensor(i);
+        for (int i = 0; i < r.InputCount; i++) if (r.InputTensor(i).Name == inputName) return r.InputTensor(i);
+        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Input '{inputName}' not found in signature '{r.SignatureKey}'.");
+    }
+
+    private TfLiteTensor NamedOutput(int signatureIndex, string outputName)
+    {
+        var r = Runner(signatureIndex);
+        var names = ModelSignature(signatureIndex).OutputNames;
+        for (int i = 0; i < names.Count; i++) if (names[i] == outputName) return r.OutputTensor(i);
+        for (int i = 0; i < r.OutputCount; i++) if (r.OutputTensor(i).Name == outputName) return r.OutputTensor(i);
+        throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Output '{outputName}' not found in signature '{r.SignatureKey}'.");
+    }
 
     /// <summary>Port of <c>CompiledModel::GetInputTensorType(signature_key, input_name)</c>.</summary>
     public RankedTensorType GetInputTensorType(string signatureKey, string inputName)
@@ -308,11 +323,11 @@ public sealed unsafe class CompiledModel : IDisposable
     public void ResizeInputTensor(int signatureIndex, int inputIndex, ReadOnlySpan<int> dims)
     {
         var r = Runner(signatureIndex);
-        var name = r.InputNames[inputIndex];
+        if ((uint)inputIndex >= (uint)r.InputCount) throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, "Input index out of range");
         // Bound buffers may be too small for the new shapes: park them in (unbounded) staging memory
         // until the next Run binds buffers of the right size.
         foreach (var key in _bound.Keys.Where(k => k.Item1 == r.Subgraph).ToList()) MoveToStaging(key.Item1, key.Item2);
-        Check(r.ResizeInputTensor(name, dims), "ResizeInputTensor");
+        Check(r.Subgraph.ResizeInputTensor(r.InputTensorIndex(inputIndex), dims), "ResizeInputTensor");
         _needsAllocate = true;
     }
 
@@ -413,7 +428,7 @@ public sealed unsafe class CompiledModel : IDisposable
         Requirements(Runner(signatureIndex).InputTensor(inputIndex));
 
     public TensorBufferRequirements GetInputBufferRequirements(int signatureIndex, string inputName) =>
-        GetInputBufferRequirements(signatureIndex, IndexOf(Runner(signatureIndex).InputNames, inputName, "input"));
+        GetInputBufferRequirements(signatureIndex, FindInputIndex(signatureIndex, inputName));
 
     /// <summary>Port of <c>CompiledModel::GetInputBufferRequirements(signature_key, input_name)</c>.</summary>
     public TensorBufferRequirements GetInputBufferRequirements(string signatureKey, string inputName) =>
@@ -428,7 +443,7 @@ public sealed unsafe class CompiledModel : IDisposable
         Requirements(Runner(signatureIndex).OutputTensor(outputIndex));
 
     public TensorBufferRequirements GetOutputBufferRequirements(int signatureIndex, string outputName) =>
-        GetOutputBufferRequirements(signatureIndex, IndexOf(Runner(signatureIndex).OutputNames, outputName, "output"));
+        GetOutputBufferRequirements(signatureIndex, FindOutputIndex(signatureIndex, outputName));
 
     public TensorBufferRequirements GetOutputBufferRequirements(int outputIndex) => GetOutputBufferRequirements(0, outputIndex);
 
@@ -444,6 +459,20 @@ public sealed unsafe class CompiledModel : IDisposable
             ? TensorBufferRequirements.Create([TensorBufferType.HostMemory, TensorBufferType.OpenClBuffer], t.Bytes)
             : TensorBufferRequirements.Create([TensorBufferType.HostMemory], t.Bytes);
 
+    /// <summary>Port of <c>CompiledModel::FindInputIndex</c>: the index of the model signature's input named
+    /// <paramref name="inputName"/> (the model's signatures list the subgraph's inputs in order, like the runner's
+    /// indices).</summary>
+    private int FindInputIndex(int signatureIndex, string inputName) =>
+        IndexOf(ModelSignature(signatureIndex).InputNames, inputName, "input");
+
+    /// <summary>Port of <c>CompiledModel::FindOutputIndex</c>.</summary>
+    private int FindOutputIndex(int signatureIndex, string outputName) =>
+        IndexOf(ModelSignature(signatureIndex).OutputNames, outputName, "output");
+
+    private Signature ModelSignature(int signatureIndex) =>
+        (uint)signatureIndex < (uint)_model.NumSignatures ? _model.GetSignature(signatureIndex)
+            : throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, $"Signature index {signatureIndex} out of range.");
+
     private static int IndexOf(IReadOnlyList<string> names, string name, string what)
     {
         for (int i = 0; i < names.Count; i++) if (names[i] == name) return i;
@@ -458,21 +487,22 @@ public sealed unsafe class CompiledModel : IDisposable
     {
         int si = _model.GetSignatureIndex(signatureKey);
         var r = Runner(si);
+        var signature = _model.GetSignature(si);
         // Port note: the ordered lists are cached per signature so a decode loop's Run does not allocate; they are
         // cleared afterwards so the model does not keep the caller's buffers alive.
         _namedRunLists ??= new (TensorBuffer[], TensorBuffer[])[_model.NumSignatures];
         ref var lists = ref _namedRunLists[si];
         if (lists.Item1 == null)
-            lists = (new TensorBuffer[r.InputNames.Count], new TensorBuffer[r.OutputNames.Count]);
+            lists = (new TensorBuffer[r.InputCount], new TensorBuffer[r.OutputCount]);
         var (ins, outs) = lists;
         try
         {
             for (int i = 0; i < ins.Length; i++)
-                ins[i] = inputs.TryGetValue(r.InputNames[i], out var b) ? b
-                    : throw new LiteRtException(LiteRtStatus.ErrorMissingInputTensor, $"Missing input '{r.InputNames[i]}'.");
+                ins[i] = inputs.TryGetValue(signature.InputNames[i], out var b) ? b
+                    : throw new LiteRtException(LiteRtStatus.ErrorMissingInputTensor, $"Missing input '{signature.InputNames[i]}'.");
             for (int i = 0; i < outs.Length; i++)
-                outs[i] = outputs.TryGetValue(r.OutputNames[i], out var b) ? b
-                    : throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Missing output '{r.OutputNames[i]}'.");
+                outs[i] = outputs.TryGetValue(signature.OutputNames[i], out var b) ? b
+                    : throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Missing output '{signature.OutputNames[i]}'.");
             Run(si, ins, outs);
         }
         finally

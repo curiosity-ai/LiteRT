@@ -101,6 +101,23 @@ public class GoldenTests(ITestOutputHelper output)
         RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: bitExact, xnnSlack: slack);
     }
 
+    public static IEnumerable<object[]> XnnQuantizedCases() =>
+        Cases().Where(c => ((string)c[0]).StartsWith("xnn_q8_", StringComparison.Ordinal)
+                           || (string)c[0] is "q_mean_spatial" or "q_add_mul_mean" or "q_leaky_relu" or "q_transpose_conv");
+
+    /// <summary>
+    /// Quantized kernels whose default mode is XNNPACK's integer arithmetic (int8 / uint8 MEAN and SUM, LEAKY_RELU, int8
+    /// TRANSPOSE_CONV)
+    /// match upstream's default CPU path bit for bit (the same integers on every ISA).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(XnnQuantizedCases))]
+    public void XnnpackQuantizedKernelsAreBitExact(string name)
+    {
+        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: true);
+        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: true);
+    }
+
     public static IEnumerable<object[]> ExactF32Cases() =>
         Cases().Where(c => ((string)c[0]).StartsWith("exact_f32_", StringComparison.Ordinal));
 
@@ -188,10 +205,12 @@ public class GoldenTests(ITestOutputHelper output)
                 if (bitExact)
                 {
                     var got = actual.AsBytes().ToArray();
+                    Assert.Equal(want.Data.Length, got.Length);
+                    int es = want.Count > 0 ? (int)(got.Length / want.Count) : 1;
                     long bad = 0;
-                    for (int i = 0; i < got.Length; i += 4)
-                        if (BitConverter.ToInt32(got, i) != BitConverter.ToInt32(want.Data, i)) bad++;
-                    Assert.True(bad == 0, $"{name} output {o}: {bad} of {got.Length / 4} values differ from XNNPACK");
+                    for (int i = 0; i < got.Length; i += es)
+                        if (!got.AsSpan(i, es).SequenceEqual(want.Data.AsSpan(i, es))) bad++;
+                    Assert.True(bad == 0, $"{name} output {o}: {bad} of {got.Length / es} values differ from XNNPACK");
                     continue;
                 }
                 double slackTol = 0;

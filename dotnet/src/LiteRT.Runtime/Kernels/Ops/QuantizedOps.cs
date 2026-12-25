@@ -2644,6 +2644,137 @@ internal static unsafe class QuantMean
     [ThreadStatic] private static int[]? _tempSum;
 
     /// <summary>
+    /// XNNPACK's qs8 / qu8 MEAN / SUM output stage (src/operators/reduce-nd.c with the qs8 / qu8 rsum configs,
+    /// xnn_init_qs8_reduce_scalar_params / xnn_update_qs8_reduce_scalar_params, and the reference int32 -> qs8 / qu8
+    /// convert of src/reference/unary-elementwise.cc): the sum of the raw values times
+    /// scale = (s_in / s_out) · (1 / N) plus y_zp = zp_out − (N · zp_in) · scale, rounded half to even
+    /// (nearbyint) and clamped. Port note: the XNNPACK delegate takes int8 / uint8 MEAN and SUM (VisitReduceNode),
+    /// so this is the default-mode stage; exact mode keeps reference_ops::QuantizedMeanOrSum.
+    /// </summary>
+    public readonly struct XnnStage
+    {
+        public readonly float Scale, ZeroPoint;
+
+        public XnnStage(TfLiteTensor input, TfLiteTensor output, long n, bool computeSum)
+        {
+            float s = input.Params.Scale / output.Params.Scale;
+            Scale = s * (computeSum ? 1.0f : 1.0f / n);
+            ZeroPoint = output.Params.ZeroPoint - (int)n * (float)input.Params.ZeroPoint * Scale;
+        }
+    }
+
+    /// <summary>
+    /// The builtin kGenericOptimized MEAN of a keep_dims 4-D int8 / uint8 input over axes {1, 2} (reduce.cc EvalMean ->
+    /// optimized_integer_ops::Mean / optimized_ops::Mean, scalar loop): raw sums, MultiplyByQuantizedMultiplier with
+    /// QuantizeMultiplier(s_in / (H·W · s_out)), plus bias = zp_out − (int)(zp_in · s_in / s_out ± 0.5f), all in float.
+    /// Returns false for other shapes (they take reference_ops::QuantizedMeanOrSum).
+    /// </summary>
+    /// <remarks>
+    /// Port note: upstream's x86 builds (SSE4.1) compile the NEON path through NEON_2_SSE: 16 channels at a time from
+    /// each task's first channel go through MultiplyByQuantizedMultiplier4Rows (vqrdmulh, then vrshl: both round half
+    /// up), the rest through the scalar MultiplyByQuantizedMultiplier (half away from zero). The depth split across
+    /// min(depth / 8, threads) tasks decides which channels take which, so it is reproduced too.
+    /// </remarks>
+    public static bool TryMean4D(TfLiteTensor input, TfLiteTensor output, List<int> axes, bool keepDims, int threads)
+    {
+        if (!keepDims || input.Dims.Length != 4 || axes.Count != 2 || !(axes.Contains(1) && axes.Contains(2))) return false;
+        if (!(input.Type is TfLiteType.Int8 or TfLiteType.UInt8) || output.Type != input.Type) return false;
+        int batches = input.Dims[0], h = input.Dims[1], w = input.Dims[2], depth = input.Dims[3];
+        float numElementsInAxis = w * h;
+        float temp = input.Params.ZeroPoint * input.Params.Scale / output.Params.Scale;
+        temp = temp > 0 ? temp + 0.5f : temp - 0.5f;
+        int bias = output.Params.ZeroPoint - (int)temp;
+        float realScale = input.Params.Scale / (numElementsInAxis * output.Params.Scale);
+        QuantizeMultiplier(realScale, out int multiplier, out int shift);
+        var (kMin, kMax) = QuantRange.Of(output.Type);
+        bool i8 = input.Type == TfLiteType.Int8;
+        int taskCount = Math.Max(depth / 8, 1);
+        taskCount = Math.Min(taskCount, Math.Max(threads, 1));
+        int depthStart = 0;
+        for (int t = 0; t < taskCount; t++)
+        {
+            int depthEnd = depthStart + (depth - depthStart) / (taskCount - t);
+            for (int b = 0; b < batches; b++)
+                for (int d = depthStart; d < depthEnd; d++)
+                {
+                    int acc = 0;
+                    long baseIdx = (long)b * h * w * depth + d;
+                    for (long i = 0; i < (long)h * w; i++)
+                        acc += i8 ? ((sbyte*)input.Data)[baseIdx + i * depth] : input.Data[baseIdx + i * depth];
+                    // NEON blocks of 16 from the task's first channel.
+                    bool neon = d - depthStart < (depthEnd - depthStart) / 16 * 16;
+                    acc = (neon ? MultiplyByQuantizedMultiplierNeon(acc, multiplier, shift) : MultiplyByQuantizedMultiplier(acc, multiplier, shift)) + bias;
+                    acc = Math.Min(Math.Max(acc, kMin), kMax);
+                    if (i8) ((sbyte*)output.Data)[(long)b * depth + d] = (sbyte)acc;
+                    else output.Data[(long)b * depth + d] = (byte)acc;
+                }
+            depthStart = depthEnd;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// One lane of upstream's NEON requantization as x86 builds run it through NEON_2_SSE (MultiplyByQuantizedMultiplier4Rows
+    /// and optimized_ops::Quantize, double rounding): vrshl(vqrdmulh(x &lt;&lt; ls, m), rs), both rounding half up.
+    /// </summary>
+    internal static int MultiplyByQuantizedMultiplierNeon(int x, int multiplier, int shift)
+    {
+        int ls = Math.Max(shift, 0), rs = -Math.Min(shift, 0);
+        long v = (long)unchecked(x << ls) * multiplier;
+        // vqrdmulh: (2 · a · b + 2^31) >> 32, saturating (only for a = b = int.MinValue).
+        long hi = (2 * v + (1L << 31)) >> 32;
+        int r = (int)Math.Min(hi, int.MaxValue);
+        if (rs == 0) return r;
+        // vrshl by a negative shift: rounding (half up) arithmetic shift right.
+        return (int)(((long)r + (1L << (rs - 1))) >> rs);
+    }
+
+    /// <summary>
+    /// The builtin kGenericOptimized SUM stage (reduce.cc EvalSum -> optimized_ops::QuantizedMeanOrSum with
+    /// compute_sum): <c>TfLiteRound(sum · scale + bias) + zp_out</c>, scale = s_in / s_out and
+    /// bias = −zp_in · scale · N in float, rounded half away from zero (uint8; see the port note in Eval).
+    /// </summary>
+    private static void OptimizedSumRequantize(int* ts, TfLiteTensor input, TfLiteTensor output, long o0, long o1, long n, int kMin, int kMax)
+    {
+        float scale = input.Params.Scale / output.Params.Scale;
+        float bias = -input.Params.ZeroPoint * scale * n;
+        int zp = output.Params.ZeroPoint;
+        for (long o = o0; o < o1; o++)
+        {
+            int v = (int)MathF.Round(ts[o] * scale + bias, MidpointRounding.AwayFromZero) + zp;
+            QuantizeKernel.Store(output, o, Math.Min(Math.Max(v, kMin), kMax));
+        }
+    }
+
+    /// <summary>Applies <see cref="XnnStage"/> to the int32 sums [o0, o1): int8 or uint8 output.</summary>
+    private static void XnnRequantize(int* ts, TfLiteTensor output, long o0, long o1, in XnnStage st, int kMin, int kMax)
+    {
+        float scale = st.Scale, zp = st.ZeroPoint, lo = kMin, hi = kMax;
+        long o = o0;
+        if (Simd512.IsSupported)
+        {
+            var vs = Vector512.Create(scale);
+            var vz = Vector512.Create(zp);
+            var vlo = Vector512.Create(lo);
+            var vhi = Vector512.Create(hi);
+            for (; o <= o1 - 16; o += 16)
+            {
+                // Separate multiply and add (the reference kernel is not contracted); vcvtps2dq rounds half to even.
+                var v = Vector512.ConvertToSingle(Vector512.Load(ts + o)) * vs + vz;
+                var q = Avx512F.ConvertToVector512Int32(Avx512F.Min(Avx512F.Max(v, vlo), vhi));
+                if (output.Type == TfLiteType.Int8) Avx512F.ConvertToVector128SByte(q).Store((sbyte*)output.Data + o);
+                else Avx512F.ConvertToVector128Byte(q).Store((byte*)output.Data + o);
+            }
+        }
+        for (; o < o1; o++)
+        {
+            float v = MathF.Round((float)ts[o] * scale + zp, MidpointRounding.ToEven);
+            v = MathF.Min(MathF.Max(v, lo), hi);
+            QuantizeKernel.Store(output, o, (int)v);
+        }
+    }
+
+    /// <summary>
     /// Sum pass when the reduced axes form one contiguous block: the input is [outer, R, inner] and the
     /// int32 sums are accumulated with SIMD across `inner` (same integer sums as ReduceSumImpl).
     /// </summary>
@@ -2826,7 +2957,7 @@ internal static unsafe class QuantMean
     /// elements) went 2 -> 5 us, its 48x48x32 and 24x24x144 ones (74-83K) 12 -> 4 us.
     /// </summary>
     private static bool TryEvalRowsParallel(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier,
-        int outputShift, bool computeSum, CpuBackendContext ctx)
+        int outputShift, bool computeSum, bool xnnpack, CpuBackendContext ctx)
     {
         int threads = ctx.EffectiveNumThreads;
         // AVX-512 only (SumColumns' vector path; its scalar column loop is slower than the serial kernel).
@@ -2874,18 +3005,23 @@ internal static unsafe class QuantMean
                     for (; c <= inner - 16; c += 16) (Vector512.Load(part + c) + Vector512.Load(src + c)).Store(part + c);
                 for (; c < inner; c++) part[c] += src[c];
             }
-            RequantizeInt8(part, (sbyte*)output.Data, 0, inner, mult, sh, input.Params.ZeroPoint, r, output.Params.ZeroPoint, kMin, kMax);
+            if (xnnpack) XnnRequantize(part, output, 0, inner, new XnnStage(input, output, r, computeSum), kMin, kMax);
+            else if (computeSum && input.Type == TfLiteType.UInt8) OptimizedSumRequantize(part, input, output, 0, inner, r, kMin, kMax);
+            else RequantizeInt8(part, (sbyte*)output.Data, 0, inner, mult, sh, input.Params.ZeroPoint, r, output.Params.ZeroPoint, kMin, kMax);
         }
         return true;
     }
 
-    /// <summary>Port of reference_ops::QuantizedMeanOrSum (compute_sum=false).</summary>
+    /// <summary>
+    /// Port of reference_ops::QuantizedMeanOrSum (compute_sum=false); with <paramref name="xnnpack"/> (int8 / uint8,
+    /// the default mode) the sums go through XNNPACK's stage (<see cref="XnnStage"/>) instead.
+    /// </summary>
     public static void Eval(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier, int outputShift,
-        bool computeSum = false, CpuBackendContext? ctx = null)
+        bool computeSum = false, CpuBackendContext? ctx = null, bool xnnpack = false)
     {
         var (kMin, kMax) = QuantRange.Of(output.Type);
         long numOutputs = output.NumElements;
-        if (ctx != null && !DisableParallel && TryEvalRowsParallel(input, output, axes, outputMultiplier, outputShift, computeSum, ctx)) return;
+        if (ctx != null && !DisableParallel && TryEvalRowsParallel(input, output, axes, outputMultiplier, outputShift, computeSum, xnnpack, ctx)) return;
         if (_tempSum == null || _tempSum.Length < Math.Max(numOutputs, 1)) _tempSum = new int[Math.Max(numOutputs, 1)];
         var tempSum = _tempSum;
         Array.Clear(tempSum, 0, (int)Math.Max(numOutputs, 1));
@@ -2924,6 +3060,16 @@ internal static unsafe class QuantMean
         long numElementsInAxis = 1;
         foreach (int a in axes) numElementsInAxis *= input.Dims[a];
         if (numElementsInAxis == 0) return;
+        // Port note: upstream's (wheel) int8 / int16 SUM matches the reference stage, its uint8 SUM the optimized one.
+        if (xnnpack || (computeSum && input.Type == TfLiteType.UInt8))
+        {
+            fixed (int* ts = tempSum)
+            {
+                if (xnnpack) XnnRequantize(ts, output, 0, numOutputs, new XnnStage(input, output, numElementsInAxis, computeSum), kMin, kMax);
+                else OptimizedSumRequantize(ts, input, output, 0, numOutputs, numElementsInAxis, kMin, kMax);
+            }
+            return;
+        }
         int mult = outputMultiplier, sh = outputShift;
         if (!computeSum)
         {

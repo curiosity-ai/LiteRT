@@ -657,9 +657,26 @@ CPU: closing the XNNPACK gap (in progress)
 - [x] Float depthwise rows of any filter size (and the partial top / bottom rows of 3x3): `RowAny`, interior outputs four
       at a time with independent FMA chains (was one latency-bound chain per output in the generic loop). 28x28x240
       5x5 T=1: ~400 -> 146 us (XNNPACK 145); f_efficientnet_b0 T=1 1.15x -> 1.06x
-- [ ] XNNPACK arithmetic for the other int8 ops (MEAN, AVERAGE_POOL, LEAKY_RELU,
-      TRANSPOSE_CONV, uint8 kernels): they keep the builtin kernels' arithmetic, so models using them differ from
-      XNNPACK by about one step per such op (q_resnet50, q_densenet121, q_nasnet_mobile, q_convnext_tiny)
+- [x] XNNPACK arithmetic for int8 / uint8 MEAN and SUM, LEAKY_RELU and int8 TRANSPOSE_CONV (2026-12-25), each where
+      the delegate takes the node: MEAN / SUM (VisitReduceNode, constant axes) = reduce-nd's raw int32 sums through
+      the reference int32 -> qs8 / qu8 convert with scale (s_in / s_out) · (1 / N) and y_zp = zp_out − (N · zp_in) ·
+      scale, nearbyint (`QuantMean.XnnStage`); LEAKY_RELU = xnn_init_qs8 / qu8_lrelu_scalar_params' Q8 multipliers and
+      the vlrelu kernels' (x − zp_in) · m + 128 >> 8, as a 256-entry table, within the delegate's scale-ratio checks;
+      TRANSPOSE_CONV = exact int32 sums requantized in fp32 (deconvolution-nhwc's s_in · s_w[c] / s_out,
+      `Requantize.Fp32Scalar`). Goldens `xnn_q8_*` (`tools/golden/make_xnn_q8_golden.py`; uint8 ones too, which the
+      delegate takes) plus q_mean_spatial / q_add_mul_mean / q_leaky_relu / q_transpose_conv match `output_xnnpack_0`
+      bit for bit (`XnnpackQuantizedKernelsAreBitExact`). AVERAGE_POOL_2D needs nothing: the delegate takes it only for
+      float tensors (VisitAveragePool2DNode checks CheckTensorFloatType), so upstream runs int8 pooling builtin.
+      Exact-mode fixes found on the way (upstream's x86 builds compile the NEON paths through NEON_2_SSE): MEAN of a
+      keep_dims 4-D int8 / uint8 tensor over {1, 2} is optimized_integer_ops::Mean (float bias, s_in / (H·W·s_out)
+      multiplier, 16-channel NEON blocks per depth task rounding half up: `QuantMean.TryMean4D`, task split by thread
+      count like upstream); uint8 SUM is optimized_ops::QuantizedMeanOrSum's float stage; int8 TRANSPOSE_CONV's
+      optimized_ops::Quantize rounds the first outC / 8 · 8 channels the NEON way
+- [ ] uint8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / MUL / ... in XNNPACK's qu8 arithmetic (fp32
+      requantization like the int8 kernels; q_uint8_ops still differs from XNNPACK by up to 3 steps, one element of its
+      output 5 by 251), int4-filter CONV_2D (q_conv_int4: 2 elements one step off XNNPACK's qc4w kernels), the
+      dynamically quantized TRANSPOSE_CONV (float input, int8 filter; the delegate takes it), and int8 LOGISTIC / TANH /
+      ELU, which XNNPACK runs through reference lookup tables
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue

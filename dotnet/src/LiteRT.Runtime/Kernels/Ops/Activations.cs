@@ -363,6 +363,10 @@ public static class ActivationsKernel
                 ? QuantActivationsExtra.PrepareLeakyRelu(input, GetOutput(c, n, 0), ((TfLiteLeakyReluParams)n.BuiltinData!).Alpha) : null;
             ld.Lut = ld.Quant is { } q0
                 ? QuantActivationsExtra.BuildLut(input, GetOutput(c, n, 0), (i, o) => QuantActivationsExtra.LeakyRelu(q0, i, o)) : null;
+            // Default mode: the XNNPACK delegate's qs8 / qu8 leaky ReLU where it takes the node.
+            if (ld.Quant != null && !c.CpuBackendContext.ExactRequantization &&
+                QuantActivationsExtra.XnnLeakyReluLut(input, GetOutput(c, n, 0), ((TfLiteLeakyReluParams)n.BuiltinData!).Alpha) is { } xl)
+                ld.Lut = xl;
             return s;
         },
         Invoke = (c, n) =>

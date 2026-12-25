@@ -127,7 +127,12 @@ public static unsafe class ReduceKernel
             input.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
         {
             var rd = (ReduceOpData)n.UserData!;
-            QuantMean.Eval(input, output, resolved, rd.MeanMultiplier, rd.MeanShift, computeSum: type == ReduceType.Sum, c.CpuBackendContext);
+            // The XNNPACK delegate takes int8 / uint8 MEAN and SUM with per-tensor quantization of the same type.
+            bool xnnpack = !c.CpuBackendContext.ExactRequantization && input.Type is TfLiteType.Int8 or TfLiteType.UInt8 &&
+                           output.Type == input.Type && resolved.Count > 0 && IsConstantTensor(axis);
+            if (!xnnpack && type == ReduceType.Mean && QuantMean.TryMean4D(input, output, resolved, p.KeepDims, c.CpuBackendContext.EffectiveNumThreads)) return TfLiteStatus.Ok;
+            QuantMean.Eval(input, output, resolved, rd.MeanMultiplier, rd.MeanShift, computeSum: type == ReduceType.Sum, c.CpuBackendContext,
+                xnnpack);
             return TfLiteStatus.Ok;
         }
         if (type == ReduceType.Prod && input.Quantization.Type != TfLiteQuantizationType.NoQuantization &&

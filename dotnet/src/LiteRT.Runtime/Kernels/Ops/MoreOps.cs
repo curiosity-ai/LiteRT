@@ -36,6 +36,8 @@ public static unsafe partial class TransposeConvKernel
     {
         public TfLitePaddingValues Padding;
         public int[]? Mult, Shift;
+        /// <summary>Default mode: XNNPACK's qs8-qc8w deconvolution fp32 requantization scales (null: exact mode).</summary>
+        public float[]? Fp32Scales;
         public int ActMin, ActMax;
         public int[] Scratch = [];
         // optimized_ops::TransposeConvV2: HWOI weights packed as an [fh*fw*oc, ic] GEMM operand, col2im scratch.
@@ -92,6 +94,18 @@ public static unsafe partial class TransposeConvKernel
                 var pp = (TfLiteTransposeConvParams)n.BuiltinData!;
                 PopulateConvolutionQuantizationParams(input, weights, biasT, output, pp.Activation, out _, out _,
                     out d.ActMin, out d.ActMax, d.Mult, d.Shift, oc);
+                // The XNNPACK delegate runs int8 TRANSPOSE_CONV (VisitTransposeConvNode: static output shape, qcint8
+                // filter on dimension 0) as xnn_deconvolution2d_nhwc_qs8_qc8w: exact int32 sums requantized in fp32
+                // with s_in · s_w[c] / s_out (compute_scale_params, which rejects scales >= 256).
+                d.Fp32Scales = null;
+                if (!c.CpuBackendContext.ExactRequantization && IsConstantTensor(outShape) && IsConstantTensor(weights) &&
+                    weights.Quantization.Affine is { } wa && (wa.Scale.Length == 1 || wa.QuantizedDimension == 0) &&
+                    Array.TrueForAll(wa.ZeroPoint, z => z == 0))
+                {
+                    var fs = new float[oc];
+                    Internal.Optimized.Requantize.Fp32Scales(input, weights, output, 0, fs);
+                    if (Array.TrueForAll(fs, v => v < 256.0f)) d.Fp32Scales = fs;
+                }
             }
             else output.Type = TfLiteType.Float32;
             return DynamicShape.Prepare(c, output, IsConstantOrPersistentTensor(outShape), () => OutShape(outShape));
@@ -287,12 +301,27 @@ public static unsafe partial class TransposeConvKernel
                     }
         int* bs = bias != null ? (int*)bias.Data : null;
         sbyte* o = (sbyte*)output.Data;
+        if (d.Fp32Scales is { } fs)
+        {
+            for (long i = 0; i < total; i++)
+            {
+                int oc = (int)(i % outC);
+                int acc = scratch[(int)i] + (bs != null ? bs[oc] : 0);
+                o[i] = (sbyte)Internal.Optimized.Requantize.Fp32Scalar(acc, fs[oc], outOff, d.ActMin, d.ActMax);
+            }
+            return;
+        }
+        // optimized_ops::Quantize: upstream's x86 builds run its NEON path (NEON_2_SSE) for the first outC / 8 · 8
+        // channels, the scalar MultiplyByQuantizedMultiplier for the rest.
+        int neonChannels = outC / 8 * 8;
         for (long i = 0; i < total; i++)
         {
             int oc = (int)(i % outC);
             int acc = scratch[(int)i];
             if (bs != null) acc += bs[oc];
-            acc = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.Mult![oc], d.Shift![oc]) + outOff;
+            acc = (oc < neonChannels
+                ? QuantMean.MultiplyByQuantizedMultiplierNeon(acc, d.Mult![oc], d.Shift![oc])
+                : Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.Mult![oc], d.Shift![oc])) + outOff;
             acc = Math.Max(acc, d.ActMin);
             acc = Math.Min(acc, d.ActMax);
             o[i] = (sbyte)acc;

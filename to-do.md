@@ -371,7 +371,19 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       AVX-512; the genai reference bit for bit on every tier. Tests: odml_sdpa_test.cc (`OdmlCompositeTests.Sdpa*`).
       Speed vs. XNNPACK ([16 heads, 8 KV groups, 128, 2048 positions], 4 threads): decode 1.7-2.5 vs 2.6-2.8 ms,
       prefill of 64 positions 10.4-11 vs 6.1-14 ms (1 thread: 22 vs 27 ms).
-- [ ] The other genai custom ops (`odml.update_kv_cache`, `odml.update_external_kv_cache`; XNNPACK does not take them)
+- [x] The genai KV-cache custom ops (2026-12-25, `Kernels/Ops/GenAiKvCache.cs`, port of tflite/experimental/genai/
+      kvcache.cc, external_kvcache.cc, genai_ops.cc and resource/cache_buffer.cc): `odml.update_kv_cache` (CacheBuffer
+      resources 42 / 43 shared by the interpreter's ops, outputs pointing at the layer's block as kTfLiteCustom, the
+      span shift by memmove) and `odml.update_external_kv_cache` (copies unless the input and output share a custom
+      allocation, positions until the first decrease), registered like upstream only by `GenAIOps.Register`
+      (GenAIOpsRegisterer, with the port's SDPA entry), not by BuiltinOpResolver (XNNPACK does not take them). Port
+      notes: no custom options take the defaults (upstream's GetRoot reads before the buffer); writes upstream would
+      make past a layer's block (a jump of more than kv_cache_max slots, a layer past the buffer, a negative external
+      position) fail. Tests (`GenAiKvCacheTests`): every case of kvcache_test.cc and external_kvcache_test.cc (shared
+      and ping-pong custom allocations), goldens `genai/*` (`tools/golden/make_genai_kv_cache_golden.py`: two layers
+      sharing the caches through shifts, a resize, a failing position and a kv_cache_max jump, the defaults, layer 2,
+      external updates incl. decreasing / repeated / out-of-bounds positions; the wheel with GenAIOpsRegisterer, bit for
+      bit, both modes).
 - [x] Custom op API (`CustomOpKernel`, `Options.AddCustomOpKernel`, `CustomOpDispatcher`: Init / GetOutputLayouts /
       Run / Destroy over host-memory views of the tensors); upstream's `litert_custom_op_test` models in `tests/testdata`
 - [x] Gated delta net custom ops (2026-12-24, `LiteRT/Experimental/GatedDeltaNet`, port of

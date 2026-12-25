@@ -14,8 +14,8 @@
 // Port note: upstream's builtin resolver has no kernel for the custom op (with the XNNPACK delegate off, a model with it
 // needs GenAIOpsRegisterer); the port has no XNNPACK delegate, so BuiltinOpResolver registers this entry. Where XNNPACK
 // would reject the node (see OdmlComposites.Sdpa) the default mode runs the reference kernel. The temporaries live in
-// OpData instead of the arena. The other genai custom ops (odml.update_kv_cache, odml.update_external_kv_cache) are
-// not ported.
+// OpData instead of the arena. The other genai custom ops (odml.update_kv_cache, odml.update_external_kv_cache) are in
+// GenAiKvCache.cs, registered with this one by GenAIOps.Register (GenAIOpsRegisterer).
 using LiteRT.Runtime.Kernels.Internal;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 

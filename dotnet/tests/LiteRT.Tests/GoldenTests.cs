@@ -260,7 +260,11 @@ public class GoldenTests(ITestOutputHelper output)
             }
             if (!exact && expected.Kind is 'i' or 'u' && actual.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16)
             {
-                CompareWithinLsb(name, o, expected, actual, "builtin kernels", BuiltinTolerance.GetValueOrDefault(name, 1));
+                // Default mode follows XNNPACK where the delegate takes an op, so it may be as far from the builtin kernels as
+                // upstream's XNNPACK path is (deep int8 models compound one-step differences per op).
+                long builtinTol = BuiltinTolerance.GetValueOrDefault(name, 1);
+                if (io.TryGetValue($"output_xnnpack_{o}", out var xnnRef)) builtinTol = Math.Max(builtinTol, MaxLsbDiff(expected, xnnRef));
+                CompareWithinLsb(name, o, expected, actual, "builtin kernels", builtinTol);
                 if (io.TryGetValue($"output_xnnpack_{o}", out var xnn))
                     CompareWithinLsb(name, o, xnn, actual, "XNNPACK", XnnpackTolerance.GetValueOrDefault(name, 1));
                 continue;
@@ -274,13 +278,15 @@ public class GoldenTests(ITestOutputHelper output)
             }
             Compare(name, o, expected, actual, minTol);
             if (exact && io.TryGetValue($"output_opt_{o}", out var optimized))
-                CompareWithinOneLsb(name, o, optimized, actual);
+                CompareWithinOneLsb(name, o, optimized, actual, Math.Max(1, MaxLsbDiff(expected, optimized)));
         }
     }
 
     /// <summary>Quantized outputs vs. upstream's optimized kernels: allow +-1 LSB (rounding differences
-    /// between SIMD requantization paths); float outputs use the normal tolerance.</summary>
-    private void CompareWithinOneLsb(string name, int index, NpyArray optimized, TfLiteTensor actual)
+    /// between SIMD requantization paths), or as much as upstream's optimized kernels differ from its reference kernels
+    /// (which exact mode reproduces; ruy's requantization rounds ties differently, which compounds through deep int8
+    /// models); float outputs use the normal tolerance.</summary>
+    private void CompareWithinOneLsb(string name, int index, NpyArray optimized, TfLiteTensor actual, long tol = 1)
     {
         var act = new NpyArray(optimized.Dtype, optimized.Shape, actual.AsBytes().ToArray());
         if (optimized.Kind == 'f') return;
@@ -292,7 +298,16 @@ public class GoldenTests(ITestOutputHelper output)
             if (d != 0) mismatches++;
         }
         output.WriteLine($"{name}[{index}] vs optimized kernels: {mismatches} elements differ, max diff {maxDiff}");
-        Assert.True(maxDiff <= 1, $"{name} output {index}: differs from upstream optimized kernels by {maxDiff} > 1 LSB");
+        Assert.True(maxDiff <= tol, $"{name} output {index}: differs from upstream optimized kernels by {maxDiff} > {tol} LSB");
+    }
+
+    /// <summary>The largest difference between two recorded integer outputs (0 for other outputs).</summary>
+    private static long MaxLsbDiff(NpyArray a, NpyArray b)
+    {
+        if (a.Kind is not ('i' or 'u') || b.Kind is not ('i' or 'u') || a.Count != b.Count) return 0;
+        long m = 0;
+        for (long i = 0; i < a.Count; i++) m = Math.Max(m, (long)Math.Abs(a.Get(i) - b.Get(i)));
+        return m;
     }
 
     /// <summary>

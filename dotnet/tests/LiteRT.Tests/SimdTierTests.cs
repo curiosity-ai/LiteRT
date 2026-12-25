@@ -55,21 +55,25 @@ public class SimdTierTests
         for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
     }
 
-    /// <summary>int8 BATCH_MATMUL on the GEMM path must equal the reference loop bit for bit (random int8 inputs).</summary>
+    /// <summary>int8 BATCH_MATMUL on the GEMM path must equal the reference loop bit for bit (random int8 inputs), with
+    /// the builtin requantization and with XNNPACK's fp32 one (the xnn_q8_ cases, delegated upstream).</summary>
     [Theory]
-    [InlineData(1, 1)]
-    [InlineData(4, 2)]
-    [InlineData(2, 3)]
-    public void Int8BatchMatMulGemmMatchesReference(int threads, int seed)
+    [InlineData("q_batch_matmul_int8", 1, 1)]
+    [InlineData("q_batch_matmul_int8", 4, 2)]
+    [InlineData("q_batch_matmul_int8", 2, 3)]
+    [InlineData("xnn_q8_i8_bmm_pow2_ties", 1, 4)]
+    [InlineData("xnn_q8_i8_bmm_adj_x", 4, 5)]
+    [InlineData("xnn_q8_i8_bmm_const_rhs", 2, 6)]
+    public void Int8BatchMatMulGemmMatchesReference(string model, int threads, int seed)
     {
         byte[][] expected, got;
         try
         {
             Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = true;
-            expected = Run("q_batch_matmul_int8", threads, seed);
+            expected = Run(model, threads, seed);
         }
         finally { Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = false; }
-        got = Run("q_batch_matmul_int8", threads, seed);
+        got = Run(model, threads, seed);
         for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
     }
 

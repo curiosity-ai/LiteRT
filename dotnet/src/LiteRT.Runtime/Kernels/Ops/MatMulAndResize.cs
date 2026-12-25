@@ -182,7 +182,10 @@ public static unsafe partial class BatchMatMulKernel
         // int8 x int8 GEMM path (see EvalInt8Gemm).
         public bool UseGemm, RhsPacked;
         public PackedInt8Matrix[] RhsPacks = [];
-        public ScratchBuffer QBias, QMult, QShift, QLeft, QRight, LhsT;
+        public ScratchBuffer QBias, QMult, QShift, QLeft, QRight, QScale, LhsT;
+        /// <summary>Default mode, int8 x int8 -> int8 that the XNNPACK delegate takes: XNNPACK's fp32 requantization
+        /// scale s_a · s_b / s_out (float); 0 selects the builtin kernel's MultiplyByQuantizedMultiplier.</summary>
+        public float XnnScale;
         public void EnsureLhs(long n)
         {
             if (n <= LhsScratchSize) return;
@@ -205,7 +208,7 @@ public static unsafe partial class BatchMatMulKernel
             XRow.Free();
             BlockSums.Free();
             foreach (var pk in RhsPacks) pk.Dispose();
-            QBias.Free(); QMult.Free(); QShift.Free(); QLeft.Free(); QRight.Free(); LhsT.Free();
+            QBias.Free(); QMult.Free(); QShift.Free(); QLeft.Free(); QRight.Free(); QScale.Free(); LhsT.Free();
         }
     }
 
@@ -313,6 +316,9 @@ public static unsafe partial class BatchMatMulKernel
             Internal.QuantizationUtil.QuantizeMultiplier(real, out od.OutputMultiplier, out od.OutputShift);
             (od.ActMin, od.ActMax) = output.Type == TfLiteType.Int8 ? (sbyte.MinValue, sbyte.MaxValue) : (short.MinValue, short.MaxValue);
         }
+        od.XnnScale = !c.CpuBackendContext.ExactRequantization && XnnTakesInt8(lhs, rhs, output)
+            ? Requantize.Fp32Scale(lhs.Params.Scale, rhs.Params.Scale, output.Params.Scale)
+            : 0f;
         if (od.Hybrid)
         {
             // Temporaries of InitializeTemporaries (kept in OpData).
@@ -799,6 +805,25 @@ public static unsafe partial class BatchMatMulKernel
         return false;
     }
 
+    /// <summary>
+    /// Whether the XNNPACK delegate takes an int8 x int8 -> int8 BATCH_MATMUL (xnnpack_delegate.cc VisitBatchMatMulNode:
+    /// per-tensor qint8 operands and output, since a channelwise rhs is qcint8, which differs from the lhs type; the rhs
+    /// zero point must be 0; xnn_validate_quantized_tensor: a finite positive scale). XNNPACK runs it as
+    /// batch_matrix_multiply_nc_qs8 on the qs8_qc8w GEMM: exact int32 sums requantized in fp32 with
+    /// s_a · s_b / s_out computed in float (subgraph/batch-matrix-multiply.c), round half to even.
+    /// </summary>
+    private static bool XnnTakesInt8(TfLiteTensor lhs, TfLiteTensor rhs, TfLiteTensor output)
+    {
+        if (lhs.Type != TfLiteType.Int8 || rhs.Type != TfLiteType.Int8 || output.Type != TfLiteType.Int8) return false;
+        foreach (var t in new[] { lhs, rhs, output })
+        {
+            if (t.Quantization.Type != TfLiteQuantizationType.AffineQuantization || t.Quantization.Affine is not { } a ||
+                a.Scale.Length != 1) return false;
+            if (!(t.Params.Scale > 0 && float.IsFinite(t.Params.Scale))) return false;
+        }
+        return !HasNonZeroZeroPoint(rhs);
+    }
+
     private enum QuantMode { Int8, Int16, Int16Int8, Int8Int32, Int8Float }
 
     /// <summary>
@@ -891,6 +916,11 @@ public static unsafe partial class BatchMatMulKernel
                             sbyte* r = (sbyte*)rhs.Data + rb * rhsMat + j * rJ;
                             int acc = 0;
                             for (int kk = 0; kk < k; kk++) acc += (l[kk * lK] + lOff) * (r[kk * rK] + rOff);
+                            if (d.XnnScale != 0f)
+                            {
+                                ((sbyte*)output.Data)[oi] = (sbyte)Requantize.Fp32Scalar(acc, d.XnnScale, oOff, d.ActMin, d.ActMax);
+                                continue;
+                            }
                             v = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.OutputMultiplier, d.OutputShift);
                             break;
                         }
@@ -947,6 +977,11 @@ public static unsafe partial class BatchMatMulKernel
                 sh[j] = od.OutputShift;
                 le[j] = Math.Max(od.OutputShift, 0);
                 ri[j] = Math.Max(-od.OutputShift, 0);
+            }
+            if (od.XnnScale != 0f)
+            {
+                float* sc = od.QScale.Get<float>(nn);
+                for (int j = 0; j < nn; j++) sc[j] = od.XnnScale;
             }
         }
     }
@@ -1009,6 +1044,7 @@ public static unsafe partial class BatchMatMulKernel
                     EffectiveBias = eb, Multiplier = d.QMult.As<int>(), Shift = d.QShift.As<int>(),
                     LeftShift = d.QLeft.As<int>(), RightShift = d.QRight.As<int>(),
                     OutputOffset = output.Params.ZeroPoint, ActMin = d.ActMin, ActMax = d.ActMax,
+                    Scale = d.XnnScale != 0f ? d.QScale.As<float>() : null,
                 };
                 // Bytes of the clamped int8 values; UInt8RequantEpilogue adds RowCoef · Σ_k (l + 128).
                 var epi = new UInt8RequantEpilogue { Stage = stage, RowCoef = rOff, C = (byte*)output.Data + b * m * nn, Ldc = nn };

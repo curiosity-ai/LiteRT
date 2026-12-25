@@ -208,6 +208,12 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] BATCH_MATMUL int8/int16 (reference loops), SQUARED_DIFFERENCE int8, RSQRT int8
       (GetInvSqrtQuantizedMultiplierExp); int8 attention block golden (LayerNorm + MHA + GELU MLP) is bit-exact
 - [x] int16 RSQRT / LOG LUTs (float LUTPopulate<int16_t>), int8 / int16 LOG / SQRT / ABS; golden `q_unary_quant`
+- [x] Default-mode int8 BATCH_MATMUL like XNNPACK (2026-12-25): when the delegate takes the node (per-tensor int8
+      operands and output, rhs zero point 0) the port requantizes like batch_matrix_multiply_nc_qs8 ((float)acc ·
+      (s_a · s_b / s_out in float), round half to even), on the GEMM and the reference loop; other int8 BATCH_MATMULs
+      keep the builtin arithmetic. Goldens `xnn_q8_i8_bmm*` (`make_xnn_q8_ops_golden.py`: runtime / constant rhs,
+      adj_x, adj_y with broadcast, power-of-two ties, a non-delegated case) bit-exact vs AUTO; GEMM == reference loop
+      on three of them (`Int8BatchMatMulGemmMatchesReference`)
 - [x] Vectorize int8 BATCH_MATMUL (VNNI GEMM): int8 x int8 -> int8 / int32 / float32 / float16 through `GemmInt8`
       with zero-point corrections (bit-exact; rhs packed once when constant); `Int8BatchMatMulGemmMatchesReference`
 - [x] Golden-model latency sweep vs upstream builtin (1 thread, every model in `tests/golden`) found and fixed:
@@ -1663,10 +1669,16 @@ paths disagree by 2.5 on the top logit).
   transformer in all three modes, plus the three hybrid models above), although the port is unchanged: re-recorded
   per the convention on the same host, every int8 model passes, the port's exact mode is bit-exact with BUILTIN_REF
   at 1 and 4 threads (also on the transformer), and exact-mode outputs are byte-identical to the port of Dec 18
-  (when the note above was written). Left over: the int8 benchmark transformer (int8 MEAN / RSQRT / SOFTMAX / GELU layer norms and attention), which is
-  bit-exact with BUILTIN_REF but whose ±1-step checks fail because upstream's own optimized builtin kernels and
-  XNNPACK differ from BUILTIN_REF by 7 and 8 steps on it (the port's default mode: 7 from BUILTIN_REF, 6 from
-  XNNPACK). BUILTIN_REF aborts on the int8 benchmark MobileNetV2 (builtin == XNNPACK there; the port matches both).
+  (when the note above was written). The int8 benchmark transformer (int8 MEAN / RSQRT / SOFTMAX / GELU layer norms and
+  attention) passes since 2026-12-25: exact mode was already bit-exact with BUILTIN_REF; its ±1-step checks failed
+  because upstream's own optimized builtin kernels and XNNPACK differ from BUILTIN_REF by 7 and 8 steps on it (ruy /
+  fp32 requantization ties compounding over 8 layers), so the golden test now allows, against the optimized kernels,
+  their own deviation from BUILTIN_REF (exact mode) and, against BUILTIN_REF, XNNPACK's (default mode). This is the
+  rule the hand-set tolerances of q_depthwise_odd_channels / q_e2e_mobilenet_v2 / q_uint8_ops already encoded. Op by
+  op against AUTO with preserved tensors, the default mode's first difference (2 steps at the output) was the one
+  int8 BATCH_MATMUL whose rhs zero point is 0: the delegate takes it (batch_matrix_multiply_nc_qs8, fp32
+  requantization) and the port requantized it like the builtin kernel; now the default mode reproduces XNNPACK there
+  and matches AUTO bit for bit on the whole model. BUILTIN_REF aborts on the int8 benchmark MobileNetV2 (builtin == XNNPACK there; the port matches both).
 - Ported upstream unit tests: `simple_memory_arena_test`, `quantization_util_test`
   (QuantizeMultiplier*, MultiplyByQuantizedMultiplier*, CalculateInputRadius).
 - `CompiledModel` API tests (run, resize, error paths).
@@ -1675,7 +1687,7 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 3985 passing (AVX-512, AVX2, AVX and SSE tiers).
+- `dotnet test` → 4024 passing (AVX-512, AVX2, AVX and SSE tiers).
 
 ## Performance status (CPU)
 

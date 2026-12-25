@@ -9,6 +9,8 @@ uint8 lookup-table activations, which the port's default mode computes with XNNP
   the float function, x * (1 / s_out) + zp, nearbyint);
 - int8 -> int8 / uint8 -> uint8 QUANTIZE (requantization): the qs8 / qu8 vcvt micro-kernels (cases marked _nodel are
   not delegated and record the builtin kernels);
+- int8 BATCH_MATMUL with a zero rhs zero point: batch_matrix_multiply_nc_qs8 (exact int32 sums, (float)acc *
+  (s_a * s_b / s_out), round half to even); _nodel: a non-zero rhs zero point (builtin optimized kernel);
 - not delegated: int8 DEPTHWISE_CONV_2D / CONV_2D with int4 filters (builtin optimized kernels).
 
 Usage: make_xnn_q8_ops_golden.py <golden_dir> [name_filter]   (venv with ai-edge-litert, numpy)
@@ -149,6 +151,30 @@ def int4_conv_case(shape, oc, k, stride, pad, act, sin, zin, sout, zout, groups=
     return build
 
 
+def bmm_case(sa, sb, qa, qb, qo, adj_x=False, adj_y=False, const_b=False):
+    # int8 x int8 -> int8 BATCH_MATMUL: delegated when the rhs zero point is 0 (batch_matrix_multiply_nc_qs8: exact
+    # int32 sums, (float)acc * (s_a * s_b / s_out), round half to even); otherwise the builtin optimized kernel.
+    def build():
+        m = HandModel()
+        a = m.input("a", list(sa), np.int8, quant=qa)
+        ins = [(sa, np.int8)]
+        if const_b:
+            b = m.const("b", rng.integers(-128, 128, size=sb).astype(np.int8), quant=qb)
+        else:
+            b = m.input("b", list(sb), np.int8, quant=qb)
+            ins.append((sb, np.int8))
+        rows = sa[-1] if adj_x else sa[-2]
+        cols = sb[-2] if adj_y else sb[-1]
+        batch = list(np.broadcast_shapes(tuple(sa[:-2]), tuple(sb[:-2])))
+        o = m.tensor("o", batch + [rows, cols], np.int8, quant=qo)
+        opt = fb.BatchMatMulOptionsT()
+        opt.adjX, opt.adjY = adj_x, adj_y
+        m.op("BATCH_MATMUL", [a, b], [o], "BatchMatMulOptions", opt)
+        m.output(o)
+        return m.build(), ins
+    return build
+
+
 def unary_case(op, shape, dt, qin, qout):
     def build():
         m = HandModel()
@@ -254,6 +280,14 @@ CASES = {
                                                 ws=2.0 ** -1, bias=10),
     "i8_conv_int4_grouped_ties": int4_conv_case((1, 8, 8, 16), 8, 3, 1, "SAME", "NONE", 2.0 ** -4, 3, 2.0 ** 2, -1,
                                                 groups=2, ws=2.0 ** -3, bias=3000),
+    # int8 BATCH_MATMUL (qs8 batch matrix multiply), incl. power-of-two scales (rounding ties). New cases go last:
+    # the shared generator would otherwise change the data of the cases after them.
+    "i8_bmm": bmm_case((2, 3, 17, 37), (2, 3, 37, 21), (0.04, -9), (0.03, 0), (0.25, -5)),
+    "i8_bmm_adj_y_bcast": bmm_case((2, 3, 17, 37), (1, 3, 21, 37), (0.035, 4), (0.04, 0), (0.3, 2), adj_y=True),
+    "i8_bmm_adj_x": bmm_case((2, 1, 37, 17), (2, 3, 37, 21), (0.05, -2), (0.03, 0), (0.4, 0), adj_x=True),
+    "i8_bmm_const_rhs": bmm_case((2, 3, 17, 37), (37, 70), (0.04, 5), (0.02, 0), (0.3, 2), const_b=True),
+    "i8_bmm_pow2_ties": bmm_case((1, 4, 32, 40), (1, 4, 40, 48), (2.0 ** -4, 3), (2.0 ** -3, 0), (2.0 ** 2, -1)),
+    "i8_bmm_pow2_ties_nodel": bmm_case((1, 4, 32, 40), (1, 4, 40, 48), (2.0 ** -4, 3), (2.0 ** -3, 2), (2.0 ** 2, -1)),
 }
 
 

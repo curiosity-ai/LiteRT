@@ -838,8 +838,23 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       `output_xnnpack_0` of the 13 `avg_pool_xnn_*` goldens (`tools/golden/make_xnn_avgpool_golden.py`,
       `GoldenTests.XnnpackAveragePoolIsBitExact`, 1 and 4 threads). Exact mode keeps the builtin kernel. This is the
       vision encoder's pooling in LiteRT-LM's multimodal golden.
-- [ ] XNNPACK-compatible blockwise int4 FULLY_CONNECTED (qd8-f32-qb4w) and dynamically quantized CONV_2D; the port keeps
-      the builtin kernels there (within quantization noise of XNNPACK)
+- [x] XNNPACK's blockwise int4 FULLY_CONNECTED (2026-12-25, `Kernels/Ops/FullyConnectedQb4w.cs`): float32 input with a
+      constant int4 filter in BlockwiseQuantization or symmetric last-dimension BlockwiseQuantizationV2 form (fp16 block
+      scales, block size a multiple of 32; the delegate's GetBlockwiseQuantization / ValidateBlockwiseQuantization /
+      CheckFp16Scale checks) runs by default as XNNPACK's qd8 / qdu8-f32-qb4w: per-row qd8 activations, fp16 -> bf16
+      scales, the packed float ksum (-Σ over 16-value chunks of Σ w · bf16 scale, in k order), and the three x86
+      micro-kernel families' float steps: avx512vnni (unsigned activations, fma per block), avx2 (four float lanes per
+      channel, hadd, fma(·, inv_scale, bias)), sse / avx (mul + add per block). Variant from CPUID like XNNPACK.
+      Port note: .NET cannot emit vpdpbusd zmm without AVX-VNNI, so the avx512vnni arithmetic's exact block sums come
+      from AVX-512BW vpmaddubsw on offset-binary nibbles. Exact mode keeps the builtin 4-bit / blockwise kernels.
+      Goldens `xnn_qb4w_*` (`tools/golden/make_xnn_qb4w_golden.py`) and `fc_int4_blockwise` match `output_xnnpack_0`
+      bit for bit on AVX512-VNNI (`XnnpackFloatKernelsAreBitExact`; other tiers: float tolerance), `FullyConnectedQb4wTests`
+      checks every runnable variant's kernel against a scalar reference. Speed (median, interleaved with the wheel):
+      M=1 2048x2048 bs 32: T=1 ~82-105 us vs XNNPACK 81-94 (builtin path before: 6.5 ms), T=4 24 vs 26; M=1 2048x8192
+      bs 128: T=1 432 vs 409, T=4 154 vs 203; M=64 2048x2048: T=1 4.1 ms vs 2.2 (before: 411 ms), T=4 1.7 vs 0.8-1.1
+- [ ] Blockwise int4 FULLY_CONNECTED prefill (M >= 4) at ~1.8-2x XNNPACK: vpmaddubsw + vpaddw per 64 weight bytes and
+      row vs one vpdpbusd (port 0 bound); a native vpdpbusd kernel like VnniInt8 (tools/vnni) would close it. The AVX2
+      tier's c8 kernel (XNNPACK's avx2 layout, one row at a time) is not tuned either
 - [x] Float FULLY_CONNECTED / CONV_2D GEMM: default = XNNPACK's f32 GEMM / IGEMM order (one FMA chain per output over
       k in order, starting at the bias; im2col's (ky, kx, ic) order is IGEMM's indirection order). Bit-exact against
       `output_xnnpack_0` of the 10 `xnn_f32_*` goldens with FMA (`tools/golden/make_xnn_f32_gemm_golden.py`,

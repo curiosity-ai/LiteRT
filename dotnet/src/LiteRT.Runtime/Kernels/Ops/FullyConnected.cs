@@ -18,6 +18,8 @@ public static unsafe class FullyConnectedKernel
         public HybridGemmData? Hybrid;
         /// <summary>XNNPACK's dynamically quantized path (FullyConnectedQd8), the default for hybrid nodes.</summary>
         public FullyConnectedQd8.Data? Qd8;
+        /// <summary>XNNPACK's blockwise int4 path (FullyConnectedQb4w), the default for blockwise int4 filters.</summary>
+        public FullyConnectedQb4w.Data? Qb4w;
         public bool Int16, Int16Acc32;
         public int ActMin, ActMax;
         public FullyConnected4Bit.Data? Op4Bit;
@@ -36,6 +38,7 @@ public static unsafe class FullyConnectedKernel
             Quant?.Dispose();
             Hybrid?.Dispose();
             Qd8?.Dispose();
+            Qb4w?.Dispose();
             Op4Bit?.Dispose();
             Blockwise?.Dispose();
             Sparse?.Dispose();
@@ -66,6 +69,18 @@ public static unsafe class FullyConnectedKernel
         var output = GetOutput(context, node, 0);
 
         long inputSize = input.NumElements;
+        if (FullyConnectedQb4w.Applies(context, p, input, filter, bias, output, out int qbBlockSize, out var qbScale))
+        {
+            data.Op4Bit?.Dispose();
+            data.Op4Bit = null;
+            data.Blockwise?.Dispose();
+            data.Blockwise = null;
+            data.Qb4w ??= new FullyConnectedQb4w.Data();
+            FullyConnectedQb4w.Prepare(filter, qbBlockSize, qbScale!, data.Qb4w, FullyConnectedQb4w.Selected);
+            return context.ResizeTensor(output, OutputShape(p, input, filter, (int)(inputSize / filter.Dims[1])));
+        }
+        data.Qb4w?.Dispose();
+        data.Qb4w = null;
         data.Op4Bit = null;
         data.Blockwise = null;
         data.Sparse?.Dispose();
@@ -341,6 +356,11 @@ public static unsafe class FullyConnectedKernel
         var bias = node.Inputs.Length == 3 ? GetOptionalInputTensor(context, node, 2) : null;
         var output = GetOutput(context, node, 0);
         if (output.NumElements == 0) return TfLiteStatus.Ok;
+        if (data.Qb4w != null)
+        {
+            FullyConnectedQb4w.Eval(context, p, input, bias, output, data.Qb4w);
+            return TfLiteStatus.Ok;
+        }
         if (data.Blockwise != null)
         {
             BlockwiseFullyConnected.Eval(context, p, input, filter, bias, output, data.Blockwise);

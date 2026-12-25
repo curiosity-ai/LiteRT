@@ -2,6 +2,7 @@
 // outputs recorded from the upstream LiteRT runtime (see tools/golden/make_golden.py).
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
+using LiteRT.Runtime.Kernels.Ops;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -60,12 +61,15 @@ public class GoldenTests(ITestOutputHelper output)
 
     public static IEnumerable<object[]> XnnBitExactCases() =>
         Cases().Where(c => ((string)c[0]).StartsWith("avg_pool_xnn_", StringComparison.Ordinal)
-                           || ((string)c[0]).StartsWith("xnn_f32_", StringComparison.Ordinal));
+                           || ((string)c[0]).StartsWith("xnn_f32_", StringComparison.Ordinal)
+                           || ((string)c[0]).StartsWith("xnn_qb4w_", StringComparison.Ordinal)
+                           || (string)c[0] == "fc_int4_blockwise");
 
     /// <summary>
     /// Float kernels that the default mode runs in XNNPACK's arithmetic match upstream's default CPU path bit for bit:
     /// AVERAGE_POOL_2D (9-tap passes, TF SAME pixelwise divisors, separable decomposition), the FULLY_CONNECTED /
-    /// CONV_2D GEMMs (one FMA chain per output starting at the bias) and the unary / softmax micro-kernels.
+    /// CONV_2D GEMMs (one FMA chain per output starting at the bias), the unary / softmax micro-kernels and the
+    /// blockwise int4 FULLY_CONNECTED (qdu8-f32-qb4w).
     /// </summary>
     [Theory]
     [MemberData(nameof(XnnBitExactCases))]
@@ -79,6 +83,10 @@ public class GoldenTests(ITestOutputHelper output)
                         || (avx512Only ? System.Runtime.Intrinsics.X86.Avx512F.IsSupported
                             : System.Runtime.Intrinsics.X86.Fma.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported);
         // On ARM only the kernels whose NEON variant is the same template as the recorded x86 one can match.
+        // Blockwise int4 FULLY_CONNECTED: recorded with XNNPACK's AVX512-VNNI (qdu8) kernels; its avx2 and sse / avx
+        // kernels round differently (see FullyConnectedQb4w), so other ISAs get the float tolerance.
+        if (name.StartsWith("xnn_qb4w_", StringComparison.Ordinal) || name == "fc_int4_blockwise")
+            bitExact = FullyConnectedQb4w.Current == FullyConnectedQb4w.Variant.Avx512Vnni;
         if (System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && name.StartsWith("xnn_f32_", StringComparison.Ordinal)
             && !NeonSameAsX86XnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal)))
             bitExact = false;

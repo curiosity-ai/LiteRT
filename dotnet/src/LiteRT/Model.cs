@@ -19,6 +19,16 @@ public sealed class Signature
     public int SubgraphIndex { get; }
     internal IReadOnlyList<(string Name, int Index)> Inputs { get; }
     internal IReadOnlyList<(string Name, int Index)> Outputs { get; }
+
+    /// <summary>
+    /// For a signature appended by a shape specialization (ShapeSpecializationUtils.AppendSignaturesWithSpecializedShapes):
+    /// the types of its inputs and outputs, which differ from the tensors of <see cref="SubgraphIndex"/> (its source's
+    /// subgraph). Null for the model's own signatures. Port note: upstream gives such a signature a subgraph of its own
+    /// in LiteRtModelT, holding copies of the source's input and output tensors with the new shapes; the port's model
+    /// is the flatbuffer, so the signature keeps the source's tensor indices and its own types.
+    /// </summary>
+    internal RankedTensorType[]? InputTypes { get; init; }
+    internal RankedTensorType[]? OutputTypes { get; init; }
     public IReadOnlyList<string> InputNames => _inputNames ??= Inputs.Select(i => i.Name).ToArray();
     public IReadOnlyList<string> OutputNames => _outputNames ??= Outputs.Select(i => i.Name).ToArray();
     private string[]? _inputNames, _outputNames;
@@ -92,15 +102,15 @@ public sealed class Model : IDisposable
     {
         var sig = SignatureAt(signatureIndex);
         if ((uint)inputIndex >= (uint)sig.Inputs.Count) throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Input index out of bounds");
-        return TensorTypeOf(sig.SubgraphIndex, sig.Inputs[inputIndex].Index);
+        return sig.InputTypes?[inputIndex] ?? TensorTypeOf(sig.SubgraphIndex, sig.Inputs[inputIndex].Index);
     }
 
     /// <summary>Port of <c>Model::GetInputTensorType(signature_index, input_name)</c>.</summary>
     public RankedTensorType GetInputTensorType(int signatureIndex, string inputName)
     {
         var sig = SignatureAt(signatureIndex);
-        foreach (var (name, index) in sig.Inputs)
-            if (name == inputName) return TensorTypeOf(sig.SubgraphIndex, index);
+        for (int i = 0; i < sig.Inputs.Count; i++)
+            if (sig.Inputs[i].Name == inputName) return sig.InputTypes?[i] ?? TensorTypeOf(sig.SubgraphIndex, sig.Inputs[i].Index);
         throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Input '{inputName}' not found.");
     }
 
@@ -109,15 +119,15 @@ public sealed class Model : IDisposable
     {
         var sig = SignatureAt(signatureIndex);
         if ((uint)outputIndex >= (uint)sig.Outputs.Count) throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Output index out of bounds");
-        return TensorTypeOf(sig.SubgraphIndex, sig.Outputs[outputIndex].Index);
+        return sig.OutputTypes?[outputIndex] ?? TensorTypeOf(sig.SubgraphIndex, sig.Outputs[outputIndex].Index);
     }
 
     /// <summary>Port of <c>Model::GetOutputTensorType(signature_index, output_name)</c>.</summary>
     public RankedTensorType GetOutputTensorType(int signatureIndex, string outputName)
     {
         var sig = SignatureAt(signatureIndex);
-        foreach (var (name, index) in sig.Outputs)
-            if (name == outputName) return TensorTypeOf(sig.SubgraphIndex, index);
+        for (int i = 0; i < sig.Outputs.Count; i++)
+            if (sig.Outputs[i].Name == outputName) return sig.OutputTypes?[i] ?? TensorTypeOf(sig.SubgraphIndex, sig.Outputs[i].Index);
         throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Output '{outputName}' not found.");
     }
 
@@ -125,7 +135,13 @@ public sealed class Model : IDisposable
         (uint)index < (uint)_signatures.Count ? _signatures[index]
             : throw new LiteRtException(LiteRtStatus.ErrorIndexOOB, $"Signature index {index} out of range.");
 
-    private RankedTensorType TensorTypeOf(int subgraph, int tensor)
+    /// <summary>Port of <c>LiteRtModelT::FindSignature</c>: the signature with <paramref name="key"/>, or null.</summary>
+    internal Signature? FindSignature(string key) => _signatures.FirstOrDefault(s => s.Key == key);
+
+    /// <summary>Appends <paramref name="signature"/> (<c>EmplaceSignature</c>; shape specializations).</summary>
+    internal void AppendSignature(Signature signature) => _signatures.Add(signature);
+
+    internal RankedTensorType TensorTypeOf(int subgraph, int tensor)
     {
         var t = FlatBuffer.Model.Subgraphs[subgraph].Tensors[tensor];
         return new RankedTensorType((ElementType)TfLiteTypeExtensions.FromSchema(t.Type), new Layout(t.Shape.ToArray()));

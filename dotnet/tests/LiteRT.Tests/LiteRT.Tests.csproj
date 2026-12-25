@@ -18,7 +18,7 @@
     <None Include="../golden/**" LinkBase="golden" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../testdata/**" LinkBase="testdata" CopyToOutputDirectory="PreserveNewest" />
     <!-- Upstream's magic number test models (litert/test/testdata). -->
-    <None Include="../../../litert/test/testdata/model_magic_test.tflite;../../../litert/test/testdata/magic_number_composite.tflite"
+    <None Include="../../../litert/test/testdata/model_magic_test.tflite;../../../litert/test/testdata/magic_number_composite.tflite;../../../litert/test/testdata/simple_add_dynamic_shape.tflite;../../../litert/test/testdata/simple_add_dynamic_shape_signature.tflite"
           LinkBase="testdata/upstream" CopyToOutputDirectory="PreserveNewest" />
     <!-- interpreter_builder_specialization_test.cc's models (tflite/testdata). -->
     <None Include="../../../tflite/testdata/multi_signatures.bin;../../../tflite/testdata/no_signatures.bin;../../../tflite/testdata/no_signatures_no_tensor_names.bin"

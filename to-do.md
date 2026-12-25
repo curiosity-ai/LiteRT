@@ -302,10 +302,20 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       `tools/golden/make_specialization_test_models.py`) and interpreter_builder_specialization_test.cc
       (`InterpreterBuilderSpecializationTests`, 24 cases on upstream's multi_signatures.bin / no_signatures*.bin).
       Not ported: the GetTensorBufferIdentifiers checks (no delegate buffer identifiers in the port).
-- [ ] The shape specializations of CompiledModel built on them (shape_specialization_utils.cc:
-      BuildSubgraphsWithSpecializedShapes / AppendSignaturesWithSpecializedShapes, the `shape_specializations` compiler
-      options and LrtAddCompilerOptionsShapeSpecializationInputShape, compiled_model.cc's plumbing;
-      shape_specialization_utils_test, litert_compiled_model_shape_specialization_test)
+- [x] The shape specializations of CompiledModel built on them (2026-12-25, `ShapeSpecializationUtils.cs`, port of
+      shape_specialization_utils.cc: BuildSubgraphsWithSpecializedShapes / AppendSignaturesWithSpecializedShapes;
+      `CompilerOptions.AddShapeSpecialization[InputShape]` on `Options.Compiler` (new public API, upstream's
+      `Options::GetCompilerOptions`; entries kept instead of TOML), compiled_model.cc's plumbing: resolved before the
+      magic numbers are replaced, `InterpreterBuilder.SetSubgraphSpecializations`, CheckSpecializationsFullyDelegated,
+      the new signatures appended with the interpreter's shapes). Tests (`ShapeSpecializationTests`): every case of
+      shape_specialization_utils_test.cc but AppendCopiesQuantization (the port's signature types carry no
+      quantization), litert_compiled_model_shape_specialization_test.cc but NewSignatureMustBeSelected (no
+      RuntimeOptions::SetSelectedSignatures) and RejectsModelCompiledForNpu, and the compiler options' argument checks.
+- [ ] `Model` types of dynamic dimensions: the port reports a tensor's flatbuffer shape (1), upstream's LiteRtTensorT
+      layout the shape signature (-1); LiteRT-LM's port reads these types, so changing it needs a pass there. Also the
+      port lists signature inputs in SignatureDef order, upstream (judging by shape_specialization_utils_test.cc's
+      "input 0 is x" on magic_number_composite.tflite) in another order: check against LiteRtSignatureT.
+- [ ] RuntimeOptions (`SetSelectedSignatures`) and the other CompilerOptions (input-shape refinements)
 - [x] XNNPACK's native lowering of the `odml.rms_norm` and `odml.swiglu` composites (2026-12-24,
       `Kernels/Ops/OdmlComposites.cs`, port of xnnpack_delegate.cc's VisitRmsNormCompositeNode / VisitSwigluCompositeNode):
       the default mode runs them as XNNPACK does (rsum2 · 1/n + eps, XNNPACK's rsqrt, x · inv_rms · weight with broadcast

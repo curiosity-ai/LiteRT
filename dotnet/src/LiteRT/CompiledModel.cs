@@ -35,6 +35,18 @@ public sealed unsafe class CompiledModel : IDisposable
         bool wantGpu = (acc & HardwareAccelerator.Gpu) != 0, cpuFallback = (acc & HardwareAccelerator.Cpu) != 0 || acc == HardwareAccelerator.None;
         if (wantGpu && options.Gpu.BufferStorageType == GpuOptions.StorageType.Texture2D)
             throw new LiteRtException(LiteRtStatus.ErrorUnsupported, "GPU texture storage is not implemented; use buffers.");
+        // "Add" mode shape specializations. They are resolved here because they depend on the magic numbers of the
+        // model, which ReplaceMagicNumbersIfAny replaces. Port note: upstream first rejects models compiled for NPU
+        // (dispatch ops), which the port cannot load anyway, and new signatures that are not selected
+        // (RuntimeOptions::SetSelectedSignatures, not ported).
+        List<SubgraphWithSpecializedShapes>? specializations = null;
+        if (options.Compiler.HasShapeSpecializations)
+        {
+            MagicNumberConfigs? configs = env.FindOption(EnvironmentOptions.Tag.MagicNumberConfigs, out var configsOption)
+                ? configsOption as MagicNumberConfigs : null;
+            specializations = ShapeSpecializationUtils.BuildSubgraphsWithSpecializedShapes(model, configs, options.Compiler.ShapeSpecializations);
+            if (specializations.Count == 0) specializations = null;
+        }
         // Port of InitializeModel's ReplaceMagicNumbersIfAny: the magic numbers of the environment's configs are
         // replaced in the model's flatbuffer before the interpreter is built from it.
         MagicNumberUtils.ReplaceMagicNumbersIfAny(env, model);
@@ -43,8 +55,9 @@ public sealed unsafe class CompiledModel : IDisposable
             var resolver = new BuiltinOpResolver();
             foreach (var k in options.CustomOpKernels)
                 resolver.AddCustom(k.OpName, CustomOpDispatcher.Create(k), k.OpVersion, k.OpVersion);
-            _interpreter = new InterpreterBuilder(model.FlatBuffer, resolver, _errors)
-                .SetNumThreads(options.Cpu.NumThreads).Build();
+            var builder = new InterpreterBuilder(model.FlatBuffer, resolver, _errors).SetNumThreads(options.Cpu.NumThreads);
+            if (specializations != null) builder.SetSubgraphSpecializations(specializations.Select(sp => sp.Subgraph));
+            _interpreter = builder.Build();
             _interpreter.ApplyOptions(new InterpreterOptions { ExactRequantization = options.Cpu.ExactRequantization });
             // Constants stored in external weight files are bound before the first AllocateTensors.
             try
@@ -64,6 +77,21 @@ public sealed unsafe class CompiledModel : IDisposable
         {
             throw new LiteRtException(LiteRtStatus.ErrorRuntimeFailure, e.Message + Details());
         }
+        if (specializations != null)
+        {
+            try
+            {
+                CheckSpecializationsFullyDelegated(specializations);
+                AppendSignaturesWithSpecializedShapes(model, specializations);
+            }
+            catch
+            {
+                _gpu?.Dispose();
+                _externalWeights?.Dispose();
+                _interpreter.Dispose();
+                throw;
+            }
+        }
         _runners = new SignatureRunner[model.NumSignatures];
         for (int i = 0; i < model.NumSignatures; i++)
         {
@@ -72,6 +100,61 @@ public sealed unsafe class CompiledModel : IDisposable
                           ?? throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"Signature '{sig.Key}' not found.");
         }
         AllocateIfNeeded();
+    }
+
+    /// <summary>Port of <c>CheckSpecializationsFullyDelegated</c>: a new signature whose composite decompositions use
+    /// a specialized magic number must be fully delegated (only an accelerator that implements the composite ops may
+    /// run it; on the CPU the decomposition would run with the source's shapes).</summary>
+    private void CheckSpecializationsFullyDelegated(List<SubgraphWithSpecializedShapes> specializations)
+    {
+        foreach (var specialization in specializations)
+        {
+            if (!specialization.FullyDelegatedOnly) continue;
+            string key = specialization.Subgraph.SignatureKey;
+            var runner = _interpreter.GetSignatureRunner(key);
+            if (runner == null || !runner.Subgraph.IsFullyDelegated)
+                throw new LiteRtException(LiteRtStatus.ErrorUnsupported,
+                    $"Shape specialization '{key}' has a composite op whose decomposition depends on the specialized shape, so it " +
+                    "must be fully delegated to an accelerator that implements the composite op (e.g. GPU).");
+        }
+    }
+
+    /// <summary>Port of <c>LiteRtCompiledModelT::AppendSignaturesWithSpecializedShapes</c>: the new signatures report
+    /// the shapes they have in the interpreter (allocated first where the new input shapes must reach the outputs).</summary>
+    private void AppendSignaturesWithSpecializedShapes(Model model, List<SubgraphWithSpecializedShapes> specializations)
+    {
+        foreach (var specialization in specializations)
+        {
+            var spec = specialization.Subgraph;
+            var runner = _interpreter.GetSignatureRunner(spec.SignatureKey)
+                ?? throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"No signature runner of shape specialization '{spec.SignatureKey}'");
+            // New input shapes only reach the outputs once the tensors are allocated, even if the model does not mark
+            // the outputs as dynamic.
+            if (spec.InputDims.Count == 0 && !OutputShapesNeedAllocation(runner)) continue;
+            if (runner.AllocateTensors() != TfLiteStatus.Ok)
+                throw new LiteRtException(LiteRtStatus.ErrorRuntimeFailure,
+                    $"Failed to allocate tensors of shape specialization '{spec.SignatureKey}'{Details()}");
+        }
+        ShapeSpecializationUtils.AppendSignaturesWithSpecializedShapes(model, specializations, (key, name, isInput) =>
+        {
+            var runner = _interpreter.GetSignatureRunner(key);
+            var tensor = runner == null ? null : isInput ? runner.InputTensor(name) : runner.OutputTensor(name);
+            return tensor?.Dims is { } dims ? (int[])dims.Clone()
+                : throw new LiteRtException(LiteRtStatus.ErrorNotFound, $"No tensor '{name}' in signature '{key}'");
+        });
+    }
+
+    // OutputShapesNeedAllocation: whether the shapes of the runner's outputs are only known once its tensors are
+    // allocated.
+    private static bool OutputShapesNeedAllocation(SignatureRunner runner)
+    {
+        for (int i = 0; i < runner.OutputCount; i++)
+        {
+            var tensor = runner.OutputTensor(i);
+            if (tensor == null || tensor.Dims.Length == 0) return true;
+            foreach (int d in tensor.DimsSignature ?? []) if (d < 0) return true;
+        }
+        return false;
     }
 
     /// <summary>

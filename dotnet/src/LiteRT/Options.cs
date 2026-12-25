@@ -54,12 +54,58 @@ public sealed class GpuOptions
     public bool AllowNonGpuDevices { get; set; }
 }
 
+/// <summary>
+/// Port of <c>litert::CompilerOptions</c> (litert/cc/options/litert_compiler_options.h): the "Add" mode shape
+/// specializations. Port note: upstream serializes the options to TOML (<c>shape_specializations</c> entries
+/// "source@new@input@d0:d1:...") and CompiledModel parses them back; the port keeps the entries. The other compiler
+/// options (partition / dummy-weight / input-shape refinements for compiler plugins) are not ported.
+/// </summary>
+public sealed class CompilerOptions
+{
+    private readonly List<ShapeSpecializationEntry> _shapeSpecializations = [];
+
+    internal IReadOnlyList<ShapeSpecializationEntry> ShapeSpecializations => _shapeSpecializations;
+
+    /// <summary>Port of <c>HasShapeSpecializations</c>.</summary>
+    public bool HasShapeSpecializations => _shapeSpecializations.Count > 0;
+
+    private static bool HasInvalidTomlChars(string s) => s.AsSpan().IndexOfAny("\"'\\\n\r") >= 0;
+
+    /// <summary>
+    /// Port of <c>AddShapeSpecializationInputShape</c> (<c>LrtAddCompilerOptionsShapeSpecializationInputShape</c>): the
+    /// new signature <paramref name="newSignatureKey"/>, a copy of <paramref name="sourceSignatureKey"/> (empty: the
+    /// first signature) with input <paramref name="inputName"/> fixed to <paramref name="dims"/> (all &gt; 0). Call once
+    /// per input to fix; inputs not listed keep their shape.
+    /// </summary>
+    public void AddShapeSpecializationInputShape(string sourceSignatureKey, string newSignatureKey, string inputName, ReadOnlySpan<int> dims)
+    {
+        string src = sourceSignatureKey ?? "";
+        if (string.IsNullOrEmpty(newSignatureKey) || string.IsNullOrEmpty(inputName) || HasInvalidTomlChars(src) || src.Contains('@') ||
+            HasInvalidTomlChars(newSignatureKey) || newSignatureKey.Contains('@') || HasInvalidTomlChars(inputName))
+            throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Invalid shape specialization.");
+        foreach (int d in dims)
+            if (d <= 0) throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Invalid shape specialization.");
+        _shapeSpecializations.Add(new ShapeSpecializationEntry(src, newSignatureKey, inputName, dims.ToArray()));
+    }
+
+    /// <summary>Port of <c>AddShapeSpecialization</c>: several inputs of one specialization at once (added one at a
+    /// time: after a failure, the inputs before the failing one may already have been added).</summary>
+    public void AddShapeSpecialization(string sourceSignatureKey, string newSignatureKey, IReadOnlyList<(string Name, int[] Dims)> inputShapes)
+    {
+        if (inputShapes.Count == 0)
+            throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "A shape specialization needs at least one input");
+        foreach (var (name, dims) in inputShapes) AddShapeSpecializationInputShape(sourceSignatureKey, newSignatureKey, name, dims);
+    }
+}
+
 /// <summary>Port of <c>litert::Options</c>.</summary>
 public sealed class Options
 {
     public HardwareAccelerator HardwareAccelerators { get; set; } = HardwareAccelerator.Cpu;
     public CpuOptions Cpu { get; } = new();
     public GpuOptions Gpu { get; } = new();
+    /// <summary>Port of <c>Options::GetCompilerOptions</c>.</summary>
+    public CompilerOptions Compiler { get; } = new();
 
     public static Options Create() => new();
 

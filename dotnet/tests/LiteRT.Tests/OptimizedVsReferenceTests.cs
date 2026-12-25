@@ -56,6 +56,66 @@ public unsafe class OptimizedVsReferenceTests
         return t;
     }
 
+    /// <summary>
+    /// Exact-mode float DEPTHWISE_CONV_2D (multiplier 1) == optimized_ops::DepthwiseConv's per-output order, bit for
+    /// bit: the bias, then each in-image tap (filter_y, then filter_x) as acc + input · filter, then the clamp. Image
+    /// edges with taps outside the row, groups of four outputs and the overlapping channel tail.
+    /// </summary>
+    [Theory]
+    [InlineData(5, 7, 176, 1, 1, 1)]
+    [InlineData(3, 7, 176, 1, 1, 4)]
+    [InlineData(5, 14, 88, 1, 1, 1)]
+    [InlineData(3, 14, 88, 1, 1, 1)]
+    [InlineData(5, 14, 22, 2, 1, 1)]
+    [InlineData(7, 9, 44, 2, 1, 4)]
+    [InlineData(3, 10, 16, 1, 2, 1)]
+    [InlineData(7, 6, 32, 1, 1, 1)]
+    [InlineData(3, 5, 11, 1, 1, 1)]
+    public void ExactFloatDepthwiseMatchesUpstreamOrder(int k, int hw, int c, int stride, int dilation, int threads)
+    {
+        var rng = new Random(k * 100 + hw * 7 + c);
+        var input = NewTensor(TfLiteType.Float32, [1, hw, hw + 1, c], 4);
+        var filter = NewTensor(TfLiteType.Float32, [1, k, k, c], 4);
+        var bias = NewTensor(TfLiteType.Float32, [c], 4);
+        float* x = (float*)input.Data, f = (float*)filter.Data, b = (float*)bias.Data;
+        for (int i = 0; i < hw * (hw + 1) * c; i++) x[i] = (float)(rng.NextDouble() * 4 - 2);
+        for (int i = 0; i < k * k * c; i++) f[i] = (float)(rng.NextDouble() - 0.5);
+        for (int i = 0; i < c; i++) b[i] = (float)(rng.NextDouble() - 0.5);
+        var p = new TfLiteDepthwiseConvParams
+        {
+            Padding = TfLitePadding.Same, StrideHeight = stride, StrideWidth = stride, DepthMultiplier = 1,
+            Activation = TfLiteFusedActivation.Relu6, DilationHeightFactor = dilation, DilationWidthFactor = dilation,
+        };
+        int inH = hw, inW = hw + 1;
+        var pad = PaddingUtil.ComputePaddingHeightWidth(stride, stride, dilation, dilation, inH, inW, k, k, TfLitePadding.Same,
+            out int outH, out int outW);
+        var output = NewTensor(TfLiteType.Float32, [1, outH, outW, c], 4);
+        using (var ctx = new CpuBackendContext { MaxNumThreads = threads, ExactRequantization = true })
+            DepthwiseConvKernel.DepthwiseConvFloat(input, filter, bias, output, p, pad, 1, 0f, 6f, ctx);
+        float* o = (float*)output.Data;
+        for (int oy = 0; oy < outH; oy++)
+            for (int ox = 0; ox < outW; ox++)
+                for (int ch = 0; ch < c; ch++)
+                {
+                    float acc = b[ch];
+                    for (int ky = 0; ky < k; ky++)
+                    {
+                        int iy = oy * stride - pad.Height + dilation * ky;
+                        if ((uint)iy >= (uint)inH) continue;
+                        for (int kx = 0; kx < k; kx++)
+                        {
+                            int ix = ox * stride - pad.Width + dilation * kx;
+                            if ((uint)ix >= (uint)inW) continue;
+                            acc += x[((long)iy * inW + ix) * c + ch] * f[(ky * k + kx) * c + ch];
+                        }
+                    }
+                    float want = MathF.Max(0f, MathF.Min(6f, acc));
+                    float got = o[((long)oy * outW + ox) * c + ch];
+                    Assert.True(BitConverter.SingleToInt32Bits(want) == BitConverter.SingleToInt32Bits(got), $"({oy}, {ox}, {ch}): {want} vs {got}");
+                }
+        foreach (var t in new[] { input, filter, bias, output }) NativeMemory.AlignedFree(t.Data);
+    }
+
     /// <summary>Grouped hybrid CONV_2D with one channel per group on the depthwise kernel == reference loop, bit for bit.</summary>
     [Theory]
     [InlineData(7, 7, 96, 1, 1, 1)]

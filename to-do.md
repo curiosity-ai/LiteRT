@@ -963,7 +963,18 @@ CPU: closing the XNNPACK gap (in progress)
         4.6 -> 3.4. Without FMA the 512-bit kernels can gain at most ~1.33x over 256-bit ones on this core (two
         512-bit FP ports vs three 256-bit), which the 16-row groups now reach; the 8-row group stays 256-bit (two columns
         per zmm would need a shuffle per product).
-      * Left: exact-mode AVERAGE_POOL_2D (~7% of f_nasnet_mobile), the depthwise edge pixels (~8%), the 8-row group.
+      * Left: the 8-row group.
+      * (2026-12-25, Sapphire Rapids) Exact-mode float pooling: the channel tail is one more vector overlapping the
+        previous one (was scalar: 11 / 22 / 44 / 88 / 176 channels), 16-channel vectors on AVX-512. Exact-mode
+        depthwise (multiplier 1, AVX-512): up to four outputs at the image's left / right edge run side by side
+        (`DwEdge512`: each skips its out-of-row taps, the taps inside the row for all four unchecked), no longer one
+        output at a time. Same per-output operations in the same order: all 565 tensors of f_nasnet_mobile identical
+        (exact and default mode, 1 and 4 threads), new `ExactFloatDepthwiseMatchesUpstreamOrder` (bit-exact vs a
+        scalar loop in upstream's order). f_nasnet_mobile exact mode T=1, op time per invoke (median of 3):
+        AVERAGE_POOL_2D 2220 -> 1290 us, MAX_POOL_2D 800 -> 180, DEPTHWISE_CONV_2D 6750 -> 6060; whole model 32.7 ->
+        30.4 ms (T=4 within noise, 13.5-15.4 ms both; single layers at T=4: 7x7x176 5x5 9.7-11.5 -> 8.0-8.8 us,
+        14x14x88 5x5 17-20 -> 14-15 us). Single layers T=1: 7x7x176 5x5 19.3 -> 12.5 us, 14x14x88 5x5 34 -> 27,
+        28x28x44 5x5 59 -> 54; 3x3 kernels within ±5% (14x14x88 3x3 12.4 -> 13.1).
 - [x] XNNPACK's requantizing QUANTIZE (2026-12-25): int8 -> int8 and uint8 -> uint8 with per-tensor quantization and
       s_in / s_out (float) in [2^-8, 2^7] (VisitUnaryNode; mixed int8 <-> uint8 and other ratios stay builtin, checked not
       delegated) run by default as xnn_unary_convert's qs8 / qu8 vcvt micro-kernel: xnn_init_qs8_cvt_scalar_params'
@@ -1687,7 +1698,7 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 4024 passing (AVX-512, AVX2, AVX and SSE tiers).
+- `dotnet test` → 4033 passing (AVX-512, AVX2, AVX and SSE tiers).
 
 ## Performance status (CPU)
 

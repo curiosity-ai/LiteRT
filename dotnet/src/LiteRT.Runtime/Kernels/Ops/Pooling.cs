@@ -1,6 +1,7 @@
 // Port of tflite/kernels/pooling.cc (float32 average / max / L2 pooling).
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -168,10 +169,20 @@ public static unsafe class PoolingKernel
                     int fyStart = Math.Max(0, -inYOrigin);
                     int fyEnd = Math.Min(fhh, inH - inYOrigin);
                     float* dst = oData + (((long)b * outH + oy) * outW + ox) * depth;
+                    float* src = inData + (((long)b * inH + inYOrigin) * inW + inXOrigin) * depth;
                     int count = (fxEnd - fxStart) * (fyEnd - fyStart);
                     int c = 0;
-                    for (; c <= depth - vl; c += vl)
+                    if (Vector512.IsHardwareAccelerated && depth >= 16)
                     {
+                        // The last vector overlaps the previous one (the same per-channel results are stored again).
+                        for (int c16 = 0; c16 < depth; c16 += 16)
+                            Channels512(type, src + Math.Min(c16, depth - 16), dst + Math.Min(c16, depth - 16), fyStart, fyEnd, fxStart,
+                                fxEnd, (long)inW * depth, depth, count, actMin, actMax);
+                        continue;
+                    }
+                    for (; c < depth && depth >= vl; c += vl)
+                    {
+                        c = Math.Min(c, depth - vl);
                         Vector<float> acc = type == PoolType.Max ? new Vector<float>(float.MinValue) : Vector<float>.Zero;
                         for (int fy = fyStart; fy < fyEnd; fy++)
                         {
@@ -219,6 +230,35 @@ public static unsafe class PoolingKernel
                 }
             }
         }
+    }
+
+    /// <summary>16 channels of one output: the same per-channel operations as the scalar loop, in the same order.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Channels512(PoolType type, float* src, float* dst, int fyStart, int fyEnd, int fxStart, int fxEnd, long rowStride,
+        int depth, int count, float actMin, float actMax)
+    {
+        var acc = type == PoolType.Max ? Vector512.Create(float.MinValue) : Vector512<float>.Zero;
+        for (int fy = fyStart; fy < fyEnd; fy++)
+        {
+            float* row = src + fy * rowStride;
+            for (int fx = fxStart; fx < fxEnd; fx++)
+            {
+                var v = Vector512.Load(row + (long)fx * depth);
+                acc = type switch
+                {
+                    PoolType.Max => Vector512.ConditionalSelect(Vector512.LessThan(acc, v), v, acc),
+                    PoolType.L2 => acc + v * v,
+                    _ => acc + v,
+                };
+            }
+        }
+        if (type == PoolType.Average) acc /= Vector512.Create((float)count);
+        else if (type == PoolType.L2) acc = Vector512.Sqrt(acc / Vector512.Create((float)count));
+        var lo = Vector512.Create(actMin);
+        var hi = Vector512.Create(actMax);
+        acc = Vector512.ConditionalSelect(Vector512.LessThan(acc, lo), lo, acc);
+        acc = Vector512.ConditionalSelect(Vector512.LessThan(hi, acc), hi, acc);
+        acc.Store(dst);
     }
 
     private static void PoolFloat(PoolType type, TfLiteTensor input, TfLiteTensor output, TfLitePoolParams p,

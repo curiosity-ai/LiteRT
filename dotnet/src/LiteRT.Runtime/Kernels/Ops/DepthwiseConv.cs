@@ -216,6 +216,16 @@ public static unsafe class DepthwiseConvKernel
                         ox += 4;
                         continue;
                     }
+                    if (Vector512.IsHardwareAccelerated && outC >= 16)
+                    {
+                        // Up to four outputs with taps outside the row (the image's left / right edge): side by side too,
+                        // each skipping its out-of-row taps like the single-output path.
+                        int n4 = Math.Min(4, outW - ox);
+                        DwEdge512(inB, fData, bData, dstRow + (long)ox * outC, iy0, kyStart, kyEnd, ox * sw - padW, n4, inW, inC, fw,
+                            outC, sw, dh, dw, actMin, actMax);
+                        ox += n4;
+                        continue;
+                    }
                     int ix0 = ox * sw - padW;
                     int kxStart = 0, kxEnd = fw;
                     while (kxStart < fw && ix0 + dw * kxStart < 0) kxStart++;
@@ -366,6 +376,69 @@ public static unsafe class DepthwiseConvKernel
             Vector512.Max(lo, Vector512.Min(hi, a1)).Store(dst + outC + c);
             Vector512.Max(lo, Vector512.Min(hi, a2)).Store(dst + 2L * outC + c);
             Vector512.Max(lo, Vector512.Min(hi, a3)).Store(dst + 3L * outC + c);
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="n"/> (1..4) adjacent outputs (multiplier 1, outC &gt;= 16) some of whose taps lie outside the row:
+    /// each output adds its in-row taps in filter_x order, the same per-output sums as the single-output path.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DwEdge512(float* inB, float* fData, float* bData, float* dst, int iy0, int kyStart, int kyEnd, int ix0, int n,
+        int inW, int inC, int fw, int outC, int sw, int dh, int dw, float actMin, float actMax)
+    {
+        var lo = Vector512.Create(actMin);
+        var hi = Vector512.Create(actMax);
+        long px = (long)sw * inC;
+        // Output j takes tap kx when 0 <= ix0 + j·sw + dw·kx < inW; outputs past n take none.
+        uint w = (uint)inW;
+        // With four outputs, taps kx in [kA, kB) are inside the row for all of them (kA = -1: none).
+        int kA = -1, kB = -1;
+        if (n == 4)
+        {
+            int lo0 = ix0 >= 0 ? 0 : (-ix0 + dw - 1) / dw;
+            int last = inW - 1 - ix0 - 3 * sw; // ix0 + 3·sw + dw·kx <= inW - 1
+            int hi0 = last < 0 ? 0 : Math.Min(fw, last / dw + 1);
+            if (lo0 < hi0) { kA = lo0; kB = hi0; }
+        }
+        for (int c16 = 0; c16 < outC; c16 += 16)
+        {
+            int c = Math.Min(c16, outC - 16);
+            var bias = bData != null ? Vector512.Load(bData + c) : Vector512<float>.Zero;
+            Vector512<float> a0 = bias, a1 = bias, a2 = bias, a3 = bias;
+            for (int ky = kyStart; ky < kyEnd; ky++)
+            {
+                float* inRow = inB + (long)(iy0 + dh * ky) * inW * inC + (long)ix0 * inC + c;
+                float* fRow = fData + (long)ky * fw * outC + c;
+                for (int kx = 0; kx < fw; kx++)
+                {
+                    if (kx == kA)
+                    {
+                        // Taps [kA, kB) are inside the row for all four outputs.
+                        for (; kx < kB; kx++)
+                        {
+                            var fm = Vector512.Load(fRow + (long)kx * outC);
+                            float* pm = inRow + (long)dw * kx * inC;
+                            a0 += Vector512.Load(pm) * fm;
+                            a1 += Vector512.Load(pm + px) * fm;
+                            a2 += Vector512.Load(pm + 2 * px) * fm;
+                            a3 += Vector512.Load(pm + 3 * px) * fm;
+                        }
+                        if (kx == fw) break;
+                    }
+                    var f = Vector512.Load(fRow + (long)kx * outC);
+                    int ix = ix0 + dw * kx;
+                    float* p = inRow + (long)dw * kx * inC;
+                    if ((uint)ix < w) a0 += Vector512.Load(p) * f;
+                    if (n > 1 && (uint)(ix + sw) < w) a1 += Vector512.Load(p + px) * f;
+                    if (n > 2 && (uint)(ix + 2 * sw) < w) a2 += Vector512.Load(p + 2 * px) * f;
+                    if (n > 3 && (uint)(ix + 3 * sw) < w) a3 += Vector512.Load(p + 3 * px) * f;
+                }
+            }
+            Vector512.Max(lo, Vector512.Min(hi, a0)).Store(dst + c);
+            if (n > 1) Vector512.Max(lo, Vector512.Min(hi, a1)).Store(dst + outC + c);
+            if (n > 2) Vector512.Max(lo, Vector512.Min(hi, a2)).Store(dst + 2L * outC + c);
+            if (n > 3) Vector512.Max(lo, Vector512.Min(hi, a3)).Store(dst + 3L * outC + c);
         }
     }
 

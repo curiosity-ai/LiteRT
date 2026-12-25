@@ -916,6 +916,19 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       checks every runnable variant's kernel against a scalar reference. Speed (median, interleaved with the wheel):
       M=1 2048x2048 bs 32: T=1 ~82-105 us vs XNNPACK 81-94 (builtin path before: 6.5 ms), T=4 24 vs 26; M=1 2048x8192
       bs 128: T=1 432 vs 409, T=4 154 vs 203; M=64 2048x2048: T=1 4.1 ms vs 2.2 (before: 411 ms), T=4 1.7 vs 0.8-1.1
+- [x] Native AVX512-VNNI panels for the blockwise int4 FULLY_CONNECTED (2026-12-25): `vnni_qb4w_r1` .. `r8`
+      (`tools/vnni/gen_vnni.py`, `VnniInt8.RunQb4w`) compute up to 8 rows x 16 channels per call of the Avx512Vnni
+      variant: per 8 k values one 64-byte weight load split into the w + 8 nibbles (vpsrlw / vpandd), two vpdpbusd per
+      row with the signed activations as a dword broadcast (u8 x s8, exact), the block accumulators starting at
+      128 · Σ w − 8 · Σ q like the managed kernel, then fma(float(acc), scale, v) per block; managed code finishes
+      v · inv_scale + bias. Used from two rows on where VnniInt8 is available (decode rows keep the managed prefetching
+      kernel); row tasks are 8-row tiles. Bit-exact with the managed panels: `FullyConnectedQb4wTests` runs the
+      Avx512Vnni variant with and without it against the scalar reference (rows 1..40, every kernel row count; dropping
+      one vpdpbusd of the 3-row kernel fails 4 tests), plus the `xnn_qb4w_*` / fc_int4_blockwise goldens.
+      Medians of 7 interleaved rounds, us (XNNPACK / before / after): M=64 2048x2048 bs 32 T=1 2271 / 4181 / 2466,
+      T=4 1037 / 1678 / 936; M=8 1024x4096 bs 64 T=1 207 / 441 / 241, T=4 107 / 193 / 111; M=1 2048x2048 unchanged
+      (94 / 111 / 107, T=4 34 / 31 / 30). The remaining T=1 gap is the per-block work (per row: vpsubd, vcvtdq2ps,
+      vfmadd per 8 vpdpbusd at block size 32).
 - [x] XNNPACK's dynamically quantized CONV_2D (2026-12-25, `Kernels/Ops/ConvQd8.cs`): float32 input with a constant
       int8 filter (per-tensor or per-channel on dimension 0, zero points 0) and a constant float32 bias runs by default as
       the delegate's qd8 convolution (VisitConv2DNode): one set of qd8 parameters per batch image (num_nonbatch_dims 3),

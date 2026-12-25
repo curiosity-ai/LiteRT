@@ -47,6 +47,15 @@ HEADER = """\
 # acc[o] = sum_{ky, pi} vpdpwssd(row[ky] + x0 + o * pxStride + pi * pairStep, filter[ky][pi]) for 16 channels: the
 # int32 sums of the managed vpmaddwd + vpaddd loop (both wrap mod 2^32; the int16 products never overflow here).
 # Outputs in groups of 8 / 4 / 2 (independent chains), a last single output as two chains (even / odd ky).
+#
+# void vnni_qb4w_r<R>(const QbArgs* a)  rdi  (FullyConnectedQb4w.cs, blockwise int4 FULLY_CONNECTED, R = 1 .. 8 rows)
+#   QbArgs (8-byte fields): +0 w (16-channel panel: [k / 8][16 channels][4 bytes], low nibble w + 8 of k + i, high
+#   nibble w + 8 of k + 4 + i), +8 scales (float [blocks][16]), +16 wsum (int32 [blocks][16]: 128 * sum w), +24 qsum
+#   (int32 [row][blocks], row 0: 8 * sum q per block), +32 blocks, +40 groups (block size / 8), +48 k (bytes from one A
+#   row to the next, also the qsum row stride / 4 is blocks), +56 a (row 0 of the signed activations q at the panel's
+#   first k), +64 v (float [R][16], in: ksum * zp_u8, out: the accumulated value before inv_scale and bias).
+# Per block: acc = wsum - qsum[r][b] + sum vpdpbusd((w + 8) nibbles (u8), q (s8)) = sum (q + 128) * w exactly (the
+# managed vpmaddubsw / vpmaddwd sums), then v = fma(float(acc), scale, v): XNNPACK's qdu8-f32-qb4w avx512vnni steps.
 .intel_syntax noprefix
 .text
 """
@@ -246,6 +255,56 @@ def dw_kernel():
     return o
 
 
+# QbArgs offsets (vnni_qb4w_r<R>, FullyConnectedQb4w.cs).
+QB_W, QB_SCALE, QB_WSUM, QB_QSUM, QB_BLOCKS, QB_GROUPS, QB_K, QB_A, QB_V = 0, 8, 16, 24, 32, 40, 48, 56, 64
+
+
+def qb4w_kernel(rows):
+    """R rows x 16 channels of the blockwise int4 FULLY_CONNECTED (qdu8-f32-qb4w avx512vnni arithmetic)."""
+    name = f"vnni_qb4w_r{rows}"
+    tag = f"qb{rows}"
+    o = [f".globl {name}", f"{name}:"]
+    for r in ["rbx", "rbp", "r12", "r13", "r14", "r15"]:
+        o.append(f"    push {r}")
+    o += [f"    mov rsi, [rdi + {QB_W}]", f"    mov r9, [rdi + {QB_SCALE}]", f"    mov r10, [rdi + {QB_WSUM}]",
+          f"    mov r11, [rdi + {QB_QSUM}]", f"    mov rax, [rdi + {QB_BLOCKS}]", f"    mov rbp, [rdi + {QB_GROUPS}]",
+          f"    mov r8, [rdi + {QB_K}]", f"    mov rdx, [rdi + {QB_A}]", f"    mov rcx, [rdi + {QB_V}]",
+          "    lea r13, [r8 + r8 * 2]",  # 3 K
+          "    lea rbx, [rax * 4]",      # qsum row stride (bytes)
+          "    lea r15, [rbx + rbx * 2]",  # 3 qsum rows
+          "    mov edi, 0x0F0F0F0F", "    vpbroadcastd zmm16, edi"]
+    for r in range(rows):
+        o.append(f"    vmovups zmm{8 + r}, [rcx + {64 * r}]")
+    arow = ["[rdx{}]", "[rdx + r8{}]", "[rdx + r8 * 2{}]", "[rdx + r13{}]",
+            "[r14{}]", "[r14 + r8{}]", "[r14 + r8 * 2{}]", "[r14 + r13{}]"]
+    qrow = ["[r11]", "[r11 + rbx]", "[r11 + rbx * 2]", "[r11 + r15]", "[r12]", "[r12 + rbx]", "[r12 + rbx * 2]", "[r12 + r15]"]
+    o.append(f".L{tag}_b:")
+    if rows > 4:
+        o += ["    lea r12, [r11 + rbx * 4]"]
+    o.append("    vmovdqu32 zmm20, [r10]")
+    for r in range(rows):
+        o += [f"    vpbroadcastd zmm21, dword ptr {qrow[r]}", f"    vpsubd zmm{r}, zmm20, zmm21"]
+    o += ["    mov rdi, rbp", f".L{tag}_g:"]
+    if rows > 4:
+        o.append("    lea r14, [rdx + r8 * 4]")
+    o += ["    vmovdqu8 zmm17, [rsi]", "    vpsrlw zmm18, zmm17, 4", "    vpandd zmm17, zmm17, zmm16", "    vpandd zmm18, zmm18, zmm16"]
+    for r in range(rows):
+        o.append(f"    vpdpbusd zmm{r}, zmm17, dword ptr {arow[r].format('')}{{1to16}}")
+        o.append(f"    vpdpbusd zmm{r}, zmm18, dword ptr {arow[r].format(' + 4')}{{1to16}}")
+    o += ["    add rsi, 64", "    add rdx, 8", "    dec rdi", f"    jnz .L{tag}_g"]
+    o.append("    vmovups zmm19, [r9]")
+    for r in range(rows):
+        o += [f"    vcvtdq2ps zmm{r}, zmm{r}", f"    vfmadd231ps zmm{8 + r}, zmm{r}, zmm19"]
+    o += ["    add r9, 64", "    add r10, 64", "    add r11, 4", "    dec rax", f"    jnz .L{tag}_b"]
+    for r in range(rows):
+        o.append(f"    vmovups [rcx + {64 * r}], zmm{8 + r}")
+    o.append("    vzeroupper")
+    for r in reversed(["rbx", "rbp", "r12", "r13", "r14", "r15"]):
+        o.append(f"    pop {r}")
+    o.append("    ret")
+    return o
+
+
 def main():
     for rows, groups in VARIANTS:
         assert all(rows * p <= 16 and p <= 8 for p in groups) and groups[-1] == 1
@@ -256,6 +315,8 @@ def main():
     for rows, groups in VARIANTS:
         lines += qkernel(rows, groups)
     lines += dw_kernel()
+    for rows in range(1, 9):
+        lines += qb4w_kernel(rows)
     src = os.path.join(here, "vnni_gemm.s")
     with open(src, "w") as f:
         f.write("\n".join(lines) + "\n")
@@ -274,6 +335,8 @@ def main():
             offs[parts[2]] = int(parts[0], 16)
         if len(parts) == 3 and parts[2] == "vnni_dw":
             offs["dw"] = int(parts[0], 16)
+        if len(parts) == 3 and parts[2].startswith("vnni_qb4w_r"):
+            offs[parts[2]] = int(parts[0], 16)
     rows = [", ".join(f"0x{x:02X}" for x in code[i:i + 16]) for i in range(0, len(code), 16)]
     print("    private static ReadOnlySpan<byte> Code => [\n        " + ",\n        ".join(rows) + ",\n    ];")
     print("\n    /// <summary>Offsets of vnni_gemm_r8 / r4 / r2 / r1 in <see cref=\"Code\"/>.</summary>")
@@ -282,6 +345,8 @@ def main():
     print("    private const int " + ", ".join(f"OffsetQ{r} = 0x{offs[f'vnni_q_r{r}']:X}" for r in (8, 4, 2, 1)) + ";")
     print("\n    /// <summary>Offset of vnni_dw in <see cref=\"Code\"/>.</summary>")
     print(f"    private const int OffsetDw = 0x{offs['dw']:X};")
+    print("\n    /// <summary>Offsets of vnni_qb4w_r1 .. r8 in <see cref=\"Code\"/>.</summary>")
+    print("    private static ReadOnlySpan<int> OffsetQb4w => [" + ", ".join(f"0x{offs[f'vnni_qb4w_r{r}']:X}" for r in range(1, 9)) + "];")
 
 
 if __name__ == "__main__":

@@ -56,6 +56,8 @@ HEADER = """\
 #   first k), +64 v (float [R][16], in: ksum * zp_u8, out: the accumulated value before inv_scale and bias).
 # Per block: acc = wsum - qsum[r][b] + sum vpdpbusd((w + 8) nibbles (u8), q (s8)) = sum (q + 128) * w exactly (the
 # managed vpmaddubsw / vpmaddwd sums), then v = fma(float(acc), scale, v): XNNPACK's qdu8-f32-qb4w avx512vnni steps.
+# The block start is one vpsubd with the qsum broadcast from memory per row; the inner loop takes 4 groups of 8 k values
+# (UNROLL; groups must be a multiple of it: FullyConnectedQb4w takes block sizes that are multiples of 32).
 .intel_syntax noprefix
 .text
 """
@@ -255,6 +257,9 @@ def dw_kernel():
     return o
 
 
+# Groups of 8 k values per iteration of vnni_qb4w's inner loop (block sizes are multiples of 32: groups % 4 == 0).
+UNROLL = 4
+
 # QbArgs offsets (vnni_qb4w_r<R>, FullyConnectedQb4w.cs).
 QB_W, QB_SCALE, QB_WSUM, QB_QSUM, QB_BLOCKS, QB_GROUPS, QB_K, QB_A, QB_V = 0, 8, 16, 24, 32, 40, 48, 56, 64
 
@@ -283,15 +288,19 @@ def qb4w_kernel(rows):
         o += ["    lea r12, [r11 + rbx * 4]"]
     o.append("    vmovdqu32 zmm20, [r10]")
     for r in range(rows):
-        o += [f"    vpbroadcastd zmm21, dword ptr {qrow[r]}", f"    vpsubd zmm{r}, zmm20, zmm21"]
+        o.append(f"    vpsubd zmm{r}, zmm20, dword ptr {qrow[r]}{{1to16}}")
     o += ["    mov rdi, rbp", f".L{tag}_g:"]
     if rows > 4:
         o.append("    lea r14, [rdx + r8 * 4]")
-    o += ["    vmovdqu8 zmm17, [rsi]", "    vpsrlw zmm18, zmm17, 4", "    vpandd zmm17, zmm17, zmm16", "    vpandd zmm18, zmm18, zmm16"]
-    for r in range(rows):
-        o.append(f"    vpdpbusd zmm{r}, zmm17, dword ptr {arow[r].format('')}{{1to16}}")
-        o.append(f"    vpdpbusd zmm{r}, zmm18, dword ptr {arow[r].format(' + 4')}{{1to16}}")
-    o += ["    add rsi, 64", "    add rdx, 8", "    dec rdi", f"    jnz .L{tag}_g"]
+    regs = [(17, 18), (22, 23), (24, 25), (26, 27)][:UNROLL]
+    for g, (lo, hi) in enumerate(regs):
+        o += [f"    vmovdqu8 zmm{lo}, [rsi + {64 * g}]", f"    vpsrlw zmm{hi}, zmm{lo}, 4",
+              f"    vpandd zmm{lo}, zmm{lo}, zmm16", f"    vpandd zmm{hi}, zmm{hi}, zmm16"]
+    for g, (lo, hi) in enumerate(regs):
+        for r in range(rows):
+            o.append(f"    vpdpbusd zmm{r}, zmm{lo}, dword ptr {arow[r].format(f' + {8 * g}' if g else '')}{{1to16}}")
+            o.append(f"    vpdpbusd zmm{r}, zmm{hi}, dword ptr {arow[r].format(f' + {8 * g + 4}')}{{1to16}}")
+    o += [f"    add rsi, {64 * UNROLL}", f"    add rdx, {8 * UNROLL}", f"    sub rdi, {UNROLL}", f"    jnz .L{tag}_g"]
     o.append("    vmovups zmm19, [r9]")
     for r in range(rows):
         o += [f"    vcvtdq2ps zmm{r}, zmm{r}", f"    vfmadd231ps zmm{8 + r}, zmm{r}, zmm19"]

@@ -994,6 +994,14 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       T=4 1037 / 1678 / 936; M=8 1024x4096 bs 64 T=1 207 / 441 / 241, T=4 107 / 193 / 111; M=1 2048x2048 unchanged
       (94 / 111 / 107, T=4 34 / 31 / 30). The remaining T=1 gap is the per-block work (per row: vpsubd, vcvtdq2ps,
       vfmadd per 8 vpdpbusd at block size 32).
+- [x] `vnni_qb4w_r<R>` per-block overhead (2026-12-25): the block accumulators start with one vpsubd per row whose
+      qsum operand is a memory broadcast (was a vpbroadcastd + vpsubd), and the inner loop takes 4 groups of 8 k values
+      per iteration (block sizes are multiples of 32), so the loop counter, pointer updates and branch run once per 256
+      weight bytes. Same integers (bit-exact tests unchanged). T=1 min of interleaved runs, us (before / after /
+      XNNPACK min): M=64 2048x2048 bs 32 2359-2457 / 2170-2217 / ~2140; M=8 1024x4096 bs 64 239 / 225 / 197; T=4
+      medians M=64 780 / ~535 / 721, M=8 86 / 77 / 83 (this VM's timings drifted by up to 50% during the runs; tried and
+      dropped: a 2 KiB weight prefetch in the kernel, no clear gain).
+- [ ] Blockwise int4 FULLY_CONNECTED M=8 at block size 64, T=1: ~14% behind XNNPACK (225 vs 197 us).
 - [x] XNNPACK's dynamically quantized CONV_2D (2026-12-25, `Kernels/Ops/ConvQd8.cs`): float32 input with a constant
       int8 filter (per-tensor or per-channel on dimension 0, zero points 0) and a constant float32 bias runs by default as
       the delegate's qd8 convolution (VisitConv2DNode): one set of qd8 parameters per batch image (num_nonbatch_dims 3),

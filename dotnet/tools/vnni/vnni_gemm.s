@@ -39,6 +39,8 @@
 #   first k), +64 v (float [R][16], in: ksum * zp_u8, out: the accumulated value before inv_scale and bias).
 # Per block: acc = wsum - qsum[r][b] + sum vpdpbusd((w + 8) nibbles (u8), q (s8)) = sum (q + 128) * w exactly (the
 # managed vpmaddubsw / vpmaddwd sums), then v = fma(float(acc), scale, v): XNNPACK's qdu8-f32-qb4w avx512vnni steps.
+# The block start is one vpsubd with the qsum broadcast from memory per row; the inner loop takes 4 groups of 8 k values
+# (UNROLL; groups must be a multiple of it: FullyConnectedQb4w takes block sizes that are multiples of 32).
 .intel_syntax noprefix
 .text
 .globl vnni_gemm_r8
@@ -2146,19 +2148,36 @@ vnni_qb4w_r1:
     vmovups zmm8, [rcx + 0]
 .Lqb1_b:
     vmovdqu32 zmm20, [r10]
-    vpbroadcastd zmm21, dword ptr [r11]
-    vpsubd zmm0, zmm20, zmm21
+    vpsubd zmm0, zmm20, dword ptr [r11]{1to16}
     mov rdi, rbp
 .Lqb1_g:
-    vmovdqu8 zmm17, [rsi]
+    vmovdqu8 zmm17, [rsi + 0]
     vpsrlw zmm18, zmm17, 4
     vpandd zmm17, zmm17, zmm16
     vpandd zmm18, zmm18, zmm16
+    vmovdqu8 zmm22, [rsi + 64]
+    vpsrlw zmm23, zmm22, 4
+    vpandd zmm22, zmm22, zmm16
+    vpandd zmm23, zmm23, zmm16
+    vmovdqu8 zmm24, [rsi + 128]
+    vpsrlw zmm25, zmm24, 4
+    vpandd zmm24, zmm24, zmm16
+    vpandd zmm25, zmm25, zmm16
+    vmovdqu8 zmm26, [rsi + 192]
+    vpsrlw zmm27, zmm26, 4
+    vpandd zmm26, zmm26, zmm16
+    vpandd zmm27, zmm27, zmm16
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
-    add rsi, 64
-    add rdx, 8
-    dec rdi
+    vpdpbusd zmm0, zmm22, dword ptr [rdx + 8]{1to16}
+    vpdpbusd zmm0, zmm23, dword ptr [rdx + 12]{1to16}
+    vpdpbusd zmm0, zmm24, dword ptr [rdx + 16]{1to16}
+    vpdpbusd zmm0, zmm25, dword ptr [rdx + 20]{1to16}
+    vpdpbusd zmm0, zmm26, dword ptr [rdx + 24]{1to16}
+    vpdpbusd zmm0, zmm27, dword ptr [rdx + 28]{1to16}
+    add rsi, 256
+    add rdx, 32
+    sub rdi, 4
     jnz .Lqb1_g
     vmovups zmm19, [r9]
     vcvtdq2ps zmm0, zmm0
@@ -2203,23 +2222,45 @@ vnni_qb4w_r2:
     vmovups zmm9, [rcx + 64]
 .Lqb2_b:
     vmovdqu32 zmm20, [r10]
-    vpbroadcastd zmm21, dword ptr [r11]
-    vpsubd zmm0, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx]
-    vpsubd zmm1, zmm20, zmm21
+    vpsubd zmm0, zmm20, dword ptr [r11]{1to16}
+    vpsubd zmm1, zmm20, dword ptr [r11 + rbx]{1to16}
     mov rdi, rbp
 .Lqb2_g:
-    vmovdqu8 zmm17, [rsi]
+    vmovdqu8 zmm17, [rsi + 0]
     vpsrlw zmm18, zmm17, 4
     vpandd zmm17, zmm17, zmm16
     vpandd zmm18, zmm18, zmm16
+    vmovdqu8 zmm22, [rsi + 64]
+    vpsrlw zmm23, zmm22, 4
+    vpandd zmm22, zmm22, zmm16
+    vpandd zmm23, zmm23, zmm16
+    vmovdqu8 zmm24, [rsi + 128]
+    vpsrlw zmm25, zmm24, 4
+    vpandd zmm24, zmm24, zmm16
+    vpandd zmm25, zmm25, zmm16
+    vmovdqu8 zmm26, [rsi + 192]
+    vpsrlw zmm27, zmm26, 4
+    vpandd zmm26, zmm26, zmm16
+    vpandd zmm27, zmm27, zmm16
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
     vpdpbusd zmm1, zmm18, dword ptr [rdx + r8 + 4]{1to16}
-    add rsi, 64
-    add rdx, 8
-    dec rdi
+    vpdpbusd zmm0, zmm22, dword ptr [rdx + 8]{1to16}
+    vpdpbusd zmm0, zmm23, dword ptr [rdx + 12]{1to16}
+    vpdpbusd zmm1, zmm22, dword ptr [rdx + r8 + 8]{1to16}
+    vpdpbusd zmm1, zmm23, dword ptr [rdx + r8 + 12]{1to16}
+    vpdpbusd zmm0, zmm24, dword ptr [rdx + 16]{1to16}
+    vpdpbusd zmm0, zmm25, dword ptr [rdx + 20]{1to16}
+    vpdpbusd zmm1, zmm24, dword ptr [rdx + r8 + 16]{1to16}
+    vpdpbusd zmm1, zmm25, dword ptr [rdx + r8 + 20]{1to16}
+    vpdpbusd zmm0, zmm26, dword ptr [rdx + 24]{1to16}
+    vpdpbusd zmm0, zmm27, dword ptr [rdx + 28]{1to16}
+    vpdpbusd zmm1, zmm26, dword ptr [rdx + r8 + 24]{1to16}
+    vpdpbusd zmm1, zmm27, dword ptr [rdx + r8 + 28]{1to16}
+    add rsi, 256
+    add rdx, 32
+    sub rdi, 4
     jnz .Lqb2_g
     vmovups zmm19, [r9]
     vcvtdq2ps zmm0, zmm0
@@ -2268,27 +2309,54 @@ vnni_qb4w_r3:
     vmovups zmm10, [rcx + 128]
 .Lqb3_b:
     vmovdqu32 zmm20, [r10]
-    vpbroadcastd zmm21, dword ptr [r11]
-    vpsubd zmm0, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx]
-    vpsubd zmm1, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx * 2]
-    vpsubd zmm2, zmm20, zmm21
+    vpsubd zmm0, zmm20, dword ptr [r11]{1to16}
+    vpsubd zmm1, zmm20, dword ptr [r11 + rbx]{1to16}
+    vpsubd zmm2, zmm20, dword ptr [r11 + rbx * 2]{1to16}
     mov rdi, rbp
 .Lqb3_g:
-    vmovdqu8 zmm17, [rsi]
+    vmovdqu8 zmm17, [rsi + 0]
     vpsrlw zmm18, zmm17, 4
     vpandd zmm17, zmm17, zmm16
     vpandd zmm18, zmm18, zmm16
+    vmovdqu8 zmm22, [rsi + 64]
+    vpsrlw zmm23, zmm22, 4
+    vpandd zmm22, zmm22, zmm16
+    vpandd zmm23, zmm23, zmm16
+    vmovdqu8 zmm24, [rsi + 128]
+    vpsrlw zmm25, zmm24, 4
+    vpandd zmm24, zmm24, zmm16
+    vpandd zmm25, zmm25, zmm16
+    vmovdqu8 zmm26, [rsi + 192]
+    vpsrlw zmm27, zmm26, 4
+    vpandd zmm26, zmm26, zmm16
+    vpandd zmm27, zmm27, zmm16
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
     vpdpbusd zmm1, zmm18, dword ptr [rdx + r8 + 4]{1to16}
     vpdpbusd zmm2, zmm17, dword ptr [rdx + r8 * 2]{1to16}
     vpdpbusd zmm2, zmm18, dword ptr [rdx + r8 * 2 + 4]{1to16}
-    add rsi, 64
-    add rdx, 8
-    dec rdi
+    vpdpbusd zmm0, zmm22, dword ptr [rdx + 8]{1to16}
+    vpdpbusd zmm0, zmm23, dword ptr [rdx + 12]{1to16}
+    vpdpbusd zmm1, zmm22, dword ptr [rdx + r8 + 8]{1to16}
+    vpdpbusd zmm1, zmm23, dword ptr [rdx + r8 + 12]{1to16}
+    vpdpbusd zmm2, zmm22, dword ptr [rdx + r8 * 2 + 8]{1to16}
+    vpdpbusd zmm2, zmm23, dword ptr [rdx + r8 * 2 + 12]{1to16}
+    vpdpbusd zmm0, zmm24, dword ptr [rdx + 16]{1to16}
+    vpdpbusd zmm0, zmm25, dword ptr [rdx + 20]{1to16}
+    vpdpbusd zmm1, zmm24, dword ptr [rdx + r8 + 16]{1to16}
+    vpdpbusd zmm1, zmm25, dword ptr [rdx + r8 + 20]{1to16}
+    vpdpbusd zmm2, zmm24, dword ptr [rdx + r8 * 2 + 16]{1to16}
+    vpdpbusd zmm2, zmm25, dword ptr [rdx + r8 * 2 + 20]{1to16}
+    vpdpbusd zmm0, zmm26, dword ptr [rdx + 24]{1to16}
+    vpdpbusd zmm0, zmm27, dword ptr [rdx + 28]{1to16}
+    vpdpbusd zmm1, zmm26, dword ptr [rdx + r8 + 24]{1to16}
+    vpdpbusd zmm1, zmm27, dword ptr [rdx + r8 + 28]{1to16}
+    vpdpbusd zmm2, zmm26, dword ptr [rdx + r8 * 2 + 24]{1to16}
+    vpdpbusd zmm2, zmm27, dword ptr [rdx + r8 * 2 + 28]{1to16}
+    add rsi, 256
+    add rdx, 32
+    sub rdi, 4
     jnz .Lqb3_g
     vmovups zmm19, [r9]
     vcvtdq2ps zmm0, zmm0
@@ -2341,20 +2409,28 @@ vnni_qb4w_r4:
     vmovups zmm11, [rcx + 192]
 .Lqb4_b:
     vmovdqu32 zmm20, [r10]
-    vpbroadcastd zmm21, dword ptr [r11]
-    vpsubd zmm0, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx]
-    vpsubd zmm1, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx * 2]
-    vpsubd zmm2, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + r15]
-    vpsubd zmm3, zmm20, zmm21
+    vpsubd zmm0, zmm20, dword ptr [r11]{1to16}
+    vpsubd zmm1, zmm20, dword ptr [r11 + rbx]{1to16}
+    vpsubd zmm2, zmm20, dword ptr [r11 + rbx * 2]{1to16}
+    vpsubd zmm3, zmm20, dword ptr [r11 + r15]{1to16}
     mov rdi, rbp
 .Lqb4_g:
-    vmovdqu8 zmm17, [rsi]
+    vmovdqu8 zmm17, [rsi + 0]
     vpsrlw zmm18, zmm17, 4
     vpandd zmm17, zmm17, zmm16
     vpandd zmm18, zmm18, zmm16
+    vmovdqu8 zmm22, [rsi + 64]
+    vpsrlw zmm23, zmm22, 4
+    vpandd zmm22, zmm22, zmm16
+    vpandd zmm23, zmm23, zmm16
+    vmovdqu8 zmm24, [rsi + 128]
+    vpsrlw zmm25, zmm24, 4
+    vpandd zmm24, zmm24, zmm16
+    vpandd zmm25, zmm25, zmm16
+    vmovdqu8 zmm26, [rsi + 192]
+    vpsrlw zmm27, zmm26, 4
+    vpandd zmm26, zmm26, zmm16
+    vpandd zmm27, zmm27, zmm16
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2363,9 +2439,33 @@ vnni_qb4w_r4:
     vpdpbusd zmm2, zmm18, dword ptr [rdx + r8 * 2 + 4]{1to16}
     vpdpbusd zmm3, zmm17, dword ptr [rdx + r13]{1to16}
     vpdpbusd zmm3, zmm18, dword ptr [rdx + r13 + 4]{1to16}
-    add rsi, 64
-    add rdx, 8
-    dec rdi
+    vpdpbusd zmm0, zmm22, dword ptr [rdx + 8]{1to16}
+    vpdpbusd zmm0, zmm23, dword ptr [rdx + 12]{1to16}
+    vpdpbusd zmm1, zmm22, dword ptr [rdx + r8 + 8]{1to16}
+    vpdpbusd zmm1, zmm23, dword ptr [rdx + r8 + 12]{1to16}
+    vpdpbusd zmm2, zmm22, dword ptr [rdx + r8 * 2 + 8]{1to16}
+    vpdpbusd zmm2, zmm23, dword ptr [rdx + r8 * 2 + 12]{1to16}
+    vpdpbusd zmm3, zmm22, dword ptr [rdx + r13 + 8]{1to16}
+    vpdpbusd zmm3, zmm23, dword ptr [rdx + r13 + 12]{1to16}
+    vpdpbusd zmm0, zmm24, dword ptr [rdx + 16]{1to16}
+    vpdpbusd zmm0, zmm25, dword ptr [rdx + 20]{1to16}
+    vpdpbusd zmm1, zmm24, dword ptr [rdx + r8 + 16]{1to16}
+    vpdpbusd zmm1, zmm25, dword ptr [rdx + r8 + 20]{1to16}
+    vpdpbusd zmm2, zmm24, dword ptr [rdx + r8 * 2 + 16]{1to16}
+    vpdpbusd zmm2, zmm25, dword ptr [rdx + r8 * 2 + 20]{1to16}
+    vpdpbusd zmm3, zmm24, dword ptr [rdx + r13 + 16]{1to16}
+    vpdpbusd zmm3, zmm25, dword ptr [rdx + r13 + 20]{1to16}
+    vpdpbusd zmm0, zmm26, dword ptr [rdx + 24]{1to16}
+    vpdpbusd zmm0, zmm27, dword ptr [rdx + 28]{1to16}
+    vpdpbusd zmm1, zmm26, dword ptr [rdx + r8 + 24]{1to16}
+    vpdpbusd zmm1, zmm27, dword ptr [rdx + r8 + 28]{1to16}
+    vpdpbusd zmm2, zmm26, dword ptr [rdx + r8 * 2 + 24]{1to16}
+    vpdpbusd zmm2, zmm27, dword ptr [rdx + r8 * 2 + 28]{1to16}
+    vpdpbusd zmm3, zmm26, dword ptr [rdx + r13 + 24]{1to16}
+    vpdpbusd zmm3, zmm27, dword ptr [rdx + r13 + 28]{1to16}
+    add rsi, 256
+    add rdx, 32
+    sub rdi, 4
     jnz .Lqb4_g
     vmovups zmm19, [r9]
     vcvtdq2ps zmm0, zmm0
@@ -2423,23 +2523,30 @@ vnni_qb4w_r5:
 .Lqb5_b:
     lea r12, [r11 + rbx * 4]
     vmovdqu32 zmm20, [r10]
-    vpbroadcastd zmm21, dword ptr [r11]
-    vpsubd zmm0, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx]
-    vpsubd zmm1, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx * 2]
-    vpsubd zmm2, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + r15]
-    vpsubd zmm3, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12]
-    vpsubd zmm4, zmm20, zmm21
+    vpsubd zmm0, zmm20, dword ptr [r11]{1to16}
+    vpsubd zmm1, zmm20, dword ptr [r11 + rbx]{1to16}
+    vpsubd zmm2, zmm20, dword ptr [r11 + rbx * 2]{1to16}
+    vpsubd zmm3, zmm20, dword ptr [r11 + r15]{1to16}
+    vpsubd zmm4, zmm20, dword ptr [r12]{1to16}
     mov rdi, rbp
 .Lqb5_g:
     lea r14, [rdx + r8 * 4]
-    vmovdqu8 zmm17, [rsi]
+    vmovdqu8 zmm17, [rsi + 0]
     vpsrlw zmm18, zmm17, 4
     vpandd zmm17, zmm17, zmm16
     vpandd zmm18, zmm18, zmm16
+    vmovdqu8 zmm22, [rsi + 64]
+    vpsrlw zmm23, zmm22, 4
+    vpandd zmm22, zmm22, zmm16
+    vpandd zmm23, zmm23, zmm16
+    vmovdqu8 zmm24, [rsi + 128]
+    vpsrlw zmm25, zmm24, 4
+    vpandd zmm24, zmm24, zmm16
+    vpandd zmm25, zmm25, zmm16
+    vmovdqu8 zmm26, [rsi + 192]
+    vpsrlw zmm27, zmm26, 4
+    vpandd zmm26, zmm26, zmm16
+    vpandd zmm27, zmm27, zmm16
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2450,9 +2557,39 @@ vnni_qb4w_r5:
     vpdpbusd zmm3, zmm18, dword ptr [rdx + r13 + 4]{1to16}
     vpdpbusd zmm4, zmm17, dword ptr [r14]{1to16}
     vpdpbusd zmm4, zmm18, dword ptr [r14 + 4]{1to16}
-    add rsi, 64
-    add rdx, 8
-    dec rdi
+    vpdpbusd zmm0, zmm22, dword ptr [rdx + 8]{1to16}
+    vpdpbusd zmm0, zmm23, dword ptr [rdx + 12]{1to16}
+    vpdpbusd zmm1, zmm22, dword ptr [rdx + r8 + 8]{1to16}
+    vpdpbusd zmm1, zmm23, dword ptr [rdx + r8 + 12]{1to16}
+    vpdpbusd zmm2, zmm22, dword ptr [rdx + r8 * 2 + 8]{1to16}
+    vpdpbusd zmm2, zmm23, dword ptr [rdx + r8 * 2 + 12]{1to16}
+    vpdpbusd zmm3, zmm22, dword ptr [rdx + r13 + 8]{1to16}
+    vpdpbusd zmm3, zmm23, dword ptr [rdx + r13 + 12]{1to16}
+    vpdpbusd zmm4, zmm22, dword ptr [r14 + 8]{1to16}
+    vpdpbusd zmm4, zmm23, dword ptr [r14 + 12]{1to16}
+    vpdpbusd zmm0, zmm24, dword ptr [rdx + 16]{1to16}
+    vpdpbusd zmm0, zmm25, dword ptr [rdx + 20]{1to16}
+    vpdpbusd zmm1, zmm24, dword ptr [rdx + r8 + 16]{1to16}
+    vpdpbusd zmm1, zmm25, dword ptr [rdx + r8 + 20]{1to16}
+    vpdpbusd zmm2, zmm24, dword ptr [rdx + r8 * 2 + 16]{1to16}
+    vpdpbusd zmm2, zmm25, dword ptr [rdx + r8 * 2 + 20]{1to16}
+    vpdpbusd zmm3, zmm24, dword ptr [rdx + r13 + 16]{1to16}
+    vpdpbusd zmm3, zmm25, dword ptr [rdx + r13 + 20]{1to16}
+    vpdpbusd zmm4, zmm24, dword ptr [r14 + 16]{1to16}
+    vpdpbusd zmm4, zmm25, dword ptr [r14 + 20]{1to16}
+    vpdpbusd zmm0, zmm26, dword ptr [rdx + 24]{1to16}
+    vpdpbusd zmm0, zmm27, dword ptr [rdx + 28]{1to16}
+    vpdpbusd zmm1, zmm26, dword ptr [rdx + r8 + 24]{1to16}
+    vpdpbusd zmm1, zmm27, dword ptr [rdx + r8 + 28]{1to16}
+    vpdpbusd zmm2, zmm26, dword ptr [rdx + r8 * 2 + 24]{1to16}
+    vpdpbusd zmm2, zmm27, dword ptr [rdx + r8 * 2 + 28]{1to16}
+    vpdpbusd zmm3, zmm26, dword ptr [rdx + r13 + 24]{1to16}
+    vpdpbusd zmm3, zmm27, dword ptr [rdx + r13 + 28]{1to16}
+    vpdpbusd zmm4, zmm26, dword ptr [r14 + 24]{1to16}
+    vpdpbusd zmm4, zmm27, dword ptr [r14 + 28]{1to16}
+    add rsi, 256
+    add rdx, 32
+    sub rdi, 4
     jnz .Lqb5_g
     vmovups zmm19, [r9]
     vcvtdq2ps zmm0, zmm0
@@ -2514,25 +2651,31 @@ vnni_qb4w_r6:
 .Lqb6_b:
     lea r12, [r11 + rbx * 4]
     vmovdqu32 zmm20, [r10]
-    vpbroadcastd zmm21, dword ptr [r11]
-    vpsubd zmm0, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx]
-    vpsubd zmm1, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx * 2]
-    vpsubd zmm2, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + r15]
-    vpsubd zmm3, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12]
-    vpsubd zmm4, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12 + rbx]
-    vpsubd zmm5, zmm20, zmm21
+    vpsubd zmm0, zmm20, dword ptr [r11]{1to16}
+    vpsubd zmm1, zmm20, dword ptr [r11 + rbx]{1to16}
+    vpsubd zmm2, zmm20, dword ptr [r11 + rbx * 2]{1to16}
+    vpsubd zmm3, zmm20, dword ptr [r11 + r15]{1to16}
+    vpsubd zmm4, zmm20, dword ptr [r12]{1to16}
+    vpsubd zmm5, zmm20, dword ptr [r12 + rbx]{1to16}
     mov rdi, rbp
 .Lqb6_g:
     lea r14, [rdx + r8 * 4]
-    vmovdqu8 zmm17, [rsi]
+    vmovdqu8 zmm17, [rsi + 0]
     vpsrlw zmm18, zmm17, 4
     vpandd zmm17, zmm17, zmm16
     vpandd zmm18, zmm18, zmm16
+    vmovdqu8 zmm22, [rsi + 64]
+    vpsrlw zmm23, zmm22, 4
+    vpandd zmm22, zmm22, zmm16
+    vpandd zmm23, zmm23, zmm16
+    vmovdqu8 zmm24, [rsi + 128]
+    vpsrlw zmm25, zmm24, 4
+    vpandd zmm24, zmm24, zmm16
+    vpandd zmm25, zmm25, zmm16
+    vmovdqu8 zmm26, [rsi + 192]
+    vpsrlw zmm27, zmm26, 4
+    vpandd zmm26, zmm26, zmm16
+    vpandd zmm27, zmm27, zmm16
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2545,9 +2688,45 @@ vnni_qb4w_r6:
     vpdpbusd zmm4, zmm18, dword ptr [r14 + 4]{1to16}
     vpdpbusd zmm5, zmm17, dword ptr [r14 + r8]{1to16}
     vpdpbusd zmm5, zmm18, dword ptr [r14 + r8 + 4]{1to16}
-    add rsi, 64
-    add rdx, 8
-    dec rdi
+    vpdpbusd zmm0, zmm22, dword ptr [rdx + 8]{1to16}
+    vpdpbusd zmm0, zmm23, dword ptr [rdx + 12]{1to16}
+    vpdpbusd zmm1, zmm22, dword ptr [rdx + r8 + 8]{1to16}
+    vpdpbusd zmm1, zmm23, dword ptr [rdx + r8 + 12]{1to16}
+    vpdpbusd zmm2, zmm22, dword ptr [rdx + r8 * 2 + 8]{1to16}
+    vpdpbusd zmm2, zmm23, dword ptr [rdx + r8 * 2 + 12]{1to16}
+    vpdpbusd zmm3, zmm22, dword ptr [rdx + r13 + 8]{1to16}
+    vpdpbusd zmm3, zmm23, dword ptr [rdx + r13 + 12]{1to16}
+    vpdpbusd zmm4, zmm22, dword ptr [r14 + 8]{1to16}
+    vpdpbusd zmm4, zmm23, dword ptr [r14 + 12]{1to16}
+    vpdpbusd zmm5, zmm22, dword ptr [r14 + r8 + 8]{1to16}
+    vpdpbusd zmm5, zmm23, dword ptr [r14 + r8 + 12]{1to16}
+    vpdpbusd zmm0, zmm24, dword ptr [rdx + 16]{1to16}
+    vpdpbusd zmm0, zmm25, dword ptr [rdx + 20]{1to16}
+    vpdpbusd zmm1, zmm24, dword ptr [rdx + r8 + 16]{1to16}
+    vpdpbusd zmm1, zmm25, dword ptr [rdx + r8 + 20]{1to16}
+    vpdpbusd zmm2, zmm24, dword ptr [rdx + r8 * 2 + 16]{1to16}
+    vpdpbusd zmm2, zmm25, dword ptr [rdx + r8 * 2 + 20]{1to16}
+    vpdpbusd zmm3, zmm24, dword ptr [rdx + r13 + 16]{1to16}
+    vpdpbusd zmm3, zmm25, dword ptr [rdx + r13 + 20]{1to16}
+    vpdpbusd zmm4, zmm24, dword ptr [r14 + 16]{1to16}
+    vpdpbusd zmm4, zmm25, dword ptr [r14 + 20]{1to16}
+    vpdpbusd zmm5, zmm24, dword ptr [r14 + r8 + 16]{1to16}
+    vpdpbusd zmm5, zmm25, dword ptr [r14 + r8 + 20]{1to16}
+    vpdpbusd zmm0, zmm26, dword ptr [rdx + 24]{1to16}
+    vpdpbusd zmm0, zmm27, dword ptr [rdx + 28]{1to16}
+    vpdpbusd zmm1, zmm26, dword ptr [rdx + r8 + 24]{1to16}
+    vpdpbusd zmm1, zmm27, dword ptr [rdx + r8 + 28]{1to16}
+    vpdpbusd zmm2, zmm26, dword ptr [rdx + r8 * 2 + 24]{1to16}
+    vpdpbusd zmm2, zmm27, dword ptr [rdx + r8 * 2 + 28]{1to16}
+    vpdpbusd zmm3, zmm26, dword ptr [rdx + r13 + 24]{1to16}
+    vpdpbusd zmm3, zmm27, dword ptr [rdx + r13 + 28]{1to16}
+    vpdpbusd zmm4, zmm26, dword ptr [r14 + 24]{1to16}
+    vpdpbusd zmm4, zmm27, dword ptr [r14 + 28]{1to16}
+    vpdpbusd zmm5, zmm26, dword ptr [r14 + r8 + 24]{1to16}
+    vpdpbusd zmm5, zmm27, dword ptr [r14 + r8 + 28]{1to16}
+    add rsi, 256
+    add rdx, 32
+    sub rdi, 4
     jnz .Lqb6_g
     vmovups zmm19, [r9]
     vcvtdq2ps zmm0, zmm0
@@ -2613,27 +2792,32 @@ vnni_qb4w_r7:
 .Lqb7_b:
     lea r12, [r11 + rbx * 4]
     vmovdqu32 zmm20, [r10]
-    vpbroadcastd zmm21, dword ptr [r11]
-    vpsubd zmm0, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx]
-    vpsubd zmm1, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx * 2]
-    vpsubd zmm2, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + r15]
-    vpsubd zmm3, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12]
-    vpsubd zmm4, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12 + rbx]
-    vpsubd zmm5, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12 + rbx * 2]
-    vpsubd zmm6, zmm20, zmm21
+    vpsubd zmm0, zmm20, dword ptr [r11]{1to16}
+    vpsubd zmm1, zmm20, dword ptr [r11 + rbx]{1to16}
+    vpsubd zmm2, zmm20, dword ptr [r11 + rbx * 2]{1to16}
+    vpsubd zmm3, zmm20, dword ptr [r11 + r15]{1to16}
+    vpsubd zmm4, zmm20, dword ptr [r12]{1to16}
+    vpsubd zmm5, zmm20, dword ptr [r12 + rbx]{1to16}
+    vpsubd zmm6, zmm20, dword ptr [r12 + rbx * 2]{1to16}
     mov rdi, rbp
 .Lqb7_g:
     lea r14, [rdx + r8 * 4]
-    vmovdqu8 zmm17, [rsi]
+    vmovdqu8 zmm17, [rsi + 0]
     vpsrlw zmm18, zmm17, 4
     vpandd zmm17, zmm17, zmm16
     vpandd zmm18, zmm18, zmm16
+    vmovdqu8 zmm22, [rsi + 64]
+    vpsrlw zmm23, zmm22, 4
+    vpandd zmm22, zmm22, zmm16
+    vpandd zmm23, zmm23, zmm16
+    vmovdqu8 zmm24, [rsi + 128]
+    vpsrlw zmm25, zmm24, 4
+    vpandd zmm24, zmm24, zmm16
+    vpandd zmm25, zmm25, zmm16
+    vmovdqu8 zmm26, [rsi + 192]
+    vpsrlw zmm27, zmm26, 4
+    vpandd zmm26, zmm26, zmm16
+    vpandd zmm27, zmm27, zmm16
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2648,9 +2832,51 @@ vnni_qb4w_r7:
     vpdpbusd zmm5, zmm18, dword ptr [r14 + r8 + 4]{1to16}
     vpdpbusd zmm6, zmm17, dword ptr [r14 + r8 * 2]{1to16}
     vpdpbusd zmm6, zmm18, dword ptr [r14 + r8 * 2 + 4]{1to16}
-    add rsi, 64
-    add rdx, 8
-    dec rdi
+    vpdpbusd zmm0, zmm22, dword ptr [rdx + 8]{1to16}
+    vpdpbusd zmm0, zmm23, dword ptr [rdx + 12]{1to16}
+    vpdpbusd zmm1, zmm22, dword ptr [rdx + r8 + 8]{1to16}
+    vpdpbusd zmm1, zmm23, dword ptr [rdx + r8 + 12]{1to16}
+    vpdpbusd zmm2, zmm22, dword ptr [rdx + r8 * 2 + 8]{1to16}
+    vpdpbusd zmm2, zmm23, dword ptr [rdx + r8 * 2 + 12]{1to16}
+    vpdpbusd zmm3, zmm22, dword ptr [rdx + r13 + 8]{1to16}
+    vpdpbusd zmm3, zmm23, dword ptr [rdx + r13 + 12]{1to16}
+    vpdpbusd zmm4, zmm22, dword ptr [r14 + 8]{1to16}
+    vpdpbusd zmm4, zmm23, dword ptr [r14 + 12]{1to16}
+    vpdpbusd zmm5, zmm22, dword ptr [r14 + r8 + 8]{1to16}
+    vpdpbusd zmm5, zmm23, dword ptr [r14 + r8 + 12]{1to16}
+    vpdpbusd zmm6, zmm22, dword ptr [r14 + r8 * 2 + 8]{1to16}
+    vpdpbusd zmm6, zmm23, dword ptr [r14 + r8 * 2 + 12]{1to16}
+    vpdpbusd zmm0, zmm24, dword ptr [rdx + 16]{1to16}
+    vpdpbusd zmm0, zmm25, dword ptr [rdx + 20]{1to16}
+    vpdpbusd zmm1, zmm24, dword ptr [rdx + r8 + 16]{1to16}
+    vpdpbusd zmm1, zmm25, dword ptr [rdx + r8 + 20]{1to16}
+    vpdpbusd zmm2, zmm24, dword ptr [rdx + r8 * 2 + 16]{1to16}
+    vpdpbusd zmm2, zmm25, dword ptr [rdx + r8 * 2 + 20]{1to16}
+    vpdpbusd zmm3, zmm24, dword ptr [rdx + r13 + 16]{1to16}
+    vpdpbusd zmm3, zmm25, dword ptr [rdx + r13 + 20]{1to16}
+    vpdpbusd zmm4, zmm24, dword ptr [r14 + 16]{1to16}
+    vpdpbusd zmm4, zmm25, dword ptr [r14 + 20]{1to16}
+    vpdpbusd zmm5, zmm24, dword ptr [r14 + r8 + 16]{1to16}
+    vpdpbusd zmm5, zmm25, dword ptr [r14 + r8 + 20]{1to16}
+    vpdpbusd zmm6, zmm24, dword ptr [r14 + r8 * 2 + 16]{1to16}
+    vpdpbusd zmm6, zmm25, dword ptr [r14 + r8 * 2 + 20]{1to16}
+    vpdpbusd zmm0, zmm26, dword ptr [rdx + 24]{1to16}
+    vpdpbusd zmm0, zmm27, dword ptr [rdx + 28]{1to16}
+    vpdpbusd zmm1, zmm26, dword ptr [rdx + r8 + 24]{1to16}
+    vpdpbusd zmm1, zmm27, dword ptr [rdx + r8 + 28]{1to16}
+    vpdpbusd zmm2, zmm26, dword ptr [rdx + r8 * 2 + 24]{1to16}
+    vpdpbusd zmm2, zmm27, dword ptr [rdx + r8 * 2 + 28]{1to16}
+    vpdpbusd zmm3, zmm26, dword ptr [rdx + r13 + 24]{1to16}
+    vpdpbusd zmm3, zmm27, dword ptr [rdx + r13 + 28]{1to16}
+    vpdpbusd zmm4, zmm26, dword ptr [r14 + 24]{1to16}
+    vpdpbusd zmm4, zmm27, dword ptr [r14 + 28]{1to16}
+    vpdpbusd zmm5, zmm26, dword ptr [r14 + r8 + 24]{1to16}
+    vpdpbusd zmm5, zmm27, dword ptr [r14 + r8 + 28]{1to16}
+    vpdpbusd zmm6, zmm26, dword ptr [r14 + r8 * 2 + 24]{1to16}
+    vpdpbusd zmm6, zmm27, dword ptr [r14 + r8 * 2 + 28]{1to16}
+    add rsi, 256
+    add rdx, 32
+    sub rdi, 4
     jnz .Lqb7_g
     vmovups zmm19, [r9]
     vcvtdq2ps zmm0, zmm0
@@ -2720,29 +2946,33 @@ vnni_qb4w_r8:
 .Lqb8_b:
     lea r12, [r11 + rbx * 4]
     vmovdqu32 zmm20, [r10]
-    vpbroadcastd zmm21, dword ptr [r11]
-    vpsubd zmm0, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx]
-    vpsubd zmm1, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + rbx * 2]
-    vpsubd zmm2, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r11 + r15]
-    vpsubd zmm3, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12]
-    vpsubd zmm4, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12 + rbx]
-    vpsubd zmm5, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12 + rbx * 2]
-    vpsubd zmm6, zmm20, zmm21
-    vpbroadcastd zmm21, dword ptr [r12 + r15]
-    vpsubd zmm7, zmm20, zmm21
+    vpsubd zmm0, zmm20, dword ptr [r11]{1to16}
+    vpsubd zmm1, zmm20, dword ptr [r11 + rbx]{1to16}
+    vpsubd zmm2, zmm20, dword ptr [r11 + rbx * 2]{1to16}
+    vpsubd zmm3, zmm20, dword ptr [r11 + r15]{1to16}
+    vpsubd zmm4, zmm20, dword ptr [r12]{1to16}
+    vpsubd zmm5, zmm20, dword ptr [r12 + rbx]{1to16}
+    vpsubd zmm6, zmm20, dword ptr [r12 + rbx * 2]{1to16}
+    vpsubd zmm7, zmm20, dword ptr [r12 + r15]{1to16}
     mov rdi, rbp
 .Lqb8_g:
     lea r14, [rdx + r8 * 4]
-    vmovdqu8 zmm17, [rsi]
+    vmovdqu8 zmm17, [rsi + 0]
     vpsrlw zmm18, zmm17, 4
     vpandd zmm17, zmm17, zmm16
     vpandd zmm18, zmm18, zmm16
+    vmovdqu8 zmm22, [rsi + 64]
+    vpsrlw zmm23, zmm22, 4
+    vpandd zmm22, zmm22, zmm16
+    vpandd zmm23, zmm23, zmm16
+    vmovdqu8 zmm24, [rsi + 128]
+    vpsrlw zmm25, zmm24, 4
+    vpandd zmm24, zmm24, zmm16
+    vpandd zmm25, zmm25, zmm16
+    vmovdqu8 zmm26, [rsi + 192]
+    vpsrlw zmm27, zmm26, 4
+    vpandd zmm26, zmm26, zmm16
+    vpandd zmm27, zmm27, zmm16
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2759,9 +2989,57 @@ vnni_qb4w_r8:
     vpdpbusd zmm6, zmm18, dword ptr [r14 + r8 * 2 + 4]{1to16}
     vpdpbusd zmm7, zmm17, dword ptr [r14 + r13]{1to16}
     vpdpbusd zmm7, zmm18, dword ptr [r14 + r13 + 4]{1to16}
-    add rsi, 64
-    add rdx, 8
-    dec rdi
+    vpdpbusd zmm0, zmm22, dword ptr [rdx + 8]{1to16}
+    vpdpbusd zmm0, zmm23, dword ptr [rdx + 12]{1to16}
+    vpdpbusd zmm1, zmm22, dword ptr [rdx + r8 + 8]{1to16}
+    vpdpbusd zmm1, zmm23, dword ptr [rdx + r8 + 12]{1to16}
+    vpdpbusd zmm2, zmm22, dword ptr [rdx + r8 * 2 + 8]{1to16}
+    vpdpbusd zmm2, zmm23, dword ptr [rdx + r8 * 2 + 12]{1to16}
+    vpdpbusd zmm3, zmm22, dword ptr [rdx + r13 + 8]{1to16}
+    vpdpbusd zmm3, zmm23, dword ptr [rdx + r13 + 12]{1to16}
+    vpdpbusd zmm4, zmm22, dword ptr [r14 + 8]{1to16}
+    vpdpbusd zmm4, zmm23, dword ptr [r14 + 12]{1to16}
+    vpdpbusd zmm5, zmm22, dword ptr [r14 + r8 + 8]{1to16}
+    vpdpbusd zmm5, zmm23, dword ptr [r14 + r8 + 12]{1to16}
+    vpdpbusd zmm6, zmm22, dword ptr [r14 + r8 * 2 + 8]{1to16}
+    vpdpbusd zmm6, zmm23, dword ptr [r14 + r8 * 2 + 12]{1to16}
+    vpdpbusd zmm7, zmm22, dword ptr [r14 + r13 + 8]{1to16}
+    vpdpbusd zmm7, zmm23, dword ptr [r14 + r13 + 12]{1to16}
+    vpdpbusd zmm0, zmm24, dword ptr [rdx + 16]{1to16}
+    vpdpbusd zmm0, zmm25, dword ptr [rdx + 20]{1to16}
+    vpdpbusd zmm1, zmm24, dword ptr [rdx + r8 + 16]{1to16}
+    vpdpbusd zmm1, zmm25, dword ptr [rdx + r8 + 20]{1to16}
+    vpdpbusd zmm2, zmm24, dword ptr [rdx + r8 * 2 + 16]{1to16}
+    vpdpbusd zmm2, zmm25, dword ptr [rdx + r8 * 2 + 20]{1to16}
+    vpdpbusd zmm3, zmm24, dword ptr [rdx + r13 + 16]{1to16}
+    vpdpbusd zmm3, zmm25, dword ptr [rdx + r13 + 20]{1to16}
+    vpdpbusd zmm4, zmm24, dword ptr [r14 + 16]{1to16}
+    vpdpbusd zmm4, zmm25, dword ptr [r14 + 20]{1to16}
+    vpdpbusd zmm5, zmm24, dword ptr [r14 + r8 + 16]{1to16}
+    vpdpbusd zmm5, zmm25, dword ptr [r14 + r8 + 20]{1to16}
+    vpdpbusd zmm6, zmm24, dword ptr [r14 + r8 * 2 + 16]{1to16}
+    vpdpbusd zmm6, zmm25, dword ptr [r14 + r8 * 2 + 20]{1to16}
+    vpdpbusd zmm7, zmm24, dword ptr [r14 + r13 + 16]{1to16}
+    vpdpbusd zmm7, zmm25, dword ptr [r14 + r13 + 20]{1to16}
+    vpdpbusd zmm0, zmm26, dword ptr [rdx + 24]{1to16}
+    vpdpbusd zmm0, zmm27, dword ptr [rdx + 28]{1to16}
+    vpdpbusd zmm1, zmm26, dword ptr [rdx + r8 + 24]{1to16}
+    vpdpbusd zmm1, zmm27, dword ptr [rdx + r8 + 28]{1to16}
+    vpdpbusd zmm2, zmm26, dword ptr [rdx + r8 * 2 + 24]{1to16}
+    vpdpbusd zmm2, zmm27, dword ptr [rdx + r8 * 2 + 28]{1to16}
+    vpdpbusd zmm3, zmm26, dword ptr [rdx + r13 + 24]{1to16}
+    vpdpbusd zmm3, zmm27, dword ptr [rdx + r13 + 28]{1to16}
+    vpdpbusd zmm4, zmm26, dword ptr [r14 + 24]{1to16}
+    vpdpbusd zmm4, zmm27, dword ptr [r14 + 28]{1to16}
+    vpdpbusd zmm5, zmm26, dword ptr [r14 + r8 + 24]{1to16}
+    vpdpbusd zmm5, zmm27, dword ptr [r14 + r8 + 28]{1to16}
+    vpdpbusd zmm6, zmm26, dword ptr [r14 + r8 * 2 + 24]{1to16}
+    vpdpbusd zmm6, zmm27, dword ptr [r14 + r8 * 2 + 28]{1to16}
+    vpdpbusd zmm7, zmm26, dword ptr [r14 + r13 + 24]{1to16}
+    vpdpbusd zmm7, zmm27, dword ptr [r14 + r13 + 28]{1to16}
+    add rsi, 256
+    add rdx, 32
+    sub rdi, 4
     jnz .Lqb8_g
     vmovups zmm19, [r9]
     vcvtdq2ps zmm0, zmm0

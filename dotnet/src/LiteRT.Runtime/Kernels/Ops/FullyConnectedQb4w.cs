@@ -465,6 +465,7 @@ internal static unsafe class FullyConnectedQb4w
         float* v = stackalloc float[VnniInt8.MaxRows * 16];
         var ksum = Vector512.Load(t.KSum + pn * 16);
         for (int r = 0; r < rows; r++) (ksum * Vector512.Create((float)(t.Zp[row + r] + 128))).Store(v + 16 * r);
+        // The native kernel's inner loop takes 4 groups of 8 k values: block sizes are multiples of 32 (TryGetParams).
         var a = new VnniInt8.QbArgs
         {
             W = t.W + (long)pn * 8 * k, Scales = t.Scales + (long)pn * blocks * 16, WSum = t.WSum + (long)pn * blocks * 16,

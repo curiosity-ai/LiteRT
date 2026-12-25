@@ -537,7 +537,7 @@ public class Fp32RequantizationTests
 
 public class HybridQuantizeTests
 {
-    /// <summary>BatchQuantizeFloats vector path == scalar TfLiteRound formula, incl. exact .5 ties.</summary>
+    /// <summary>Portable(A)SymmetricQuantizeFloats vector path == scalar TfLiteRound formula, incl. exact .5 ties.</summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -551,12 +551,12 @@ public class HybridQuantizeTests
         var q = new byte[n + 13];
         fixed (float* vp = v) fixed (byte* qp = q)
         {
-            Runtime.Kernels.Ops.HybridUtil.QuantizeRow(vp, n, qp, n + 13, asymmetric, out float sf, out int off);
+            Runtime.Kernels.Ops.HybridUtil.QuantizeRowPortable(vp, n, qp, n + 13, asymmetric, out float sf, out int off);
             float inv = 1.0f / sf;
             if (!asymmetric) inv = 127 / MathF.Max(MathF.Abs(v.Min()), MathF.Abs(v.Max()));
             // Values landing exactly on .5 after scaling.
             for (int i = 100; i < 140; i++) v[i] = ((i - 120) + 0.5f) / inv;
-            Runtime.Kernels.Ops.HybridUtil.QuantizeRow(vp, n, qp, n + 13, asymmetric, out sf, out off);
+            Runtime.Kernels.Ops.HybridUtil.QuantizeRowPortable(vp, n, qp, n + 13, asymmetric, out sf, out off);
             inv = asymmetric ? 1.0f / sf : 127 / MathF.Max(MathF.Abs(v.Min()), MathF.Abs(v.Max()));
             int lo = asymmetric ? -128 : -127, hi = 127;
             for (int i = 0; i < n; i++)

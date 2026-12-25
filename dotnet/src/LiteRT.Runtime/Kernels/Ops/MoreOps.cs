@@ -242,7 +242,7 @@ public static unsafe partial class TransposeConvKernel
     /// Σ (q − zp)·w (missing taps read XNNPACK's zero-point buffer: they add nothing), then
     /// fma(float(Σ) · inv_scale, filter_scale[c], bias[c]) clamped to the activation range. Otherwise transpose_conv.cc
     /// EvalHybrid: tensor_utils::AsymmetricQuantizeFloats per batch image (NeonAsymmetricQuantizeFloats on x86:
-    /// <see cref="HybridUtil.QuantizeRowNeonAsymmetric"/>) and reference_ops::HybridTransposeConv, which adds every tap
+    /// <see cref="HybridUtil.QuantizeRow(float*, int, byte*, int, bool, out float, out int)"/>) and reference_ops::HybridTransposeConv, which adds every tap
     /// as float((q − offset)·w) · scale[c] · scaling_factor in its loop order before the bias and the clamp.
     /// </summary>
     private static void EvalHybrid(TfLiteContext c, OpData d, TfLiteTensor input, TfLiteTensor weights, TfLiteTensor? bias,
@@ -281,7 +281,7 @@ public static unsafe partial class TransposeConvKernel
         new Span<float>(o, checked((int)(batches * outImage))).Clear();
         for (int b = 0; b < batches; b++)
         {
-            HybridUtil.QuantizeRowNeonAsymmetric(x + (long)b * imageSize, imageSize, q, out float sf, out int offset);
+            HybridUtil.QuantizeRow(x + (long)b * imageSize, imageSize, q, imageSize, asymmetric: true, out float sf, out int offset);
             float* ob = o + b * outImage;
             for (int iy = 0; iy < inH; iy++)
                 for (int ix = 0; ix < inW; ix++)

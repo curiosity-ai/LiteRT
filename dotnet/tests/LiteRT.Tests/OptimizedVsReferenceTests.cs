@@ -14,7 +14,7 @@ public unsafe class OptimizedVsReferenceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void HybridQuantizeRowMatchesScalarFormula(bool asymmetric)
+    public void HybridQuantizeRowPortableMatchesScalarFormula(bool asymmetric)
     {
         var rng = new Random(42);
         for (int iter = 0; iter < 300; iter++)
@@ -29,7 +29,7 @@ public unsafe class OptimizedVsReferenceTests
             fixed (float* vp = v)
             fixed (byte* gp = got)
             {
-                HybridUtil.QuantizeRow(vp, n, gp, n + 4, asymmetric, out float sf, out int off);
+                HybridUtil.QuantizeRowPortable(vp, n, gp, n + 4, asymmetric, out float sf, out int off);
                 float inv = asymmetric ? 1.0f / sf : 0;
                 float mn = v.Min(), mx = v.Max();
                 if (!asymmetric)
@@ -113,10 +113,11 @@ public unsafe class OptimizedVsReferenceTests
     [InlineData(3, 3, 22, 1, 2)]
     [InlineData(7, 7, 11, 1, 1)]
     [InlineData(1, 4, 17, 1, 1)]
-    public void HybridDepthwiseVectorMatchesReference(int fh, int fw, int c, int stride, int dilation)
+    [InlineData(5, 5, 37, 2, 1, 12, 12)]
+    [InlineData(7, 7, 37, 1, 1, 6, 6)]
+    public void HybridDepthwiseVectorMatchesReference(int fh, int fw, int c, int stride, int dilation, int h = 37, int w = 23)
     {
         var rng = new Random(fh * 1000 + c);
-        int h = 37, w = 23;
         var input = NewTensor(TfLiteType.Float32, [1, h, w, c], 4);
         var filter = NewTensor(TfLiteType.Int8, [1, fh, fw, c], 1);
         var bias = NewTensor(TfLiteType.Float32, [c], 4);
@@ -152,8 +153,8 @@ public unsafe class OptimizedVsReferenceTests
         finally { HybridDepthwise.ForceReference = false; }
         var a = new ReadOnlySpan<float>(outVec.Data, outH * outW * c);
         var b = new ReadOnlySpan<float>(outRef.Data, outH * outW * c);
-        // Integer sums are identical; the float epilogue may differ by rounding order only.
-        for (int i = 0; i < a.Length; i++) Assert.True(MathF.Abs(a[i] - b[i]) <= 1e-5f * MathF.Max(1, MathF.Abs(b[i])), $"{i}: {a[i]} vs {b[i]}");
+        // Integer sums are identical and both epilogues use upstream's per-channel float order (ChannelScaleFirstEnd).
+        for (int i = 0; i < a.Length; i++) Assert.True(BitConverter.SingleToInt32Bits(a[i]) == BitConverter.SingleToInt32Bits(b[i]), $"{i}: {a[i]} vs {b[i]}");
         foreach (var t in new[] { input, filter, bias, outVec, outRef }) NativeMemory.AlignedFree(t.Data);
     }
 

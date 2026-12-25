@@ -124,14 +124,25 @@ public class GoldenTests(ITestOutputHelper output)
     }
 
     public static IEnumerable<object[]> ExactF32Cases() =>
-        Cases().Where(c => ((string)c[0]).StartsWith("exact_f32_", StringComparison.Ordinal));
+        Cases().Where(c => ((string)c[0]).StartsWith("exact_f32_", StringComparison.Ordinal) || ExactBitExactCases.Contains((string)c[0]));
+
+    /// <summary>
+    /// Other goldens whose builtin kernels exact mode reproduces bit for bit: dynamic-range (hybrid) ops, whose inputs
+    /// are quantized like upstream's x86 tensor_utils (NeonSymmetricQuantizeFloats / NeonAsymmetricQuantizeFloats; the
+    /// <c>exact_f32_hybrid_*</c> goldens target its differences from the portable functions), and SVDF.
+    /// </summary>
+    private static readonly HashSet<string> ExactBitExactCases =
+    [
+        "hybrid_fc", "hybrid_fc_zero_row", "hybrid_conv", "sparse_fc_hybrid", "fc_int4_hybrid", "fc_int4_blockwise",
+        "fc_blockwise_v2_drq", "q_batch_matmul_mixed", "embedding_lookup_quant", "hybrid_svdf", "svdf",
+    ];
 
     /// <summary>
     /// Exact mode reproduces the builtin float kernels bit for bit where their arithmetic is known: Eigen's packet
     /// math as upstream's x86-64 builds compile it (SSE, no FMA: pexp, the logistic packetOp, the aligned / scalar
     /// split of an assignment), Eigen's reduction order (MEAN, softmax sums), libm (EXP / LOG / SIN / COS) and the
-    /// non-FMA GEMM of BATCH_MATMUL. Found on a real LLM, where the dynamic-range FULLY_CONNECTED layers amplify
-    /// last-bit differences into different tokens.
+    /// non-FMA GEMM of BATCH_MATMUL, the NEON_2_SSE dot products of SVDF. Found on a real LLM, where the dynamic-range
+    /// FULLY_CONNECTED layers amplify last-bit differences into different tokens.
     /// </summary>
     [Theory]
     [MemberData(nameof(ExactF32Cases))]

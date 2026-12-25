@@ -763,14 +763,43 @@ CPU: closing the XNNPACK gap (in progress)
       NEON_2_SSE), so tensor_utils::AsymmetricQuantizeFloats is NeonAsymmetricQuantizeFloats, whose range
       rmax − rmin is a float subtraction (a scaling factor one ulp off the portable one), whose reciprocal is
       (float)(1.0 / scale) and which rounds the first size / 8 · 8 values as trunc(v · inv ± 0.5) in float before
-      adding the offset. `HybridUtil.QuantizeRowNeonAsymmetric`, used by TRANSPOSE_CONV EvalHybrid (exact mode and not
-      delegated nodes); `xnn_qd8_tconv_s3_same_k2_c20_oc16_builtin` is now in the bit-exact set (the portable
+      adding the offset. Ported as `HybridUtil.QuantizeRowNeonAsymmetric` (now `HybridUtil.QuantizeRow`, see below),
+      used by TRANSPOSE_CONV EvalHybrid (exact mode and not delegated nodes); `xnn_qd8_tconv_s3_same_k2_c20_oc16_builtin` is now in the bit-exact set (the portable
       quantizer fails it).
-- [ ] The other tensor_utils::AsymmetricQuantizeFloats / BatchQuantizeFloats users (hybrid CONV_2D, DEPTHWISE_CONV_2D,
-      FULLY_CONNECTED, BATCH_MATMUL, LSTM / RNN in exact mode or when not delegated) still quantize with the portable
-      formula (`HybridUtil.QuantizeRow`; its port note already saw the wheel's v · inv rounding): switch them to
-      `QuantizeRowNeonAsymmetric` where upstream calls tensor_utils:: (FULLY_CONNECTED also calls the Portable
-      function directly in one path), and record bit-exact goldens for them.
+- [x] Every hybrid op quantizes its inputs like upstream's x86 builds (2026-12-25): sse_tensor_utils.h dispatches
+      SymmetricQuantizeFloats (both overloads) and AsymmetricQuantizeFloats with NEON_OR_PORTABLE, so every
+      tensor_utils:: / BatchQuantizeFloats caller runs NeonSymmetricQuantizeFloats / NeonAsymmetricQuantizeFloats:
+      hybrid CONV_2D (EvalHybrid: symmetric per image; EvalHybridPerChannel incl. grouped: asymmetric), DEPTHWISE_CONV_2D
+      (EvalHybridPerChannel), FULLY_CONNECTED (EvalHybridDense incl. its threaded helper, sparse EvalHybrid,
+      EvalBlockwise4Bit), BATCH_MATMUL, TRANSPOSE_CONV, LSTM / bidirectional LSTM (lstm_eval), RNN / sequence RNN /
+      bidirectional RNN (kernel_utils RnnBatchStep) and SVDF. EMBEDDING_LOOKUP quantizes nothing. The one Portable
+      caller, FULLY_CONNECTED's EvalBlockwiseFilter (PortableAsymmetricQuantizeFloats / QuantizeRowsSymmetric), keeps
+      `HybridUtil.QuantizeRowPortable`. `HybridUtil.QuantizeRow` (all callers, single and threaded) now is the NEON
+      form: the first size / 8 · 8 values round as trunc(v · inv ± 0.5) in float (the symmetric one differs from
+      TfLiteRound only at v · inv = ±0.49999997), asymmetric adds the zero point after rounding, float range, inv =
+      (float)(1.0 / scale); vectorized on AVX-512 and (new) AVX2, as is its min / max pass (AVX). Also found: the
+      hybrid depthwise kernel (DepthwiseConvHybridGeneral, USE_NEON on x86) computes (acc · pcs) · sf for the first
+      outC / 4 · 4 channels and (acc · sf) · pcs for the rest (the port used the latter everywhere;
+      `HybridDepthwise.ChannelScaleFirstEnd`, now in the vector and the generic kernels, which are bit-identical:
+      `HybridDepthwiseVectorMatchesReference`), and SVDF's time-weight dot products / rank sums are
+      NeonVectorVectorDotProduct / NeonReductionSumVector (4 lane sums, mulps + addps; the port used
+      TensorPrimitives.Dot; also the float weights_feature product, NeonMatrixBatchVectorMultiplyAccumulate).
+      Goldens `exact_f32_hybrid_{fully_connected,conv,depthwise,batch_matmul,rnn_svdf}` and `hybrid_quant_lstm`
+      (`tools/golden/make_hybrid_quant_golden.py`: rows with scale exactly 2^-6 and .5 ties, symmetric rows with
+      ±0.49999997 · 2^-6, random rows; rows of 40 / 43 values) are bit-exact in exact mode on every tier at 1 and 4
+      threads (the old quantizer: up to 306 values per output off, by up to 0.32; 27 of 28 outputs differ), as are now `hybrid_fc`,
+      `hybrid_fc_zero_row`, `hybrid_conv`, `sparse_fc_hybrid`, `fc_int4_hybrid`, `fc_int4_blockwise`,
+      `fc_blockwise_v2_drq`, `q_batch_matmul_mixed`, `embedding_lookup_quant`, `hybrid_svdf` and `svdf`
+      (`GoldenTests.ExactBitExactCases`). `NeonQuantizeFloatsTests` checks QuantizeRow against a scalar
+      transcription of the NEON functions (ties, ±0.49999997, NaN, tails, threaded). Extra goldens: hybrid ResNet50,
+      DenseNet121, ConvNeXt and EfficientNet are now bit-exact in exact mode (the first two used to fail); hybrid
+      NASNet still differs (its float CONV_2D / DEPTHWISE_CONV_2D layers are not bit-exact, and their last-bit
+      differences flip input quantizations of the later hybrid layers). QuantizeRow speed (median ns, AVX-512):
+      1024 values 340 -> 288 (sym), 377 -> 335 (asym); 150528: 44.9 -> 44.1 us; AVX2 tier 4096 values 15.2 -> 1.4 us.
+- [ ] Hybrid LSTM / RNN with tanh / sigmoid are not bit-exact in exact mode: the quantized products match (with ReLU,
+      `exact_f32_hybrid_rnn_svdf`), the float parts do not (activations; RnnBatchStep's float path and lstm_eval's
+      float products use TensorPrimitives.Dot rather than the NEON_2_SSE lane order). `hybrid_quant_lstm` is off by
+      up to 2.4e-7 (the portable quantizer: 0.02).
 - [ ] TRANSPOSE_CONV at T=1: int8 / hybrid ~15-25% behind XNNPACK (its deconvolution is a subconvolution IGEMM
       without the [in_pixels, taps · oc] int32 col buffer the port writes and re-reads).
 - [x] XNNPACK's requantizing QUANTIZE (2026-12-25): int8 -> int8 and uint8 -> uint8 with per-tensor quantization and
@@ -1463,9 +1492,9 @@ paths disagree by 2.5 on the top logit).
 - Extra (uncommitted) goldens via `LITERT_EXTRA_GOLDEN_DIR`: Keras applications with random
   weights (MobileNetV3Small, EfficientNetB0, ResNet50, DenseNet121, NASNetMobile, ConvNeXtTiny)
   in float, dynamic-range and int8 form. All float and int8 variants pass (int8 bit-exact);
-  hybrid MobileNetV3 / EfficientNet / ConvNeXt pass; hybrid ResNet50 / DenseNet121 / NASNet differ
-  by up to ~3% because (a) of the rounding-tie difference below and (b) ULP-level float differences
-  from earlier float layers flip individual input quantizations in later hybrid layers.
+  all hybrid variants but NASNet pass (ResNet50, DenseNet121, ConvNeXt, EfficientNet bit-exact in exact mode since
+  the hybrid ops quantize like upstream's x86 builds); hybrid NASNet differs by up to ~0.2% because ULP-level float
+  differences from its float layers flip individual input quantizations in later hybrid layers.
   Record such a set with `tools/golden/record_extra_golden.py <models> <new dir>`, which uses the resolvers
   GoldenTests expects (quantized: `output_*` = BUILTIN_REF, `output_opt_*` = builtin optimized; others: `output_*` =
   builtin; quantized and `h_`: `output_xnnpack_*` = AUTO). A set recorded with `output_0` from `OpResolverType.AUTO`
@@ -1473,7 +1502,7 @@ paths disagree by 2.5 on the top logit).
   transformer in all three modes, plus the three hybrid models above), although the port is unchanged: re-recorded
   per the convention on the same host, every int8 model passes, the port's exact mode is bit-exact with BUILTIN_REF
   at 1 and 4 threads (also on the transformer), and exact-mode outputs are byte-identical to the port of Dec 18
-  (when the note above was written). Left over: the three hybrid models (same differences as above, exact mode
+  (when the note above was written). Left over: hybrid NASNet (same differences as above, exact mode
   only) and the int8 benchmark transformer (int8 MEAN / RSQRT / SOFTMAX / GELU layer norms and attention), which is
   bit-exact with BUILTIN_REF but whose ±1-step checks fail because upstream's own optimized builtin kernels and
   XNNPACK differ from BUILTIN_REF by 7 and 8 steps on it (the port's default mode: 7 from BUILTIN_REF, 6 from
@@ -1486,7 +1515,7 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 2802 passing (AVX-512, AVX2, AVX and SSE tiers).
+- `dotnet test` → 3843 passing (AVX-512, AVX2, AVX and SSE tiers).
 
 ## Performance status (CPU)
 
@@ -1598,10 +1627,9 @@ transformer thread scaling. Benchmarks need warm-up (tiered JIT): the tool now w
   read-only to save commit charge (`KeepModelBufferReadOnlyUntilWritten`), which the port does not do.
 - Unseeded random ops (seed = seed2 = 0) draw their seeds from .NET's `Random` rather than `std::mt19937_64`.
 - UNIQUE uses a hash map instead of `std::map` (only lookups are needed; identical results).
-- Hybrid input quantization follows the repository source, `TfLiteRound(offset + v * inv)`
-  (PortableAsymmetricQuantizeFloats). The ai-edge-litert 2.5 wheel used to record goldens behaves
-  like `TfLiteRound(v * inv) + offset`; the two differ only when `offset + v * inv` rounds to an exact
-  .5 in float. (Switching the formula made hybrid ResNet50 / DenseNet121 match the wheel exactly.)
+- Hybrid input quantization follows upstream's x86 builds (NeonSymmetricQuantizeFloats /
+  NeonAsymmetricQuantizeFloats through NEON_2_SSE), not the portable functions an ARMv8 or a non-SSE build would
+  use for the same calls (`HybridUtil.QuantizeRow`; ARM builds of upstream round with vcvtaq instead).
 
 ## CI
 

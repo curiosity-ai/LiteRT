@@ -1,6 +1,8 @@
 // Hybrid (dynamic-range quantized) kernels: float activations × int8 weights.
 // Ports of EvalHybridDense (tflite/kernels/fully_connected.cc) and the tensor_utils helpers it uses
-// (BatchQuantizeFloats / SymmetricQuantizeFloats / AsymmetricQuantizeFloats in
+// (BatchQuantizeFloats in tflite/kernels/internal/portable_tensor_utils.h; NeonSymmetricQuantizeFloats /
+// NeonAsymmetricQuantizeFloats in tflite/kernels/internal/optimized/neon_tensor_utils.cc, which x86 builds dispatch
+// to through sse_tensor_utils.h; PortableSymmetricQuantizeFloats / PortableAsymmetricQuantizeFloats in
 // tflite/kernels/internal/reference/portable_tensor_utils.cc).
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
@@ -48,21 +50,31 @@ internal static unsafe class HybridUtil
     private static int Round(float v) => (int)MathF.Round(v, MidpointRounding.AwayFromZero); // TfLiteRound
 
     /// <summary>
-    /// BatchQuantizeFloats for one row, writing q + 128 (unsigned) followed by zero padding to
-    /// <paramref name="kp"/> (a zero activation contributes 128·w, which the epilogue removes via row sums;
-    /// padding contributes nothing because the packed weights are zero there).
+    /// static_cast&lt;int32_t&gt;(float) as x86 compiles it (cvttss2si): truncation, INT_MIN for NaN and out-of-range
+    /// values (C# casts saturate instead).
+    /// </summary>
+    private static int CvtT(float v) => float.IsNaN(v) || v >= 2147483648f || v < -2147483648f ? int.MinValue : (int)v;
+
+    /// <summary>
+    /// tensor_utils::BatchQuantizeFloats for one row as upstream's x86 builds run it, writing q + 128 (unsigned)
+    /// followed by zero padding to <paramref name="kp"/> (a zero activation contributes 128·w, which the epilogue
+    /// removes via row sums; padding contributes nothing because the packed weights are zero there).
+    /// x86 builds define USE_NEON (neon_check.h: SSE4.1 with NEON_2_SSE) and sse_tensor_utils.h dispatches
+    /// SymmetricQuantizeFloats / AsymmetricQuantizeFloats with NEON_OR_PORTABLE, so this is
+    /// NeonSymmetricQuantizeFloats / NeonAsymmetricQuantizeFloats (see <see cref="QuantizeWithRange"/>).
     /// </summary>
     public static void QuantizeRow(float* values, int size, byte* dst, int kp, bool asymmetric, out float scalingFactor, out int offset)
     {
         MinMax(values, size, out float mn, out float mx);
-        QuantizeWithRange(values, size, dst, asymmetric, mn, mx, out scalingFactor, out offset);
+        QuantizeWithRange(values, 0, size, size, dst, asymmetric, mn, mx, out scalingFactor, out offset);
         for (int i = size; i < kp; i++) dst[i] = 0;
     }
 
     /// <summary>
     /// <see cref="QuantizeRow"/> of a large tensor (a whole conv input image) split across the backend's threads:
     /// per-chunk min / max combined (exact in any order), then every chunk quantized with the parameters of the
-    /// whole range (elementwise), so the bytes and the parameters are those of the single-threaded call.
+    /// whole range (elementwise; the vector / tail split stays at the whole row's size / 8 · 8), so the bytes and the
+    /// parameters are those of the single-threaded call.
     /// </summary>
     public static void QuantizeRow(float* values, int size, byte* dst, int kp, bool asymmetric, CpuBackendContext? ctx,
         out float scalingFactor, out int offset)
@@ -81,7 +93,7 @@ internal static unsafe class HybridUtil
         for (int t = 1; t < threads; t++) { mn = MathF.Min(mn, mins[t]); mx = MathF.Max(mx, maxs[t]); }
         var qt = new QuantizeChunksTask { V = values, Dst = dst, Size = size, Chunks = threads, Asym = asymmetric, Mn = mn, Mx = mx };
         ctx.ExecuteRanges(threads, threads, ref qt);
-        QuantizeWithRange(values, 0, dst, asymmetric, mn, mx, out scalingFactor, out offset);
+        QuantizeWithRange(values, 0, 0, size, dst, asymmetric, mn, mx, out scalingFactor, out offset);
         for (int i = size; i < kp; i++) dst[i] = 0;
     }
 
@@ -111,18 +123,93 @@ internal static unsafe class HybridUtil
             for (long t = start; t < end; t++)
             {
                 int a = (int)((long)Size * t / Chunks), b = (int)((long)Size * (t + 1) / Chunks);
-                QuantizeWithRange(V + a, b - a, Dst + a, Asym, Mn, Mx, out _, out _);
+                QuantizeWithRange(V, a, b, Size, Dst, Asym, Mn, Mx, out _, out _);
             }
         }
     }
 
-    /// <summary>The quantization step of <see cref="QuantizeRow"/> for a given value range [mn, mx].</summary>
-    private static void QuantizeWithRange(float* values, int size, byte* dst, bool asymmetric, float mn, float mx,
+    /// <summary>
+    /// The quantization step of <see cref="QuantizeRow"/> for the value range [mn, mx] of a row of
+    /// <paramref name="size"/> values, writing elements [from, to). It differs from the portable functions
+    /// (<see cref="QuantizeRowPortable"/>) in two ways:
+    /// <list type="bullet">
+    /// <item>The first size / 8 · 8 values round with RoundToNearest's pre-ARMv8 form (NEON_2_SSE defines no
+    /// __ARM_ARCH, so no vcvtaq): trunc(m + (m &lt; 0 ? −0.5 : 0.5)) in float, where m = v · inv. It equals
+    /// TfLiteRound(m) except at m = ±0.49999997 (the float sum rounds up to 1). The tail uses TfLiteRound.</item>
+    /// <item>Asymmetric: the rounded value is added to the zero point (offset + round(m), the portable function
+    /// rounds offset + m), the range rmax − rmin is a float subtraction (NeonMinMax returns floats) before it is
+    /// widened for the double scale, and the reciprocal is (float)(1.0 / scaling_factor).</item>
+    /// </list>
+    /// NeonSymmetricQuantizeFloats takes its min / max from std::minmax_element and its scale like the portable one.
+    /// </summary>
+    private static void QuantizeWithRange(float* values, int from, int to, int size, byte* dst, bool asymmetric, float mn, float mx,
         out float scalingFactor, out int offset)
     {
+        int qmin, qmax;
+        float inv;
         if (!asymmetric)
         {
-            // PortableSymmetricQuantizeFloats
+            const int kScale = 127;
+            offset = 0;
+            float range = MathF.Max(MathF.Abs(mn), MathF.Abs(mx));
+            if (range == 0)
+            {
+                new Span<byte>(dst + from, to - from).Fill(128);
+                scalingFactor = 1;
+                return;
+            }
+            scalingFactor = range / kScale;
+            inv = kScale / range;
+            qmin = -kScale;
+            qmax = kScale;
+        }
+        else
+        {
+            const int kMin = -128, kMax = 127;
+            // NeonMinMax starts from 0.
+            float rmin = MathF.Min(0f, mn), rmax = MathF.Max(0f, mx);
+            if (rmin == rmax)
+            {
+                new Span<byte>(dst + from, to - from).Fill(128);
+                scalingFactor = 1;
+                offset = 0;
+                return;
+            }
+            double scale = (double)(rmax - rmin) / (kMax - (double)kMin);
+            double zpFromMin = kMin - rmin / scale;
+            double zpFromMax = kMax - rmax / scale;
+            double zpFromMinErr = Math.Abs((double)kMin) + Math.Abs(rmin / scale);
+            double zpFromMaxErr = Math.Abs((double)kMax) + Math.Abs(rmax / scale);
+            double zp = zpFromMinErr < zpFromMaxErr ? zpFromMin : zpFromMax;
+            offset = zp <= kMin ? kMin : zp >= kMax ? kMax : (sbyte)Math.Round(zp, MidpointRounding.AwayFromZero);
+            scalingFactor = (float)scale;
+            inv = scalingFactor == 0 ? 0 : (float)(1.0 / scalingFactor);
+            qmin = kMin;
+            qmax = kMax;
+        }
+        int vecEnd = size / 8 * 8;
+        int i = from, mid = Math.Min(to, vecEnd);
+        if (i < mid) i += QuantizeVecNeon(values + i, mid - i, dst + i, inv, offset, qmin, qmax);
+        for (; i < mid; i++)
+        {
+            float m = values[i] * inv;
+            dst[i] = (byte)(Math.Clamp(unchecked(CvtT(m + (m < 0 ? -0.5f : 0.5f)) + offset), qmin, qmax) + 128);
+        }
+        for (; i < to; i++)
+            dst[i] = (byte)(Math.Clamp(unchecked(offset + CvtT(MathF.Round(inv * values[i], MidpointRounding.AwayFromZero))), qmin, qmax) + 128);
+    }
+
+    /// <summary>
+    /// The portable functions, PortableSymmetricQuantizeFloats / PortableAsymmetricQuantizeFloats (q + 128, padded
+    /// to <paramref name="kp"/>), for the callers that name them (FULLY_CONNECTED's EvalBlockwiseFilter calls
+    /// tensor_utils::PortableAsymmetricQuantizeFloats and QuantizeRowsSymmetric, which rounds like
+    /// PortableSymmetricQuantizeFloats). Asymmetric: round(offset + v · inv), the double range, inv = 1.0f / scale.
+    /// </summary>
+    public static void QuantizeRowPortable(float* values, int size, byte* dst, int kp, bool asymmetric, out float scalingFactor, out int offset)
+    {
+        MinMax(values, size, out float mn, out float mx);
+        if (!asymmetric)
+        {
             offset = 0;
             const int kScale = 127;
             float range = MathF.Max(MathF.Abs(mn), MathF.Abs(mx));
@@ -142,7 +229,6 @@ internal static unsafe class HybridUtil
         }
         else
         {
-            // PortableAsymmetricQuantizeFloats
             const int kMin = -128, kMax = 127;
             double rmin = Math.Min(0.0f, mn), rmax = Math.Max(0.0f, mx);
             if (rmin == rmax)
@@ -163,57 +249,76 @@ internal static unsafe class HybridUtil
                 scalingFactor = (float)scale;
                 offset = nudged;
                 float inv = 1.0f / scalingFactor;
-                // Port note: this follows PortableAsymmetricQuantizeFloats, TfLiteRound(offset + v * inv). x86 builds
-                // of upstream run NeonAsymmetricQuantizeFloats for tensor_utils:: callers (QuantizeRowNeonAsymmetric:
-                // float range, rounding before the offset); not all callers here use it yet (see to-do.md).
                 int i0 = QuantizeVec(values, size, dst, inv, offset, kMin, kMax);
                 for (int i = i0; i < size; i++)
                     dst[i] = (byte)(Math.Clamp(Round(offset + values[i] * inv), kMin, kMax) + 128);
             }
         }
+        for (int i = size; i < kp; i++) dst[i] = 0;
     }
 
     /// <summary>
-    /// tensor_utils::AsymmetricQuantizeFloats as x86 builds of upstream run it: NeonAsymmetricQuantizeFloats through
-    /// NEON_2_SSE (neon_check.h defines USE_NEON with SSE4.1), writing q + 128. It differs from the portable version in
-    /// three places: the range rmax − rmin is a float subtraction (only then widened for the double scale), the
-    /// reciprocal is (float)(1.0 / scale) in double, and the first size / 8 · 8 values round as
-    /// trunc(v · inv ± 0.5) in float (RoundToNearest without vcvtaq) before the offset is added; the rest use
-    /// offset + TfLiteRound(inv · v).
+    /// Vector form of <c>clamp(cvtt(m + (m &lt; 0 ? −0.5 : 0.5)) + offset) + 128</c>, m = v · inv (the NEON loop of
+    /// Neon(A)SymmetricQuantizeFloats). (m &amp; sign) | 0.5 gives −0.5 for −0.0 too, which truncates to 0 either way;
+    /// NaN and out-of-range sums convert to INT_MIN like vcvtq_s32_f32 under NEON_2_SSE. Returns the number of elements
+    /// processed.
     /// </summary>
-    public static void QuantizeRowNeonAsymmetric(float* values, int size, byte* dst, out float scalingFactor, out int offset)
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int QuantizeVecNeon(float* values, int size, byte* dst, float inv, int offset, int qmin, int qmax)
     {
-        MinMax(values, size, out float mn, out float mx);
-        // NeonMinMax starts from 0.
-        float rmin = MathF.Min(0f, mn), rmax = MathF.Max(0f, mx);
-        const int kMin = -128, kMax = 127;
-        if (rmin == rmax)
+        int i = 0;
+        if (Avx512F.IsSupported)
         {
-            new Span<byte>(dst, size).Fill(128);
-            scalingFactor = 1;
-            offset = 0;
-            return;
+            var vinv = Vector512.Create(inv);
+            var half = Vector512.Create(0.5f);
+            var sign = Vector512.Create(int.MinValue).AsSingle();
+            var voff = Vector512.Create(offset);
+            var lo = Vector512.Create(qmin);
+            var hi = Vector512.Create(qmax);
+            var flip = Vector128.Create((byte)0x80);
+            for (; i <= size - 32; i += 32)
+            {
+                var m0 = Vector512.Load(values + i) * vinv;
+                var m1 = Vector512.Load(values + i + 16) * vinv;
+                var q0 = Avx512F.ConvertToVector512Int32WithTruncation(m0 + ((m0 & sign) | half)) + voff;
+                var q1 = Avx512F.ConvertToVector512Int32WithTruncation(m1 + ((m1 & sign) | half)) + voff;
+                q0 = Vector512.Min(Vector512.Max(q0, lo), hi);
+                q1 = Vector512.Min(Vector512.Max(q1, lo), hi);
+                (Avx512F.ConvertToVector128SByte(q0).AsByte() ^ flip).Store(dst + i);
+                (Avx512F.ConvertToVector128SByte(q1).AsByte() ^ flip).Store(dst + i + 16);
+            }
+            for (; i <= size - 16; i += 16)
+            {
+                var m = Vector512.Load(values + i) * vinv;
+                var q = Avx512F.ConvertToVector512Int32WithTruncation(m + ((m & sign) | half)) + voff;
+                q = Vector512.Min(Vector512.Max(q, lo), hi);
+                (Avx512F.ConvertToVector128SByte(q).AsByte() ^ flip).Store(dst + i);
+            }
         }
-        double scale = (double)(rmax - rmin) / (kMax - (double)kMin);
-        double zpFromMin = kMin - rmin / scale;
-        double zpFromMax = kMax - rmax / scale;
-        double zpFromMinErr = Math.Abs((double)kMin) + Math.Abs(rmin / scale);
-        double zpFromMaxErr = Math.Abs((double)kMax) + Math.Abs(rmax / scale);
-        double zp = zpFromMinErr < zpFromMaxErr ? zpFromMin : zpFromMax;
-        offset = zp <= kMin ? kMin : zp >= kMax ? kMax : (sbyte)Math.Round(zp, MidpointRounding.AwayFromZero);
-        scalingFactor = (float)scale;
-        float inv = scalingFactor == 0 ? 0 : (float)(1.0 / scalingFactor);
-        int vecEnd = size / 8 * 8, i = 0;
-        for (; i < vecEnd; i++)
+        else if (Avx2.IsSupported)
         {
-            float m = values[i] * inv;
-            float t = m + (m < 0 ? -0.5f : 0.5f);
-            // vcvtq_s32_f32 (cvttps2dq): truncation, INT_MIN for NaN / out-of-range values.
-            int q = float.IsNaN(t) || t >= 2147483648f || t < -2147483648f ? int.MinValue : (int)t;
-            dst[i] = (byte)(Math.Clamp(unchecked(q + offset), kMin, kMax) + 128);
+            var vinv = Vector256.Create(inv);
+            var half = Vector256.Create(0.5f);
+            var sign = Vector256.Create(int.MinValue).AsSingle();
+            var voff = Vector256.Create(offset);
+            var lo = Vector256.Create(qmin);
+            var hi = Vector256.Create(qmax);
+            var flip = Vector256.Create((byte)0x80);
+            for (; i <= size - 32; i += 32)
+            {
+                var m0 = Vector256.Load(values + i) * vinv;
+                var m1 = Vector256.Load(values + i + 8) * vinv;
+                var m2 = Vector256.Load(values + i + 16) * vinv;
+                var m3 = Vector256.Load(values + i + 24) * vinv;
+                var q0 = Vector256.Min(Vector256.Max(Avx.ConvertToVector256Int32WithTruncation(m0 + ((m0 & sign) | half)) + voff, lo), hi);
+                var q1 = Vector256.Min(Vector256.Max(Avx.ConvertToVector256Int32WithTruncation(m1 + ((m1 & sign) | half)) + voff, lo), hi);
+                var q2 = Vector256.Min(Vector256.Max(Avx.ConvertToVector256Int32WithTruncation(m2 + ((m2 & sign) | half)) + voff, lo), hi);
+                var q3 = Vector256.Min(Vector256.Max(Avx.ConvertToVector256Int32WithTruncation(m3 + ((m3 & sign) | half)) + voff, lo), hi);
+                var b = Vector256.Narrow(Vector256.Narrow(q0, q1), Vector256.Narrow(q2, q3)).AsByte() ^ flip;
+                b.Store(dst + i);
+            }
         }
-        for (; i < size; i++)
-            dst[i] = (byte)(Math.Clamp(offset + Round(inv * values[i]), kMin, kMax) + 128);
+        return i;
     }
 
     /// <summary>
@@ -240,6 +345,23 @@ internal static unsafe class HybridUtil
             var hi = Avx512F.Max(Avx512F.Max(hi0, hi1), Avx512F.Max(hi2, hi3));
             mn = lo[0]; mx = hi[0];
             for (int j = 1; j < 16; j++) { mn = MathF.Min(mn, lo[j]); mx = MathF.Max(mx, hi[j]); }
+        }
+        else if (Avx.IsSupported && size >= 32)
+        {
+            Vector256<float> lo0 = Vector256.Load(v), hi0 = lo0, lo1 = lo0, hi1 = lo0, lo2 = lo0, hi2 = lo0, lo3 = lo0, hi3 = lo0;
+            for (; i <= size - 32; i += 32)
+            {
+                var a = Vector256.Load(v + i); var b = Vector256.Load(v + i + 8);
+                var c = Vector256.Load(v + i + 16); var d = Vector256.Load(v + i + 24);
+                lo0 = Avx.Min(lo0, a); hi0 = Avx.Max(hi0, a);
+                lo1 = Avx.Min(lo1, b); hi1 = Avx.Max(hi1, b);
+                lo2 = Avx.Min(lo2, c); hi2 = Avx.Max(hi2, c);
+                lo3 = Avx.Min(lo3, d); hi3 = Avx.Max(hi3, d);
+            }
+            var lo = Avx.Min(Avx.Min(lo0, lo1), Avx.Min(lo2, lo3));
+            var hi = Avx.Max(Avx.Max(hi0, hi1), Avx.Max(hi2, hi3));
+            mn = lo[0]; mx = hi[0];
+            for (int j = 1; j < 8; j++) { mn = MathF.Min(mn, lo[j]); mx = MathF.Max(mx, hi[j]); }
         }
         else
         {
@@ -718,7 +840,8 @@ internal static unsafe class HybridDepthwise
                 {
                     InPairs = inPairs, FPairs = fpairs, Ps = ps, Bp = bp, Out = outB, C = c, Cp = cp, Fh = fh, Pairs = pairs,
                     OutH = outH, OutW = outW, InH = inH, Wp = wp, Sw = sw, Sh = p.StrideHeight, Dh = p.DilationHeightFactor,
-                    PadH = pad.Height, Dxw = dxw, Sf = sf, ActMin = actMin, ActMax = actMax, ScaleChannelFirst = scaleChannelFirst,
+                    PadH = pad.Height, Dxw = dxw, Sf = sf, ActMin = actMin, ActMax = actMax,
+                    ScaleFirstEnd = ChannelScaleFirstEnd(c, scaleChannelFirst),
                 };
                 int blocks = (c + 15) / 16;
                 if (!parallel || (blocks == 1 && outH < threads)) task.Run(0, blocks);
@@ -782,7 +905,8 @@ internal static unsafe class HybridDepthwise
         public int C, Cp, Fh, Pairs, OutH, OutW, InH, Wp, Sw, Sh, Dh, PadH;
         public long Dxw;
         public float Sf, ActMin, ActMax;
-        public bool ScaleChannelFirst;
+        /// <summary>Channels below this multiply by the channel scale first (see <see cref="ChannelScaleFirstEnd"/>).</summary>
+        public int ScaleFirstEnd;
         /// <summary>Run's range is output rows (all channel blocks) instead of channel blocks (all rows).</summary>
         public bool RowSplit;
 
@@ -799,7 +923,7 @@ internal static unsafe class HybridDepthwise
             float* ps = Ps, bp = Bp, outB = Out;
             int c = C, cp = Cp, fh = Fh, pairs = Pairs, outH = OutH, outW = OutW, inH = InH, wp = Wp, sw = Sw, sh = Sh, dh = Dh, padH = PadH;
             long dxw = Dxw, step = (long)sw * cp;
-            bool chFirst = ScaleChannelFirst;
+            int scaleFirstEnd = ScaleFirstEnd;
             var vsf = Vector512.Create(Sf);
             var vmin = Vector512.Create(ActMin);
             var vmax = Vector512.Create(ActMax);
@@ -807,7 +931,11 @@ internal static unsafe class HybridDepthwise
             for (int c0 = (int)start * 16; c0 < c && c0 < end * 16; c0 += 16)
             {
                 int cl = Math.Min(16, c - c0);
+                // (acc · x) · y with x = pcs, y = sf on the channels that scale by the channel first, else swapped.
+                var first = Vector512.LessThan(Vector512<int>.Indices + Vector512.Create(c0), Vector512.Create(scaleFirstEnd)).AsSingle();
                 var vps = Vector512.Load(ps + c0);
+                var mx = Vector512.ConditionalSelect(first, vps, vsf);
+                var my = Vector512.ConditionalSelect(first, vsf, vps);
                 var vb = Vector512.Load(bp + c0);
                 for (int oy = oyStart; oy < oyEnd; oy++)
                 {
@@ -833,10 +961,10 @@ internal static unsafe class HybridDepthwise
                             }
                         }
                         float* o = outB + ((long)oy * outW + ox) * c + c0;
-                        StoreHybrid(o, a0, vsf, vps, vb, vmin, vmax, cl, chFirst);
-                        StoreHybrid(o + c, a1, vsf, vps, vb, vmin, vmax, cl, chFirst);
-                        StoreHybrid(o + 2 * c, a2, vsf, vps, vb, vmin, vmax, cl, chFirst);
-                        StoreHybrid(o + 3 * c, a3, vsf, vps, vb, vmin, vmax, cl, chFirst);
+                        StoreHybrid(o, a0, mx, my, vb, vmin, vmax, cl);
+                        StoreHybrid(o + c, a1, mx, my, vb, vmin, vmax, cl);
+                        StoreHybrid(o + 2 * c, a2, mx, my, vb, vmin, vmax, cl);
+                        StoreHybrid(o + 3 * c, a3, mx, my, vb, vmin, vmax, cl);
                     }
                     for (; ox < outW; ox++)
                     {
@@ -850,22 +978,28 @@ internal static unsafe class HybridDepthwise
                             for (int pi = 0; pi < pairs; pi++)
                                 acc += Avx512BW.MultiplyAddAdjacent(Vector512.Load(row + 2L * pi * dxw).AsInt16(), Vector512.Load(fp + (long)pi * cp).AsInt16());
                         }
-                        StoreHybrid(outB + ((long)oy * outW + ox) * c + c0, acc, vsf, vps, vb, vmin, vmax, cl, chFirst);
+                        StoreHybrid(outB + ((long)oy * outW + ox) * c + c0, acc, mx, my, vb, vmin, vmax, cl);
                     }
                 }
             }
         }
     }
 
-    /// <summary>Scaled accumulator + bias, clamped (float order per <paramref name="channelScaleFirst"/>).</summary>
+    /// <summary>
+    /// The channels [0, end) whose epilogue is (acc · pcs) · sf; the others use (acc · sf) · pcs. Grouped conv (reference
+    /// HybridConvPerChannel): all of them. Depthwise (optimized_integer_ops::DepthwiseConvHybridGeneral, built with
+    /// USE_NEON on x86 too): its NEON store loop covers outC / 4 · 4 channels as (acc · pcs) · sf, and the scalar
+    /// loop for the rest computes acc · input_scale · per_channel_scale.
+    /// </summary>
+    internal static int ChannelScaleFirstEnd(int outC, bool scaleChannelFirst) => scaleChannelFirst ? outC : outC / 4 * 4;
+
+    /// <summary>Scaled accumulator ((acc · x) · y) + bias, clamped.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StoreHybrid(float* o, Vector512<int> acc, Vector512<float> sf, Vector512<float> pcs, Vector512<float> bias,
-        Vector512<float> vmin, Vector512<float> vmax, int cl, bool channelScaleFirst)
+    private static void StoreHybrid(float* o, Vector512<int> acc, Vector512<float> x, Vector512<float> y, Vector512<float> bias,
+        Vector512<float> vmin, Vector512<float> vmax, int cl)
     {
-        // Depthwise (optimized DepthwiseConvHybridPerChannel): (acc · sf) · pcs; grouped conv (reference
-        // HybridConvPerChannel): (acc · pcs) · sf.
         var a = Vector512.ConvertToSingle(acc);
-        var v = (channelScaleFirst ? a * pcs * sf : a * sf * pcs) + bias;
+        var v = a * x * y + bias;
         v = Vector512.Min(Vector512.Max(v, vmin), vmax);
         if (cl == 16) v.Store(o);
         else Avx512F.MaskStore(o, DepthwiseConvKernel.PartialMask(cl), v);
@@ -873,11 +1007,12 @@ internal static unsafe class HybridDepthwise
 
     /// <summary>
     /// Any depth multiplier over the (q − zp) input expanded to output channels: integer tap sums (exact), then
-    /// optimized_integer_ops::DepthwiseConvHybridPerChannel's <c>acc · input_scale · per_channel_scale + bias</c>.
+    /// optimized_integer_ops::DepthwiseConvHybridPerChannel's float epilogue (order per <see cref="ChannelScaleFirstEnd"/>) + bias.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void GenericRows(TfLiteDepthwiseConvParams p, TfLitePaddingValues pad, int* in32, int* f32, float* pcs,
-        float* biasP, float sf, float* outB, int inH, int inW, int outC, int fh, int fw, int outH, int outW, float actMin, float actMax)
+        float* biasP, float sf, float* outB, int inH, int inW, int outC, int fh, int fw, int outH, int outW, float actMin, float actMax,
+        int scaleFirstEnd)
     {
         for (int oy = 0; oy < outH; oy++)
             for (int ox = 0; ox < outW; ox++)
@@ -904,7 +1039,9 @@ internal static unsafe class HybridDepthwise
                                 acc += Vector256.Load(f32 + (ky * fw + kx) * outC + ch) * Vector256.Load(in32 + ((long)iy * inW + ix) * outC + ch);
                             }
                         }
-                        var v = Vector256.ConvertToSingle(acc) * vsf * Vector256.Load(pcs + ch);
+                        var first = Vector256.LessThan(Vector256<int>.Indices + Vector256.Create(ch), Vector256.Create(scaleFirstEnd)).AsSingle();
+                        var vps = Vector256.Load(pcs + ch);
+                        var v = Vector256.ConvertToSingle(acc) * Vector256.ConditionalSelect(first, vps, vsf) * Vector256.ConditionalSelect(first, vsf, vps);
                         if (biasP != null) v += Vector256.Load(biasP + ch);
                         Vector256.Min(Vector256.Max(v, vmin), vmax).Store(o + ch);
                     }
@@ -923,7 +1060,7 @@ internal static unsafe class HybridDepthwise
                             acc += f32[(ky * fw + kx) * outC + ch] * in32[((long)iy * inW + ix) * outC + ch];
                         }
                     }
-                    float v = acc * sf * pcs[ch];
+                    float v = ch < scaleFirstEnd ? acc * pcs[ch] * sf : acc * sf * pcs[ch];
                     if (biasP != null) v += biasP[ch];
                     o[ch] = ActivationFunctionWithMinMax(v, actMin, actMax);
                 }
@@ -1017,7 +1154,8 @@ internal static unsafe class HybridDepthwise
                 }
                 float* outB = (float*)output.Data + (long)b * outH * outW * outC;
                 fixed (float* pcsp = pcs)
-                    GenericRows(p, pad, in32, f32, pcsp, biasP, sf, outB, inH, inW, outC, fh, fw, outH, outW, actMin, actMax);
+                    GenericRows(p, pad, in32, f32, pcsp, biasP, sf, outB, inH, inW, outC, fh, fw, outH, outW, actMin, actMax,
+                        ChannelScaleFirstEnd(outC, scaleChannelFirst));
             }
         }
     }

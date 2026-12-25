@@ -9,6 +9,34 @@ namespace LiteRT.Runtime.Kernels.Ops;
 internal static unsafe class RnnUtil
 {
     /// <summary>
+    /// NeonVectorVectorDotProduct (neon_tensor_utils.cc; x86 builds run it through NEON_2_SSE): four lane sums of
+    /// a·b over the first n / 4 · 4 values (multiply, then add: vmlaq_f32 is mulps + addps), the lanes added in order,
+    /// then the rest one by one. NeonMatrixBatchVectorMultiplyAccumulate (float) computes each row the same way.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    internal static float NeonDot(float* a, float* b, int n)
+    {
+        var acc = System.Runtime.Intrinsics.Vector128<float>.Zero;
+        int i = 0;
+        for (; i <= n - 4; i += 4)
+            acc += System.Runtime.Intrinsics.Vector128.Load(a + i) * System.Runtime.Intrinsics.Vector128.Load(b + i);
+        float r = acc[0] + acc[1] + acc[2] + acc[3];
+        for (; i < n; i++) r += a[i] * b[i];
+        return r;
+    }
+
+    /// <summary>NeonReductionSumVector (float) for one output: four lane sums, added in order, then the rest.</summary>
+    internal static float NeonSum(float* v, int n)
+    {
+        var acc = System.Runtime.Intrinsics.Vector128<float>.Zero;
+        int i = 0;
+        for (; i <= n - 4; i += 4) acc += System.Runtime.Intrinsics.Vector128.Load(v + i);
+        float r = acc[0] + acc[1] + acc[2] + acc[3];
+        for (; i < n; i++) r += v[i];
+        return r;
+    }
+
+    /// <summary>
     /// kernel_utils::RnnBatchStep (float): out = act(bias + W·x + Waux·aux + R·h); h = out.
     /// Port note: each output is one fused dot-product chain per weight row (TensorPrimitives.Dot) rather
     /// than three batched matrix products; the float sums differ only in rounding order.
@@ -523,22 +551,18 @@ public static unsafe class SvdfKernel
                         RnnUtil.QuantizedMatVec(d.Hybrid, d.Hybrid.Input, x, batch, inSize, filters, scratch);
                 }
                 else
+                    // tensor_utils::MatrixBatchVectorMultiplyAccumulate (float; NEON_2_SSE on x86) into a zeroed scratch.
                     for (int b = 0; b < batch; b++)
                         for (int f = 0; f < filters; f++)
-                            scratch[b * filters + f] = TensorPrimitives.Dot(new ReadOnlySpan<float>(w + (long)f * inSize, inSize),
-                                new ReadOnlySpan<float>(x + (long)b * inSize, inSize));
+                            scratch[b * filters + f] = RnnUtil.NeonDot(w + (long)f * inSize, x + (long)b * inSize, inSize);
                 for (int i = 0; i < batch * filters; i++) st[(long)i * memory + memory - 1] = scratch[i];
                 // ApplyTimeWeightsBiasAndActivation
+                // (BatchVectorBatchVectorDotProduct = VectorVectorDotProduct per filter, then ReductionSumVector: both the
+                // NEON functions on x86.)
                 for (int b = 0; b < batch; b++)
                     for (int f = 0; f < filters; f++)
-                        scratch[b * filters + f] = TensorPrimitives.Dot(new ReadOnlySpan<float>(t + (long)f * memory, memory),
-                            new ReadOnlySpan<float>(st + ((long)b * filters + f) * memory, memory));
-                for (int i = 0; i < batch * units; i++)
-                {
-                    float sum = 0f;
-                    for (int r = 0; r < rank; r++) sum += scratch[i * rank + r];
-                    o[i] = sum;
-                }
+                        scratch[b * filters + f] = RnnUtil.NeonDot(t + (long)f * memory, st + ((long)b * filters + f) * memory, memory);
+                for (int i = 0; i < batch * units; i++) o[i] = RnnUtil.NeonSum(scratch + (long)i * rank, rank);
             }
             if (bias != null)
                 for (int b = 0; b < batch; b++)

@@ -5,7 +5,8 @@
 //   src/xnnpack/quantization.h xnn_qd8_asymmetric_quantization_params / xnn_f32_qd8_asymmetric_quantization_params,
 //   src/operator-run.c xnn_compute_f32_qx8_convert, src/f32-qs8-vcvt/scalar-lrintf.c.in (per-row quantization), and
 //   the qd8-f32-qc{8,4}w GEMM epilogue of the x86 / ARM SIMD kernels (e.g. gen/*-avx512amx.c, *-avx512vnni.c):
-//   out = fma(float(acc) * input_inv_scale, filter_scale[n], bias[n]), clamped to the activation range.
+//   out = fma(float(acc) * input_inv_scale, filter_scale[n], bias[n]), clamped to the activation range; the sse2 /
+//   sse41 kernels (x86 without AVX2) multiply and add separately instead (Qd8.Epilogue).
 // Port note: the builtin hybrid kernels (HybridOps.cs, FullyConnected4Bit) quantize activations differently; they are
 // kept for InterpreterOptions.ExactRequantization = true, like the int8 requantization default.
 using System.Runtime.CompilerServices;
@@ -54,6 +55,18 @@ internal static unsafe class Qd8
         QuantizeWith(x, n, dst, scale, zeroPoint);
         for (int i = n; i < kp; i++) dst[i] = 0;
     }
+
+    /// <summary>
+    /// Whether XNNPACK's qd8-f32-qc*w epilogue is fused here: its avx512 / avxvnni / avx2 and NEON micro-kernels
+    /// compute <c>fma(acc · inv_scale, filter_scale, bias)</c>, but the sse2 / sse41 kernels that x86 CPUs without AVX2
+    /// get (src/configs/gemm-config.c) multiply and add separately (<c>_mm_mul_ps</c>, <c>_mm_add_ps</c>).
+    /// </summary>
+    public static readonly bool FusedEpilogue = !X86Base.IsSupported || Avx2.IsSupported;
+
+    /// <summary>The qd8 epilogue's scale-and-bias step for one output (<see cref="FusedEpilogue"/>).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float Epilogue(float scaledAcc, float filterScale, float bias) =>
+        FusedEpilogue ? MathF.FusedMultiplyAdd(scaledAcc, filterScale, bias) : scaledAcc * filterScale + bias;
 
     /// <summary>xnn_f32_rminmax: min / max of n values (±infinity for n = 0).</summary>
     /// <remarks>Port note: one pass with vminps / vmaxps like XNNPACK's rminmax kernels (System.Numerics.Tensors'
@@ -295,7 +308,7 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
             {
                 int n = n0 + j;
                 int dot = unchecked(ar[j] - RowSums[n] * off);
-                float v = MathF.FusedMultiplyAdd((float)dot * inv, FilterScales[n], Bias != null ? Bias[n] : 0.0f);
+                float v = Qd8.Epilogue((float)dot * inv, FilterScales[n], Bias != null ? Bias[n] : 0.0f);
                 res[j] = MathF.Min(MathF.Max(v, ActMin), ActMax);
             }
         }

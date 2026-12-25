@@ -22,7 +22,7 @@ public static unsafe partial class TransposeConvKernel
         Int8Fp32,
         /// <summary>int8, optimized_ops::Quantize (NEON MultiplyByQuantizedMultiplier for the first NeonChannels).</summary>
         Int8Fixed,
-        /// <summary>Hybrid, XNNPACK's qd8-f32-qc8w: clamp(fma(float(acc) · inv, scale[c], bias[c])).</summary>
+        /// <summary>Hybrid, XNNPACK's qd8-f32-qc8w: clamp(fma(float(acc) · inv, scale[c], bias[c])) (mul + add on x86 without AVX2).</summary>
         Qd8,
     }
 
@@ -234,7 +234,7 @@ public static unsafe partial class TransposeConvKernel
                     for (long i = 0; i < (long)pixels * outC; i++)
                     {
                         int ch = (int)(i % outC);
-                        float v = MathF.FusedMultiplyAdd((float)((int*)a.Acc)[p0 * outC + i] * a.Inv, a.Scales[ch], a.FBias != null ? a.FBias[ch] : 0f);
+                        float v = Qd8.Epilogue((float)((int*)a.Acc)[p0 * outC + i] * a.Inv, a.Scales[ch], a.FBias != null ? a.FBias[ch] : 0f);
                         ((float*)a.Out)[p0 * outC + i] = MathF.Min(MathF.Max(v, a.Min), a.Max);
                     }
                     break;

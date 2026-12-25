@@ -1,6 +1,11 @@
 // XNNPACK's dynamic (qd8) activation quantization (FullyConnectedQd8.cs): the vectorized row quantizer equals a scalar
-// transcription of xnn_f32_qd8_asymmetric_quantization_params + f32-qs8-vcvt scalar-lrintf.
+// transcription of xnn_f32_qd8_asymmetric_quantization_params + f32-qs8-vcvt scalar-lrintf, and the default-mode
+// FULLY_CONNECTED equals that quantizer, exact integer sums and the epilogue of the qd8-f32-qc8w micro-kernel XNNPACK
+// picks for this ISA.
+using LiteRT.Runtime;
+using LiteRT.Runtime.Kernels;
 using LiteRT.Runtime.Kernels.Ops;
+using LiteRT.Schema.Tflite;
 using Xunit;
 
 namespace LiteRT.Tests;
@@ -54,5 +59,60 @@ public unsafe class Qd8QuantizationTests
             Assert.Equal(ezp, zp);
             Assert.Equal(einv, inv);
         }
+    }
+
+    /// <summary>
+    /// The dynamically quantized FULLY_CONNECTED (with bias) against a scalar model of XNNPACK's qd8-f32-qc8w operator:
+    /// <c>(float(Σ (q − zp)·w) · inv_scale) · filter_scale + bias</c>, fused (fma) where XNNPACK's kernel is (avx512 /
+    /// avx2 / NEON), a separate multiply and add where it is not (the sse2 / sse41 kernels of x86 without AVX2). Checked
+    /// against the pinned XNNPACK micro-kernels on each SIMD tier with the bias of hybrid_fc.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(4, 1)]
+    public void FullyConnectedEpilogueMatchesThisIsasXnnpackKernel(int threads, int seed)
+    {
+        bool fused = !System.Runtime.Intrinsics.X86.X86Base.IsSupported || System.Runtime.Intrinsics.X86.Avx2.IsSupported;
+        Assert.Equal(fused, Qd8.FusedEpilogue);
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, "hybrid_fc.tflite"));
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).SetNumThreads(threads).Build();
+        it.ApplyOptions(new InterpreterOptions { ExactRequantization = false, PreserveAllTensors = true });
+        Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+        var input = it.InputTensor(0).AsSpan<float>();
+        var rng = new Random(seed);
+        for (int i = 0; i < input.Length; i++) input[i] = (float)(rng.NextDouble() * 6 - 3);
+        Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+        var sg = it.Subgraph(0);
+        int checkedNodes = 0, differFromOtherVariant = 0;
+        foreach (int ni in sg.ExecutionPlan)
+        {
+            var (node, reg) = sg.NodeAndRegistration(ni);
+            if (reg.BuiltinCode != BuiltinOperator.FullyConnected) continue;
+            var x = sg.Tensor(node.Inputs[0]); var w = sg.Tensor(node.Inputs[1]); var b = sg.Tensor(node.Inputs[2]);
+            Assert.True(w.Type == TfLiteType.Int8 && b.Type == TfLiteType.Float32);
+            var p = (TfLiteFullyConnectedParams)node.BuiltinData!;
+            float lo = p.Activation == TfLiteFusedActivation.Relu ? 0 : float.NegativeInfinity;
+            Assert.True(p.Activation is TfLiteFusedActivation.None or TfLiteFusedActivation.Relu);
+            int n = w.Dims[0], k = w.Dims[1], m = (int)(x.NumElements / k);
+            var xs = x.AsSpan<float>(); var ws = w.AsSpan<sbyte>(); var bs = b.AsSpan<float>(); var o = sg.Tensor(node.Outputs[0]).AsSpan<float>();
+            var sc = w.Quantization.Affine!.Scale;
+            for (int r = 0; r < m; r++)
+            {
+                Reference(xs.Slice(r * k, k).ToArray(), out var q, out int zp, out float inv);
+                for (int j = 0; j < n; j++)
+                {
+                    int dot = 0;
+                    for (int i = 0; i < k; i++) dot += (q[i] - 128 - zp) * ws[j * k + i];
+                    float s = sc.Length == 1 ? sc[0] : sc[j], t = (float)dot * inv;
+                    float fma = MathF.FusedMultiplyAdd(t, s, bs[j]), sep = t * s + bs[j];
+                    float expected = MathF.Max(fused ? fma : sep, lo);
+                    if (fma != sep) differFromOtherVariant++;
+                    Assert.Equal(BitConverter.SingleToInt32Bits(expected), BitConverter.SingleToInt32Bits(o[r * n + j]));
+                }
+            }
+            checkedNodes++;
+        }
+        Assert.Equal(2, checkedNodes);
+        Assert.True(differFromOtherVariant > 0); // the inputs tell the two epilogues apart
     }
 }

@@ -90,11 +90,13 @@ public class GoldenTests(ITestOutputHelper output)
         // kernels round differently (see FullyConnectedQb4w), so other ISAs get the float tolerance.
         if (name.StartsWith("xnn_qb4w_", StringComparison.Ordinal) || name == "fc_int4_blockwise")
             bitExact = FullyConnectedQb4w.Current == FullyConnectedQb4w.Variant.Avx512Vnni;
-        // Dynamically quantized CONV_2D / TRANSPOSE_CONV: exact integer sums and an FMA epilogue (FusedMultiplyAdd on
-        // every tier). The *_builtin TRANSPOSE_CONV case is not delegated: the builtin hybrid kernel (scalar float
-        // multiplies and adds after NeonAsymmetricQuantizeFloats) matches too.
+        // Dynamically quantized CONV_2D / TRANSPOSE_CONV: exact integer sums and the recorded kernels' FMA epilogue,
+        // which XNNPACK's avx2 and NEON kernels share; its sse2 / sse41 kernels (x86 without AVX2) multiply and add
+        // separately, like the port there (Qd8.Epilogue), so those tiers get the float tolerance. The *_builtin
+        // TRANSPOSE_CONV case is not delegated: the builtin hybrid kernel (scalar float multiplies and adds after
+        // NeonAsymmetricQuantizeFloats) matches on every tier.
         if (name.StartsWith("xnn_qd8_conv_", StringComparison.Ordinal) || name.StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal))
-            bitExact = true;
+            bitExact = Qd8.FusedEpilogue || name.EndsWith("_builtin", StringComparison.Ordinal);
         if (System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && name.StartsWith("xnn_f32_", StringComparison.Ordinal)
             && !NeonSameAsX86XnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal)))
             bitExact = false;

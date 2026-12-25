@@ -21,7 +21,7 @@ public unsafe class ConvQd8Tests
     }
 
     /// <summary>XNNPACK's qd8 convolution written out: per-image (or, for the fully connected rewrite, per-pixel)
-    /// quantization, Σ (q − zp)·w over the in-image taps, fma(float(Σ) · inv_scale, scale, bias), clamp.</summary>
+    /// quantization, Σ (q − zp)·w over the in-image taps, fma(float(Σ) · inv_scale, scale, bias) (mul + add on x86 without AVX2), clamp.</summary>
     private static void Reference(float* x, int batches, int h, int w, int c, sbyte* filt, float[] scales, float* bias, int oc,
         int fh, int fw, int fc, TfLiteConvParams p, TfLitePaddingValues pad, int oh, int ow, bool perPixel, float* y)
     {
@@ -66,7 +66,8 @@ public unsafe class ConvQd8Tests
                                 }
                             }
                         float invScale = invs[perPixel ? (oy * w + ox) * c : 0];
-                        float r = MathF.FusedMultiplyAdd((float)acc * invScale, scales[o], bias[o]);
+                        float t = (float)acc * invScale; // XNNPACK's epilogue: fused except on x86 without AVX2
+                        float r = Qd8.FusedEpilogue ? MathF.FusedMultiplyAdd(t, scales[o], bias[o]) : t * scales[o] + bias[o];
                         y[(((long)b * oh + oy) * ow + ox) * oc + o] = MathF.Min(MathF.Max(r, min), max);
                     }
         }

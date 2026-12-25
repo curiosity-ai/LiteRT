@@ -262,10 +262,33 @@ public static unsafe class ReduceKernel
     /// Port of XNNPACK's f32 rsum micro-kernel (src/f32-rsum, the commit LiteRT-LM pins) as XNNPACK selects it on x86:
     /// xnn_f32_rsum_ukernel__avx512f_u32_acc2 with AVX-512F, else xnn_f32_rsum_ukernel__avx_u32_acc4. The two agree on
     /// the blocks of 32 but handle the tail differently, so both are reproduced.
-    /// Port note: XNNPACK's SSE2 / NEON / scalar kernels add in yet other orders; without AVX-512F the port uses the AVX
-    /// order on every platform.
+    /// x86 CPUs without AVX get xnn_f32_rsum_ukernel__sse2_u16_acc4, reproduced too.
+    /// Port note: XNNPACK's NEON / scalar kernels add in yet other orders; elsewhere the port uses the AVX order.
     /// </summary>
-    internal static float XnnRsum(ReadOnlySpan<float> row) => Avx512F.IsSupported ? XnnRsumAvx512(row) : XnnRsumAvx(row);
+    internal static float XnnRsum(ReadOnlySpan<float> row) =>
+        Avx512F.IsSupported ? XnnRsumAvx512(row) : Avx.IsSupported || !Sse2.IsSupported ? XnnRsumAvx(row) : XnnRsumSse2(row, square: false);
+
+    /// <summary>
+    /// sse2_u16_acc4 (rsum, or rsum2 with <paramref name="square"/>: acc + x · x, SSE2 has no FMA): four 4-lane
+    /// accumulators over blocks of 16, up to three more blocks of 4 into accumulators 0, 1, 2, then (0 + 2) + (1 + 3),
+    /// the tail (fewer than 4) added one by one to lane 0 (addss), then (0 + 2) + (1 + 3) across the lanes.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static float XnnRsumSse2(ReadOnlySpan<float> row, bool square)
+    {
+        ref float x = ref MemoryMarshal.GetReference(row);
+        int n = row.Length, i = 0;
+        Span<float> a = stackalloc float[16];
+        a.Clear();
+        for (; i + 16 <= n; i += 16)
+            for (int l = 0; l < 16; l++) { float t = Unsafe.Add(ref x, i + l); a[l] += square ? t * t : t; }
+        for (int acc = 0; acc < 3 && n - i >= 4; acc++, i += 4)
+            for (int l = 0; l < 4; l++) { float t = Unsafe.Add(ref x, i + l); a[acc * 4 + l] += square ? t * t : t; }
+        Span<float> v = stackalloc float[4];
+        for (int l = 0; l < 4; l++) v[l] = (a[l] + a[8 + l]) + (a[4 + l] + a[12 + l]);
+        for (; i < n; i++) { float t = Unsafe.Add(ref x, i); v[0] += square ? t * t : t; }
+        return (v[0] + v[2]) + (v[1] + v[3]);
+    }
 
     /// <summary>
     /// avx512f_u32_acc2: two 16-lane accumulators over blocks of 32, one more block of 16 into the first, the two added,
@@ -479,11 +502,13 @@ public static unsafe class ReduceKernel
     }
 
     /// <summary>
-    /// XNNPACK's f32 rsum2 (sum of squares) as it selects it on x86: avx512f_u64_acc4 with AVX-512F, else avx_u32_acc4.
-    /// Port note: XNNPACK's SSE2 kernel (u16_acc4, scalar tail) adds in another order; without AVX-512F the port uses
-    /// the AVX order (no FMA, like XNNPACK's avx kernel) on every platform.
+    /// XNNPACK's f32 rsum2 (sum of squares) as it selects it on x86: avx512f_u64_acc4 with AVX-512F, else avx_u32_acc4
+    /// with AVX, else sse2_u16_acc4 (<see cref="XnnRsumSse2"/>).
+    /// Port note: XNNPACK's NEON kernel adds in another order; off x86 the port uses the AVX order (no FMA, like
+    /// XNNPACK's avx kernel).
     /// </summary>
-    internal static float XnnRsum2(ReadOnlySpan<float> row) => Avx512F.IsSupported ? XnnRsum2Avx512(row) : XnnRsum2Avx(row);
+    internal static float XnnRsum2(ReadOnlySpan<float> row) =>
+        Avx512F.IsSupported ? XnnRsum2Avx512(row) : Avx.IsSupported || !Sse2.IsSupported ? XnnRsum2Avx(row) : XnnRsumSse2(row, square: true);
 
     /// <summary>
     /// avx512f_u64_acc4: four 16-lane accumulators of fma(x, x, acc) over blocks of 64, up to three more blocks of 16 into

@@ -9,7 +9,8 @@
 //   src/operator-run.c xnn_compute_dq_zero_buffer_igemm (padding taps read a buffer filled with the batch's zero
 //     point, so they contribute nothing), xnn_compute_f32_qx8_convert (min / max over the image, lrintf);
 //   the qd8-f32-qc8w igemm / gemm epilogue: out = fma(float(Σ (q − zp)·w) · inv_scale, filter_scale[n], bias[n]),
-//   clamped to the activation range (src/qd8-f32-qc8w-igemm/gen/*-avx512vnni-prfm.c).
+//   clamped to the activation range (src/qd8-f32-qc8w-igemm/gen/*-avx512vnni-prfm.c; the sse2 / sse41 kernels of x86
+//   CPUs without AVX2 multiply and add separately, Qd8.Epilogue).
 // The integer sums are exact, so every x86 micro-kernel family gives the same result here.
 // Port note: the builtin hybrid kernels (HybridConv in HybridOps.cs) quantize activations differently (symmetric, or
 // TFLite's asymmetric formula); they are kept for InterpreterOptions.ExactRequantization = true.
@@ -63,7 +64,7 @@ internal unsafe struct Qd8ImageEpilogue : IInt8Epilogue
             {
                 int n = n0 + j;
                 int dot = unchecked(ar[j] - RowSums[n] * Offset);
-                float v = MathF.FusedMultiplyAdd((float)dot * InvScale, FilterScales[n], Bias[n]);
+                float v = Qd8.Epilogue((float)dot * InvScale, FilterScales[n], Bias[n]);
                 res[j] = MathF.Min(MathF.Max(v, ActMin), ActMax);
             }
         }

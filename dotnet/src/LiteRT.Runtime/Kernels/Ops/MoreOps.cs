@@ -321,7 +321,7 @@ public static unsafe partial class TransposeConvKernel
         }
     }
 
-    /// <summary>out[p, c] = clamp(fma(float(acc[p, c]) · inv, scale[c], bias[c] or 0)), the qd8-f32-qc8w epilogue.</summary>
+    /// <summary>out[p, c] = clamp(fma(float(acc[p, c]) · inv, scale[c], bias[c] or 0)), the qd8-f32-qc8w epilogue (mul + add without AVX2, Qd8.Epilogue).</summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static void Qd8Epilogue(int* acc, float* o, int pixels, int outC, float inv, float* scale, float* bias, float min, float max)
     {
@@ -343,7 +343,7 @@ public static unsafe partial class TransposeConvKernel
                 }
             for (; ch < outC; ch++)
             {
-                float v = MathF.FusedMultiplyAdd((float)a[ch] * inv, scale[ch], bias != null ? bias[ch] : 0f);
+                float v = Qd8.Epilogue((float)a[ch] * inv, scale[ch], bias != null ? bias[ch] : 0f);
                 d[ch] = MathF.Min(MathF.Max(v, min), max);
             }
         }

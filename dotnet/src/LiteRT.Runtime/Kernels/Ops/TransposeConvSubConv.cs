@@ -379,7 +379,7 @@ public static unsafe partial class TransposeConvKernel
                         for (int j = 0; j < cols; j++)
                         {
                             int ch = n0 + j;
-                            float v = MathF.FusedMultiplyAdd((float)unchecked(a[j] + Eb[ch]) * E.Inv, E.Scales[ch], E.FBias != null ? E.FBias[ch] : 0f);
+                            float v = Qd8.Epilogue((float)unchecked(a[j] + Eb[ch]) * E.Inv, E.Scales[ch], E.FBias != null ? E.FBias[ch] : 0f);
                             ((float*)E.Out)[o + j] = MathF.Min(MathF.Max(v, E.Min), E.Max);
                         }
                         break;

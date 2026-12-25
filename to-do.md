@@ -745,7 +745,8 @@ CPU: closing the XNNPACK gap (in progress)
       fma(float(Σ) · inv_scale, filter_scale[c], bias[c]) clamped. Otherwise (and in exact mode) transpose_conv.cc
       EvalHybrid: AsymmetricQuantizeFloats per image and reference_ops::HybridTransposeConv's float scatter. Goldens
       `xnn_qd8_tconv_*` (`tools/golden/make_xnn_qd8_tconv_golden.py`: SAME / VALID, strides 1-3, batches, per-tensor,
-      no bias, activations) match `output_xnnpack_0` bit for bit on every tier; `*_builtin` (SAME, stride 3 > kernel 2,
+      no bias, activations) match `output_xnnpack_0` bit for bit on the AVX-512 / AVX2 tiers (AVX / SSE: mul + add like
+      XNNPACK's sse41 kernels, float tolerance); `*_builtin` (SAME, stride 3 > kernel 2,
       checked not delegated) matches upstream's builtin kernel bit for bit on every tier since EvalHybrid quantizes
       like NeonAsymmetricQuantizeFloats (see below). `RawInt32Epilogue` stores full
       16-column int32 panels with one vector add (the per-element switch was most of the int8 TransposeConvV2's time).
@@ -1215,7 +1216,8 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       (xnn_define_convolution_2d's rewrite). Nodes the delegate leaves out (no bias, int4 filters) and DEPTHWISE_CONV_2D
       (not taken dynamically quantized) keep the builtin hybrid kernels, as does exact mode. Goldens `xnn_qd8_conv_*`
       (`tools/golden/make_xnn_qd8_conv_golden.py`: SAME / VALID, strides, dilation, groups, per-tensor, the 1x1 rewrite
-      and its ic + oc = 2 exception) match `output_xnnpack_0` bit for bit on every tier; `ConvQd8Tests` checks the
+      and its ic + oc = 2 exception) match `output_xnnpack_0` bit for bit on the AVX-512 / AVX2 tiers (since
+      2026-12-25 the AVX / SSE tiers multiply and add like XNNPACK's sse41 kernels, float tolerance); `ConvQd8Tests` checks the
       im2col / GEMM path against a direct scalar loop; `hybrid_conv` now matches XNNPACK to float tolerance. The qd8 row
       quantizer (also the FULLY_CONNECTED path's) now uses one vminps / vmaxps pass and vcvtps2dq (65k values: min / max
       53 -> 4 us, quantize 34 -> 10 us), and the qd8 epilogues store masked last panels in SIMD. Interleaved vs the
@@ -1259,8 +1261,9 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       AVX-512 variant computes the same lanes (tanh, gelu, exp, sin, cos, hard_swish; not logistic, elu, rsqrt, sqrt,
       softmax, log, leaky_relu, see `GoldenTests.Avx512OnlyXnnCases`). Other tiers are checked within tolerance only:
       the goldens are AVX-512 outputs, and the AVX `vrsqrtps` estimate is implementation-specific (Intel vs AMD).
-      LOGISTIC / ELU / SOFTMAX without AVX2+FMA (XNNPACK's avx / sse2 kernels) and RSQRT / SQRT / LOG / LOGISTIC / ELU /
-      SOFTMAX on ARM (different NEON algorithms) are not ported and keep the builtin ports there.
+      ELU without AVX2+FMA (XNNPACK's avx / sse2 kernels) and RSQRT / SQRT / LOG / LOGISTIC / ELU / SOFTMAX on ARM
+      (different NEON algorithms) are not ported and keep the builtin ports there (LOGISTIC / SOFTMAX on AVX / SSE: see
+      the 2026-12-25 entry below).
       XNNPACK runs every operator with denormals disabled (`PTHREADPOOL_FLAG_DISABLE_DENORMALS`: FTZ + DAZ). .NET
       cannot set MXCSR, so `XnnUnary` flushes subnormal inputs / outputs and the intermediates where it matters (the
       rsqrt Newton step's `y*y` for x > 2^126, `t*s` in the avx2 sigmoid and the softmax exp). The earlier XNNPACK-order
@@ -1270,6 +1273,28 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       0.3-0.8x the time for all except SQRT 1.5x (estimate + Newton step + masks instead of `vsqrtps`) and HARD_SWISH
       0.94x; 16M floats (memory-bound): 0.1-0.9x except RSQRT 1.2x and LOGISTIC 1.14x (XNNPACK divides where the old
       path used a reciprocal estimate).
+- [x] XNNPACK's lower-tier kernels (2026-12-25), found by checking every op of a real 28-layer int8 dynamic-range LLM
+      (prefill + 2 decode steps, default mode, PreserveAllTensors) against the pinned XNNPACK micro-kernels that each
+      tier's CPU would get (src/configs/*.c), compiled per ISA and run on the port's own inputs of each node:
+      - qd8-f32-qc8w / qc4w epilogue (FULLY_CONNECTED, CONV_2D, TRANSPOSE_CONV): XNNPACK's sse2 / sse41 kernels, which
+        x86 CPUs without AVX2 get, compute `(acc · inv_scale) · filter_scale + bias` with separate roundings; the port
+        fused it on every tier (with a bias, 1 ULP off in 15-20% of the outputs on the AVX / SSE tiers). Now
+        `Qd8.Epilogue` / `Qd8.FusedEpilogue` (fma on AVX2+, AVX-512 and ARM). Test:
+        `Qd8QuantizationTests.FullyConnectedEpilogueMatchesThisIsasXnnpackKernel`.
+      - f32 rsum / rsum2 (MEAN / SUM rows, odml.rms_norm): x86 without AVX uses `sse2_u16_acc4` (4-lane accumulators,
+        scalar addss tail); the port used the AVX order there (`ReduceKernel.XnnRsumSse2`).
+      - LOGISTIC: `avx_rr2_p5_div` (AVX without AVX2) and `sse41_rr2_lut64_p2_div` (x86 without AVX; the sse2 variant
+        only differs in the blend) were not ported (builtin logistic there); SOFTMAX: `sse2_rr2_p5_u16_acc2` on both
+        tiers (builtin softmax there).
+      Golden: `tools/golden/xnnpack_f32_tier_golden.c` -> `xnnpack_f32_tiers.json` (rsum / rsum2 on every x86 variant,
+      LOGISTIC / SOFTMAX per tier incl. the denormal cutoff, subnormals, +-inf, masked rows), `XnnpackTierKernelsTests`.
+      With these, every op of that LLM (FC qd8 K = 1024 / 2048 / 3072, BATCH_MATMUL f32, SOFTMAX, LOGISTIC, COS / SIN,
+      ADD / MUL, rms_norm C = 1024 / 128) is bit-exact against XNNPACK's kernel for the tier on all four tiers (AVX-512:
+      avx512skx / avx512f kernels; AVX2: avx2 / fma3; AVX: sse41 qd8, avx gemm / sigmoid / sin / cos / rsum2, sse2
+      softmax; SSE: sse41 qd8, sse gemm, sse41 sigmoid, sse2 softmax / rsum2 / sin / cos).
+- [ ] XNNPACK's avx512f LOGISTIC (`rr2_lut32_p2_perm2_scalef_div`) returns NaN for |x| above ~1e27 (vscalefps of an
+      infinite polynomial by a huge negative exponent); the port clamps z at -87.5 and returns 0 / 1 there (and for
+      +-inf, which XNNPACK gets right). Real inputs never get there.
 - [ ] FTZ / DAZ emulation for the other XNNPACK-order float kernels (GEMM / IGEMM, depthwise, average pool, rsum,
       BATCH_MATMUL when ported).
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences

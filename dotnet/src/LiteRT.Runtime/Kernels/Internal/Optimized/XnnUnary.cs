@@ -10,10 +10,12 @@
 //   src/f32-vhswish/simd.c.in              xnn_f32_vhswish_ukernel__{avx512f,fma3,avx,sse2,neon}
 //   src/f32-vrsqrt/simd-rsqrt.c.in         xnn_f32_vrsqrt_ukernel__{avx512f,avx,sse2}_rsqrt
 //   src/f32-vsqrt/simd-rsqrt.c.in          xnn_f32_vsqrt_ukernel__{avx512f,avx,sse2}_rsqrt
-//   src/f32-vsigmoid/avx512f-rr2-lut32-p2-perm2-scalef.c.in, avx2-rr1-p5.c.in   (div variants)
+//   src/f32-vsigmoid/avx512f-rr2-lut32-p2-perm2-scalef.c.in, avx2-rr1-p5.c.in, avx-rr2-p5.c.in,
+//     sse-rr2-lut64-p2-div.c.in (sse41 / sse2)   (div variants)
 //   src/f32-velu/avx512f-rr1-p6.c.in, avx2-rr1-lut4-p4-perm.c.in
 //   src/f32-vlrelu/avx512f.c.in, avx.c.in, sse.c.in
-//   src/f32-raddstoreexpminusmax/avx512f-rr2-p5, avx2-rr2-p5 (u64_acc2 / u32_acc2) + operators/softmax-nc.c
+//   src/f32-raddstoreexpminusmax/avx512f-rr2-p5, avx2-rr2-p5, sse2-rr2-p5 (u64_acc2 / u32_acc2 / u16_acc2)
+//     + operators/softmax-nc.c
 // The SIMD helper structs mirror src/xnnpack/simd/f32-{avx512f,fma3,avx,sse2,neon}.h. Every lane is computed
 // independently, and the tail goes through the same vector code on a zero-padded copy (XNNPACK's masked tail load),
 // so the vector width and the thread split do not change the results.
@@ -784,27 +786,106 @@ public static unsafe class XnnUnary
         {
             var vone = Vector256.Create(1.0f);
             var vmagic = Vector256.Create(F(0x4b40007f)); // 0x1.8000FEp23f
-            var vz = Avx.Or(vx, Vector256.Create(-0.0f));
+            var vz = System.Runtime.Intrinsics.X86.Avx.Or(vx, Vector256.Create(-0.0f));
             // Port note: lanes below the cutoff end up 0 (the andnot below); computing them on z = 0 avoids subnormal
             // intermediates (denormal stalls without FTZ; at the cutoff itself vt * vs is subnormal) and changes no
             // result. NaN z is kept.
             var vzc = Vector256.ConditionalSelect(Vector256.LessThan(vz, Vector256.Create(F(0xc2aeac4f))), Vector256<float>.Zero, vz);
             var vn = Fma.MultiplyAdd(vzc, Vector256.Create(F(0x3fb8aa3b)), vmagic);
-            var vs = Avx2.ShiftLeftLogical(vn.AsInt32(), 23).AsSingle();
-            vn = Avx.Subtract(vn, vmagic);
+            var vs = System.Runtime.Intrinsics.X86.Avx2.ShiftLeftLogical(vn.AsInt32(), 23).AsSingle();
+            vn = System.Runtime.Intrinsics.X86.Avx.Subtract(vn, vmagic);
             var vt = Fma.MultiplyAdd(vn, Vector256.Create(F(0xbf317218)), vzc);
             var vp = Fma.MultiplyAdd(Vector256.Create(F(0x3c07cfce)), vt, Vector256.Create(F(0x3d2b9d0d)));
             vp = Fma.MultiplyAdd(vp, vt, Vector256.Create(F(0x3e2aad40)));
             vp = Fma.MultiplyAdd(vp, vt, Vector256.Create(F(0x3efffee3)));
             vp = Fma.MultiplyAdd(vp, vt, Vector256.Create(F(0x3f7ffffb)));
-            vt = Ftz(Avx.Multiply(vt, vs)); // subnormal for z near the cutoff
+            vt = Ftz(System.Runtime.Intrinsics.X86.Avx.Multiply(vt, vs)); // subnormal for z near the cutoff
             var ve = Fma.MultiplyAdd(vt, vp, vs);
-            var vd = Avx.Add(ve, vone);
-            var vf = Avx.Divide(ve, vd);
-            vf = Avx.AndNot(Avx.Compare(vz, Vector256.Create(F(0xc2aeac4f)), FloatComparisonMode.OrderedLessThanSignaling), vf);
-            return Avx.BlendVariable(Avx.Subtract(vone, vf), vf, vx);
+            var vd = System.Runtime.Intrinsics.X86.Avx.Add(ve, vone);
+            var vf = System.Runtime.Intrinsics.X86.Avx.Divide(ve, vd);
+            vf = System.Runtime.Intrinsics.X86.Avx.AndNot(System.Runtime.Intrinsics.X86.Avx.Compare(vz, Vector256.Create(F(0xc2aeac4f)), FloatComparisonMode.OrderedLessThanSignaling), vf);
+            return System.Runtime.Intrinsics.X86.Avx.BlendVariable(System.Runtime.Intrinsics.X86.Avx.Subtract(vone, vf), vf, vx);
+        }
+
+        public static bool HasAvx => true;
+
+        /// <summary>avx_rr2_p5_div (AVX without AVX2): the avx2 kernel's algorithm with a two-constant ln 2 reduction,
+        /// separate multiplies and adds, and the 2^n shift done on 128-bit halves.</summary>
+        public static Vector256<float> Avx(Vector256<float> vx, Vector256<float> unused)
+        {
+            var vone = Vector256.Create(1.0f);
+            var vmagic = Vector256.Create(F(0x4b40007f)); // 0x1.8000FEp23f
+            var vcutoff = Vector256.Create(F(0xc2aeac4f));
+            var vz = System.Runtime.Intrinsics.X86.Avx.Or(vx, Vector256.Create(-0.0f));
+            var vlow = System.Runtime.Intrinsics.X86.Avx.Compare(vz, vcutoff, FloatComparisonMode.OrderedLessThanSignaling);
+            // Port note: as in Fma3, lanes below the cutoff (zeroed at the end) are computed on z = 0.
+            var vzc = System.Runtime.Intrinsics.X86.Avx.BlendVariable(vz, Vector256<float>.Zero, vlow);
+            var vn = Add256(Mul256(vzc, Vector256.Create(F(0x3fb8aa3b))), vmagic);
+            var vs = Vector256.Create(System.Runtime.Intrinsics.X86.Sse2.ShiftLeftLogical(vn.GetLower().AsInt32(), 23), System.Runtime.Intrinsics.X86.Sse2.ShiftLeftLogical(vn.GetUpper().AsInt32(), 23)).AsSingle();
+            vn = System.Runtime.Intrinsics.X86.Avx.Subtract(vn, vmagic);
+            var vt = Add256(Mul256(vn, Vector256.Create(F(0xbf317200))), vzc);  // -0x1.62E400p-1f
+            vt = Add256(Mul256(vn, Vector256.Create(F(0xb5bfbe8e))), vt);        // -0x1.7F7D1Cp-20f
+            var vp = Add256(Mul256(Vector256.Create(F(0x3c07cfce)), vt), Vector256.Create(F(0x3d2b9d0d)));
+            vp = Add256(Mul256(vp, vt), Vector256.Create(F(0x3e2aad40)));
+            vp = Add256(Mul256(vp, vt), Vector256.Create(F(0x3efffee3)));
+            vp = Add256(Mul256(vp, vt), Vector256.Create(F(0x3f7ffffb)));
+            vt = Ftz(Mul256(vt, vs));
+            var ve = Add256(Ftz(Mul256(vt, vp)), vs);
+            var vf = System.Runtime.Intrinsics.X86.Avx.Divide(ve, Add256(ve, vone));
+            vf = System.Runtime.Intrinsics.X86.Avx.AndNot(vlow, vf);
+            return System.Runtime.Intrinsics.X86.Avx.BlendVariable(System.Runtime.Intrinsics.X86.Avx.Subtract(vone, vf), vf, vx);
+        }
+
+        public static bool HasSse2 => true;
+
+        /// <summary>sse41_rr2_lut64_p2_div (x86 without AVX; sse2_rr2_lut64_p2_div without SSE4.1, the same but for the
+        /// blend): e = 2^(n/64) from the 64-entry exp2minus table and a degree-2 polynomial, f = e / (e + 1), 1 - f for
+        /// x &gt;= 0.</summary>
+        public static Vector128<float> Sse2(Vector128<float> vx, Vector128<float> unused)
+        {
+            var vone = Vector128.Create(1.0f);
+            var vmagic = Vector128.Create(F(0x48400000)); // 0x1.800000p17f
+            var vz = Sse.Or(vx, Vector128.Create(-0.0f));
+            var vlow = Sse.CompareLessThan(vz, Vector128.Create(F(0xc2aeac4f)));
+            // Port note: lanes below the cutoff are computed on z = 0 (no subnormal intermediates), then zeroed.
+            var vzc = Sse.AndNot(vlow, vz);
+            var vn = Sse.Add(Sse.Multiply(vzc, Vector128.Create(F(0x3fb8aa3b))), vmagic);
+            var vni = vn.AsInt32();
+            var ve = System.Runtime.Intrinsics.X86.Sse2.ShiftLeftLogical(vni, 17);
+            var vl = Vector128.Create(Exp2MinusKOver64[vni.GetElement(0) & 63], Exp2MinusKOver64[vni.GetElement(1) & 63],
+                Exp2MinusKOver64[vni.GetElement(2) & 63], Exp2MinusKOver64[vni.GetElement(3) & 63]).AsInt32();
+            var vs = System.Runtime.Intrinsics.X86.Sse2.Add(vl, ve).AsSingle();
+            vn = Sse.Subtract(vn, vmagic);
+            var vt = Sse.Add(vzc, Sse.Multiply(vn, Vector128.Create(F(0xbf318000))));  // -0x1.630000p-1f
+            vt = Sse.Add(vt, Sse.Multiply(vn, Vector128.Create(F(0x395e8083))));      // 0x1.BD0106p-13f
+            var vp = Sse.Multiply(vt, Vector128.Create(F(0x3effff85)));                // 0x1.FFFF0Ap-2f
+            vp = Sse.Add(vt, Sse.Multiply(vp, vt));
+            var vy = Sse.Add(vs, Ftz(Sse.Multiply(vs, vp)));
+            var vf = Sse.Divide(vy, Sse.Add(vy, vone));
+            vf = Sse.AndNot(vlow, vf);
+            var vneg = System.Runtime.Intrinsics.X86.Sse2.ShiftRightArithmetic(vx.AsInt32(), 31).AsSingle();
+            return Vector128.ConditionalSelect(vneg, vf, Sse.Subtract(vone, vf));
         }
     }
+
+    /// <summary>xnn_table_exp2minus_k_over_64 (src/tables/exp2minus-k-over-64.c): 2^(-k/64), k = 0..63.</summary>
+    private static readonly uint[] Exp2MinusKOver64 =
+    [
+        0x3f800000, 0x3f7f64d2, 0x3f7ecd87, 0x3f7e3a29, 0x3f7daac3, 0x3f7d1f62, 0x3f7c980f, 0x3f7c14d5,
+        0x3f7b95c2, 0x3f7b1adf, 0x3f7aa43a, 0x3f7a31dc, 0x3f79c3d3, 0x3f795a2b, 0x3f78f4f0, 0x3f78942d,
+        0x3f7837f0, 0x3f77e046, 0x3f778d3a, 0x3f773eda, 0x3f76f532, 0x3f76b051, 0x3f767043, 0x3f763516,
+        0x3f75fed7, 0x3f75cd94, 0x3f75a15b, 0x3f757a3a, 0x3f75583f, 0x3f753b79, 0x3f7523f6, 0x3f7511c4,
+        0x3f7504f3, 0x3f74fd92, 0x3f74fbaf, 0x3f74ff5b, 0x3f7508a4, 0x3f75179a, 0x3f752c4d, 0x3f7546cd,
+        0x3f75672a, 0x3f758d75, 0x3f75b9be, 0x3f75ec15, 0x3f76248c, 0x3f766334, 0x3f76a81e, 0x3f76f35b,
+        0x3f7744fd, 0x3f779d16, 0x3f77fbb8, 0x3f7860f5, 0x3f78ccdf, 0x3f793f89, 0x3f79b907, 0x3f7a396a,
+        0x3f7ac0c7, 0x3f7b4f30, 0x3f7be4ba, 0x3f7c8177, 0x3f7d257d, 0x3f7dd0df, 0x3f7e83b3, 0x3f7f3e0c,
+    ];
+
+    // AVX (no FMA) multiply / add without Vector256's software fallback when .NET does not accelerate Vector256.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> Mul256(Vector256<float> a, Vector256<float> b) => System.Runtime.Intrinsics.X86.Avx.Multiply(a, b);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> Add256(Vector256<float> a, Vector256<float> b) => System.Runtime.Intrinsics.X86.Avx.Add(a, b);
 
     // ---- elu (prescale = beta = 1, alpha from the op) ----
     private readonly struct EluK : IXnnUnaryKernel
@@ -879,8 +960,10 @@ public static unsafe class XnnUnary
 
     // ---- softmax (operators/softmax-nc.c: rmax, raddstoreexpminusmax, y *= 1 / sum) ----
 
-    /// <summary>True when the default mode can run float SOFTMAX in XNNPACK's arithmetic on this machine.</summary>
-    public static bool SoftmaxSupported => Avx512F.IsSupported || (Fma.IsSupported && Avx2.IsSupported);
+    /// <summary>True when the default mode can run float SOFTMAX in XNNPACK's arithmetic on this machine:
+    /// XNNPACK's raddstoreexpminusmax: avx512f_rr2_p5_u64_acc2 with AVX-512F, avx2_rr2_p5_u32_acc2 with AVX2, else
+    /// sse2_rr2_p5_u16_acc2 (also on AVX CPUs without AVX2).</summary>
+    public static bool SoftmaxSupported => Avx512F.IsSupported || (Fma.IsSupported && Avx2.IsSupported) || (Sse2.IsSupported && !Avx2.IsSupported);
 
     /// <summary>One softmax row (beta = 1) as XNNPACK's f32 softmax operator computes it.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -891,8 +974,10 @@ public static unsafe class XnnUnary
         // has any, so rows without them (all real ones) skip the per-element flush.
         float max = RowMax(x, n, out bool subnormalInputs);
         float sum = subnormalInputs
-            ? (Avx512F.IsSupported ? RaddStoreExpMinusMax512<FtzInputOn>(x, y, n, max) : RaddStoreExpMinusMax256<FtzInputOn>(x, y, n, max))
-            : (Avx512F.IsSupported ? RaddStoreExpMinusMax512<FtzInputOff>(x, y, n, max) : RaddStoreExpMinusMax256<FtzInputOff>(x, y, n, max));
+            ? (Avx512F.IsSupported ? RaddStoreExpMinusMax512<FtzInputOn>(x, y, n, max)
+                : Avx2.IsSupported ? RaddStoreExpMinusMax256<FtzInputOn>(x, y, n, max) : RaddStoreExpMinusMax128<FtzInputOn>(x, y, n, max))
+            : (Avx512F.IsSupported ? RaddStoreExpMinusMax512<FtzInputOff>(x, y, n, max)
+                : Avx2.IsSupported ? RaddStoreExpMinusMax256<FtzInputOff>(x, y, n, max) : RaddStoreExpMinusMax128<FtzInputOff>(x, y, n, max));
         float scale = 1.0f / sum;
         int k = 0;
         if (Avx512F.IsSupported)
@@ -900,10 +985,15 @@ public static unsafe class XnnUnary
             var vs = Vector512.Create(scale);
             for (; k <= n - 16; k += 16) Ftz(Avx512F.Multiply(Vector512.Load(y + k), vs)).Store(y + k);
         }
-        else
+        else if (Avx.IsSupported)
         {
             var vs = Vector256.Create(scale);
             for (; k <= n - 8; k += 8) Ftz(Avx.Multiply(Vector256.Load(y + k), vs)).Store(y + k);
+        }
+        else
+        {
+            var vs = Vector128.Create(scale);
+            for (; k <= n - 4; k += 4) Ftz(Sse.Multiply(Vector128.Load(y + k), vs)).Store(y + k);
         }
         for (; k < n; k++) y[k] = Ftz(y[k] * scale);
     }
@@ -932,7 +1022,7 @@ public static unsafe class XnnUnary
             var m128 = Sse.Max(m256.GetLower(), m256.GetUpper());
             for (int k = 0; k < 4; k++) max = Math.Max(max, m128.GetElement(k));
         }
-        else if (n >= 8)
+        else if (n >= 8 && Avx.IsSupported)
         {
             var vm = Vector256.Create(float.NegativeInfinity);
             var fmin = Vector256.Create(FltMin);
@@ -968,7 +1058,7 @@ public static unsafe class XnnUnary
             var m128 = Sse.Max(m256.GetLower(), m256.GetUpper());
             for (int k = 0; k < 4; k++) max = Math.Max(max, m128.GetElement(k));
         }
-        else if (n >= 8)
+        else if (n >= 8 && Avx.IsSupported)
         {
             var vm = Vector256.Create(float.NegativeInfinity);
             for (; i <= n - 8; i += 8) vm = Avx.Max(vm, Ftz(Vector256.Load(x + i)));
@@ -1120,6 +1210,79 @@ public static unsafe class XnnUnary
             vacc = Avx.Add(vacc, Avx.And(vf, mask));
         }
         return Reduce256(vacc);
+    }
+
+    /// <summary>sse2_rr2_p5's exp(x - max): the avx2 kernel's algorithm with separate multiplies and adds.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> ExpMinusMax128<TF>(Vector128<float> vi, Vector128<float> vmax) where TF : IFtzInput
+    {
+        var vmagic = Vector128.Create(F(0x4b40007f));
+        var vx = Sse.Subtract(TF.On ? Ftz(vi) : vi, vmax);
+        var vlow = Sse.CompareLessThan(vx, Vector128.Create(F(0xc2aeac4f)));
+        // Port note: as in ExpMinusMax512, lanes below the cutoff are computed on x = 0 (no subnormal intermediates).
+        var vxc = Sse.AndNot(vlow, vx);
+        var vn = Sse.Add(Sse.Multiply(vxc, Vector128.Create(F(0x3fb8aa3b))), vmagic);
+        var vs = Sse2.ShiftLeftLogical(vn.AsInt32(), 23).AsSingle();
+        vn = Sse.Subtract(vn, vmagic);
+        var vt = Sse.Add(Sse.Multiply(vn, Vector128.Create(F(0xbf317200))), vxc);
+        vt = Sse.Add(Sse.Multiply(vn, Vector128.Create(F(0xb5bfbe8e))), vt);
+        var vp = Sse.Add(Sse.Multiply(Vector128.Create(F(0x3c07cfce)), vt), Vector128.Create(F(0x3d2b9d0d)));
+        vp = Sse.Add(Sse.Multiply(vp, vt), Vector128.Create(F(0x3e2aad40)));
+        vp = Sse.Add(Sse.Multiply(vp, vt), Vector128.Create(F(0x3efffee3)));
+        vp = Sse.Add(Sse.Multiply(vp, vt), Vector128.Create(F(0x3f7ffffb)));
+        vt = Ftz(Sse.Multiply(vt, vs));
+        var vf = Ftz(Sse.Add(Ftz(Sse.Multiply(vt, vp)), vs));
+        return Sse.AndNot(vlow, vf);
+    }
+
+    /// <summary>xnn_f32_raddstoreexpminusmax_ukernel__sse2_rr2_p5_u16_acc2: two accumulators over blocks of 16, one for
+    /// blocks of 4, the tail of 1-3 added as movelh (lanes 0, 1) then addss (lane 0), and (0 + 2) + (1 + 3).</summary>
+    private static float RaddStoreExpMinusMax128<TF>(float* x, float* y, int n, float max) where TF : IFtzInput
+    {
+        var vmax = Vector128.Create(max);
+        var vacc0 = Vector128<float>.Zero;
+        var vacc1 = Vector128<float>.Zero;
+        int i = 0;
+        for (; i <= n - 16; i += 16)
+        {
+            var vf0 = ExpMinusMax128<TF>(Vector128.Load(x + i), vmax);
+            var vf1 = ExpMinusMax128<TF>(Vector128.Load(x + i + 4), vmax);
+            var vf2 = ExpMinusMax128<TF>(Vector128.Load(x + i + 8), vmax);
+            var vf3 = ExpMinusMax128<TF>(Vector128.Load(x + i + 12), vmax);
+            vf0.Store(y + i);
+            vf1.Store(y + i + 4);
+            vf2.Store(y + i + 8);
+            vf3.Store(y + i + 12);
+            vacc0 = Sse.Add(vacc0, vf0);
+            vacc1 = Sse.Add(vacc1, vf1);
+            vacc0 = Sse.Add(vacc0, vf2);
+            vacc1 = Sse.Add(vacc1, vf3);
+        }
+        var vacc = Sse.Add(vacc0, vacc1);
+        for (; i <= n - 4; i += 4)
+        {
+            var vf = ExpMinusMax128<TF>(Vector128.Load(x + i), vmax);
+            vf.Store(y + i);
+            vacc = Sse.Add(vacc, vf);
+        }
+        if (i < n)
+        {
+            int rem = n - i;
+            float* buf = stackalloc float[4];
+            Tail(x + i, buf, rem, 4);
+            var vf = ExpMinusMax128<TF>(Vector128.Load(buf), vmax);
+            vf.Store(buf);
+            new Span<float>(buf, rem).CopyTo(new Span<float>(y + i, rem));
+            if ((rem & 2) != 0)
+            {
+                vacc = Sse.Add(vacc, Sse.MoveLowToHigh(vf, Vector128<float>.Zero));
+                vf = Sse.MoveHighToLow(vf, vf);
+            }
+            if ((rem & 1) != 0) vacc = Sse.AddScalar(vacc, vf);
+        }
+        vacc = Sse.Add(vacc, Sse.MoveHighToLow(vacc, vacc));
+        vacc = Sse.AddScalar(vacc, Sse.Shuffle(vacc, vacc, 0b10_11_00_01));
+        return vacc.ToScalar();
     }
 }
 

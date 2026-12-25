@@ -119,9 +119,9 @@ public unsafe class EigenOrderTests
         foreach (int threads in new[] { 1, 4 })
         {
             using var ctx = new CpuBackendContext { MaxNumThreads = threads };
-            using var scratch = new NativeScratch();
+            using var scratch = new EigenGemm.Workspace();
             var dst = new float[m * n];
-            fixed (float* l = lhs, rh = rhs, d = dst) EigenGemm.Run(l, rh, d, m, k, n, scratch, ctx);
+            fixed (float* l = lhs, rh = rhs, d = dst) EigenGemm.Run(l, rh, d, m, k, n, scratch, false, ctx);
             for (int j = 0; j < n; j++)
                 for (int i = 0; i < m; i++)
                 {

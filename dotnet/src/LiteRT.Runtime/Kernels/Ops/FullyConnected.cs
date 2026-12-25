@@ -13,7 +13,7 @@ public static unsafe class FullyConnectedKernel
     {
         public readonly PackedMatrix Packed = new();
         /// <summary>Exact mode, float: scratch of <see cref="EigenGemm"/>.</summary>
-        public readonly NativeScratch EigenScratch = new();
+        public readonly EigenGemm.Workspace EigenScratch = new();
         public bool PackedIsConstant;
         public nint PackedSource;
         public QuantGemmData? Quant;
@@ -431,7 +431,7 @@ public static unsafe class FullyConnectedKernel
             // optimized_ops::FullyConnected: cpu_backend_gemm, which x86 builds run on Eigen, then BiasAndClamp (or the
             // clamp alone).
             float* o = (float*)output.Data;
-            EigenGemm.Run((float*)filter.Data, (float*)input.Data, o, n, k, m, data.EigenScratch, context.CpuBackendContext);
+            EigenGemm.Run((float*)filter.Data, (float*)input.Data, o, n, k, m, data.EigenScratch, IsConstantTensor(filter), context.CpuBackendContext);
             float* bp = bias != null ? (float*)bias.Data : null;
             long total = (long)m * n;
             if (bp != null)

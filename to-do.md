@@ -793,9 +793,8 @@ CPU: closing the XNNPACK gap (in progress)
       (`GoldenTests.ExactBitExactCases`). `NeonQuantizeFloatsTests` checks QuantizeRow against a scalar
       transcription of the NEON functions (ties, ±0.49999997, NaN, tails, threaded). Extra goldens: hybrid ResNet50,
       DenseNet121, ConvNeXt and EfficientNet are now bit-exact in exact mode (the first two used to fail); hybrid
-      NASNet still differs (its float CONV_2D / DEPTHWISE_CONV_2D layers are not bit-exact, and their last-bit
-      differences flip input quantizations of the later hybrid layers). QuantizeRow speed (median ns, AVX-512):
-      1024 values 340 -> 288 (sym), 377 -> 335 (asym); 150528: 44.9 -> 44.1 us; AVX2 tier 4096 values 15.2 -> 1.4 us.
+      NASNet still differed (its float CONV_2D / DEPTHWISE_CONV_2D layers were not bit-exact; fixed below).
+      QuantizeRow speed (median ns, AVX-512): 1024 values 340 -> 288 (sym), 377 -> 335 (asym); 150528: 44.9 -> 44.1 us; AVX2 tier 4096 values 15.2 -> 1.4 us.
 - [x] Float and hybrid RNN / LSTM families, float FULLY_CONNECTED, TANH bit-exact in exact mode (2026-12-25):
       * tensor_utils::ApplyTanhToVector / ApplySigmoidToVector are Eigen maps (`.tanh()` / `.logistic()`). The wheel is
         built for baseline SSE without FMA (its Eigen code is non-VEX movaps / mulps; the clamp constant in the binary is
@@ -847,6 +846,38 @@ CPU: closing the XNNPACK gap (in progress)
         5.1 -> 1.0 us (8192: 4.0 -> 7.1 us); float RnnBatchStep 64x64 17 -> 1.0 us, 256x128 x4 batches 60-160 -> 35
         us, 1024x512 240 -> 280 us. Exact-mode EigenGemm vs the port's GEMM: GEMV 4096x4096 2.8 ms (same), 1024x1024x64
         3.1 ms vs 1.2 ms, 64x576x3136 4.1 vs 2.0 ms (T=1). Default-mode FC / LSTM GEMMs are unchanged.
+- [x] Float CONV_2D / DEPTHWISE_CONV_2D in exact mode as upstream's builtin kernels run with one thread (2026-12-25):
+      * conv.cc: recommended_num_threads == 1 (and any dilation) disables the multithreaded Eigen kernel, so it runs
+        kGenericOptimized: optimized_ops::Conv = im2col over the whole batch (zeros in the padding; DilatedIm2col) and
+        cpu_backend_gemm of the filter [out_c, k] with the patches [k, pixels], i.e. Eigen's GEMM on x86 (`EigenGemm`,
+        rows = output channels, columns = pixels of all images), then BiasAndClamp; grouped convolutions run kReference
+        (reference_ops::Conv: per output, the in-image taps from 0 in (ky, kx, ic) order, + bias, clamp).
+        `Conv.EvalFloatExact`; its own whole-batch im2col buffer.
+      * depthwise_conv.cc: optimized_ops::DepthwiseConv (depthwiseconv_float.h DepthwiseConvImpl): the accumulator
+        starts at the bias, each in-image filter row adds its in-image taps in filter_x order (vmlaq_f32 = mulps +
+        addps), then max(min, min(max, acc)); threads only split rows. The exact-mode kernel (FMA chains, bias last)
+        is replaced (`DepthwiseConvKernel.Rows`, four outputs side by side where all taps are inside).
+      * With more threads upstream runs multithreaded_ops::Conv (Eigen's SpatialConvolution / tensor contraction on
+        its thread pool: depth blocks of at most 320, block sizes and inner-dimension sharding from the thread count
+        and Eigen's cost model). Not reproduced (port note): exact mode keeps the one-thread order for any thread
+        count. make_golden.py records with the default thread count, so its conv goldens stay at the float
+        tolerance.
+      * Host dependence: gebp's depth block comes from the L1 size (cpuid), so upstream's own outputs differ between
+        hosts for k > 680 (32 KiB L1, Cascade Lake) vs > 1016 (48 KiB, Sapphire Rapids): re-recorded on this
+        Sapphire Rapids host, f_nasnet_mobile differs from the Cascade Lake recording in 546 / 1056 values,
+        f_resnet50 1791 / 2048, f_densenet121 640 / 1024, f_convnext_tiny 709 / 768. Against the same-host
+        recordings exact mode is bit-exact on f_nasnet_mobile, f_resnet50 and f_densenet121 at 1 and 4 threads
+        (f_convnext_tiny: 1 value, its erfc GELU / layer norm; f_mobilenet_v3_small: hard-swish etc.). With the old
+        recordings, h_nasnet_mobile now passes (MatchesUpstream and MultiThreaded): extra-golden failures 5 -> 3
+        (only the int8 transformer).
+      * Goldens `exact_f32_conv` / `exact_f32_depthwise` (`tools/golden/make_exact_conv_golden.py`, recorded with
+        num_threads=1: 1x1, batches, stride 2, dilation, 5x5, groups, the coefficient-based product, k = 576;
+        depthwise multipliers 1-4, dilation, stride 2, 7x7) are bit-exact on every tier at 1 and 4 threads.
+      * `EigenGemm` speed: constant lhs panels are packed once (`EigenGemm.Workspace`), tiles of 16 rows × 64 columns
+        in parallel, eight independent chains per panel, the tail rows (4-row group, singles) as 4-lane panels.
+        Exact mode only (default mode unchanged), Sapphire Rapids, median us, before (FMA kernels, not faithful) ->
+        after: f_nasnet_mobile T=1 23130 -> 45575, T=4 9625 -> 24933; f_resnet50 15852 -> 20916, 3484 -> 7745;
+        f_densenet121 6226 -> 14765, 3495 -> 7369.
 - [ ] TRANSPOSE_CONV at T=1: int8 / hybrid ~15-25% behind XNNPACK (its deconvolution is a subconvolution IGEMM
       without the [in_pixels, taps · oc] int32 col buffer the port writes and re-reads).
 - [x] XNNPACK's requantizing QUANTIZE (2026-12-25): int8 -> int8 and uint8 -> uint8 with per-tensor quantization and
@@ -1542,9 +1573,9 @@ paths disagree by 2.5 on the top logit).
 - Extra (uncommitted) goldens via `LITERT_EXTRA_GOLDEN_DIR`: Keras applications with random
   weights (MobileNetV3Small, EfficientNetB0, ResNet50, DenseNet121, NASNetMobile, ConvNeXtTiny)
   in float, dynamic-range and int8 form. All float and int8 variants pass (int8 bit-exact);
-  all hybrid variants but NASNet pass (ResNet50, DenseNet121, ConvNeXt, EfficientNet bit-exact in exact mode since
-  the hybrid ops quantize like upstream's x86 builds); hybrid NASNet differs by up to ~0.2% because ULP-level float
-  differences from its float layers flip individual input quantizations in later hybrid layers.
+  all hybrid variants pass (ResNet50, DenseNet121, ConvNeXt, EfficientNet bit-exact in exact mode since the hybrid
+  ops quantize like upstream's x86 builds; NASNet since exact mode reproduces the float CONV_2D / DEPTHWISE_CONV_2D,
+  2026-12-25).
   Record such a set with `tools/golden/record_extra_golden.py <models> <new dir>`, which uses the resolvers
   GoldenTests expects (quantized: `output_*` = BUILTIN_REF, `output_opt_*` = builtin optimized; others: `output_*` =
   builtin; quantized and `h_`: `output_xnnpack_*` = AUTO). A set recorded with `output_0` from `OpResolverType.AUTO`
@@ -1552,8 +1583,7 @@ paths disagree by 2.5 on the top logit).
   transformer in all three modes, plus the three hybrid models above), although the port is unchanged: re-recorded
   per the convention on the same host, every int8 model passes, the port's exact mode is bit-exact with BUILTIN_REF
   at 1 and 4 threads (also on the transformer), and exact-mode outputs are byte-identical to the port of Dec 18
-  (when the note above was written). Left over: hybrid NASNet (same differences as above, exact mode
-  only) and the int8 benchmark transformer (int8 MEAN / RSQRT / SOFTMAX / GELU layer norms and attention), which is
+  (when the note above was written). Left over: the int8 benchmark transformer (int8 MEAN / RSQRT / SOFTMAX / GELU layer norms and attention), which is
   bit-exact with BUILTIN_REF but whose ±1-step checks fail because upstream's own optimized builtin kernels and
   XNNPACK differ from BUILTIN_REF by 7 and 8 steps on it (the port's default mode: 7 from BUILTIN_REF, 6 from
   XNNPACK). BUILTIN_REF aborts on the int8 benchmark MobileNetV2 (builtin == XNNPACK there; the port matches both).

@@ -29,14 +29,16 @@ internal static unsafe class LstmEvalFloat
     {
         public readonly PackedMatrix Packed = new();
         /// <summary>Exact mode: scratch of <see cref="EigenGemm"/>.</summary>
-        public readonly NativeScratch EigenScratch = new();
+        public readonly EigenGemm.Workspace EigenScratch = new();
         public nint Source;
         public float* Raw; // diagonal (1-D) weights are used unpacked
+        public bool Constant;
 
         public void Update(TfLiteTensor? t)
         {
             if (t == null) { Raw = null; return; }
             Raw = (float*)t.Data;
+            Constant = IsConstantTensor(t);
             if (t.Dims.Length != 2) return;
             if (Source == (nint)t.Data && IsConstantTensor(t)) return;
             Packed.PackRowMajorNK((float*)t.Data, t.Dims[0], t.Dims[1], t.Dims[1]);
@@ -60,7 +62,7 @@ internal static unsafe class LstmEvalFloat
     {
         if (ctx.ExactRequantization)
         {
-            EigenGemm.Run(w.Raw, vector, output, mRows, mCols, nBatch, w.EigenScratch, ctx);
+            EigenGemm.Run(w.Raw, vector, output, mRows, mCols, nBatch, w.EigenScratch, w.Constant, ctx);
             int total = mRows * nBatch;
             if (nBatch == 1)
                 for (int i = 0; i < total; i++) output[i] = MathF.Max(MathF.Min(output[i] + result[i], float.MaxValue), float.MinValue);
@@ -344,7 +346,7 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         public LstmInteger.Params? IntegerParams;
         public LstmInteger8x8_8.Params? Integer8Params;
         public readonly LstmEvalFloat.Cell Cell = new();
-        public readonly NativeScratch BasicScratch = new();
+        public readonly EigenGemm.Workspace BasicScratch = new();
         public void Dispose()
         {
             Cell.Dispose();

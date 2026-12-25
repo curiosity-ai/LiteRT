@@ -34,8 +34,13 @@ public static unsafe class ConvKernel
         /// <summary>Float convolution with few input channels (<see cref="DirectSmallC"/>): weights [taps, OutC32].</summary>
         public float[]? DirectW, DirectBias;
         public nint DirectSource;
+        /// <summary>Exact mode, float: the whole-batch im2col buffer and <see cref="EigenGemm"/>'s scratch.</summary>
+        public readonly NativeScratch ExactCol = new();
+        public readonly EigenGemm.Workspace EigenScratch = new();
         public void Dispose()
         {
+            ExactCol.Dispose();
+            EigenScratch.Dispose();
             this.FreeDwFilter();
             foreach (var p in Packed) p.Dispose();
             Quant?.Dispose();
@@ -306,6 +311,11 @@ public static unsafe class ConvKernel
             QuantConv.Eval(context, input, filter, output, p, data.Padding, data.Quant!);
             return TfLiteStatus.Ok;
         }
+        if (context.CpuBackendContext.ExactRequantization)
+        {
+            EvalFloatExact(data, p, input, filter, bias, output, context.CpuBackendContext);
+            return TfLiteStatus.Ok;
+        }
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
         int fh = filter.Dims[1], fw = filter.Dims[2], fc = filter.Dims[3];
         int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
@@ -352,6 +362,95 @@ public static unsafe class ConvKernel
             }
         }
         return TfLiteStatus.Ok;
+    }
+
+    /// <summary>
+    /// Exact mode, float: conv.cc EvalFloat as upstream's x86 builds run it with one thread (recommended_num_threads
+    /// == 1 disables the multithreaded Eigen kernel, as do dilations): kGenericOptimized, optimized_ops::Conv, i.e.
+    /// im2col over the whole batch (zeros in the padding) and cpu_backend_gemm (Eigen, <see cref="EigenGemm"/>) of the
+    /// filter [out_c, k] with the patches [k, pixels], then BiasAndClamp; grouped convolutions run kReference
+    /// (reference_ops::Conv).
+    /// Port note: with more threads upstream runs multithreaded_ops::Conv (Eigen's SpatialConvolution / tensor
+    /// contraction on its thread pool), whose block sizes and inner-dimension sharding depend on the thread count and
+    /// Eigen's cost model; exact mode keeps the one-thread order for any thread count, so its results do not depend
+    /// on it. The im2col-oversized fallback (kReference) is not reproduced.
+    /// </summary>
+    private static void EvalFloatExact(OpData data, TfLiteConvParams p, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias,
+        TfLiteTensor output, CpuBackendContext ctx)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int fh = filter.Dims[1], fw = filter.Dims[2], fc = filter.Dims[3];
+        int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
+        CalculateActivationRange(p.Activation, out float min, out float max);
+        float* inData = (float*)input.Data, outData = (float*)output.Data, w = (float*)filter.Data;
+        float* biasData = bias != null ? (float*)bias.Data : null;
+        if (data.Groups != 1)
+        {
+            ReferenceConvFloat(inData, w, biasData, outData, batches, inH, inW, inC, fh, fw, fc, outH, outW, outC, data.Groups, p,
+                data.Padding, min, max);
+            return;
+        }
+        int k = fh * fw * fc;
+        long rows = (long)outH * outW, pixels = batches * rows;
+        bool needIm2Col = fh != 1 || fw != 1 || p.StrideHeight != 1 || p.StrideWidth != 1 || p.DilationHeightFactor != 1 ||
+                          p.DilationWidthFactor != 1;
+        float* gemmIn = inData;
+        if (needIm2Col)
+        {
+            gemmIn = (float*)data.ExactCol.Ensure(pixels * k * sizeof(float));
+            for (int b = 0; b < batches; b++)
+                Im2Col(inData + (long)b * inH * inW * inC, inH, inW, inC, 0, inC, fh, fw, p.StrideHeight, p.StrideWidth,
+                    p.DilationHeightFactor, p.DilationWidthFactor, data.Padding.Height, data.Padding.Width, outH, outW,
+                    gemmIn + b * rows * k, ctx);
+        }
+        EigenGemm.Run(w, gemmIn, outData, outC, k, checked((int)pixels), data.EigenScratch, IsConstantTensor(filter), ctx);
+        long total = pixels * outC;
+        if (biasData != null)
+        {
+            for (long px = 0; px < pixels; px++)
+            {
+                float* o = outData + px * outC;
+                for (int c = 0; c < outC; c++) o[c] = ActivationFunctionWithMinMax(o[c] + biasData[c], min, max);
+            }
+        }
+        else
+        {
+            for (long i = 0; i < total; i++) outData[i] = MathF.Max(MathF.Min(outData[i], max), min);
+        }
+    }
+
+    /// <summary>reference_ops::Conv (float): per output, the in-image taps summed from 0 in (ky, kx, ic) order, then
+    /// ActivationFunctionWithMinMax(total + bias).</summary>
+    private static void ReferenceConvFloat(float* input, float* filter, float* bias, float* output, int batches, int inH, int inW,
+        int inC, int fh, int fw, int fc, int outH, int outW, int outC, int groups, TfLiteConvParams p, TfLitePaddingValues pad,
+        float min, float max)
+    {
+        int perGroup = outC / groups;
+        for (int b = 0; b < batches; b++)
+            for (int oy = 0; oy < outH; oy++)
+                for (int ox = 0; ox < outW; ox++)
+                {
+                    int iy0 = oy * p.StrideHeight - pad.Height, ix0 = ox * p.StrideWidth - pad.Width;
+                    for (int oc = 0; oc < outC; oc++)
+                    {
+                        int g = oc / perGroup;
+                        float total = 0f;
+                        for (int ky = 0; ky < fh; ky++)
+                        {
+                            int iy = iy0 + p.DilationHeightFactor * ky;
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int ix = ix0 + p.DilationWidthFactor * kx;
+                                if ((uint)iy >= (uint)inH || (uint)ix >= (uint)inW) continue;
+                                float* xin = input + (((long)b * inH + iy) * inW + ix) * inC + g * fc;
+                                float* wf = filter + (((long)oc * fh + ky) * fw + kx) * fc;
+                                for (int ic = 0; ic < fc; ic++) total += xin[ic] * wf[ic];
+                            }
+                        }
+                        float bv = bias != null ? bias[oc] : 0f;
+                        output[(((long)b * outH + oy) * outW + ox) * outC + oc] = ActivationFunctionWithMinMax(total + bv, min, max);
+                    }
+                }
     }
 
     private struct Im2ColTask : IRangeTask

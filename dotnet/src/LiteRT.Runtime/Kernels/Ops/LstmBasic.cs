@@ -56,7 +56,7 @@ internal static unsafe class LstmBasic
         return TfLiteStatus.Ok;
     }
 
-    public static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n, NativeScratch scratch)
+    public static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n, Internal.Optimized.EigenGemm.Workspace scratch)
     {
         var input = GetInput(c, n, InputData);
         var prevActivation = GetInput(c, n, PrevActivation);
@@ -83,7 +83,7 @@ internal static unsafe class LstmBasic
             }
             int fcOut = 4 * outputDepth;
             // FullyConnected (cpu_backend_gemm → Eigen on x86), then BiasAndClamp to [lowest, max].
-            Internal.Optimized.EigenGemm.Run(w, cat, at, fcOut, totalDepth, batches, scratch, c.CpuBackendContext);
+            Internal.Optimized.EigenGemm.Run(w, cat, at, fcOut, totalDepth, batches, scratch, IsConstantTensor(weights), c.CpuBackendContext);
             for (int b = 0; b < batches; b++)
                 for (int o = 0; o < fcOut; o++)
                     at[b * fcOut + o] = ActivationFunctionWithMinMax(at[b * fcOut + o] + bi[o], float.MinValue, float.MaxValue);

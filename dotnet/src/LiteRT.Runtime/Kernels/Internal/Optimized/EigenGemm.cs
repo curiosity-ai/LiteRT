@@ -23,7 +23,7 @@ internal static unsafe class EigenGemm
     /// product when k + m + n &lt; 20 (EIGEN_GEMM_TO_COEFFBASED_THRESHOLD) and gebp otherwise.
     /// Port note: the per-output sums are independent, so the work is split across threads (Eigen runs one).
     /// </summary>
-    public static void Run(float* lhs, float* rhs, float* dst, int m, int k, int n, NativeScratch scratch, CpuBackendContext? ctx)
+    public static void Run(float* lhs, float* rhs, float* dst, int m, int k, int n, Workspace ws, bool lhsConstant, CpuBackendContext? ctx)
     {
         if (m <= 0 || n <= 0) return;
         if (k == 0)
@@ -46,7 +46,36 @@ internal static unsafe class EigenGemm
                 for (int i = 0; i < m; i++) dst[(long)j * m + i] = Dot(lhs + (long)i * k, rhs + (long)j * k, k);
             return;
         }
-        Gebp(lhs, rhs, dst, m, k, n, scratch, ctx);
+        Gebp(lhs, rhs, dst, m, k, n, ws, lhsConstant, ctx);
+    }
+
+    /// <summary>gebp's packed lhs panels, kept while a constant lhs is unchanged.</summary>
+    public sealed class Workspace : IDisposable
+    {
+        private readonly NativeScratch _buf = new(), _tail = new();
+        private nint _src;
+        private int _m, _k;
+
+        internal float* Panels(float* lhs, int m, int k, int rows, bool constant, CpuBackendContext? ctx)
+        {
+            if (constant && _src == (nint)lhs && _m == m && _k == k) return (float*)_buf.Ptr;
+            float* lt = (float*)_buf.Ensure((long)k * rows * sizeof(float));
+            var pack = new PackTask { Lhs = lhs, Lt = lt, K = k };
+            Execute(ref pack, rows / 8, (long)rows * k / 8, ctx);
+            _src = constant ? (nint)lhs : 0;
+            _m = m;
+            _k = k;
+            return lt;
+        }
+
+        internal float* Tail(long floats) => (float*)_tail.Ensure(floats * sizeof(float));
+
+        public void Dispose()
+        {
+            _buf.Dispose();
+            _tail.Dispose();
+            _src = 0;
+        }
     }
 
     private static void Execute<T>(ref T task, int count, long work, CpuBackendContext? ctx) where T : struct, IRangeTask
@@ -216,37 +245,188 @@ internal static unsafe class EigenGemm
     /// single row × 4 columns accumulates depth mod 4 apart below depth &amp; ~3 ((C0 + C1) + (C2 + C3)); the
     /// remaining depths then go to C in order.
     /// </summary>
-    private static void Gebp(float* lhs, float* rhs, float* dst, int m, int k, int n, NativeScratch scratch, CpuBackendContext? ctx)
+    private static void Gebp(float* lhs, float* rhs, float* dst, int m, int k, int n, Workspace ws, bool lhsConstant, CpuBackendContext? ctx)
     {
         int kc = DepthBlock(k, m, n);
         int pmc2 = m / 8 * 8, pmc1 = pmc2 + (m - pmc2) / 4 * 4, cols4 = n / 4 * 4;
-        // Rows [0, pmc2): the lhs packed in panels of 8 rows, [pmc2 / 8][k][8], so that rows are vectorized.
-        float* lt = pmc2 > 0 ? (float*)scratch.Ensure((long)k * pmc2 * sizeof(float)) : null;
+        // Rows [0, pmc2): the lhs packed in panels of 8 rows, [pmc2 / 8][k][8], so that rows are vectorized; tiles of
+        // up to 16 rows by 64 columns.
         if (pmc2 > 0)
         {
-            var pack = new PackTask { Lhs = lhs, Lt = lt, K = k };
-            Execute(ref pack, pmc2 / 8, (long)pmc2 * k / 8, ctx);
-        }
-        if (pmc2 > 0)
-        {
-            var t = new SequentialRowsTask { Lt = lt, Rhs = rhs, Dst = dst, M = m, Rows = pmc2, K = k, Kc = kc };
-            Execute(ref t, n, (long)n * pmc2 * k, ctx);
-        }
-        for (int i = pmc2; i < m; i++)
-        {
-            float* a = lhs + (long)i * k;
-            for (int j = 0; j < n; j++)
+            float* lt = ws.Panels(lhs, m, k, pmc2, lhsConstant, ctx);
+            int groups = (pmc2 / 8 + 1) / 2;
+            var t = new SequentialRowsTask
             {
-                float* b = rhs + (long)j * k;
-                int pattern = j >= cols4 ? 0 : i < pmc1 ? 1 : 2;
-                float r = 0f;
-                for (int k0 = 0; k0 < k; k0 += kc)
+                Lt = lt, Rhs = rhs, Dst = dst, M = m, N = n, Rows = pmc2, K = k, Kc = kc, Groups = groups, ColChunk = 64,
+            };
+            long tiles = (long)groups * ((n + 63) / 64);
+            Execute(ref t, checked((int)tiles), (long)n * pmc2 * k, ctx);
+        }
+        if (m > pmc2)
+        {
+            // Rows [pmc2, m): the 4-row group and the single rows as two [k][4] panels (zero lanes beyond m), with
+            // their gebp patterns per lane group.
+            float* tail = ws.Tail(8L * k);
+            for (int kk = 0; kk < k; kk++)
+                for (int l = 0; l < 8; l++)
                 {
-                    int depth = Math.Min(kc, k - k0);
-                    r += BlockSum(a + k0, b + k0, depth, pattern);
+                    int i = (l < 4 ? pmc2 : pmc1) + (l & 3);
+                    bool valid = l < 4 ? i < pmc1 : i < m;
+                    tail[(l < 4 ? 0 : 4L * k) + (long)kk * 4 + (l & 3)] = valid ? lhs[(long)i * k + kk] : 0f;
                 }
-                dst[(long)j * m + i] = r;
+            var t = new TailRowsTask
+            {
+                P1 = pmc1 > pmc2 ? tail : null, P2 = m > pmc1 ? tail + 4L * k : null, Rhs = rhs, Dst = dst, M = m, K = k, Kc = kc,
+                Cols4 = cols4, Row1 = pmc2, Row2 = pmc1, Rows2 = m - pmc1,
+            };
+            Execute(ref t, n, (long)n * (m - pmc2) * k, ctx);
+        }
+    }
+
+    /// <summary>
+    /// Rows [pmc2, m) of gebp, four lanes per panel: the 4-row group (even / odd depths apart for 4-column groups) and
+    /// the single rows (depth mod 4 apart for 4-column groups); remaining columns sum in depth order.
+    /// </summary>
+    private struct TailRowsTask : IRangeTask
+    {
+        public float* P1, P2, Rhs, Dst;
+        public int M, K, Kc, Cols4, Row1, Row2, Rows2;
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        public readonly void Run(long start, long end)
+        {
+            int k = K;
+            long j = start;
+            for (; j + 4 <= end && (j + 3 < Cols4 || j >= Cols4); j += 4)
+            {
+                int pattern = j < Cols4 ? 1 : 0;
+                if (P1 != null)
+                {
+                    Sum4(P1, Rhs + j * k, k, Kc, pattern, out var r0, out var r1, out var r2, out var r3);
+                    Store(Dst + j * M + Row1, M, 4, r0, r1, r2, r3);
+                }
+                if (P2 != null)
+                {
+                    Sum4(P2, Rhs + j * k, k, Kc, pattern == 1 ? 2 : 0, out var r0, out var r1, out var r2, out var r3);
+                    Store(Dst + j * M + Row2, M, Rows2, r0, r1, r2, r3);
+                }
             }
+            for (; j < end; j++)
+            {
+                float* b = Rhs + j * k;
+                float* o = Dst + j * M;
+                bool grouped = j < Cols4;
+                if (P1 != null)
+                {
+                    var r = Sum(P1, b, k, Kc, grouped ? 1 : 0);
+                    for (int l = 0; l < 4; l++) o[Row1 + l] = r[l];
+                }
+                if (P2 != null)
+                {
+                    var r = Sum(P2, b, k, Kc, grouped ? 2 : 0);
+                    for (int l = 0; l < Rows2; l++) o[Row2 + l] = r[l];
+                }
+            }
+        }
+
+        private static void Store(float* o, long m, int rows, Vector128<float> r0, Vector128<float> r1, Vector128<float> r2, Vector128<float> r3)
+        {
+            for (int l = 0; l < rows; l++)
+            {
+                o[l] = r0[l];
+                o[m + l] = r1[l];
+                o[2 * m + l] = r2[l];
+                o[3 * m + l] = r3[l];
+            }
+        }
+
+        /// <summary><see cref="Sum"/> for four columns at once (independent chains).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private static void Sum4(float* panel, float* b, int k, int kc, int pattern, out Vector128<float> r0, out Vector128<float> r1,
+            out Vector128<float> r2, out Vector128<float> r3)
+        {
+            float* b1 = b + k, b2 = b1 + k, b3 = b2 + k;
+            if (pattern == 2)
+            {
+                // Four accumulators per column already.
+                r0 = Sum(panel, b, k, kc, 2);
+                r1 = Sum(panel, b1, k, kc, 2);
+                r2 = Sum(panel, b2, k, kc, 2);
+                r3 = Sum(panel, b3, k, kc, 2);
+                return;
+            }
+            r0 = r1 = r2 = r3 = Vector128<float>.Zero;
+            for (int k0 = 0; k0 < k; k0 += kc)
+            {
+                int depth = Math.Min(kc, k - k0);
+                float* p = panel + (long)k0 * 4;
+                int kk = 0;
+                Vector128<float> c0 = default, c1 = default, c2 = default, c3 = default;
+                if (pattern == 1)
+                {
+                    Vector128<float> d0 = default, d1 = default, d2 = default, d3 = default;
+                    for (int peeled = depth & ~7; kk < peeled; kk += 2)
+                    {
+                        var le = Vector128.Load(p + kk * 4);
+                        var lo = Vector128.Load(p + kk * 4 + 4);
+                        int q = k0 + kk;
+                        c0 = le * Vector128.Create(b[q]) + c0; d0 = lo * Vector128.Create(b[q + 1]) + d0;
+                        c1 = le * Vector128.Create(b1[q]) + c1; d1 = lo * Vector128.Create(b1[q + 1]) + d1;
+                        c2 = le * Vector128.Create(b2[q]) + c2; d2 = lo * Vector128.Create(b2[q + 1]) + d2;
+                        c3 = le * Vector128.Create(b3[q]) + c3; d3 = lo * Vector128.Create(b3[q + 1]) + d3;
+                    }
+                    c0 += d0; c1 += d1; c2 += d2; c3 += d3;
+                }
+                for (; kk < depth; kk++)
+                {
+                    var l = Vector128.Load(p + kk * 4);
+                    int q = k0 + kk;
+                    c0 = l * Vector128.Create(b[q]) + c0;
+                    c1 = l * Vector128.Create(b1[q]) + c1;
+                    c2 = l * Vector128.Create(b2[q]) + c2;
+                    c3 = l * Vector128.Create(b3[q]) + c3;
+                }
+                r0 += c0; r1 += c1; r2 += c2; r3 += c3;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector128<float> Sum(float* panel, float* b, int k, int kc, int pattern)
+        {
+            var r = Vector128<float>.Zero;
+            for (int k0 = 0; k0 < k; k0 += kc)
+            {
+                int depth = Math.Min(kc, k - k0);
+                float* p = panel + (long)k0 * 4;
+                float* bb = b + k0;
+                int kk = 0;
+                var c0 = Vector128<float>.Zero;
+                if (pattern == 1)
+                {
+                    var d0 = Vector128<float>.Zero;
+                    for (int peeled = depth & ~7; kk < peeled; kk += 2)
+                    {
+                        c0 = Vector128.Load(p + kk * 4) * Vector128.Create(bb[kk]) + c0;
+                        d0 = Vector128.Load(p + kk * 4 + 4) * Vector128.Create(bb[kk + 1]) + d0;
+                    }
+                    c0 += d0;
+                }
+                else if (pattern == 2)
+                {
+                    Vector128<float> c1 = default, c2 = default, c3 = default;
+                    for (int end4 = depth & ~3; kk < end4; kk += 4)
+                    {
+                        c0 = Vector128.Load(p + kk * 4) * Vector128.Create(bb[kk]) + c0;
+                        c1 = Vector128.Load(p + kk * 4 + 4) * Vector128.Create(bb[kk + 1]) + c1;
+                        c2 = Vector128.Load(p + kk * 4 + 8) * Vector128.Create(bb[kk + 2]) + c2;
+                        c3 = Vector128.Load(p + kk * 4 + 12) * Vector128.Create(bb[kk + 3]) + c3;
+                    }
+                    c0 = (c0 + c1) + (c2 + c3);
+                }
+                for (; kk < depth; kk++) c0 = Vector128.Load(p + kk * 4) * Vector128.Create(bb[kk]) + c0;
+                r += c0;
+            }
+            return r;
         }
     }
 
@@ -270,38 +450,6 @@ internal static unsafe class EigenGemm
         }
     }
 
-    private static float BlockSum(float* a, float* b, int depth, int pattern)
-    {
-        int kk = 0;
-        float c0 = 0f;
-        if (pattern == 1)
-        {
-            float d0 = 0f;
-            int peeled = depth & ~7;
-            for (; kk < peeled; kk += 2)
-            {
-                c0 = a[kk] * b[kk] + c0;
-                d0 = a[kk + 1] * b[kk + 1] + d0;
-            }
-            c0 += d0;
-        }
-        else if (pattern == 2)
-        {
-            float c1 = 0f, c2 = 0f, c3 = 0f;
-            int end4 = depth & ~3;
-            for (; kk < end4; kk += 4)
-            {
-                c0 = a[kk] * b[kk] + c0;
-                c1 = a[kk + 1] * b[kk + 1] + c1;
-                c2 = a[kk + 2] * b[kk + 2] + c2;
-                c3 = a[kk + 3] * b[kk + 3] + c3;
-            }
-            c0 = (c0 + c1) + (c2 + c3);
-        }
-        for (; kk < depth; kk++) c0 = a[kk] * b[kk] + c0;
-        return c0;
-    }
-
     /// <summary>
     /// Rows [0, Rows) of gebp's two-packet groups: per column, depth-ordered sums per block, res += C. Panels of
     /// 8 rows (two at a time) by four columns at a time (the sums are independent).
@@ -309,14 +457,19 @@ internal static unsafe class EigenGemm
     private struct SequentialRowsTask : IRangeTask
     {
         public float* Lt, Rhs, Dst;
-        public int M, Rows, K, Kc;
+        public int M, N, Rows, K, Kc, Groups, ColChunk;
 
         public readonly void Run(long start, long end)
         {
-            int rows = Rows;
-            int p = 0;
-            for (; p + 16 <= rows; p += 16) Panels(p, 2, start, end);
-            for (; p < rows; p += 8) Panels(p, 1, start, end);
+            for (long t = start; t < end; t++)
+            {
+                long chunk = t / Groups;
+                int g = (int)(t - chunk * Groups);
+                int p0 = g * 16;
+                long j0 = chunk * ColChunk;
+                long j1 = Math.Min(j0 + ColChunk, N);
+                Panels(p0, p0 + 16 <= Rows ? 2 : 1, j0, j1);
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -326,6 +479,35 @@ internal static unsafe class EigenGemm
             long m = M;
             float* pa = Lt + (long)p0 * k, pb = pa + 8L * k;
             long j = start;
+            if (count == 1)
+                for (; j + 8 <= end; j += 8)
+                {
+                    // One panel: eight columns side by side (eight independent chains).
+                    float* b0 = Rhs + j * k;
+                    float* o = Dst + j * m + p0;
+                    Vector256<float> r0 = default, r1 = default, r2 = default, r3 = default, r4 = default, r5 = default, r6 = default, r7 = default;
+                    for (int k0 = 0; k0 < k; k0 += kcb)
+                    {
+                        int k1 = Math.Min(k, k0 + kcb);
+                        Vector256<float> c0 = default, c1 = default, c2 = default, c3 = default, c4 = default, c5 = default, c6 = default, c7 = default;
+                        for (int kk = k0; kk < k1; kk++)
+                        {
+                            var la = Vector256.Load(pa + (long)kk * 8);
+                            float* bk = b0 + kk;
+                            c0 = la * Vector256.Create(bk[0]) + c0;
+                            c1 = la * Vector256.Create(bk[k]) + c1;
+                            c2 = la * Vector256.Create(bk[2 * k]) + c2;
+                            c3 = la * Vector256.Create(bk[3 * k]) + c3;
+                            c4 = la * Vector256.Create(bk[4 * k]) + c4;
+                            c5 = la * Vector256.Create(bk[5 * k]) + c5;
+                            c6 = la * Vector256.Create(bk[6 * k]) + c6;
+                            c7 = la * Vector256.Create(bk[7 * k]) + c7;
+                        }
+                        r0 += c0; r1 += c1; r2 += c2; r3 += c3; r4 += c4; r5 += c5; r6 += c6; r7 += c7;
+                    }
+                    r0.Store(o); r1.Store(o + m); r2.Store(o + 2 * m); r3.Store(o + 3 * m);
+                    r4.Store(o + 4 * m); r5.Store(o + 5 * m); r6.Store(o + 6 * m); r7.Store(o + 7 * m);
+                }
             for (; j + 4 <= end; j += 4)
             {
                 float* b0 = Rhs + j * k, b1 = b0 + k, b2 = b1 + k, b3 = b2 + k;

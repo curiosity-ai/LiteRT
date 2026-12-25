@@ -740,9 +740,8 @@ CPU: closing the XNNPACK gap (in progress)
       EvalHybrid: AsymmetricQuantizeFloats per image and reference_ops::HybridTransposeConv's float scatter. Goldens
       `xnn_qd8_tconv_*` (`tools/golden/make_xnn_qd8_tconv_golden.py`: SAME / VALID, strides 1-3, batches, per-tensor,
       no bias, activations) match `output_xnnpack_0` bit for bit on every tier; `*_builtin` (SAME, stride 3 > kernel 2,
-      checked not delegated) matches upstream's builtin kernel within the float tolerance (2.4e-6: its float
-      accumulation differs in the last bits; the port's loop order is the repository's, also when quantizing with the
-      wheel's rounding, so the wheel's build must order or contract it differently). `RawInt32Epilogue` stores full
+      checked not delegated) matches upstream's builtin kernel bit for bit on every tier since EvalHybrid quantizes
+      like NeonAsymmetricQuantizeFloats (see below). `RawInt32Epilogue` stores full
       16-column int32 panels with one vector add (the per-element switch was most of the int8 TransposeConvV2's time).
       [1,32,32,64] -> 32 channels, 3x3 stride 2, T=1: 388 us (XNNPACK 336-348), T=4: 357 us (XNNPACK 130: the port's
       scatter and epilogue are single-threaded).
@@ -757,6 +756,21 @@ CPU: closing the XNNPACK gap (in progress)
       forced, bit for bit (reversing the input-row order fails the float cases). [1,32,32,64] -> 32, 3x3 stride 2
       (medians, interleaved, XNNPACK in brackets): T=1 float 848 -> 577 us (936), int8 2480 -> 378 (331), hybrid
       411 -> 414 (333); T=4 float 623 -> 197 (365), int8 3001 -> 149 (138), hybrid 379 -> 160 (218).
+- [x] Not delegated hybrid TRANSPOSE_CONV bit-exact with the builtin kernel (2026-12-25): the last-bit differences
+      (570 / 3456 values, up to 2.4e-6) were not the accumulation order (the wheel's
+      reference_ops::HybridTransposeConv disassembles to cvtsi2ss, mulss scale[c], mulss scaling_factor, addss, i.e.
+      the repository's order) but the input quantization: x86 builds define USE_NEON (neon_check.h, SSE4.1 +
+      NEON_2_SSE), so tensor_utils::AsymmetricQuantizeFloats is NeonAsymmetricQuantizeFloats, whose range
+      rmax − rmin is a float subtraction (a scaling factor one ulp off the portable one), whose reciprocal is
+      (float)(1.0 / scale) and which rounds the first size / 8 · 8 values as trunc(v · inv ± 0.5) in float before
+      adding the offset. `HybridUtil.QuantizeRowNeonAsymmetric`, used by TRANSPOSE_CONV EvalHybrid (exact mode and not
+      delegated nodes); `xnn_qd8_tconv_s3_same_k2_c20_oc16_builtin` is now in the bit-exact set (the portable
+      quantizer fails it).
+- [ ] The other tensor_utils::AsymmetricQuantizeFloats / BatchQuantizeFloats users (hybrid CONV_2D, DEPTHWISE_CONV_2D,
+      FULLY_CONNECTED, BATCH_MATMUL, LSTM / RNN in exact mode or when not delegated) still quantize with the portable
+      formula (`HybridUtil.QuantizeRow`; its port note already saw the wheel's v · inv rounding): switch them to
+      `QuantizeRowNeonAsymmetric` where upstream calls tensor_utils:: (FULLY_CONNECTED also calls the Portable
+      function directly in one path), and record bit-exact goldens for them.
 - [ ] TRANSPOSE_CONV at T=1: int8 / hybrid ~15-25% behind XNNPACK (its deconvolution is a subconvolution IGEMM
       without the [in_pixels, taps · oc] int32 col buffer the port writes and re-reads).
 - [x] XNNPACK's requantizing QUANTIZE (2026-12-25): int8 -> int8 and uint8 -> uint8 with per-tensor quantization and

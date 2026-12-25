@@ -91,10 +91,10 @@ public class GoldenTests(ITestOutputHelper output)
         if (name.StartsWith("xnn_qb4w_", StringComparison.Ordinal) || name == "fc_int4_blockwise")
             bitExact = FullyConnectedQb4w.Current == FullyConnectedQb4w.Variant.Avx512Vnni;
         // Dynamically quantized CONV_2D / TRANSPOSE_CONV: exact integer sums and an FMA epilogue (FusedMultiplyAdd on
-        // every tier). The *_builtin TRANSPOSE_CONV case is not delegated: the port's builtin hybrid kernel agrees with
-        // upstream's within the float tolerance only (its float accumulation differs in the last bits).
+        // every tier). The *_builtin TRANSPOSE_CONV case is not delegated: the builtin hybrid kernel (scalar float
+        // multiplies and adds after NeonAsymmetricQuantizeFloats) matches too.
         if (name.StartsWith("xnn_qd8_conv_", StringComparison.Ordinal) || name.StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal))
-            bitExact = !name.EndsWith("_builtin", StringComparison.Ordinal);
+            bitExact = true;
         if (System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && name.StartsWith("xnn_f32_", StringComparison.Ordinal)
             && !NeonSameAsX86XnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal)))
             bitExact = false;

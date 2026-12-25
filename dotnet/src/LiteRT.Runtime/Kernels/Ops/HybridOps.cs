@@ -163,14 +163,57 @@ internal static unsafe class HybridUtil
                 scalingFactor = (float)scale;
                 offset = nudged;
                 float inv = 1.0f / scalingFactor;
-                // Port note: this follows the repository source, TfLiteRound(offset + v * inv). The
-                // ai-edge-litert 2.5 wheel used for goldens behaves like TfLiteRound(v * inv) + offset,
-                // which differs only when offset + v * inv rounds to an exact .5 (see to-do.md).
+                // Port note: this follows PortableAsymmetricQuantizeFloats, TfLiteRound(offset + v * inv). x86 builds
+                // of upstream run NeonAsymmetricQuantizeFloats for tensor_utils:: callers (QuantizeRowNeonAsymmetric:
+                // float range, rounding before the offset); not all callers here use it yet (see to-do.md).
                 int i0 = QuantizeVec(values, size, dst, inv, offset, kMin, kMax);
                 for (int i = i0; i < size; i++)
                     dst[i] = (byte)(Math.Clamp(Round(offset + values[i] * inv), kMin, kMax) + 128);
             }
         }
+    }
+
+    /// <summary>
+    /// tensor_utils::AsymmetricQuantizeFloats as x86 builds of upstream run it: NeonAsymmetricQuantizeFloats through
+    /// NEON_2_SSE (neon_check.h defines USE_NEON with SSE4.1), writing q + 128. It differs from the portable version in
+    /// three places: the range rmax − rmin is a float subtraction (only then widened for the double scale), the
+    /// reciprocal is (float)(1.0 / scale) in double, and the first size / 8 · 8 values round as
+    /// trunc(v · inv ± 0.5) in float (RoundToNearest without vcvtaq) before the offset is added; the rest use
+    /// offset + TfLiteRound(inv · v).
+    /// </summary>
+    public static void QuantizeRowNeonAsymmetric(float* values, int size, byte* dst, out float scalingFactor, out int offset)
+    {
+        MinMax(values, size, out float mn, out float mx);
+        // NeonMinMax starts from 0.
+        float rmin = MathF.Min(0f, mn), rmax = MathF.Max(0f, mx);
+        const int kMin = -128, kMax = 127;
+        if (rmin == rmax)
+        {
+            new Span<byte>(dst, size).Fill(128);
+            scalingFactor = 1;
+            offset = 0;
+            return;
+        }
+        double scale = (double)(rmax - rmin) / (kMax - (double)kMin);
+        double zpFromMin = kMin - rmin / scale;
+        double zpFromMax = kMax - rmax / scale;
+        double zpFromMinErr = Math.Abs((double)kMin) + Math.Abs(rmin / scale);
+        double zpFromMaxErr = Math.Abs((double)kMax) + Math.Abs(rmax / scale);
+        double zp = zpFromMinErr < zpFromMaxErr ? zpFromMin : zpFromMax;
+        offset = zp <= kMin ? kMin : zp >= kMax ? kMax : (sbyte)Math.Round(zp, MidpointRounding.AwayFromZero);
+        scalingFactor = (float)scale;
+        float inv = scalingFactor == 0 ? 0 : (float)(1.0 / scalingFactor);
+        int vecEnd = size / 8 * 8, i = 0;
+        for (; i < vecEnd; i++)
+        {
+            float m = values[i] * inv;
+            float t = m + (m < 0 ? -0.5f : 0.5f);
+            // vcvtq_s32_f32 (cvttps2dq): truncation, INT_MIN for NaN / out-of-range values.
+            int q = float.IsNaN(t) || t >= 2147483648f || t < -2147483648f ? int.MinValue : (int)t;
+            dst[i] = (byte)(Math.Clamp(unchecked(q + offset), kMin, kMax) + 128);
+        }
+        for (; i < size; i++)
+            dst[i] = (byte)(Math.Clamp(offset + Round(inv * values[i]), kMin, kMax) + 128);
     }
 
     /// <summary>

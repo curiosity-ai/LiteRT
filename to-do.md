@@ -1261,9 +1261,8 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       AVX-512 variant computes the same lanes (tanh, gelu, exp, sin, cos, hard_swish; not logistic, elu, rsqrt, sqrt,
       softmax, log, leaky_relu, see `GoldenTests.Avx512OnlyXnnCases`). Other tiers are checked within tolerance only:
       the goldens are AVX-512 outputs, and the AVX `vrsqrtps` estimate is implementation-specific (Intel vs AMD).
-      ELU without AVX2+FMA (XNNPACK's avx / sse2 kernels) and RSQRT / SQRT / LOG / LOGISTIC / ELU / SOFTMAX on ARM
-      (different NEON algorithms) are not ported and keep the builtin ports there (LOGISTIC / SOFTMAX on AVX / SSE: see
-      the 2026-12-25 entry below).
+      RSQRT / SQRT / LOG / LOGISTIC / ELU / SOFTMAX on ARM (different NEON algorithms) are not ported and keep the
+      builtin ports there (LOGISTIC / SOFTMAX / ELU on AVX / SSE: see the 2026-12-25 entries below).
       XNNPACK runs every operator with denormals disabled (`PTHREADPOOL_FLAG_DISABLE_DENORMALS`: FTZ + DAZ). .NET
       cannot set MXCSR, so `XnnUnary` flushes subnormal inputs / outputs and the intermediates where it matters (the
       rsqrt Newton step's `y*y` for x > 2^126, `t*s` in the avx2 sigmoid and the softmax exp). The earlier XNNPACK-order
@@ -1292,9 +1291,49 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       ADD / MUL, rms_norm C = 1024 / 128) is bit-exact against XNNPACK's kernel for the tier on all four tiers (AVX-512:
       avx512skx / avx512f kernels; AVX2: avx2 / fma3; AVX: sse41 qd8, avx gemm / sigmoid / sin / cos / rsum2, sse2
       softmax; SSE: sse41 qd8, sse gemm, sse41 sigmoid, sse2 softmax / rsum2 / sin / cos).
-- [ ] XNNPACK's avx512f LOGISTIC (`rr2_lut32_p2_perm2_scalef_div`) returns NaN for |x| above ~1e27 (vscalefps of an
-      infinite polynomial by a huge negative exponent); the port clamps z at -87.5 and returns 0 / 1 there (and for
-      +-inf, which XNNPACK gets right). Real inputs never get there.
+- [x] Per-ISA check of the int4 FULLY_CONNECTED and every XNNPACK float unary op (2026-12-25). The pinned XNNPACK
+      (3d9b1d60) built as a library (CMake, static, -ffp-contract=off) and driven through its subgraph API the way the
+      delegate builds the nodes, with the x86 tier emulated by masking the hardware config's arch flags (AVX2 + FMA3,
+      AVX, SSE4.1; the host is Sapphire Rapids: AVX-512 + VNNI + GFNI + AMX):
+      - FULLY_CONNECTED qd8 / qdu8-f32-qc4w (per-channel int4): XNNPACK picks qd8 avx512amx 16x64c4 on this host (its
+        arch ranks above the qdu8 configs), qdu8 avx512vnnigfni / avx512vnni / avx512skx_madd without AMX / GFNI /
+        VNNI, qdu8 avx2_madd, avx_madd, ssse3_madd below; all fuse `fma(acc * inv_scale, scale, bias)` from AVX2 up and
+        multiply and add on AVX / SSE, so they equal each other within those two groups (checked: AMX, vnnigfni, vnni
+        and skx_madd give the same bits). qd8 / qdu8-f32-qb4w: qdu8 avx512vnnigfni (= avx512vnni bits), qd8 avx2,
+        avx_ld128, sse41_ld128. The port matched both on all four tiers: every int4 node of fake_gemma4 / test_lm
+        (prefill + 2 decode steps, K = 144 / 256 / 512 / 864, decode and prefill rows), the `xnn_qb4w_*` /
+        `fc_int4_blockwise` goldens, and 18 synthetic shapes (rows across every kernel's mr, channels across nr, bias,
+        relu / relu6 / relu_n1_to_1, per-tensor scales, zero block scales). No change needed. (Odd K: the delegate
+        rejects int4 FULLY_CONNECTED with an odd input size, like the port.)
+      - Float unary ops, every one of the 2^32 inputs on each tier against the XNNPACK operator (LOGISTIC, TANH, GELU,
+        approximate GELU, EXP, LOG, SIN, COS, HARD_SWISH, RSQRT, SQRT, ELU alpha 1, LEAKY_RELU 0.2). Found and fixed:
+        * LOGISTIC avx512f (`rr2_lut32_p2_perm2_scalef_div`): below z = -2^23 the range reduction breaks and XNNPACK's
+          polynomial overflows for |x| from ~4.3e26 on, so it returns NaN for a bit pattern dependent subset of those
+          (626,770,728 inputs) and 0 / 1 for the rest; the port clamped and always returned 0 / 1. Lanes below -2^23 now
+          run the unclamped arithmetic (`SigmoidK.Avx512Huge`, a rare branch; scalef then gives 0 or inf, never a
+          subnormal). The other tiers' kernels give 0 / 1 there, as the port did.
+        * GELU, approximate GELU, HARD_SWISH: for x = ±0x00FFFFFF, x / 2 rounds up to FLT_MIN, but the x86 FTZ flushes
+          results that are tiny when rounded to 24 bits with an unbounded exponent (here (2 - 2^-23) * 2^-127), so
+          XNNPACK returns ±0; the port's output flush, which tests the rounded subnormal result, missed it
+          (`HalfTinyToZero`). All tiers.
+        * ELU on AVX (`avx_rr2_lut4_p4_perm`) and SSE (`sse2_rr2_lut16_p3`): not ported before (builtin ELU there,
+          52,954,499 / 82,821,778 mismatches); now in `EluK`. All ELU kernels multiply the pass-through lanes by beta,
+          which quiets signaling NaNs; the port now sets the quiet bit (the JIT folds x * 1).
+        After the fixes all 13 ops are bit-exact on all four tiers for every input, except the SSE ELU on 10,241
+        negative NaN inputs, whose NaN payload differs (the JIT may swap the operands of a commutative SSE op, which
+        changes which NaN propagates).
+      - fake_gemma4 / test_lm op by op on every tier (the harness of the entry above plus the int4 FC, GELU, SUB and
+        MEAN): every float op bit-exact on all four tiers.
+      Golden: `xnnpack_f32_tier_golden.c` now links the XNNPACK library and records the 13 unary ops (515 inputs:
+      the op's range, values around 2^-125, subnormals, |x| up to FLT_MAX, ±0, ±inf) and 18 int4 FULLY_CONNECTED cases
+      per tier (a forked process per tier: XNNPACK's gemm configs are initialized once, and re-initializing on a lower
+      tier keeps the previous tier's kernels where no branch is taken); `XnnpackTierKernelsTests`
+      `UnaryOperatorMatchesThisTiersXnnpack` / `Int4FullyConnectedMatchesThisTiersXnnpack` (1 and 4 threads) pass on
+      all four tiers and fail with the LOGISTIC, GELU, ELU or qd8 epilogue changes reverted.
+- [ ] ELU on the SSE tier: NaN payloads of negative NaN inputs can differ from XNNPACK (see above).
+- [ ] FTZ emulation in the other XNNPACK-order kernels flushes |y| < FLT_MIN after rounding to the subnormal format;
+      FTZ flushes results that are tiny at full precision (the GELU / HARD_SWISH fix above). Not seen in the exhaustive unary checks; softmax /
+      GEMM / depthwise / rsum are not checked exhaustively. On ARM (FPCR.FZ) the rule is not verified.
 - [ ] FTZ / DAZ emulation for the other XNNPACK-order float kernels (GEMM / IGEMM, depthwise, average pool, rsum,
       BATCH_MATMUL when ported).
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences

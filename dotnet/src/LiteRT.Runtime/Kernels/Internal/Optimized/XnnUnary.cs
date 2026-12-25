@@ -12,7 +12,7 @@
 //   src/f32-vsqrt/simd-rsqrt.c.in          xnn_f32_vsqrt_ukernel__{avx512f,avx,sse2}_rsqrt
 //   src/f32-vsigmoid/avx512f-rr2-lut32-p2-perm2-scalef.c.in, avx2-rr1-p5.c.in, avx-rr2-p5.c.in,
 //     sse-rr2-lut64-p2-div.c.in (sse41 / sse2)   (div variants)
-//   src/f32-velu/avx512f-rr1-p6.c.in, avx2-rr1-lut4-p4-perm.c.in
+//   src/f32-velu/avx512f-rr1-p6.c.in, avx2-rr1-lut4-p4-perm.c.in, avx-rr2-lut4-p4-perm.c.in, sse-rr2-lut16-p3.c.in
 //   src/f32-vlrelu/avx512f.c.in, avx.c.in, sse.c.in
 //   src/f32-raddstoreexpminusmax/avx512f-rr2-p5, avx2-rr2-p5, sse2-rr2-p5 (u64_acc2 / u32_acc2 / u16_acc2)
 //     + operators/softmax-nc.c
@@ -440,7 +440,8 @@ public static unsafe class XnnUnary
     public static bool Sqrt(ReadOnlySpan<float> x, Span<float> y, CpuBackendContext? ctx = null) => Run<SqrtK>(x, y, 0f, ctx);
     /// <summary>LOGISTIC as xnn_f32_vsigmoid_ukernel__avx512f_rr2_lut32_p2_perm2_scalef_div / avx2_rr1_p5_div.</summary>
     public static bool Sigmoid(ReadOnlySpan<float> x, Span<float> y, CpuBackendContext? ctx = null) => Run<SigmoidK>(x, y, 0f, ctx);
-    /// <summary>ELU (prescale = beta = 1) as xnn_f32_velu_ukernel__avx512f_rr1_p6 / avx2_rr1_lut4_p4_perm.</summary>
+    /// <summary>ELU (prescale = beta = 1) as xnn_f32_velu_ukernel__avx512f_rr1_p6 / avx2_rr1_lut4_p4_perm /
+    /// avx_rr2_lut4_p4_perm / sse2_rr2_lut16_p3.</summary>
     public static bool Elu(ReadOnlySpan<float> x, Span<float> y, float alpha, CpuBackendContext? ctx = null) => Run<EluK>(x, y, alpha, ctx);
     /// <summary>LEAKY_RELU as xnn_f32_vlrelu_ukernel__{avx512f,avx,sse}.</summary>
     public static bool LeakyRelu(ReadOnlySpan<float> x, Span<float> y, float slope, CpuBackendContext? ctx = null) => Run<LeakyReluK>(x, y, slope, ctx);
@@ -510,8 +511,26 @@ public static unsafe class XnnUnary
             vq = TS.Fmadd(vx2, vq, TS.C(2.5060352683e-01f));
             vq = TS.Fmadd(vx2, vq, TS.C(1.0f));
             var verf = TS.Div(vp, vq);
-            return TS.Mul(TS.Mul(vxOrig, TS.C(0.5f)), TS.Add(verf, TS.C(1.0f)));
+            return TS.Mul(HalfFtz<TS, TV>(vxOrig), TS.Add(verf, TS.C(1.0f)));
         }
+    }
+
+    /// <summary>x * 0.5 under FTZ: FTZ flushes a result that is tiny at full precision (rounded to 24 bits with an
+    /// unbounded exponent), so x = ±0x00FFFFFF, whose half (2 - 2^-23) * 2^-127 only rounds up to FLT_MIN in the
+    /// subnormal format, gives ±0 too; smaller results are subnormal and flushed by the output flush.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static TV HalfFtz<TS, TV>(TV vx) where TS : IXnnSimd<TV> where TV : struct
+    {
+        return HalfTinyToZero<TS, TV>(vx, TS.Mul(vx, TS.C(0.5f)));
+    }
+
+    /// <summary>Lanes of <paramref name="vy"/> (≈ x / 2 for tiny x) where |x| &lt;= 0x00FFFFFF (|x| &lt; 2^-125) become
+    /// ±0 with the sign of x: XNNPACK's x / 2 is tiny there and FTZ flushes it. NaN x is kept.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static TV HalfTinyToZero<TS, TV>(TV vx, TV vy) where TS : IXnnSimd<TV> where TV : struct
+    {
+        var vtiny = TS.CmpGe(TS.CI(0x00FFFFFF), TS.And(vx, TS.CI(0x7FFFFFFF)));
+        return TS.Or(TS.AndNot(vtiny, vy), TS.And(vtiny, TS.And(vx, TS.C(-0.0f))));
     }
 
     // ---- rational-12-10 approxgelu: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))) ----
@@ -546,7 +565,7 @@ public static unsafe class XnnUnary
             vq = TS.Fmadd(vx2, vq, TS.C(2.4369759858e-01f));
             vq = TS.Fmadd(vx2, vq, TS.C(1.0f));
             var verf = TS.Div(vp, vq);
-            return TS.Mul(TS.Mul(vxOrig, TS.C(0.5f)), TS.Add(verf, TS.C(1.0f)));
+            return TS.Mul(HalfFtz<TS, TV>(vxOrig), TS.Add(verf, TS.C(1.0f)));
         }
     }
 
@@ -679,7 +698,8 @@ public static unsafe class XnnUnary
             var vacc = TS.Fmadd(vx, TS.CI(0x3E2AAAAB) /* 0x1.555556p-3f */, TS.C(0.5f));
             vacc = TS.Max(vacc, TS.C(0f));
             vacc = TS.Min(vacc, TS.C(1.0f));
-            return TS.Mul(vacc, vx);
+            // For tiny x, vacc = 0.5 exactly: x = ±0x00FFFFFF gives ±0 under FTZ (see HalfFtz).
+            return HalfTinyToZero<TS, TV>(vx, TS.Mul(vacc, vx));
         }
     }
 
@@ -764,6 +784,12 @@ public static unsafe class XnnUnary
             // (f = 0). Without FTZ the subnormal intermediates take the CPU's slow microcode path, so those lanes
             // compute on a clamped z and get f = 0 at the end: same results, no denormal stalls. vmaxps(T, z) keeps NaN.
             var vtiny = Vector512.LessThan(vz, Vector512.Create(-87.5f));
+            // Below z = -2^23 the reduction no longer works (n is no longer a multiple of 1/32 and t is not small):
+            // XNNPACK's polynomial then overflows for |x| from ~4.3e26 on in a pattern that depends on the bits of x,
+            // and the kernel returns NaN there (inf / inf), 0 / 1 elsewhere. Those lanes run the unclamped arithmetic
+            // (rare: such inputs never occur in practice); with n <= -2^23 the scalef result is 0 or inf, never
+            // subnormal, so FTZ does not matter there.
+            if (Vector512.LessThanAny(vz, Vector512.Create(-8388608.0f))) return Avx512Huge(vx, vz, vtiny);
             vz = Avx512F.Max(Vector512.Create(-87.5f), vz);
             var vn = Avx512F.FusedMultiplyAdd(vz, Vector512.Create(F(0x3fb8aa3b)), vmagic);
             var vl = Avx512F.PermuteVar16x32x2(SigTableLo, vn.AsInt32(), SigTableHi);
@@ -777,6 +803,32 @@ public static unsafe class XnnUnary
             var vd = Avx512F.Add(ve, vone);
             var vf = Vector512.ConditionalSelect(vtiny, Vector512<float>.Zero, Avx512F.Divide(ve, vd));
             // _mm512_testn_epi32_mask(x, sign): sign bit clear -> 1 - f.
+            var positive = Vector512.Equals(vx.AsInt32() & Vector512.Create(unchecked((int)0x80000000)), Vector512<int>.Zero).AsSingle();
+            return Vector512.ConditionalSelect(positive, Avx512F.Subtract(vone, vf), vf);
+        }
+
+        /// <summary><see cref="Avx512"/> for a vector with a lane below z = -2^23: those lanes run XNNPACK's arithmetic
+        /// on the unclamped z, the others (clamped as in <see cref="Avx512"/>) are unchanged.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Vector512<float> Avx512Huge(Vector512<float> vx, Vector512<float> vz, Vector512<float> vtiny)
+        {
+            var vone = Vector512.Create(1.0f);
+            var vmagic = Vector512.Create(F(0x48c00000));
+            var vhuge = Vector512.LessThan(vz, Vector512.Create(-8388608.0f));
+            // Lanes in [-2^23, -87.5) take the clamp (f = 0), as in Avx512; the huge lanes keep their z.
+            vz = Vector512.ConditionalSelect(vhuge, vz, Avx512F.Max(Vector512.Create(-87.5f), vz));
+            var vn = Avx512F.FusedMultiplyAdd(vz, Vector512.Create(F(0x3fb8aa3b)), vmagic);
+            var vl = Avx512F.PermuteVar16x32x2(SigTableLo, vn.AsInt32(), SigTableHi);
+            vn = Avx512F.Subtract(vn, vmagic);
+            var vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0xbf317218)), vz);
+            vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0x3102e308)), vt);
+            var vp = Avx512F.FusedMultiplyAdd(vt, Vector512.Create(F(0x3f000000)), Vector512.Create(F(0x3f80007b)));
+            vt = Avx512F.Multiply(vt, vl);
+            vp = Avx512F.FusedMultiplyAdd(vt, vp, vl);
+            var ve = Avx512F.Scale(vp, vn);
+            var vd = Avx512F.Add(ve, vone);
+            var vf = Avx512F.Divide(ve, vd);
+            vf = Vector512.ConditionalSelect(vtiny & ~vhuge, Vector512<float>.Zero, vf);
             var positive = Vector512.Equals(vx.AsInt32() & Vector512.Create(unchecked((int)0x80000000)), Vector512<int>.Zero).AsSingle();
             return Vector512.ConditionalSelect(positive, Avx512F.Subtract(vone, vf), vf);
         }
@@ -890,6 +942,12 @@ public static unsafe class XnnUnary
     // ---- elu (prescale = beta = 1, alpha from the op) ----
     private readonly struct EluK : IXnnUnaryKernel
     {
+        // beta = 1 (TFLite's ELU). XNNPACK multiplies the pass-through lanes by it, which only quiets signaling NaNs
+        // (the JIT folds x * 1, so the quiet bit is set explicitly).
+        private static Vector512<float> Beta512(Vector512<float> x) => x | (~Vector512.Equals(x, x) & Vector512.Create(0x00400000).AsSingle());
+        private static Vector256<float> Beta256(Vector256<float> x) => x | (~Vector256.Equals(x, x) & Vector256.Create(0x00400000).AsSingle());
+        private static Vector128<float> Beta128(Vector128<float> x) => x | (~Vector128.Equals(x, x) & Vector128.Create(0x00400000).AsSingle());
+
         /// <summary>avx512f_rr1_p6: expm1 via 2^n and a degree-6 polynomial, x for x &gt;= 0 (and NaN).</summary>
         public static Vector512<float> Avx512(Vector512<float> vx, Vector512<float> valpha)
         {
@@ -908,8 +966,8 @@ public static unsafe class XnnUnary
             vs = Avx512F.FusedMultiplySubtract(vs, valpha, valpha);
             vp = Avx512F.FusedMultiplyAdd(vp, vt, vt);
             var vy = Avx512F.FusedMultiplyAdd(vp, valpha, vs);
-            // _CMP_NLT_US: !(x < 0) -> x * beta (beta = 1).
-            return Vector512.ConditionalSelect(Vector512.LessThan(vx, Vector512<float>.Zero), vy, vx);
+            // _CMP_NLT_US: !(x < 0) -> x * beta (beta = 1; the multiply quiets a signaling NaN).
+            return Vector512.ConditionalSelect(Vector512.LessThan(vx, Vector512<float>.Zero), vy, Beta512(vx));
         }
 
         /// <summary>avx2_rr1_lut4_p4_perm: 2^(n/4) from a 4-entry table (vpermilps), degree-4 polynomial, blend on
@@ -919,23 +977,84 @@ public static unsafe class XnnUnary
             var vtable = Vector256.Create(F(0x3f800000), F(0x3f7837f0), F(0x3f7504f3), F(0x3f7744fd),
                                           F(0x3f800000), F(0x3f7837f0), F(0x3f7504f3), F(0x3f7744fd));
             var vmagic = Vector256.Create(F(0x4a400000)); // 0x1.800000p21f
-            var vz = Avx.Max(Vector256.Create(F(0xc18aa123)), vx);
+            var vz = System.Runtime.Intrinsics.X86.Avx.Max(Vector256.Create(F(0xc18aa123)), vx);
             var vn = Fma.MultiplyAdd(vz, Vector256.Create(F(0x3fb8aa3b)), vmagic);
             var ven = Avx2.ShiftLeftLogical(vn.AsInt32(), 21);
-            var vl = Avx.PermuteVar(vtable, vn.AsInt32()).AsInt32();
+            var vl = System.Runtime.Intrinsics.X86.Avx.PermuteVar(vtable, vn.AsInt32()).AsInt32();
             var vs = Avx2.Add(vl, ven).AsSingle();
-            vn = Avx.Subtract(vn, vmagic);
+            vn = System.Runtime.Intrinsics.X86.Avx.Subtract(vn, vmagic);
             var vt = Fma.MultiplyAdd(vn, Vector256.Create(F(0xbf317218)), vz);
             var vp = Fma.MultiplyAdd(Vector256.Create(F(0x3d2aa7cd)), vt, Vector256.Create(F(0x3e2ab841)));
             vp = Fma.MultiplyAdd(vp, vt, Vector256.Create(F(0x3f000001)));
-            vp = Avx.Multiply(vp, vt);
-            vt = Avx.Multiply(vt, vs);
+            vp = System.Runtime.Intrinsics.X86.Avx.Multiply(vp, vt);
+            vt = System.Runtime.Intrinsics.X86.Avx.Multiply(vt, vs);
             vs = Fma.MultiplySubtract(vs, valpha, valpha);
             vp = Fma.MultiplyAdd(vp, vt, vt);
             var ve = Fma.MultiplyAdd(vp, valpha, vs);
-            return Avx.BlendVariable(vx, ve, vx); // beta = 1
+            return System.Runtime.Intrinsics.X86.Avx.BlendVariable(Beta256(vx), ve, vx); // x * beta
+        }
+
+        public static bool HasAvx => true;
+
+        /// <summary>avx_rr2_lut4_p4_perm (AVX without AVX2): 2^(n/4) from a 4-entry table (vpermilps) times 2^n built on
+        /// 128-bit halves, a two-constant ln 2 reduction and separate multiplies and adds.</summary>
+        public static Vector256<float> Avx(Vector256<float> vx, Vector256<float> valpha)
+        {
+            var vtable = Vector256.Create(F(0x3f800000), F(0x3f9837f0), F(0x3fb504f3), F(0x3fd744fd),
+                                          F(0x3f800000), F(0x3f9837f0), F(0x3fb504f3), F(0x3fd744fd));
+            var vmagic = Vector256.Create(F(0x4a4001fc)); // 0x1.8003F8p21f
+            var vz = System.Runtime.Intrinsics.X86.Avx.Max(Vector256.Create(F(0xc18aa123)), vx); // prescale 1
+            var vn = Add256(Mul256(vz, Vector256.Create(F(0x3fb8aa3b))), vmagic);
+            var ven = System.Runtime.Intrinsics.X86.Avx.AndNot(Vector256.Create(3).AsSingle(), vn);
+            var vl = System.Runtime.Intrinsics.X86.Avx.PermuteVar(vtable, vn.AsInt32());
+            ven = Vector256.Create(System.Runtime.Intrinsics.X86.Sse2.ShiftLeftLogical(ven.GetLower().AsInt32(), 21), System.Runtime.Intrinsics.X86.Sse2.ShiftLeftLogical(ven.GetUpper().AsInt32(), 21)).AsSingle();
+            vn = System.Runtime.Intrinsics.X86.Avx.Subtract(vn, vmagic);
+            var vt = Add256(Mul256(vn, Vector256.Create(F(0xbf317200))), vz);  // -0x1.62E400p-1f
+            vt = Add256(Mul256(vn, Vector256.Create(F(0xb5bfbe8e))), vt);      // -0x1.7F7D1Cp-20f
+            var vs = Mul256(vl, ven);
+            var vp = Add256(Mul256(Vector256.Create(F(0x3d2aa7cd)), vt), Vector256.Create(F(0x3e2ab841)));
+            vp = Add256(Mul256(vp, vt), Vector256.Create(F(0x3f000001)));
+            vp = Mul256(vp, vt);
+            vt = Mul256(vt, vs);
+            vs = System.Runtime.Intrinsics.X86.Avx.Subtract(vs, Vector256.Create(1.0f));
+            vp = Add256(Mul256(vp, vt), vt);
+            var ve = Mul256(Add256(vp, vs), valpha);
+            return System.Runtime.Intrinsics.X86.Avx.BlendVariable(Beta256(vx), ve, vx); // x * beta
+        }
+
+        public static bool HasSse2 => true;
+
+        /// <summary>sse2_rr2_lut16_p3 (x86 without AVX): 2^(n/16) from xnn_table_exp2minus_k_over_16 plus the exponent
+        /// bits, a degree-3 polynomial, the result where the sign bit of x is set.</summary>
+        public static Vector128<float> Sse2(Vector128<float> vx, Vector128<float> valpha)
+        {
+            var vz = Sse.Max(Vector128.Create(F(0xc18aa123)), vx); // prescale 1
+            var vn = Sse.Add(Sse.Multiply(vz, Vector128.Create(F(0x3fb8aa3b))), Vector128.Create(F(0x49400000))); // 0x1.8p19f
+            var vni = vn.AsInt32();
+            var ven = System.Runtime.Intrinsics.X86.Sse2.ShiftLeftLogical(vni, 19);
+            var vl = Vector128.Create(Exp2MinusKOver16[vni.GetElement(0) & 15], Exp2MinusKOver16[vni.GetElement(1) & 15],
+                Exp2MinusKOver16[vni.GetElement(2) & 15], Exp2MinusKOver16[vni.GetElement(3) & 15]).AsInt32();
+            var vs = System.Runtime.Intrinsics.X86.Sse2.Add(vl, ven).AsSingle();
+            vn = Sse.Subtract(vn, Vector128.Create(F(0x49400000)));
+            var vt = Sse.Add(Sse.Multiply(vn, Vector128.Create(F(0xbf317200))), vz);
+            vt = Sse.Add(Sse.Multiply(vn, Vector128.Create(F(0xb5bfbe8e))), vt);
+            var vp = Sse.Add(Sse.Multiply(Vector128.Create(F(0x3e2aab0e)), vt), Vector128.Create(F(0x3f0000f6))); // c3, c2
+            vp = Sse.Multiply(vp, vt);
+            vt = Sse.Multiply(vt, vs);
+            vs = Sse.Subtract(vs, Vector128.Create(1.0f));
+            vp = Sse.Add(Sse.Multiply(vp, vt), vt);
+            var ve = Sse.Multiply(Sse.Add(vp, vs), valpha);
+            var vm = System.Runtime.Intrinsics.X86.Sse2.CompareGreaterThan(Vector128<int>.Zero, vx.AsInt32()).AsSingle();
+            return Sse.Or(Sse.And(ve, vm), Sse.AndNot(vm, Beta128(vx))); // x * beta
         }
     }
+
+    /// <summary>xnn_table_exp2minus_k_over_16 (src/tables/exp2minus-k-over-16.c): 2^(-k/16), k = 0..15.</summary>
+    private static readonly uint[] Exp2MinusKOver16 =
+    [
+        0x3F800000, 0x3F7DAAC3, 0x3F7B95C2, 0x3F79C3D3, 0x3F7837F0, 0x3F76F532, 0x3F75FED7, 0x3F75583F,
+        0x3F7504F3, 0x3F7508A4, 0x3F75672A, 0x3F76248C, 0x3F7744FD, 0x3F78CCDF, 0x3F7AC0C7, 0x3F7D257D,
+    ];
 
     // ---- leaky relu ----
     private readonly struct LeakyReluK : IXnnUnaryKernel

@@ -103,11 +103,12 @@ public class GoldenTests(ITestOutputHelper output)
 
     public static IEnumerable<object[]> XnnQuantizedCases() =>
         Cases().Where(c => ((string)c[0]).StartsWith("xnn_q8_", StringComparison.Ordinal)
-                           || (string)c[0] is "q_mean_spatial" or "q_add_mul_mean" or "q_leaky_relu" or "q_transpose_conv");
+                           || (string)c[0] is "q_mean_spatial" or "q_add_mul_mean" or "q_leaky_relu" or "q_transpose_conv" or "q_uint8_ops");
 
     /// <summary>
-    /// Quantized kernels whose default mode is XNNPACK's integer arithmetic (int8 / uint8 MEAN and SUM, LEAKY_RELU, int8
-    /// TRANSPOSE_CONV)
+    /// Quantized kernels whose default mode is XNNPACK's arithmetic (int8 / uint8 MEAN and SUM, LEAKY_RELU, int8
+    /// TRANSPOSE_CONV, uint8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / SUB / MUL, the int8 / uint8 LOGISTIC /
+    /// TANH and int8 ELU tables) or, for nodes the delegate rejects (int4-filter depthwise), the builtin optimized kernels'
     /// match upstream's default CPU path bit for bit (the same integers on every ISA).
     /// </summary>
     [Theory]
@@ -277,14 +278,16 @@ public class GoldenTests(ITestOutputHelper output)
     private static readonly Dictionary<string, long> BuiltinTolerance = new()
     {
         ["q_depthwise_odd_channels"] = 2, ["q_e2e_mobilenet_v2"] = 8,
+        // Its uint8 -> int16 FULLY_CONNECTED (builtin in both runtimes) amplifies the XNNPACK depthwise's 3-step differences.
+        ["q_uint8_ops"] = 255,
     };
 
     /// <summary>
-    /// Allowed difference from upstream's XNNPACK outputs. CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED use
-    /// XNNPACK's requantization and match it exactly; other quantized kernels (and all uint8 kernels) keep the
-    /// builtin kernels' arithmetic, which XNNPACK rounds differently (one step, more for some uint8 ops).
+    /// Allowed difference from upstream's XNNPACK outputs. CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED (int8 and
+    /// uint8) use XNNPACK's requantization and match it exactly; quantized kernels that keep the builtin kernels'
+    /// arithmetic differ from XNNPACK by one step.
     /// </summary>
-    private static readonly Dictionary<string, long> XnnpackTolerance = new() { ["q_uint8_ops"] = 255 };
+    private static readonly Dictionary<string, long> XnnpackTolerance = new();
 
     private void CompareWithinLsb(string name, int index, NpyArray reference, TfLiteTensor actual, string what, long tol)
     {

@@ -87,7 +87,20 @@ internal static unsafe partial class QuantDepthwise
         pd.Quant = new Requantize.Params[blocks];
         fixed (int* m = data.MultP) fixed (int* ls = data.LsP) fixed (int* rs = data.RsP)
             for (int b = 0; b < blocks; b++)
+            {
                 pd.Quant[b] = Requantize.Prepare(Vector512.Load(m + b * 16), Vector512.Load(ls + b * 16), Vector512.Load(rs + b * 16));
+                if (data.NeonChannels > b * 16)
+                {
+                    // optimized_ops::Quantize's NEON channels round both stages half up: drop the half-away correction
+                    // (see Requantize.Params) on those lanes. Even / odd channels are the even / odd 64-bit lanes.
+                    int n = data.NeonChannels - b * 16;
+                    var lane = Vector512.Create(0L, 1, 2, 3, 4, 5, 6, 7) * 2;
+                    var keepE = Vector512.GreaterThanOrEqual(lane, Vector512.Create((long)n));
+                    var keepO = Vector512.GreaterThanOrEqual(lane + Vector512<long>.One, Vector512.Create((long)n));
+                    pd.Quant[b].NegEven &= keepE;
+                    pd.Quant[b].NegOdd &= keepO;
+                }
+            }
         if (pd.Bias.Length != cp) pd.Bias = new int[cp];
     }
 

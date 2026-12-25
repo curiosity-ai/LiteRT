@@ -105,6 +105,8 @@ internal static unsafe class ConvQd8
         TfLiteTensor output, int groups)
     {
         if (c.CpuBackendContext.ExactRequantization) return false;
+        // int4 / int2 filters (unpacked to int8 by PackedDispatch.WrapPackedFilter): the delegate requires int8.
+        if (PackedDispatch.UnpackedFilter) return false;
         if (input.Type != TfLiteType.Float32 || filter.Type != TfLiteType.Int8 || output.Type != TfLiteType.Float32) return false;
         if (p.Activation is not (TfLiteFusedActivation.None or TfLiteFusedActivation.Relu or TfLiteFusedActivation.ReluN1To1
             or TfLiteFusedActivation.Relu6)) return false;

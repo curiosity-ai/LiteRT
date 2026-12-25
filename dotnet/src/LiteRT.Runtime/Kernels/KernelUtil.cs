@@ -204,6 +204,38 @@ public static unsafe class KernelUtil
         return zeroPoint + (int)tmp;
     }
 
+    /// <summary>
+    /// The quantized output range XNNPACK uses for an int8 / uint8 node (default mode): the delegate's
+    /// ConvertActivationToOutputRange bounds (none: ±inf, RELU: [0, inf), RELU6: [0, 6], RELU_N1_TO_1: [-1, 1]), quantized
+    /// like xnn_qs8_quantize / xnn_qu8_quantize: <c>lrintf(clamp(v / scale + zp, qmin, qmax))</c>. It differs from
+    /// <see cref="CalculateActivationRangeQuantized"/> only where v / scale + zp rounds differently (ties go to even, and
+    /// the zero point is added in float). Other activations (which the delegate does not take) keep the builtin range.
+    /// </summary>
+    public static void XnnActivationRangeQuantized(TfLiteFusedActivation activation, TfLiteTensor output, ref int actMin, ref int actMax)
+    {
+        float lo, hi;
+        switch (activation)
+        {
+            case TfLiteFusedActivation.None: lo = float.NegativeInfinity; hi = float.PositiveInfinity; break;
+            case TfLiteFusedActivation.Relu: lo = 0f; hi = float.PositiveInfinity; break;
+            case TfLiteFusedActivation.Relu6: lo = 0f; hi = 6f; break;
+            case TfLiteFusedActivation.ReluN1To1: lo = -1f; hi = 1f; break;
+            default: return;
+        }
+        float qmin, qmax;
+        switch (output.Type)
+        {
+            case TfLiteType.UInt8: qmin = 0; qmax = 255; break;
+            case TfLiteType.Int8: qmin = -128; qmax = 127; break;
+            default: return;
+        }
+        float scale = output.Params.Scale, zp = output.Params.ZeroPoint;
+        static int Q(float v, float scale, float zp, float qmin, float qmax) =>
+            (int)MathF.Round(MathF.Min(MathF.Max(v / scale + zp, qmin), qmax), MidpointRounding.ToEven);
+        actMin = Q(lo, scale, zp, qmin, qmax);
+        actMax = Q(hi, scale, zp, qmin, qmax);
+    }
+
     /// <summary>Port of <c>CalculateActivationRangeQuantized</c>.</summary>
     public static void CalculateActivationRangeQuantized(TfLiteFusedActivation activation, TfLiteTensor output, out int actMin, out int actMax)
     {

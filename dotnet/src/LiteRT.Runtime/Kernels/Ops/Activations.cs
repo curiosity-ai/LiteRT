@@ -259,7 +259,17 @@ public static class ActivationsKernel
             else if (QuantRange.IsQuantized8(input.Type))
             {
                 if (name == "LOGISTIC") Ensure(output.Params.Scale == 1f / 256);
-                d.Lut = QuantActivations.PopulateLut(input, output, transformFor(c, n));
+                // Port note: by default int8 / uint8 LOGISTIC / TANH and int8 ELU, which the XNNPACK delegate takes
+                // (VisitUnaryNode), use XNNPACK's table (its reference kernels run on the 256 values).
+                Func<float, float>? xnn = c.CpuBackendContext.ExactRequantization || input.Type != output.Type ? null : name switch
+                {
+                    "LOGISTIC" => QuantActivations.XnnSigmoid,
+                    "TANH" => MathF.Tanh,
+                    "ELU" when input.Type == TfLiteType.Int8 => QuantActivations.XnnElu,
+                    _ => null,
+                };
+                d.Lut = xnn != null ? QuantActivations.PopulateXnnLut(input, output, xnn)
+                    : QuantActivations.PopulateLut(input, output, transformFor(c, n));
             }
             return s;
         },

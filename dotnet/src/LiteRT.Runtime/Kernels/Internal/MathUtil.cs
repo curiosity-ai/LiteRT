@@ -109,6 +109,34 @@ public static class MathUtil
     public static float Erfc(float x) => (float)Erfc((double)x);
     public static float Erf(float x) => (float)Erf((double)x);
 
+    private static readonly unsafe delegate* unmanaged<float, float> CrtExpm1fPtr = LoadCrtExpm1f();
+
+    private static unsafe delegate* unmanaged<float, float> LoadCrtExpm1f()
+    {
+        string[] names = OperatingSystem.IsWindows() ? ["ucrtbase.dll"]
+            : OperatingSystem.IsMacOS() ? ["/usr/lib/libSystem.B.dylib"] : ["libm.so.6", "libm.so"];
+        foreach (var name in names)
+            if (System.Runtime.InteropServices.NativeLibrary.TryLoad(name, out var lib)
+                && System.Runtime.InteropServices.NativeLibrary.TryGetExport(lib, "expm1f", out var fn))
+                return (delegate* unmanaged<float, float>)fn;
+        return null;
+    }
+
+    /// <summary>
+    /// The C runtime's <c>expm1f</c> (what XNNPACK's reference ELU calls through std::expm1(float)), or a double-precision
+    /// fallback (Kahan's expm1, rounded to float) where no C runtime export is found. .NET has no expm1; MathF.Tanh /
+    /// Math.Exp already call the C runtime's tanhf / exp.
+    /// </summary>
+    public static unsafe float CrtExpm1(float x)
+    {
+        if (CrtExpm1fPtr != null) return CrtExpm1fPtr(x);
+        double d = x, u = Math.Exp(d);
+        if (u == 1.0) return x;
+        double um1 = u - 1.0;
+        if (um1 == -1.0) return -1f;
+        return (float)(um1 * d / Math.Log(u));
+    }
+
     /// <summary>expm1 for float (std::expm1 semantics).</summary>
     public static float Expm1(float x)
     {

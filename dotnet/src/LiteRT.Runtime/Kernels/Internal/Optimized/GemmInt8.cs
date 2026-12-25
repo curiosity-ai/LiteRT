@@ -286,12 +286,35 @@ public unsafe struct UInt8RequantEpilogue : IInt8Epilogue
     public byte* C;
     public int Ldc;
     public bool Int16Output;
+    /// <summary>reference_ops::FullyConnected (uint8): round(acc · (double)s_in · s_w / s_out) instead of the
+    /// multiplier, half away from zero; null selects <see cref="Stage"/>.</summary>
+    public double* FloatScale;
 
     public readonly bool NeedsRowSums => true;
 
     public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
     {
         ref readonly var st = ref Stage;
+        if (FloatScale != null)
+        {
+            for (int r = 0; r < rows; r++)
+                for (int j = 0; j < cols; j++)
+                {
+                    int n = n0 + j;
+                    int a = unchecked(acc[r * 16 + j] + RowCoef * rowSums[r] + st.EffectiveBias[n]);
+                    int v = (int)Math.Round(a * FloatScale[n], MidpointRounding.AwayFromZero) + st.OutputOffset;
+                    v = Math.Min(Math.Max(v, st.ActMin), st.ActMax);
+                    if (Int16Output) ((short*)C)[(long)(m0 + r) * Ldc + n] = (short)v;
+                    else C[(long)(m0 + r) * Ldc + n] = (byte)v;
+                }
+            return;
+        }
+        if (st.Scale != null)
+        {
+            // XNNPACK's qu8 "minmax-fp32" GEMM / IGEMM epilogue (uint8 output; Requantize.StageFp32).
+            ApplyFp32(rows, cols, acc, m0, n0, rowSums);
+            return;
+        }
         if (Requantize.IsSupported && Avx512BW.VL.IsSupported && st.LeftShift != null)
         {
             var m32 = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(cols));
@@ -323,6 +346,35 @@ public unsafe struct UInt8RequantEpilogue : IInt8Epilogue
                 v = Math.Min(Math.Max(v, st.ActMin), st.ActMax);
                 if (Int16Output) ((short*)C)[(long)(m0 + r) * Ldc + n] = (short)v;
                 else C[(long)(m0 + r) * Ldc + n] = (byte)v;
+            }
+    }
+
+    private readonly void ApplyFp32(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
+    {
+        ref readonly var st = ref Stage;
+        if (Avx512BW.VL.IsSupported)
+        {
+            var m32 = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(cols));
+            var bias = Avx512F.MaskLoad(st.EffectiveBias + n0, m32, Vector512<int>.Zero);
+            var scale = Avx512F.MaskLoad(st.Scale + n0, m32.AsSingle(), Vector512<float>.Zero);
+            var off = Vector512.Create(st.OutputOffset);
+            var lo = Vector512.Create((float)(st.ActMin - st.OutputOffset));
+            var hi = Vector512.Create((float)(st.ActMax - st.OutputOffset));
+            var bm = Avx512F.ConvertToVector128Byte(m32);
+            for (int r = 0; r < rows; r++)
+            {
+                var a = Vector512.Load(acc + r * 16) + Vector512.Create(RowCoef * rowSums[r]);
+                var v = Requantize.StageFp32(a, bias, scale, lo, hi, off);
+                Avx512BW.VL.MaskStore(C + (long)(m0 + r) * Ldc + n0, bm, Avx512F.ConvertToVector128Byte(v));
+            }
+            return;
+        }
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < cols; j++)
+            {
+                int n = n0 + j;
+                int v = unchecked(acc[r * 16 + j] + RowCoef * rowSums[r] + st.EffectiveBias[n]);
+                C[(long)(m0 + r) * Ldc + n] = (byte)Requantize.Fp32Scalar(v, st.Scale[n], st.OutputOffset, st.ActMin, st.ActMax);
             }
     }
 }

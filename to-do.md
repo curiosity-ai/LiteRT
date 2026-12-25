@@ -672,11 +672,58 @@ CPU: closing the XNNPACK gap (in progress)
       multiplier, 16-channel NEON blocks per depth task rounding half up: `QuantMean.TryMean4D`, task split by thread
       count like upstream); uint8 SUM is optimized_ops::QuantizedMeanOrSum's float stage; int8 TRANSPOSE_CONV's
       optimized_ops::Quantize rounds the first outC / 8 · 8 channels the NEON way
-- [ ] uint8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / MUL / ... in XNNPACK's qu8 arithmetic (fp32
-      requantization like the int8 kernels; q_uint8_ops still differs from XNNPACK by up to 3 steps, one element of its
-      output 5 by 251), int4-filter CONV_2D (q_conv_int4: 2 elements one step off XNNPACK's qc4w kernels), the
-      dynamically quantized TRANSPOSE_CONV (float input, int8 filter; the delegate takes it), and int8 LOGISTIC / TANH /
-      ELU, which XNNPACK runs through reference lookup tables
+- [x] XNNPACK arithmetic for uint8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / SUB / MUL and the int8 / uint8
+      LOGISTIC / TANH / int8 ELU tables (2026-12-25), each checked to be taken by the wheel's delegate (single-op models,
+      DELEGATE node; QU8 is enabled in its build):
+      - uint8 convolutions / FC: XNNPACK's x86 qu8 GEMM / IGEMM / DWCONV configs are all minmax-fp32
+        (xnn_init_qu8_conv_minmax_fp32_scalar_params): exact int32 sums, (float)acc · (s_in · s_w / s_out in float),
+        min(·, max − zp), vcvtps2dq, + zp, saturating packs, max(·, min): `Requantize.StageFp32`, as for int8. The port
+        sets the fp32 scales for uint8 too (`UInt8RequantEpilogue.ApplyFp32`, the uint8 depthwise paired / reference
+        paths); uint8 -> int16 FULLY_CONNECTED is not delegated and keeps the builtin kernel.
+      - Output ranges in default mode come from the delegate's float activation bounds quantized like
+        xnn_qs8 / qu8_quantize (`lrintf(clamp(v / scale + zp))`: `KernelUtil.XnnActivationRangeQuantized`) for int8 and
+        uint8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / SUB / MUL (binary ops: the subgraph's separate clamp
+        node, xnn_init_qs8 / qu8_clamp_scalar_params). Differs from CalculateActivationRangeQuantized only on ties.
+      - uint8 ADD / SUB: xnn_init_qu8_add_minmax_scalar_params is the qs8 formula (`TrySetXnnAdd`), MUL: qu8-vmul fp32
+        (product scale in [2^-16, 2^8) like the delegate's CheckTensorsInputProductOutputScale; now also checked for
+        int8). New `QuantArith.EvalUInt8Xnn`: 16 / 8 lanes, coalesced broadcasts as rows (each operand a run or a
+        repeated value), threads for large tensors. Was the element-by-element reference loop: [1,64,64,64] T=1 ADD
+        5405 -> 49 us, ADD with a channel broadcast 5427 -> 78 us, MUL 3594 -> 66 us, MUL broadcast 3570 -> 88 us
+        (XNNPACK 67 / 81 / 84 / 95).
+      - LOGISTIC / TANH (int8 / uint8) and ELU (int8): no quantized micro-kernel, so the operator builds a table by
+        running the reference unary kernel on the 256 values (init_lut_op_with_config / unary_ukernel_quantized):
+        x = ((float)q − zp) · s, SigmoidOp (double exp, e / (1 + e), ±100 saturation) / std::tanh (tanhf) / ELUOp
+        (expm1f, alpha 1), then nearbyint(y · (1 / s_out) + zp) saturated (`QuantActivations.PopulateXnnLut`). expm1f
+        is the C runtime's (`MathUtil.CrtExpm1`, libm / ucrtbase / libSystem export; .NET has no expm1). Checked
+        against the wheel on 15360 table entries of random scale configurations (Python with libm via ctypes): 0
+        mismatches. LOGISTIC / TANH tables equal the builtin ones on all of them (ties are rare); ELU differs (exp − 1
+        and round-half-away in the builtin table).
+      - q_uint8_ops was 3 steps off XNNPACK because its uint8 depthwise / convolutions requantized with the builtin
+        multiplier; the 251 on output 5 was the builtin uint8 -> int16 FULLY_CONNECTED (not delegated in either
+        runtime) amplifying those input differences. Now bit-exact with XNNPACK on every output.
+      Goldens `xnn_q8_u8_*` / `xnn_q8_i8_*` (`tools/golden/make_xnn_q8_ops_golden.py`, recorded per the convention:
+      output_0 = BUILTIN_REF, output_opt_0 = builtin optimized, output_xnnpack_0 = AUTO) and q_uint8_ops match XNNPACK bit
+      for bit on every tier (`XnnpackQuantizedKernelsAreBitExact`). Exact mode is unchanged except where the new goldens
+      showed it was not the reference kernel: uint8 FULLY_CONNECTED (uint8 or int16 output) now rescales like
+      reference_ops::FullyConnected, round(acc · (double)s_in · s_w / s_out) half away (it used the multiplier, which is
+      the optimized kernel's). q_mobilenet_v1_u8 (median of 9 interleaved rounds): T=1 8057 -> 7229 us, T=4 3215 ->
+      3061 us (XNNPACK 17708 / 6136).
+- [x] int4 / int2 filters on int8 CONV_2D / DEPTHWISE_CONV_2D (2026-12-25): the delegate does not take them (VisitConv2DNode
+      / VisitDepthwiseConv2DNode reject input / filter type mismatches; the q_conv_int4 model has no DELEGATE node), so
+      upstream's default path is the builtin optimized kernel. The default mode used XNNPACK's fp32 requantization for
+      them (q_conv_int4 output 0: 2 elements one step off) and the qd8 CONV_2D for the hybrid int4 convolution; now
+      `PackedDispatch.UnpackedFilter` keeps the builtin arithmetic: CONV_2D the exact stage, hybrid CONV_2D the builtin
+      hybrid kernel, DEPTHWISE_CONV_2D optimized_integer_ops::DepthwiseConvPerChannel's optimized_ops::Quantize (NEON_2_SSE:
+      vqrdmulh then a half-up rounding shift for the first outC / 8 · 8 channels, MultiplyByQuantizedMultiplier for the
+      rest; `QuantDepthwise.Data.NeonChannels`, per-lane Requantize.Params without the half-away correction in the paired
+      path). Goldens `xnn_q8_i8_dw_int4_*` (dm 1 / 2, 20 / 40 / 6 channels) and q_conv_int4 outputs 0 and 2 now match
+      upstream's default path bit for bit.
+- [ ] Not delegated, builtin optimized arithmetic not reproduced: int8 CONV_2D with int4 filters goes through ruy,
+      whose x86 kernels round the second stage half up (seen on uint8 1x1 convolutions: SRDHM then a round-half-up
+      shift); the port's exact stage rounds it half away (reference_ops), so ties differ by one step.
+- [ ] TRANSPOSE_CONV with float input and int8 filter: the delegate takes it (VisitTransposeConvNode,
+      dynamically_quantized: per-image qdint8 input, qd8-f32-qc8w deconvolution); the port does not support the node at
+      all yet (neither the builtin hybrid kernel nor XNNPACK's).
 - [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue

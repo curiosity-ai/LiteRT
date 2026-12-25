@@ -129,7 +129,7 @@ public static unsafe class ConvKernel
         EnsureEq(filter.Dims[0] % data.Groups, 0);
 
         var bias = hasBias ? GetInput(context, node, 2) : null;
-        if (TryPrepareAsDepthwise(input, filter, bias, output, p, data, !context.CpuBackendContext.ExactRequantization))
+        if (TryPrepareAsDepthwise(input, filter, bias, output, p, data, !context.CpuBackendContext.ExactRequantization && !PackedDispatch.UnpackedFilter))
         {
             data.Padding = PaddingUtil.ComputePaddingHeightWidth(p.StrideHeight, p.StrideWidth, p.DilationHeightFactor,
                 p.DilationWidthFactor, input.Dims[1], input.Dims[2], filter.Dims[1], filter.Dims[2], p.Padding, out int dh, out int dw);
@@ -182,7 +182,8 @@ public static unsafe class ConvKernel
                 return TfLiteStatus.Ok;
             }
             data.Quant ??= new QuantConv.Data();
-            QuantConv.Prepare(input, filter, bias, output, p, data.Groups, data.Quant, !context.CpuBackendContext.ExactRequantization);
+            QuantConv.Prepare(input, filter, bias, output, p, data.Groups, data.Quant,
+                !context.CpuBackendContext.ExactRequantization && !PackedDispatch.UnpackedFilter);
             node.Temporaries = [];
             return TfLiteStatus.Ok;
         }

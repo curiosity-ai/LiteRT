@@ -173,8 +173,10 @@ public static class AddKernel
         if (QuantRange.IsQuantized8(o.Type) || (o.Type == TfLiteType.Int16 && a.Quantization.Type != TfLiteQuantizationType.NoQuantization))
         {
             data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteAddParams)n.BuiltinData!).Activation, ((TfLiteAddParams)n.BuiltinData!).PotScaleInt16);
-            // Port note: default int8 ADD uses XNNPACK's arithmetic (see InterpreterOptions.ExactRequantization).
-            if (o.Type == TfLiteType.Int8 && !c.CpuBackendContext.ExactRequantization) QuantArith.TrySetXnnAdd(data.Quant, a, b, o, sub: false);
+            // Port note: default int8 / uint8 ADD uses XNNPACK's arithmetic (see InterpreterOptions.ExactRequantization).
+            if (o.Type is TfLiteType.Int8 or TfLiteType.UInt8 && a.Type == o.Type && b.Type == o.Type && !c.CpuBackendContext.ExactRequantization &&
+                QuantArith.TrySetXnnAdd(data.Quant, a, b, o, sub: false))
+                XnnActivationRangeQuantized(((TfLiteAddParams)n.BuiltinData!).Activation, o, ref data.Quant.ActMin, ref data.Quant.ActMax);
         }
         return s;
     }
@@ -217,8 +219,10 @@ public static class SubKernel
         if (QuantRange.IsQuantized8(o.Type) || (o.Type == TfLiteType.Int16 && a.Quantization.Type != TfLiteQuantizationType.NoQuantization))
         {
             data.Quant = QuantArith.PrepareAddSub(a, b, o, ((TfLiteSubParams)n.BuiltinData!).Activation, ((TfLiteSubParams)n.BuiltinData!).PotScaleInt16);
-            // Port note: default int8 SUB uses XNNPACK's arithmetic (see InterpreterOptions.ExactRequantization).
-            if (o.Type == TfLiteType.Int8 && !c.CpuBackendContext.ExactRequantization) QuantArith.TrySetXnnAdd(data.Quant, a, b, o, sub: true);
+            // Port note: default int8 / uint8 SUB uses XNNPACK's arithmetic (see InterpreterOptions.ExactRequantization).
+            if (o.Type is TfLiteType.Int8 or TfLiteType.UInt8 && a.Type == o.Type && b.Type == o.Type && !c.CpuBackendContext.ExactRequantization &&
+                QuantArith.TrySetXnnAdd(data.Quant, a, b, o, sub: true))
+                XnnActivationRangeQuantized(((TfLiteSubParams)n.BuiltinData!).Activation, o, ref data.Quant.ActMin, ref data.Quant.ActMax);
         }
         return s;
     }
@@ -261,11 +265,16 @@ public static class MulKernel
         if (QuantRange.IsQuantized8(o.Type) || (o.Type == TfLiteType.Int16 && o.Quantization.Type != TfLiteQuantizationType.NoQuantization))
         {
             data.Quant = QuantArith.PrepareMul(a, b, o, ((TfLiteMulParams)n.BuiltinData!).Activation);
-            // Port note: default int8 MUL requantizes like XNNPACK (see InterpreterOptions.ExactRequantization).
-            if (o.Type == TfLiteType.Int8 && !c.CpuBackendContext.ExactRequantization)
+            // Port note: default int8 / uint8 MUL requantizes like XNNPACK (see InterpreterOptions.ExactRequantization).
+            // uint8: XNNPACK's qu8-vmul, same scheme. The delegate takes MUL only for product-to-output scales in
+            // [2^-16, 2^8) (CheckTensorsInputProductOutputScale).
+            float productScale = a.Params.Scale * b.Params.Scale / o.Params.Scale;
+            if (o.Type is TfLiteType.Int8 or TfLiteType.UInt8 && a.Type == o.Type && b.Type == o.Type && !c.CpuBackendContext.ExactRequantization &&
+                productScale >= 1f / 65536 && productScale < 256f)
             {
                 data.Quant.Fp32 = true;
-                data.Quant.Fp32Scale = a.Params.Scale * b.Params.Scale / o.Params.Scale;
+                data.Quant.Fp32Scale = productScale;
+                XnnActivationRangeQuantized(((TfLiteMulParams)n.BuiltinData!).Activation, o, ref data.Quant.ActMin, ref data.Quant.ActMax);
             }
         }
         return s;

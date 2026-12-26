@@ -56,8 +56,12 @@ public static unsafe partial class TransposeConvKernel
         /// <summary>The integer paths' subconvolutions (TransposeConvSubConv.cs).</summary>
         public SubConvPlan? SubConv;
         public ScratchBuffer SubConvInput;
+        /// <summary>Default mode, delegated float node: XNNPACK's f32 deconvolution (TransposeConvXnnF32.cs).</summary>
+        public bool XnnFloat;
+        public XnnF32Plan? XnnF32;
         public void Dispose()
         {
+            XnnF32?.Dispose();
             SubConv?.Dispose();
             SubConvInput.Free();
             HybridInput.Free();
@@ -136,7 +140,12 @@ public static unsafe partial class TransposeConvKernel
                 d.XnnHybrid = !c.CpuBackendContext.ExactRequantization && XnnTakes((TfLiteTransposeConvParams)n.BuiltinData!, outShape, weights, biasT) &&
                     Array.TrueForAll(wa.ZeroPoint, z => z == 0) && wa.Scale.Length > 0 && Array.TrueForAll(wa.Scale, v => v > 0 && float.IsNormal(v));
             }
-            else output.Type = TfLiteType.Float32;
+            else
+            {
+                output.Type = TfLiteType.Float32;
+                ((OpData)n.UserData!).XnnFloat = !c.CpuBackendContext.ExactRequantization
+                    && XnnTakes((TfLiteTransposeConvParams)n.BuiltinData!, outShape, weights, biasT);
+            }
             return DynamicShape.Prepare(c, output, IsConstantOrPersistentTensor(outShape), () => OutShape(outShape));
         },
         Invoke = (c, n) =>
@@ -169,6 +178,13 @@ public static unsafe partial class TransposeConvKernel
             }
             int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2];
             float* o = (float*)output.Data;
+            if (data.XnnFloat)
+            {
+                CalculateActivationRange(p.Activation, true, out float xmin, out float xmax);
+                TransposeConvXnnF32(c, data, (float*)input.Data, (float*)weights.Data, bias != null ? (float*)bias.Data : null, o,
+                    batches, inH, inW, inC, outH, outW, outC, fh, fw, p, xmin, xmax);
+                return TfLiteStatus.Ok;
+            }
             CalculateActivationRange(p.Activation, out float min, out float max);
             var epi = new ScatterArgs
             {

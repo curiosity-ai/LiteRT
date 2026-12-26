@@ -149,6 +149,21 @@ public static unsafe class ReduceKernel
                 if (NumInputs(n) >= 3 && !c.CpuBackendContext.ExactRequantization && type is ReduceType.Mean or ReduceType.Sum
                     && TryReduceSquaredLastAxis(GetInput(c, n, 2), NumInputs(n) == 4 ? GetInput(c, n, 3) : null, input, output,
                         resolved, type, c.CpuBackendContext)) break;
+                if (type is ReduceType.Mean or ReduceType.Sum or ReduceType.Max or ReduceType.Min && !c.CpuBackendContext.ExactRequantization
+                    && XnnTakesFloat(input, axis, resolved))
+                {
+                    // The XNNPACK delegate takes float SUM / MEAN / REDUCE_MAX / REDUCE_MIN with static int32 axes (VisitReduceNode).
+                    Span<int> dims = stackalloc int[input.Dims.Length];
+                    Span<bool> red = stackalloc bool[input.Dims.Length];
+                    for (int i = 0; i < dims.Length; i++) { dims[i] = input.Dims[i]; red[i] = resolved.Contains(i); }
+                    if (type is ReduceType.Max or ReduceType.Min)
+                        Internal.Optimized.XnnReduce.RunMinMax((float*)input.Data, (float*)output.Data, dims, red, type == ReduceType.Max,
+                            c.CpuBackendContext);
+                    else
+                        Internal.Optimized.XnnReduce.Run((float*)input.Data, (float*)output.Data, dims, red, type == ReduceType.Mean,
+                            c.CpuBackendContext);
+                    break;
+                }
                 if (!TryReduceContiguousFloat(input, output, resolved, type, c.CpuBackendContext)) ReduceGeneric<float, float>(input, output, resolved, type);
                 break;
             case TfLiteType.Int32: Reduce<int, long>(input, output, resolved, type); break;
@@ -161,6 +176,12 @@ public static unsafe class ReduceKernel
         }
         return TfLiteStatus.Ok;
     }
+
+    /// <summary>VisitReduceNode's conditions for a float input: a static int32 axes tensor, 1 to 6 axes (and not the
+    /// single axis 0 of a scalar), rank at most 6 (XNN_MAX_TENSOR_DIMS).</summary>
+    private static bool XnnTakesFloat(TfLiteTensor input, TfLiteTensor axis, List<int> resolved) =>
+        IsConstantTensor(axis) && axis.Type == TfLiteType.Int32 && axis.NumElements is > 0 and <= 6 && input.Dims.Length is > 0 and <= 6
+        && resolved.Count > 0 && input.NumElements > 0;
 
     /// <summary>For each input element (row-major), the flat index of the output it reduces into.</summary>
     private static void OutputIndexStrides(TfLiteTensor input, List<int> axes, Span<long> strides)

@@ -496,7 +496,8 @@ public static unsafe class DequantizeKernel
             }
             output.Type = TfLiteType.Float32;
             // A constant input is dequantized once into a persistent output.
-            if (IsConstantTensor(input)) output.AllocationType = TfLiteAllocationType.ArenaRwPersistent;
+            output.QuasiStatic = IsConstantTensor(input);
+            if (output.QuasiStatic) output.AllocationType = TfLiteAllocationType.ArenaRwPersistent;
             d.FloatDequantizedWeightsInitialized = false;
             return c.ResizeTensor(output, CopyDims(input));
         },

@@ -311,6 +311,16 @@ public unsafe class XnnpackTierKernelsTests
         return x;
     }
 
+    /// <summary>The generator's nan_fill: a quiet NaN (random sign and payload) at every 37th element.</summary>
+    private static void NanFill(float[] x)
+    {
+        for (int i = 0; i < x.Length; i += 37)
+        {
+            uint a = Next(), b = Next();
+            x[i] = BitConverter.UInt32BitsToSingle(((a & 1u) << 31) | 0x7FC00000u | (b & 0xFFFFu));
+        }
+    }
+
     private static int SameOut(int input, int k, int stride, bool same) => same ? (input + stride - 1) / stride : (input - k) / stride + 1;
 
     private static TfLiteFusedActivation Act(int a) => a switch
@@ -422,15 +432,49 @@ public unsafe class XnnpackTierKernelsTests
                     [1, oh, ow, oc], threads);
             }
             case "avgpool":
+            case "maxpool":
             {
-                int h = p[0], wd = p[1], ch = p[2], kk = p[3], st = p[4];
-                bool same = p[5] != 0;
+                bool mx = op == "maxpool";
+                int h = p[0], wd = p[1], ch = p[2], kh = p[3], kw = mx ? p[4] : p[3], st = mx ? p[5] : p[4];
+                bool same = (mx ? p[6] : p[5]) != 0, nan = (mx ? p[8] : p[7]) != 0;
+                int act = mx ? p[7] : p[6];
                 var x = DenFill(h * wd * ch, prof, 0);
-                return RunOp(BuiltinOperator.AveragePool2D, new TfLitePoolParams
+                if (nan) NanFill(x);
+                return RunOp(mx ? BuiltinOperator.MaxPool2D : BuiltinOperator.AveragePool2D, new TfLitePoolParams
                 {
-                    Padding = same ? TfLitePadding.Same : TfLitePadding.Valid, StrideHeight = st, StrideWidth = st, FilterHeight = kk,
-                    FilterWidth = kk, Activation = TfLiteFusedActivation.None,
-                }, [new([1, h, wd, ch], x)], [1, SameOut(h, kk, st, same), SameOut(wd, kk, st, same), ch], threads);
+                    Padding = same ? TfLitePadding.Same : TfLitePadding.Valid, StrideHeight = st, StrideWidth = st, FilterHeight = kh,
+                    FilterWidth = kw, Activation = Act(act),
+                }, [new([1, h, wd, ch], x)], [1, SameOut(h, kh, st, same), SameOut(wd, kw, st, same), ch], threads);
+            }
+            case "fcdyn":
+            {
+                int m = p[0], k = p[1], n = p[2];
+                var x = DenFill(m * k, prof, 0); var w = DenFill(n * k, prof, 1); var b = p[3] != 0 ? DenFill(n, prof, 2) : null;
+                return RunOp(BuiltinOperator.FullyConnected, new TfLiteFullyConnectedParams { Activation = Act(p[4]) },
+                    [new([m, k], x), new([n, k], w), b == null ? null : new([n], b, Const: p[3] == 1)], [m, n], threads);
+            }
+            case "tconv":
+            {
+                int h = p[0], wd = p[1], ch = p[2], oc = p[3], kk = p[4], st = p[5];
+                bool same = p[6] != 0;
+                int oh = same ? h * st : (h - 1) * st + kk, ow = same ? wd * st : (wd - 1) * st + kk;
+                var x = DenFill(h * wd * ch, prof, 0); var f = DenFill(oc * kk * kk * ch, prof, 1); var b = p[8] != 0 ? DenFill(oc, prof, 2) : null;
+                return RunOp(BuiltinOperator.TransposeConv, new TfLiteTransposeConvParams
+                {
+                    Padding = same ? TfLitePadding.Same : TfLitePadding.Valid, StrideHeight = st, StrideWidth = st, Activation = Act(p[7]),
+                }, [new([4], Const: true, I32: [1, oh, ow, oc]), new([oc, kk, kk, ch], f, Const: true), new([1, h, wd, ch], x),
+                    b == null ? null : new([oc], b, Const: true)], [1, oh, ow, oc], threads);
+            }
+            case "rednd":
+            {
+                int[] dims = p.AsSpan(1, 4).ToArray(), odims = (int[])dims.Clone();
+                var axes = new List<int>();
+                for (int i = 0; i < 4; i++) if ((p[5] >> i & 1) != 0) { axes.Add(i); odims[i] = 1; }
+                var x = DenFill(dims.Aggregate(1, (a, b) => a * b), prof, 0);
+                if (p[6] != 0) NanFill(x);
+                var rop = p[0] switch { 0 => BuiltinOperator.Sum, 1 => BuiltinOperator.Mean, 2 => BuiltinOperator.ReduceMax, _ => BuiltinOperator.ReduceMin };
+                return RunOp(rop, new TfLiteReducerParams { KeepDims = true }, [new(dims, x), new([axes.Count], Const: true, I32: axes.ToArray())],
+                    odims, threads);
             }
             case "bin":
             {
@@ -514,8 +558,9 @@ public unsafe class XnnpackTierKernelsTests
     /// Subnormal-rich inputs (subnormal activations / weights / biases, products and sums in the subnormal range, ±0,
     /// ±FLT_MIN) through every default-mode XNNPACK-order float op: bit-exact with XNNPACK's operator for this machine's
     /// tier, which runs with MXCSR FTZ + DAZ (the port sets them too, XnnFpu, on the pool's workers as well: the large
-    /// cases run multithreaded at 4 threads). MAX_POOL_2D is not included (XNNPACK's max tree can give the other zero
-    /// sign when a window's maximum is a zero of either sign).
+    /// cases run multithreaded at 4 threads), including MAX_POOL_2D (XNNPACK's 9-tap max tree picks the sign of a zero
+    /// maximum; NaNs give 0xFFFFFFFF), AVERAGE_POOL_2D with NaNs (the clamp's maxps drops them), 1x1 pools (copies),
+    /// FULLY_CONNECTED with dynamic weights, TRANSPOSE_CONV and SUM / MEAN / REDUCE_MAX / REDUCE_MIN over any axes.
     /// </summary>
     [Theory]
     [InlineData(1)]
@@ -549,7 +594,7 @@ public unsafe class XnnpackTierKernelsTests
             }
             ci++;
         }
-        Assert.Equal(47, ci);
+        Assert.Equal(81, ci);
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 

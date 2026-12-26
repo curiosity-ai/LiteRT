@@ -92,6 +92,9 @@ public sealed unsafe class TfLiteTensor
     public TfLiteAllocationType AllocationType;
     public string? Name;
     public bool IsVariable;
+    /// <summary>The output of a DEQUANTIZE / DENSIFY of a constant: written by its first invoke, fixed afterwards. The
+    /// XNNPACK delegate unpacks such tensors once and treats them as static weights (<c>quasi_static_tensors</c>).</summary>
+    internal bool QuasiStatic;
     public TfLiteSparsity? Sparsity;
     /// <summary>Keeps the owner of MmapRo / custom memory alive.</summary>
     public object? AllocationOwner;

@@ -15,6 +15,8 @@ public static unsafe class FullyConnectedKernel
         /// <summary>Exact mode, float: scratch of <see cref="EigenGemm"/>.</summary>
         public readonly EigenGemm.Workspace EigenScratch = new();
         public bool PackedIsConstant;
+        /// <summary>The runtime weights are quasi-static (<see cref="TfLiteTensor.QuasiStatic"/>) and packed.</summary>
+        public bool QuasiPacked;
         public nint PackedSource;
         public QuantGemmData? Quant;
         public HybridGemmData? Hybrid;
@@ -260,6 +262,7 @@ public static unsafe class FullyConnectedKernel
         else
         {
             data.PackedIsConstant = false;
+            data.QuasiPacked = false;
             data.Packed.EnsureCapacity(numUnits, filter.Dims[1]);
         }
 
@@ -442,26 +445,17 @@ public static unsafe class FullyConnectedKernel
             }
             return TfLiteStatus.Ok;
         }
-        if (!data.PackedIsConstant && m <= 4 && (long)n * k < (1L << 20))
-        {
-            // Port note: runtime weights with a few input rows (e.g. weights from a DEQUANTIZE of fp16 constants)
-            // are multiplied directly instead of being repacked for the GEMM on every invoke.
-            float* w = (float*)filter.Data, x = (float*)input.Data, o = (float*)output.Data;
-            float* bp = bias != null ? (float*)bias.Data : null;
-            for (int i = 0; i < m; i++)
-            {
-                var xr = new ReadOnlySpan<float>(x + (long)i * k, k);
-                for (int j = 0; j < n; j++)
-                {
-                    float v = System.Numerics.Tensors.TensorPrimitives.Dot(new ReadOnlySpan<float>(w + (long)j * k, k), xr);
-                    if (bp != null) v += bp[j];
-                    o[(long)i * n + j] = ActivationFunctionWithMinMax(v, min, max);
-                }
-            }
-            return TfLiteStatus.Ok;
-        }
         if (!data.PackedIsConstant)
-            data.Packed.PackRowMajorNK((float*)filter.Data, n, k, k, XnnGemmKind.FullyConnected);
+        {
+            // Runtime weights run XNNPACK's dynamic FULLY_CONNECTED, which packs them on every run, except the outputs
+            // of a DEQUANTIZE / DENSIFY of constants, which the delegate unpacks once and packs as static weights.
+            if (!filter.QuasiStatic || !data.QuasiPacked || data.PackedSource != (nint)filter.Data)
+            {
+                data.Packed.PackRowMajorNK((float*)filter.Data, n, k, k, XnnGemmKind.FullyConnected);
+                data.QuasiPacked = filter.QuasiStatic;
+                data.PackedSource = (nint)filter.Data;
+            }
+        }
         // Port note: outside exact mode the FMA chains start at the bias like XNNPACK's f32 GEMM (upstream's default CPU
         // path); exact mode adds the bias after the chain like the builtin kernels.
         Gemm.Run(m, n, k, (float*)input.Data, k, data.Packed, (float*)output.Data, n,

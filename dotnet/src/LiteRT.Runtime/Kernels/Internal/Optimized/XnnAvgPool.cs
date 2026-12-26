@@ -125,8 +125,9 @@ public static unsafe class XnnAvgPool
                         acc = acc + (s2345 + s01678);
                     }
                     acc *= vmul;
-                    acc = Vector.Max(acc, vmin);
-                    acc = Vector.Min(acc, vmax);
+                    // maxps(acc, min), minps(·, max): a NaN sum gives min (maxps returns its second operand).
+                    acc = Vector.ConditionalSelect(Vector.GreaterThan(acc, vmin), acc, vmin);
+                    acc = Vector.ConditionalSelect(Vector.LessThan(acc, vmax), acc, vmax);
                     Unsafe.WriteUnaligned(dst + ch, acc);
                 }
                 for (; ch < c; ch++)
@@ -151,8 +152,8 @@ public static unsafe class XnnAvgPool
                     }
                     acc *= mul;
                     // xnn_max_f32 / xnn_min_f32 order: max with min first, then min with max.
-                    acc = MathF.Max(acc, vminS);
-                    acc = MathF.Min(acc, vmaxS);
+                    acc = acc > vminS ? acc : vminS;
+                    acc = acc < vmaxS ? acc : vmaxS;
                     dst[ch] = acc;
                 }
             }

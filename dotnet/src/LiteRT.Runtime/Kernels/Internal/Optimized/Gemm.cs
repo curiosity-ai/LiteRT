@@ -103,7 +103,7 @@ public sealed unsafe class PackedMatrix : IDisposable
 
     /// <summary>dst[c * ldd + r] = src[r * lds + c] for an 8 x 8 block.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Transpose8x8(float* src, int lds, float* dst, int ldd)
+    internal static void Transpose8x8(float* src, int lds, float* dst, int ldd)
     {
         var r0 = Avx.LoadVector256(src); var r1 = Avx.LoadVector256(src + lds);
         var r2 = Avx.LoadVector256(src + 2L * lds); var r3 = Avx.LoadVector256(src + 3L * lds);
@@ -148,6 +148,16 @@ public sealed unsafe class PackedMatrix : IDisposable
             }
         }
     }
+
+    /// <summary>Sizes the matrix for N x K and sets its kind, for a caller that writes the panels itself: panel p at
+    /// <see cref="Data"/> + p · K · <see cref="Gemm.NR"/>, k-row kk at + kk · <see cref="PanelWidth"/>(p), columns beyond N zero.</summary>
+    internal void BeginFill(int n, int k, XnnGemmKind xnn)
+    {
+        EnsureCapacity(n, k);
+        SetXnn(xnn, 0);
+    }
+
+    internal int PanelWidth(int p) => Width(p);
 
     private void SetXnn(XnnGemmKind xnn, int tapChannels)
     {

@@ -24,6 +24,7 @@ public static unsafe class SparseKernels
             output.Type = input.Type;
             output.Name = "Densify_output";
             output.AllocationType = TfLiteAllocationType.ArenaRwPersistent;
+            output.QuasiStatic = true;
             return c.ResizeTensor(output, (int[])input.Dims.Clone());
         },
         Invoke = (c, n) =>

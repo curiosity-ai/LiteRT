@@ -1,5 +1,6 @@
 // MEAN / SUM split across threads (QuantMean.TryEvalRowsParallel for int8, by row ranges;
-// ReduceOps InnerColumns for float, by output column blocks) must give the same bytes as the single-threaded kernels.
+// ReduceOps InnerColumns (exact mode) / XnnReduce (default mode) for float, by output column blocks) must give the same
+// bytes as the single-threaded kernels.
 using System.Runtime.InteropServices;
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
@@ -10,8 +11,9 @@ namespace LiteRT.Tests;
 
 public unsafe class ParallelReduceTests
 {
-    /// <summary>Float reference: each output is the left-to-right sum over the reduced block (then / count).</summary>
-    private static float[] FloatReference(int[] dims, int[] axes, bool sum, int seed)
+    /// <summary>Float reference: each output is the left-to-right sum over the reduced block, then / count (exact mode)
+    /// or, in the default mode, XNNPACK's rdsum: (+0 + x0) + x1 ..., times 1 / count, added to +0.</summary>
+    private static float[] FloatReference(int[] dims, int[] axes, bool sum, int seed, bool exact)
     {
         var rng = new Random(seed);
         long total = 1;
@@ -27,9 +29,9 @@ public unsafe class ParallelReduceTests
         for (long o = 0; o < outer; o++)
             for (long c = 0; c < inner; c++)
             {
-                float a = x[o * red * inner + c];
+                float a = exact ? x[o * red * inner + c] : 0.0f + x[o * red * inner + c];
                 for (long r = 1; r < red; r++) a += x[(o * red + r) * inner + c];
-                y[o * inner + c] = sum ? a : a / red;
+                y[o * inner + c] = exact ? (sum ? a : a / red) : 0.0f + a * (sum ? 1.0f : 1.0f / red);
             }
         return y;
     }
@@ -112,7 +114,7 @@ public unsafe class ParallelReduceTests
                         finally { Runtime.Kernels.Ops.QuantMean.DisableColumnSums = false; }
                     }
                     if (!int8 && dims.Length - 1 > axes.Max())
-                        Assert.Equal(MemoryMarshal.AsBytes(FloatReference(dims, axes, sum, seed).AsSpan()).ToArray(), four);
+                        Assert.Equal(MemoryMarshal.AsBytes(FloatReference(dims, axes, sum, seed, exact).AsSpan()).ToArray(), four);
                 }
     }
 }

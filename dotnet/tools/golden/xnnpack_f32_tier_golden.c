@@ -17,7 +17,9 @@
 //     first layer), DEPTHWISE_CONV_2D (dwconv and the depth-multiplier IGEMM), AVERAGE_POOL_2D, ADD / SUB / MUL / DIV /
 //     MAXIMUM / MINIMUM (incl. the flipped "ropc" broadcast) / SQUARED_DIFFERENCE, PRELU, NEG / SQUARE / FLOOR / CEIL
 //     / ROUND / RELU / RELU6 / RELU_N1_TO_1, MEAN / SUM, dynamically quantized FULLY_CONNECTED (qcint8), BATCH_MATMUL
-//     and SOFTMAX. Cases with more than 400 outputs (or marked, multithreaded in the port) record an FNV-1a hash of
+//     and SOFTMAX; since 2026-12-26 also MAX_POOL_2D (incl. NaNs, multi-pass windows, the separable decomposition, 1x1),
+//     AVERAGE_POOL_2D with NaNs / relu / 1x1, FULLY_CONNECTED with a dynamic filter, TRANSPOSE_CONV (subconvolution and
+//     stride-1 / stride-above-kernel deconvolution) and SUM / MEAN / REDUCE_MAX / REDUCE_MIN over any axes. Cases with more than 400 outputs (or marked, multithreaded in the port) record an FNV-1a hash of
 //     the output bits instead of the outputs.
 // Build XNNPACK X (static, -ffp-contract=off; KleidiAI is ARM-only) and link against it:
 //   cmake -G Ninja -S $X -B $B -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off
@@ -201,6 +203,11 @@ static float* den_fill(int n, int prof, int role) {
   float* x = padded(n); for (int i = 0; i < n; i++) x[i] = den_value(prof, role); return x;
 }
 
+// Quiet NaNs of either sign and a random payload at every 37th element (mirrored by NanFill in the test).
+static void nan_fill(float* x, int n) {
+  for (int i = 0; i < n; i += 37) { const uint32_t a = next(), b = next(); x[i] = from_bits(((a & 1u) << 31) | 0x7FC00000u | (b & 0xFFFFu)); }
+}
+
 // op, profile, params (see den_run), hash (record a hash instead of the outputs).
 struct den_case { const char* op; int prof; int p[9]; int hash; };
 static const struct den_case den_cases[] = {
@@ -213,7 +220,7 @@ static const struct den_case den_cases[] = {
   // dw: h, w, c, mult, k, stride, same, act
   {"dw", 1, {8, 9, 16, 1, 3, 1, 1, 0}}, {"dw", 2, {9, 9, 20, 1, 3, 2, 1, 2}}, {"dw", 1, {6, 7, 5, 2, 3, 1, 0, 0}},
   {"dw", 1, {7, 8, 8, 1, 5, 1, 1, 0}}, {"dw", 2, {20, 20, 32, 1, 3, 1, 1, 0}, 1},
-  // avgpool: h, w, c, k, stride, same
+  // avgpool: h, w, c, k, stride, same, act, nan (NaN every 37th input)
   {"avgpool", 1, {7, 9, 20, 3, 1, 1}}, {"avgpool", 2, {8, 8, 16, 2, 2, 0}},
   // binary: op (0 add, 1 sub, 2 mul, 3 div, 4 sqdiff, 5 max, 6 min), act, rank a, a dims [3], rank b, b dims [3]
   {"bin", 1, {0, 1, 2, 4, 37, 0, 2, 4, 37}}, {"bin", 2, {1, 0, 2, 4, 37, 0, 1, 1, 0}}, {"bin", 1, {2, 0, 1, 1, 0, 0, 2, 4, 37}},
@@ -233,6 +240,24 @@ static const struct den_case den_cases[] = {
   {"bmm", 1, {2, 3, 64, 37, 1}}, {"bmm", 2, {2, 5, 33, 17, 0}}, {"bmm", 1, {1, 16, 32, 64, 0}},
   // softmax: rows, n
   {"softmax", 1, {3, 64}}, {"softmax", 2, {2, 300}},
+  // (2026-12-26) avgpool with relu and NaNs (the decomposed 5x5), a 1x1 pool (the delegate's clamp: a copy)
+  {"avgpool", 1, {6, 6, 21, 5, 1, 1, 1, 1}}, {"avgpool", 1, {5, 6, 7, 1, 1, 1, 0, 0}},
+  // maxpool: h, w, c, kh, kw, stride, same, act, nan (1x1: the delegate's clamp, a copy without an activation)
+  {"maxpool", 1, {7, 9, 20, 3, 3, 1, 1, 0, 0}}, {"maxpool", 2, {8, 8, 16, 2, 2, 2, 0, 0, 0}}, {"maxpool", 1, {9, 9, 24, 4, 4, 1, 1, 1, 0}, 1},
+  {"maxpool", 1, {6, 6, 21, 5, 5, 1, 1, 1, 1}, 1}, {"maxpool", 1, {11, 10, 13, 5, 4, 2, 1, 0, 0}}, {"maxpool", 1, {5, 6, 7, 1, 1, 1, 1, 0, 0}},
+  {"maxpool", 1, {5, 6, 7, 1, 1, 1, 1, 1, 0}}, {"maxpool", 2, {8, 8, 16, 3, 3, 2, 1, 0, 1}},
+  // fcdyn (dynamic filter): m, k, n, bias (0 none, 1 static, 2 dynamic), act
+  {"fcdyn", 1, {1, 64, 16, 1, 0}}, {"fcdyn", 2, {3, 33, 40, 2, 1}}, {"fcdyn", 1, {4, 128, 130, 0, 0}, 1}, {"fcdyn", 1, {2, 7, 5, 1, 0}},
+  {"fcdyn", 2, {9, 40, 17, 1, 0}},
+  // tconv: h, w, c, oc, k, stride, same, act, bias
+  {"tconv", 1, {5, 6, 8, 16, 3, 2, 1, 0, 1}}, {"tconv", 2, {4, 4, 3, 5, 3, 2, 1, 1, 1}}, {"tconv", 1, {4, 6, 5, 9, 2, 2, 0, 0, 0}},
+  {"tconv", 2, {5, 5, 8, 12, 3, 1, 1, 0, 1}}, {"tconv", 1, {4, 4, 6, 4, 2, 3, 0, 0, 1}}, {"tconv", 1, {7, 7, 4, 3, 5, 2, 1, 1, 0}},
+  {"tconv", 2, {24, 24, 16, 8, 3, 1, 1, 0, 1}, 1}, {"tconv", 1, {20, 20, 32, 16, 4, 2, 1, 1, 1}, 1}, {"tconv", 1, {17, 13, 12, 7, 3, 2, 1, 2, 0}, 1},
+  // rednd: op (0 sum, 1 mean, 2 max, 3 min), dims [4], axis mask, nan
+  {"rednd", 1, {0, 2, 5, 6, 7, 6, 0}}, {"rednd", 2, {1, 2, 5, 6, 7, 5, 0}}, {"rednd", 1, {1, 1, 9, 9, 40, 6, 0}},
+  {"rednd", 1, {0, 4, 1, 33, 1, 2, 0}}, {"rednd", 1, {2, 2, 5, 6, 7, 10, 1}}, {"rednd", 2, {3, 2, 5, 6, 7, 1, 0}},
+  {"rednd", 1, {2, 1, 1, 3, 200, 8, 1}}, {"rednd", 1, {3, 1, 2, 3, 130, 10, 0}}, {"rednd", 1, {1, 2, 3, 4, 5, 15, 0}},
+  {"rednd", 2, {0, 1, 3, 20, 70, 2, 0}},
 };
 enum { NDEN = sizeof(den_cases) / sizeof(den_cases[0]) };
 
@@ -245,6 +270,10 @@ static int den_count(const struct den_case* c) {
   if (!strcmp(c->op, "conv")) return same_out(p[0], p[4], p[5], p[6]) * same_out(p[1], p[4], p[5], p[6]) * p[3];
   if (!strcmp(c->op, "dw")) return same_out(p[0], p[4], p[5], p[6]) * same_out(p[1], p[4], p[5], p[6]) * p[2] * p[3];
   if (!strcmp(c->op, "avgpool")) return same_out(p[0], p[3], p[4], p[5]) * same_out(p[1], p[3], p[4], p[5]) * p[2];
+  if (!strcmp(c->op, "maxpool")) return same_out(p[0], p[3], p[5], p[6]) * same_out(p[1], p[4], p[5], p[6]) * p[2];
+  if (!strcmp(c->op, "fcdyn")) return p[0] * p[2];
+  if (!strcmp(c->op, "tconv")) return (p[6] ? p[0] * p[5] : (p[0] - 1) * p[5] + p[4]) * (p[6] ? p[1] * p[5] : (p[1] - 1) * p[5] + p[4]) * p[3];
+  if (!strcmp(c->op, "rednd")) { int n = 1; for (int i = 0; i < 4; i++) n *= (p[5] >> i & 1) ? 1 : p[1 + i]; return n; }
   if (!strcmp(c->op, "bin")) {
     int ra = p[2], rb = p[6], ro = ra > rb ? ra : rb, n = 1;
     for (int i = 0; i < ro; i++) {
@@ -264,7 +293,7 @@ static void den_run(int ci, float* y) {
   const struct den_case* c = &den_cases[ci];
   const int* p = c->p; const int prof = c->prof;
   s = 31337u + 101u * (uint32_t)ci;
-  xnn_subgraph_t sg; if (xnn_create_subgraph(3, 0, &sg)) abort();
+  xnn_subgraph_t sg; if (xnn_create_subgraph(4, 0, &sg)) abort();
   if (!strcmp(c->op, "fc")) {
     int m = p[0], k = p[1], n = p[2];
     float* x = den_fill(m * k, prof, 0); float* w = den_fill(n * k, prof, 1); float* b = p[3] ? den_fill(n, prof, 2) : NULL;
@@ -288,12 +317,58 @@ static void den_run(int ci, float* y) {
     if (e) abort();
     void* ptrs[2] = {x, y}; run_subgraph(sg, 2, ptrs); free(x); free(f); free(b); return;
   }
-  if (!strcmp(c->op, "avgpool")) {
-    int h = p[0], w = p[1], ch = p[2], kk = p[3], st = p[4], same = p[5];
+  if (!strcmp(c->op, "avgpool") || !strcmp(c->op, "maxpool")) {
+    const int mx = !strcmp(c->op, "maxpool");
+    int h = p[0], w = p[1], ch = p[2], kh = p[3], kw = mx ? p[4] : p[3], st = mx ? p[5] : p[4], same = mx ? p[6] : p[5];
+    int act = mx ? p[7] : p[6], nan = mx ? p[8] : p[7];
     float* x = den_fill(h * w * ch, prof, 0);
-    size_t xd[4] = {1, h, w, ch}, od[4] = {1, same_out(h, kk, st, same), same_out(w, kk, st, same), ch};
+    if (nan) nan_fill(x, h * w * ch);
+    size_t xd[4] = {1, h, w, ch}, od[4] = {1, same_out(h, kh, st, same), same_out(w, kw, st, same), ch};
     uint32_t in = IN0(4, xd), out = OUT(4, od, 1);
-    if (xnn_define_average_pooling_2d(sg, 0, 0, 0, 0, kk, kk, st, st, -INFINITY, INFINITY, in, out, same ? XNN_FLAG_TENSORFLOW_SAME_PADDING : 0)) abort();
+    uint32_t fl = same ? XNN_FLAG_TENSORFLOW_SAME_PADDING : 0;
+    enum xnn_status e;
+    if (kh == 1 && kw == 1) {  // VisitMaxPool2DNode / VisitAveragePool2DNode: a clamp
+      union xnn_unary_params up; memset(&up, 0, sizeof up); up.clamp.min = act_lo[act]; up.clamp.max = act_hi[act];
+      e = xnn_define_unary(sg, xnn_unary_clamp, &up, in, out, 0);
+    } else if (mx) e = xnn_define_max_pooling_2d(sg, 0, 0, 0, 0, kh, kw, st, st, 1, 1, act_lo[act], act_hi[act], in, out, fl);
+    else e = xnn_define_average_pooling_2d(sg, 0, 0, 0, 0, kh, kw, st, st, act_lo[act], act_hi[act], in, out, fl);
+    if (e) abort();
+    void* ptrs[2] = {x, y}; run_subgraph(sg, 2, ptrs); free(x); return;
+  }
+  if (!strcmp(c->op, "fcdyn")) {
+    int m = p[0], k = p[1], n = p[2];
+    float* x = den_fill(m * k, prof, 0); float* w = den_fill(n * k, prof, 1); float* b = p[3] ? den_fill(n, prof, 2) : NULL;
+    size_t xd[2] = {m, k}, wd[2] = {n, k}, bd[1] = {n}, od[2] = {m, n};
+    uint32_t in = IN0(2, xd), wid = ext_value(sg, 2, wd, 1, XNN_VALUE_FLAG_EXTERNAL_INPUT);
+    uint32_t bid = p[3] == 1 ? const_value(sg, 1, bd, b) : p[3] == 2 ? ext_value(sg, 1, bd, 2, XNN_VALUE_FLAG_EXTERNAL_INPUT) : XNN_INVALID_VALUE_ID;
+    uint32_t out = OUT(2, od, p[3] == 2 ? 3 : 2);
+    if (xnn_define_fully_connected(sg, act_lo[p[4]], act_hi[p[4]], in, wid, bid, out, 0)) abort();
+    if (p[3] == 2) { void* ptrs[4] = {x, w, b, y}; run_subgraph(sg, 4, ptrs); }
+    else { void* ptrs[3] = {x, w, y}; run_subgraph(sg, 3, ptrs); }
+    free(x); free(w); free(b); return;
+  }
+  if (!strcmp(c->op, "tconv")) {
+    // VisitTransposeConvNode / CalculateTransposeConvPaddings (TF SAME: top = total / 2; VALID: adjustments).
+    int h = p[0], w = p[1], ch = p[2], oc = p[3], kk = p[4], st = p[5], same = p[6], act = p[7];
+    int oh = same ? h * st : (h - 1) * st + kk, ow = same ? w * st : (w - 1) * st + kk;
+    float* x = den_fill(h * w * ch, prof, 0); float* f = den_fill(oc * kk * kk * ch, prof, 1); float* b = p[8] ? den_fill(oc, prof, 2) : NULL;
+    int th = same ? (h - 1) * st + kk - oh : 0, tw = same ? (w - 1) * st + kk - ow : 0;
+    if (th < 0) th = 0;
+    if (tw < 0) tw = 0;
+    int pt = th / 2, pb = th - pt, pl = tw / 2, pr = tw - pl, ah = same ? 0 : (oh - kk) % st, aw = same ? 0 : (ow - kk) % st;
+    size_t xd[4] = {1, h, w, ch}, fd[4] = {oc, kk, kk, ch}, bd[1] = {oc}, od[4] = {1, oh, ow, oc};
+    uint32_t in = IN0(4, xd), out = OUT(4, od, 1), fid = const_value(sg, 4, fd, f), bid = b ? const_value(sg, 1, bd, b) : XNN_INVALID_VALUE_ID;
+    if (xnn_define_deconvolution_2d(sg, pt, pr, pb, pl, ah, aw, kk, kk, st, st, 1, 1, 1, ch, oc, act_lo[act], act_hi[act], in, fid, bid, out, 0)) abort();
+    void* ptrs[2] = {x, y}; run_subgraph(sg, 2, ptrs); free(x); free(f); free(b); return;
+  }
+  if (!strcmp(c->op, "rednd")) {
+    static const enum xnn_reduce_operator ops[] = {xnn_reduce_sum, xnn_reduce_mean, xnn_reduce_max, xnn_reduce_min};
+    size_t xd[4], od[4]; int64_t ax[4]; int na = 0, n = 1;
+    for (int i = 0; i < 4; i++) { xd[i] = p[1 + i]; n *= p[1 + i]; od[i] = (p[5] >> i & 1) ? 1 : p[1 + i]; if (p[5] >> i & 1) ax[na++] = i; }
+    float* x = den_fill(n, prof, 0);
+    if (p[6]) nan_fill(x, n);
+    uint32_t in = IN0(4, xd), out = OUT(4, od, 1);
+    if (xnn_define_static_reduce_v2(sg, ops[p[0]], na, ax, in, out, XNN_FLAG_KEEP_DIMS)) abort();
     void* ptrs[2] = {x, y}; run_subgraph(sg, 2, ptrs); free(x); return;
   }
   if (!strcmp(c->op, "bin")) {

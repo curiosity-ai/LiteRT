@@ -1410,23 +1410,105 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       fastest run): mobilenet_v2 CONV_2D 1.014, DEPTHWISE 0.96-0.99, FC 1.03; transformer FC 1.01, SOFTMAX 1.01, MEAN
       1.07-1.18 (~25 us of ~10 ms), total 1.02. A scope costs ~9 ns. Recomputing every depthwise edge pixel with the
       zero buffer instead cost f_efficientnet_b0 5-8% (DEPTHWISE +28%), hence the -0 check.
-- [ ] MAX_POOL_2D under DAZ: when a window's maximum is zero, XNNPACK's result is the zero its 9-input max tree
-      (`f32-maxpool/maxpool.c.in`: max(max(i0, i1), i8), max(i2, i3), ... with maxps returning the second operand for
-      two zeros, extra passes merging into the output, edge-clamped indirection) picks, which can be -0 where the port
-      (DAZ'd inputs, raster order) gives +0 or the reverse: 52 / 5019 and 21 / 5019 values in the tiny / mixed
-      profiles, all zero signs. Not reproduced.
+- [x] MAX_POOL_2D under DAZ (zero signs of zero maxima): fixed 2026-12-26, see the next entry.
+- [x] XNNPACK's MAX_POOL_2D, the rest of the pooling paths, dynamic-weight FULLY_CONNECTED, float TRANSPOSE_CONV and
+      SUM / MEAN / REDUCE_MAX / REDUCE_MIN over any axes in the default mode (2026-12-26), each checked per x86 tier
+      against the pinned XNNPACK (the single-op harness of the entry above: XNNPACK's subgraph API the way the delegate
+      builds the node, tier emulated, FTZ + DAZ; inputs: normal, tiny and mixed profiles, plus NaN variants), 1 and 4
+      threads on both sides:
+      * MAX_POOL_2D (`XnnMaxPool`, port of `f32-maxpool/maxpool.c.in`, avx_u8 from AVX up, sse2_u4 below, same tree):
+        per output pixel the taps are listed column-major (tap px · KH + py, `xnn_indirection_init_maxpool2d`) with
+        their coordinates clamped into the image (edge pixels repeat, no padding value), consumed 9 per pass:
+        pass 1 max(max(max(i0, i1), i8), max(i2, i3), ...) with unused taps = i0, then maxps(acc, min), minps(acc,
+        max); each later pass maxps(previous output, its tree), minps(·, max) only (the activation's lower bound is
+        applied in pass 1 only); an all-ones mask ORed in when any tap (or the previous output) is unordered, so a
+        window with a NaN gives 0xFFFFFFFF. maxps returns its second operand unless the first is greater, DAZ reads
+        subnormals as zeros. The port ran a raster-order max of the DAZ'd inputs: the zero sign of zero maxima and NaN
+        windows differed. Also from the delegate / subgraph: 1x1 pools are a clamp (`VisitMaxPool2DNode` /
+        `VisitAveragePool2DNode`), which XNNPACK elides to a copy without an activation (the port flushed subnormals
+        and, for average pools, turned -0 into +0 with the builtin sum); max pools are split into a horizontal and a
+        vertical pass like average pools (`decompose_separable_pooling_node` applies to both, now shared); pools whose
+        stride exceeds the window are not delegated (`CheckPoolingParams`): builtin kernels. With MXCSR DAZ available
+        (`XnnFpu`) the vector paths use maxps / minps directly (they flush their operands), and the channel tail is an
+        overlapping vector (a pass is idempotent per lane). AVERAGE_POOL_2D: the clamp is maxps(acc, min), minps(·,
+        max), which drops a NaN sum to min (-inf without an activation); the port used IEEE max / min (Vector.Max
+        propagates NaN).
+      * FULLY_CONNECTED with runtime weights (the delegate's DYNAMIC_FULLY_CONNECTED, which LiteRT-LM sets): XNNPACK
+        packs the weights on every run and runs its f32 GEMM; the port's small-M shortcut (TensorPrimitives.Dot per
+        output, M <= 4) is gone, runtime weights are packed per invoke for the XNNPACK-order GEMM, except tensors
+        that are the output of a DEQUANTIZE / DENSIFY of a constant (`TfLiteTensor.QuasiStatic`; the delegate's
+        `quasi_static_tensors`, unpacked once and packed as static weights), which are packed once.
+      * TRANSPOSE_CONV (float; `TransposeConvXnnF32.cs`, was optimized_ops::TransposeConvV2 in both modes): XNNPACK's
+        deconvolution: is_subconv2d (a stride above 1, neither stride above the kernel) splits the outputs into
+        stride_h · stride_w phases, each output's chain is bias, then for its sub-kernel's taps (ky ≡ (oy + pad_top)
+        mod stride_h ascending, kx likewise) × input channels one FMA (mul + add on AVX / SSE) each, taps outside the
+        image multiplying the zero buffer; otherwise every tap in ky, kx order. Per phase the port builds cache-sized
+        im2col chunks and runs the XNNPACK-order GEMM (`XnnGemmKind.Convolution`: the nr2 4x2c4 kernel on SSE below 8
+        output channels, like `xnn_create_deconvolution2d_nhwc_f32`); with at most 16 output channels the GEMM runs
+        transposed (channels × pixels, rows packed straight from a zero-padded planar copy of the input, the bias a
+        leading k term after a -0 start: the same chains) because a GEMM 8 or 16 outputs wide wastes most of each
+        vector; all (phase, batch, chunk) items in one parallel dispatch.
+      * SUM / MEAN (any axes; `XnnReduce`, was XNNPACK's rsum for the last axis only): XNNPACK normalizes the shape
+        (size-1 dimensions dropped, adjacent reduced / kept dimensions merged, padded to six alternating dimensions);
+        innermost reduced: every output +0, then += rsum(row) · scale for each row of the outer reduced dimensions;
+        otherwise (rdsum 7p7x) each channel +0 + ((((+0 + x0) + x1) ...) · scale) per outer reduced index, scale =
+        1 / count (MEAN; the port divided) or 1. REDUCE_MAX / REDUCE_MIN (the port: TensorPrimitives.Max / Min, IEEE):
+        rmax / rmin avx512f_u64_acc4, avx_u32_acc4, sse_u16_acc4 (four accumulators from the identity ∓inf, merged
+        (0, 1), (2, 3), (0, 2), the tail into every lane, on SSE into lane 0 only, then GCC's _mm512_reduce_max_ps
+        tree or the avx / sse2 movehl tree), rdmax / rdmin 2p2x sequential per channel; maxps / minps semantics, DAZ.
+      Mismatching elements tiny / mixed / normal profile per tier (avx512 / avx2 / avx / sse) before -> after (new
+      harness cases: max / average pools with relu, NaNs, 5x4 and 6x6 windows, 1x1, the 5x5 decomposition; dynamic
+      FC M 1..9 with none / static / dynamic bias; 13 TRANSPOSE_CONV shapes incl. stride 1 and stride 3 > kernel 2,
+      1 .. 32 output channels; 18 reduction shapes × 4 ops): MAX_POOL 393/586/448 of 16398 on every tier (the
+      original four cases 0/52/21) -> 0; AVERAGE_POOL 393/485/427 -> 0; FC dynamic 4461/1324/3523, 4522/1336/3503,
+      4537/815/3232, 3929/590/1915 of 25272 -> 0; TRANSPOSE_CONV 11435/5219/5067, 11435/5219/5067, 11187/4638/3993,
+      11340/4640/4035 of 87432 -> 0 (0 of 305808 with three larger cases); SUM 30/212/33 (sse 33/211/33), MEAN
+      157/322/164 (sse 155/323/164), REDUCE_MAX 0/139/76 (avx2 / avx / sse 0/140/77), REDUCE_MIN 0/147/54 of 2715
+      -> 0. Left: the NaN payload of a SUM / MEAN with two or more NaNs in one output (24 / 12 of 6162 in the NaN
+      variants): it depends on which operand of each add the compilers put first.
+      Golden: 34 more "denormals" cases in `xnnpack_f32_tier_golden.c` (81 in all; hashes for the large ones)
+      run by `SubnormalRichOpsMatchThisTiersXnnpack` at 1 and 4 threads on all four tiers; reverting Pooling.cs,
+      XnnAvgPool.cs, FullyConnected.cs or ReduceOps.cs to the previous commit or turning the XNNPACK TRANSPOSE_CONV
+      off fails 8, 1, 4, 7 and 9 of them. `ParallelReduceTests`' float reference follows the default mode's rdsum
+      formula.
+      Cost (Sapphire Rapids 4 cores @ 2.1 GHz, tools/LiteRT.BenchmarkModel, base and new alternating, 9 rounds, median
+      of the per-run medians, new / base; noise about ±3 %, more on the T=4 runs): T=1 f_nasnet_mobile 0.986,
+      f_resnet50 0.997, f_convnext_tiny 1.005, f_efficientnet_b0 1.016, transformer 1.004, a three-layer
+      TRANSPOSE_CONV decoder (32x32x64 -> 32 / 16 / 8 channels, k3 s2, k4 s2, k3 s1) 0.739; T=4 0.996, 0.992, 0.950,
+      0.995, 1.034, decoder 1.083 (a 7-round run: 0.998; a 9-round run on a quiet host: 1.067, base 780 us steady:
+      the first layer, 32 output channels on the direct path, is ~30 % slower at 4 threads, the im2col traffic; the
+      transposed path is slower still there). MAX_POOL_2D of f_nasnet_mobile 330 -> 210-320 us.
+      Dynamic FC (runtime weights, M <= 4, in-process): 1.6-4.5x faster than the Dot shortcut. One slower case:
+      fp16_weights_cnn's FULLY_CONNECTED (M 1, K 1024, N 10, weights from a DEQUANTIZE) 0.85 -> 1.8 us: XNNPACK's
+      single FMA chain per output over K = 1024 is latency bound (the Dot shortcut used several partial sums).
 - [ ] Platforms without `XnnFpu` (Windows, macOS, ARM, x86 without the mapped code): the kernels run without FTZ /
       DAZ, so subnormal inputs or results can differ from XNNPACK there (XnnUnary, the qd8 / c4 scalar paths and the
-      DAZ emulations of MAXIMUM / MINIMUM / clamp / NEG / ROUND / FLOOR / CEIL / SQUARE / MAX_POOL still match).
+      DAZ emulations of MAXIMUM / MINIMUM / clamp / NEG / ROUND / FLOOR / CEIL / SQUARE / MAX_POOL / REDUCE_MAX /
+      REDUCE_MIN still match; SUM / MEAN and TRANSPOSE_CONV rely on the MXCSR bits).
       Windows x64 could use the same code with the Microsoft x64 ABI (no red zone) or `_controlfp_s(_DN_FLUSH)`; untested.
 - [ ] ELU on the SSE tier: the NaN payload of negative NaN inputs depends on the element's position in XNNPACK too.
       Its `sse2_rr2_lut16_p3_u12` kernel is unrolled 3x and GCC commutes the third stream's addps / mulps differently:
       for x = 0xff800804 elements 8..11 of every 12 give 0x7fd837f0 (the quieted table-derived NaN), the others
       0xffc00804 (x quieted), and the tail loop the latter (checked with the harness); its thread tiles shift that
-      phase. Not reproduced (10,241 of 2^32 inputs in the exhaustive check, NaN payloads only).
+      phase. Not reproduced (10,241 of 2^32 inputs in the exhaustive check, NaN payloads only). Rechecked 2026-12-26:
+      the payload depends on the element's offset within XNNPACK's tile of the unary operator's parallelization (the
+      tile size follows the thread count and block size), so matching it needs that tiling on the port's side, plus a
+      position-dependent select on the SSE ELU path for negative NaNs; left as is.
 - [ ] XNNPACK-order float ops not covered by the FTZ / DAZ work: f16 ops (XnnHalfUnary, HalfOps; f32 arithmetic of
-      f16 values is rarely subnormal), float TRANSPOSE_CONV, MEAN / SUM over non-last axes (not XNNPACK's order), the
-      dynamic-weight small-M FULLY_CONNECTED path (TensorPrimitives.Dot).
+      f16 values is rarely subnormal). (TRANSPOSE_CONV, SUM / MEAN over any axes and the dynamic-weight FC: done
+      2026-12-26.)
+- [ ] Float ops the XNNPACK delegate takes that the default mode still runs as builtin kernels (found 2026-12-26 by
+      comparing the delegate's VisitNode list with the port's routes): RESIZE_BILINEAR (XNNPACK's ibilinear kernels;
+      not checked against the harness yet). And XNNPACK's subgraph fuses a standalone RELU / RELU6 / RELU_N1_TO_1 into
+      its producer (convolution, deconvolution, fully connected, average / max pool: `has_clamp` in subgraph.c) and
+      elides spurious clamps: the fused bounds clamp in the producer's epilogue (maxps(acc, min): a NaN becomes min;
+      a max pool with more than 9 taps applies the lower bound in its first pass only), where the port runs the
+      separate clamp (NaN passes). Only NaNs and zero signs can differ.
+- [ ] Float TRANSPOSE_CONV in the default mode at 4 threads with 17+ output channels: the im2col chunks of the
+      XNNPACK-order path cost ~30 % on the decoder's 32-channel layer against the old TransposeConvV2 GEMM + scatter
+      (T=1 is faster). An indirect GEMM (rows read in place, accumulating across taps) would avoid the copies.
+- [ ] NaN payloads of SUM / MEAN outputs with two or more NaN inputs (x86 addps returns its first operand's NaN; which
+      operand comes first is the compiler's choice in both XNNPACK and the JIT).
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
       visible (BATCH_MATMUL). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs NEON), so this can only match per
       ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA (separate multiply and add), the

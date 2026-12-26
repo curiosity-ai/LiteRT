@@ -2083,9 +2083,9 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 4095 passing (1 skipped: the Arm64-only theory) on each of the AVX-512, AVX2, AVX and SSE tiers
-  (2026-12-26 d); extra goldens (`LITERT_EXTRA_GOLDEN_DIR`, Sapphire Rapids set) 2414 / 2414. Arm64 under qemu:
-  4243 passing, 1 skipped (see "ARM64 under emulation").
+- `dotnet test` → 4097 passing (1 skipped: the Arm64-only theory) on each of the AVX-512, AVX2, AVX and SSE tiers
+  (2026-12-26 e); extra goldens (`LITERT_EXTRA_GOLDEN_DIR`, Sapphire Rapids set) 2414 / 2414. Arm64 under qemu:
+  4300 passing, 0 skipped (see "ARM64 under emulation").
 
 ## ARM64 under emulation (2026-12-26)
 
@@ -2133,14 +2133,41 @@ choices) had never run. They now run under qemu-user on the x86 host.
     configuration), with the FTZ emulation (`XnnUnary.*K.Neon`). The odml.swiglu sigmoid follows.
   - int8 ELU's table: upstream's aarch64 build (clang, contraction on) fuses `y · (1 / s_out) + zp` in
     xnnpack::quantize; `QuantActivations.PopulateXnnLut` now does on Arm64 (the LOGISTIC / TANH tables still match).
-- [ ] Remaining Arm64 differences from upstream's aarch64 XNNPACK path (the port runs the x86 arithmetic there;
-  `GoldenTests.Arm64Gaps` lists the cases): dwconv 25p8c__neonfma_acc2 (5x5 depthwise: two partial chains;
-  `XnnChainOrderTests.Depthwise5x5ChainsMatch` is skipped on Arm64); aarch64 f32 GEMM micro-kernels for some shapes
-  (FC M=17 K=128, M=1 K=200: split K sums); f32 rsum / rsum2 (neon order: MEAN, SUM, the norm lowerings) and SOFTMAX
-  (neonfma_rr1_p5_u16_acc2, neon rmax; also SDPA); qd8 / qb4w dynamically quantized kernels (input quantization and
-  dot-product kernels); qu8 CONV_2D / DEPTHWISE_CONV_2D / MUL requantization (rndnu: ties); f16 kernels
-  (neonfp16arith); no FTZ / DAZ for the kernels that rely on MXCSR on x86 (`XnnFpu` is x64-only; FPCR.FZ would need
-  an arm64 thunk).
+- [x] Arm64 default mode follows upstream's aarch64 path (2026-12-26 e; `GoldenTests.Arm64Gaps` 49 -> 1 case; kernel
+  choice for a Neoverse-N1-class CPU read from XNNPACK's src/configs: cpuinfo sees CPU part 0xd0c under
+  QEMU_CPU=neoverse-n1, i.e. the cortex_a75_prfm f32 GEMMs, neondot qd8 kernels, rndnu qu8 kernels; x86 output hashes
+  of 47 models x 4 tiers unchanged):
+  - SOFTMAX and odml SDPA's softmax: raddstoreexpminusmax neonfma_rr1_p5_u16_acc2 (one-step -ln2 reduction, two
+    accumulators over 16, vaddvq pairwise, the tail's pair then lane 2), neon rmax (`XnnUnary.SoftmaxRow`; 13 cases).
+  - f32 GEMM (`Gemm.Arm64.cs`): FULLY_CONNECTED with xnn_use_nr2(8, 2, N) runs the nr2 config's
+    4x2__asm_aarch64_neonfma_ld128 (four k lanes, faddp (l0 + l1) + (l2 + l3), then one chain over k % 4); batch 1
+    (FC, BATCH_MATMUL, output size 1 convolutions) runs 1x8__asm_aarch64_neonfma_cortex_a75_prfm (even / odd k
+    chains, the even one from the bias); CONV_2D with fewer than 8 output channels per group the nr2 igemm
+    4x2__cortex_a75_prfm (even / odd per tap). The 4x8 / 6x8 kernels are one chain like the shared tiles. SDPA passes
+    XNNPACK's batch (T per head; N · T for MQA's fully connected layers) and skips its direct p·v loop where the
+    order differs (2 FC + 3 SDPA cases).
+  - f32 rsum / rsum2: neon_u16_acc4 with its load_tail_reduce_add (MEAN, SUM, variance, layer / rms norm; 10 cases).
+  - qd8-f32-qc8w (CONV_2D, its FC rewrite, TRANSPOSE_CONV): the 4x16c4__asm_aarch64_neondot_ld128 epilogue
+    acc · (filter_scale · inv_scale) + bias, unfused, wherever XNNPACK picks mr 4 (batch / output pixels > 1; the
+    sub-convolution path picks mr by the batch size), the C 1x16c4 kernels' fma for mr 1 (`Qd8.ArmMr4`; 12 cases).
+    The not-delegated hybrid TRANSPOSE_CONV: upstream's aarch64 build fuses `out += acc * scale * sf` (clang
+    contraction), default mode only (1 case).
+  - qu8 CONV_2D / FULLY_CONNECTED / DEPTHWISE_CONV_2D / MUL: rndnu requantization (vqshl, vqdmulh, vrshl, saturating
+    narrow + zero point; `Requantize.Qu8Scalar`; 5 cases). int8 CONV_2D with int4 filters (builtin, ruy):
+    ruy's kernel_arm64.cc stage (sshl, truncating sqdmulh, srshl; `RuyRequantEpilogue.MultiplyArm64`; 5 cases).
+  - 5x5 (10-25 tap) depthwise: 25p8c__neonfma_acc2, 25 tap slots alternating between two chains (`XnnDepthwise.
+    Acc2Rows`; 1 case; `XnnChainOrderTests.Depthwise5x5ChainsMatch` runs on Arm64 with that order).
+  - `output_xnnpack_arm64_*` also recorded for q_mean_spatial, q_add_mul_mean, q_leaky_relu, q_transpose_conv and
+    q_uint8_ops (its qu8 depthwise differs from x86 by one rounding, which its uint8 -> int16 FC amplifies to 61 LSB);
+    the default-mode golden checks use them on Arm64.
+  - qemu / JIT artefact: `XnnDepthwise.ZeroBuffer` returned null on its first call under arm64 tier-0 code (a plain
+    static read right after the Volatile.Write); it now reads with Volatile.Read.
+- [ ] Remaining Arm64 differences: blockwise int4 FULLY_CONNECTED (`xnn_qb4w_m2_k2048_n96_b128`, the one case in
+  `Arm64Gaps`): upstream's aarch64 wheel is built with KleidiAI, and xnn_subgraph_optimize_packed_lhs turns qb4w FCs
+  into qp8_f32_qb4w (kai_lhs_quant_pack_qai8dxp_f32, kai_matmul_clamp_f32_qai8dxp{1x4,4x4}_qsi4c32p4x4_*_neon_dotprod,
+  1500 lines of asm; KleidiAI 0ec849c4 sources fetched to scratch, not ported). The other 8 qb4w goldens happen to
+  match with the x86 sse arithmetic. f16 kernels (neonfp16arith; no golden exercises them on Arm64); no FTZ / DAZ for
+  the kernels that rely on MXCSR on x86 (`XnnFpu` is x64-only).
 - [ ] Upstream's builtin kernels differ between its aarch64 and x86 builds (33 of 229 integer golden outputs: ruy's
   aarch64 requantization in CONV_2D (int4 filters), int8 LSTM (NEON vs NEON_2_SSE), uint8 -> int16 FULLY_CONNECTED,
   int4 data ops; 308 of 636 float outputs: Eigen / ruy with FMA). Exact mode reproduces the x86 build on every

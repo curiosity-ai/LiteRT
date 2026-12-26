@@ -1,4 +1,4 @@
-// ruy's x86 requantization (RuyRequantEpilogue): the 16-lane AVX-512 path equals the scalar transcription, including
+// ruy's x86 and aarch64 requantization (RuyRequantEpilogue): the 16-lane AVX-512 path equals the scalar transcription, including
 // left shifts that wrap, right shifts up to 31 and the overflow branch of the rounding right shift.
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using Xunit;
@@ -50,8 +50,20 @@ public unsafe class RuyRequantTests
     {
         // -3 · 2^30 / 2^31 = -1.5: both stage 1 roundings give -1; then -1 / 2 = -0.5 rounds up to 0 in ruy, away from
         // zero to -1 in reference_ops' MultiplyByQuantizedMultiplier.
-        Assert.Equal(0, RuyRequantEpilogue.Multiply(-3, 1 << 30, -1));
+        Assert.Equal(0, RuyRequantEpilogue.MultiplyX86(-3, 1 << 30, -1));
         Assert.Equal(-1, LiteRT.Runtime.Kernels.Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(-3, 1 << 30, -1));
-        Assert.Equal(1, RuyRequantEpilogue.Multiply(3, 1 << 30, -1));
+        Assert.Equal(1, RuyRequantEpilogue.MultiplyX86(3, 1 << 30, -1));
+    }
+
+    [Fact]
+    public void Arm64KernelsTruncateTheFirstStage()
+    {
+        // ruy's aarch64 sqdmulh truncates: -3 · 2^30 / 2^31 = -1.5 -> -2, then srshl by 1: (-2 + 1) >> 1 = -1;
+        // 3 · 2^30 / 2^31 = 1.5 -> 1, (1 + 1) >> 1 = 1; 5 · 2^30 / 2^31 = 2.5 -> 2 (x86: 3), shift 0.
+        Assert.Equal(-1, RuyRequantEpilogue.MultiplyArm64(-3, 1 << 30, -1));
+        Assert.Equal(1, RuyRequantEpilogue.MultiplyArm64(3, 1 << 30, -1));
+        Assert.Equal(2, RuyRequantEpilogue.MultiplyArm64(5, 1 << 30, 0));
+        Assert.Equal(3, RuyRequantEpilogue.MultiplyX86(5, 1 << 30, 0));
+        Assert.Equal(int.MaxValue, RuyRequantEpilogue.MultiplyArm64(int.MinValue, int.MinValue, 0));
     }
 }

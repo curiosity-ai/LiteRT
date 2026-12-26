@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -298,10 +299,73 @@ public static unsafe class ReduceKernel
     /// xnn_f32_rsum_ukernel__avx512f_u32_acc2 with AVX-512F, else xnn_f32_rsum_ukernel__avx_u32_acc4. The two agree on
     /// the blocks of 32 but handle the tail differently, so both are reproduced.
     /// x86 CPUs without AVX get xnn_f32_rsum_ukernel__sse2_u16_acc4, reproduced too.
-    /// Port note: XNNPACK's NEON / scalar kernels add in yet other orders; elsewhere the port uses the AVX order.
+    /// On AArch64 xnn_f32_rsum_ukernel__neon_u16_acc4 (<see cref="XnnRsumNeon"/>); elsewhere the AVX order.
     /// </summary>
     internal static float XnnRsum(ReadOnlySpan<float> row) =>
-        Avx512F.IsSupported ? XnnRsumAvx512(row) : Avx.IsSupported || !Sse2.IsSupported ? XnnRsumAvx(row) : XnnRsumSse2(row, square: false);
+        Avx512F.IsSupported ? XnnRsumAvx512(row) : AdvSimd.Arm64.IsSupported ? XnnRsumNeon(row, square: false)
+        : Avx.IsSupported || !Sse2.IsSupported ? XnnRsumAvx(row) : XnnRsumSse2(row, square: false);
+
+    /// <summary>
+    /// aarch64: xnn_f32_rsum_ukernel__neon_u16_acc4 / xnn_f32_rsum2_ukernel__neon_u16_acc4 (rsum2 with
+    /// <paramref name="square"/>: vfmaq(acc, x, x)): four 4-lane accumulators over blocks of 16, up to three more blocks
+    /// of 4 into accumulators 0, 1, 2, then (0 + 2) + (1 + 3); load_tail_reduce_add: lanes (0 + 2, 1 + 3), plus the next
+    /// two elements (squared by a separate multiply) when two or three remain, the pair added, then the last element.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static float XnnRsumNeon(ReadOnlySpan<float> row, bool square)
+    {
+        ref float x = ref MemoryMarshal.GetReference(row);
+        int n = row.Length, i = 0;
+        Vector128<float> a0 = default, a1 = default, a2 = default, a3 = default;
+        if (square)
+        {
+            for (; i + 16 <= n; i += 16)
+            {
+                var t0 = Vector128.LoadUnsafe(ref x, (nuint)i);
+                var t1 = Vector128.LoadUnsafe(ref x, (nuint)(i + 4));
+                var t2 = Vector128.LoadUnsafe(ref x, (nuint)(i + 8));
+                var t3 = Vector128.LoadUnsafe(ref x, (nuint)(i + 12));
+                a0 = Vector128.FusedMultiplyAdd(t0, t0, a0);
+                a1 = Vector128.FusedMultiplyAdd(t1, t1, a1);
+                a2 = Vector128.FusedMultiplyAdd(t2, t2, a2);
+                a3 = Vector128.FusedMultiplyAdd(t3, t3, a3);
+            }
+            if (n - i >= 4) { var t = Vector128.LoadUnsafe(ref x, (nuint)i); a0 = Vector128.FusedMultiplyAdd(t, t, a0); i += 4; }
+            if (n - i >= 4) { var t = Vector128.LoadUnsafe(ref x, (nuint)i); a1 = Vector128.FusedMultiplyAdd(t, t, a1); i += 4; }
+            if (n - i >= 4) { var t = Vector128.LoadUnsafe(ref x, (nuint)i); a2 = Vector128.FusedMultiplyAdd(t, t, a2); i += 4; }
+        }
+        else
+        {
+            for (; i + 16 <= n; i += 16)
+            {
+                a0 += Vector128.LoadUnsafe(ref x, (nuint)i);
+                a1 += Vector128.LoadUnsafe(ref x, (nuint)(i + 4));
+                a2 += Vector128.LoadUnsafe(ref x, (nuint)(i + 8));
+                a3 += Vector128.LoadUnsafe(ref x, (nuint)(i + 12));
+            }
+            if (n - i >= 4) { a0 += Vector128.LoadUnsafe(ref x, (nuint)i); i += 4; }
+            if (n - i >= 4) { a1 += Vector128.LoadUnsafe(ref x, (nuint)i); i += 4; }
+            if (n - i >= 4) { a2 += Vector128.LoadUnsafe(ref x, (nuint)i); i += 4; }
+        }
+        var acc = (a0 + a2) + (a1 + a3);
+        float r0 = acc.GetElement(0) + acc.GetElement(2), r1 = acc.GetElement(1) + acc.GetElement(3);
+        int rem = n - i;
+        if ((rem & 2) != 0)
+        {
+            float t0 = Unsafe.Add(ref x, i), t1 = Unsafe.Add(ref x, i + 1);
+            if (square) { t0 *= t0; t1 *= t1; }
+            r0 += t0;
+            r1 += t1;
+            i += 2;
+        }
+        float r = r0 + r1;
+        if ((rem & 1) != 0)
+        {
+            float t = Unsafe.Add(ref x, i);
+            r += square ? t * t : t;
+        }
+        return r;
+    }
 
     /// <summary>
     /// sse2_u16_acc4 (rsum, or rsum2 with <paramref name="square"/>: acc + x · x, SSE2 has no FMA): four 4-lane
@@ -562,12 +626,11 @@ public static unsafe class ReduceKernel
 
     /// <summary>
     /// XNNPACK's f32 rsum2 (sum of squares) as it selects it on x86: avx512f_u64_acc4 with AVX-512F, else avx_u32_acc4
-    /// with AVX, else sse2_u16_acc4 (<see cref="XnnRsumSse2"/>).
-    /// Port note: XNNPACK's NEON kernel adds in another order; off x86 the port uses the AVX order (no FMA, like
-    /// XNNPACK's avx kernel).
+    /// with AVX, else sse2_u16_acc4 (<see cref="XnnRsumSse2"/>); on AArch64 neon_u16_acc4 (<see cref="XnnRsumNeon"/>).
     /// </summary>
     internal static float XnnRsum2(ReadOnlySpan<float> row) =>
-        Avx512F.IsSupported ? XnnRsum2Avx512(row) : Avx.IsSupported || !Sse2.IsSupported ? XnnRsum2Avx(row) : XnnRsumSse2(row, square: true);
+        Avx512F.IsSupported ? XnnRsum2Avx512(row) : AdvSimd.Arm64.IsSupported ? XnnRsumNeon(row, square: true)
+        : Avx.IsSupported || !Sse2.IsSupported ? XnnRsum2Avx(row) : XnnRsumSse2(row, square: true);
 
     /// <summary>
     /// avx512f_u64_acc4: four 16-lane accumulators of fma(x, x, acc) over blocks of 64, up to three more blocks of 16 into

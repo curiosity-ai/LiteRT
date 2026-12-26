@@ -175,7 +175,7 @@ public sealed unsafe class PackedMatrix : IDisposable
     ~PackedMatrix() => Dispose();
 }
 
-public static unsafe class Gemm
+public static unsafe partial class Gemm
 {
     /// <summary>True when the AVX-512 (Vector512) micro-kernel is used.</summary>
     public static readonly bool Use512 = Simd512.IsSupported;
@@ -204,11 +204,18 @@ public static unsafe class Gemm
     /// <para>With <see cref="PackedMatrix.Xnn"/> set (default mode) the kernels run with XNNPACK's FTZ + DAZ
     /// (<see cref="XnnFpu"/>), and on x86 without AVX the shapes for which XNNPACK picks its nr2 micro-kernel (4x2c4:
     /// four k-lane partial sums per output) run <see cref="XnnC4"/>.</para></summary>
+    /// <para><paramref name="xnnM"/>: the batch size of the XNNPACK operator this GEMM is part of, where it is not
+    /// <paramref name="m"/> (AArch64 picks its 1x8 micro-kernel for batch 1); 0: <paramref name="m"/>.</para>
     public static void Run(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
-        float* bias, float actMin, float actMax, CpuBackendContext? ctx, bool biasFirst = false)
+        float* bias, float actMin, float actMax, CpuBackendContext? ctx, bool biasFirst = false, int xnnM = 0)
     {
         if (m == 0 || n == 0) return;
         biasFirst &= bias != null;
+        if (w.Xnn != XnnGemmKind.None && ArmGemmOrder(w.Xnn, xnnM > 0 ? xnnM : m, n) is var order and not ArmOrder.Chain)
+        {
+            ArmGemm(order, m, n, k, a, lda, w, c, ldc, bias, actMin, actMax);
+            return;
+        }
         if (w.Xnn != XnnGemmKind.None && UsesC4(w.Xnn, n))
         {
             XnnC4(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax);
@@ -507,7 +514,7 @@ public static unsafe class Gemm
         if (m == 0 || n == 0 || batches == 0) return true;
         var w0 = packs[packOf[0]];
         if ((n <= 8 && w0.TailWidth == 8 && Fma.IsSupported) || (n <= 16 && Use512 && w0.TailWidth == 16)) return false;
-        if (w0.Xnn != XnnGemmKind.None && UsesC4(w0.Xnn, n)) return false;
+        if (w0.Xnn != XnnGemmKind.None && (UsesC4(w0.Xnn, n) || ArmGemmOrder(w0.Xnn, m, n) != ArmOrder.Chain)) return false;
         using var ftz = w0.Xnn != XnnGemmKind.None ? XnnFpu.Enter() : default;
         var task = new BatchedTilesTask { A = a, PackOf = packOf, Packs = packs, C = c, CStride = cStride };
         var args = new Args

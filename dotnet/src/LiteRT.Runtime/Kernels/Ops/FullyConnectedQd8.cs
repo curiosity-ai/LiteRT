@@ -12,6 +12,7 @@
 // kept for InterpreterOptions.ExactRequantization = true, like the int8 requantization default.
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 using System.Runtime.InteropServices;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
@@ -155,6 +156,23 @@ internal static unsafe class Qd8
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static float Epilogue(float scaledAcc, float filterScale, float bias) =>
         FusedEpilogue ? MathF.FusedMultiplyAdd(scaledAcc, filterScale, bias) : scaledAcc * filterScale + bias;
+
+    /// <summary>
+    /// The epilogue of one output from its converted accumulator: <see cref="Epilogue(float, float, float)"/> of
+    /// acc · inv_scale, or with <paramref name="armMr4"/> (<see cref="ArmMr4"/>) acc · (filter_scale · inv_scale) + bias.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float Epilogue(float acc, float invScale, float filterScale, float bias, bool armMr4) =>
+        armMr4 ? acc * (filterScale * invScale) + bias : Epilogue(acc * invScale, filterScale, bias);
+
+    /// <summary>
+    /// AArch64 with dot products (src/configs/gemm-config.c, Linux): the qd8-f32-qc8w GEMM / IGEMM micro-kernels for
+    /// mr = 4 are 4x16c4__asm_aarch64_neondot_ld128, whose epilogue multiplies the converted accumulator by
+    /// filter_scale · inv_scale and adds the bias separately; mr = 1 (an operator whose <paramref name="mrRows"/> is 1:
+    /// the batch of a fully connected layer or a sub-convolution, the output pixels of an igemm) runs the C 1x16c4
+    /// neondot kernels, fma(acc · inv_scale, filter_scale, bias) like x86.
+    /// </summary>
+    public static bool ArmMr4(long mrRows) => AdvSimd.Arm64.IsSupported && mrRows != 1;
 
     /// <summary>
     /// xnn_f32_rminmax: min / max of n values (±infinity for n = 0), XNNPACK's x86 kernel of this machine with its
@@ -466,6 +484,8 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
     public float ActMin, ActMax;
     /// <summary>NaN outputs stay NaN (<see cref="FullyConnectedQd8.KeepsNaN"/>); else they become <see cref="ActMin"/>.</summary>
     public bool KeepNaN;
+    /// <summary><see cref="Qd8.ArmMr4"/> of the batch.</summary>
+    public bool ArmMr4;
 
     public readonly bool NeedsRowSums => false;
 
@@ -502,7 +522,7 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
             {
                 int n = n0 + j;
                 int dot = unchecked(ar[j] - RowSums[n] * off);
-                float v = Qd8.Epilogue((float)dot * inv, FilterScales[n], Bias != null ? Bias[n] : 0.0f);
+                float v = Qd8.Epilogue((float)dot, inv, FilterScales[n], Bias != null ? Bias[n] : 0.0f, ArmMr4);
                 res[j] = KeepNaN ? MathF.Min(MathF.Max(v, ActMin), ActMax) : Qd8.ClampEpilogue(v, ActMin, ActMax);
             }
         }
@@ -635,6 +655,7 @@ internal static unsafe class FullyConnectedQd8
             {
                 Result = (float*)output.Data, Ldc = units, InvScales = inv, ZeroPoints = zp, RowSums = rs, FilterScales = fs,
                 Bias = bias != null ? (float*)bias.Data : null, ActMin = actMin, ActMax = actMax, KeepNaN = d.KeepNaN,
+                ArmMr4 = Qd8.ArmMr4(rows),
             };
             GemmInt8.Run(rows, units, d.Gemm.QuantizedInput, w.Kp, w, in epi, c.CpuBackendContext);
         }

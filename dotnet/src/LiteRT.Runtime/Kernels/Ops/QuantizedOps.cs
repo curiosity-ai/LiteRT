@@ -1421,7 +1421,7 @@ internal static unsafe partial class QuantArith
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static byte UInt8XnnScalar(QuantArithParams p, bool mul, int x, int y) => mul
-        ? (byte)Requantize.Fp32Scalar((p.Input1Offset + x) * (p.Input2Offset + y), p.Fp32Scale, p.OutputOffset, p.ActMin, p.ActMax)
+        ? (byte)Requantize.Qu8Scalar((p.Input1Offset + x) * (p.Input2Offset + y), p.Fp32Scale, p.OutputOffset, p.ActMin, p.ActMax)
         : (byte)XnnAddScalar(p, x, y);
 
     private struct UInt8XnnBody : IBroadcastBody2
@@ -1890,7 +1890,7 @@ internal static unsafe class QuantFullyConnected
                 var epi = new UInt8RequantEpilogue
                 {
                     Stage = data.Stage(eb, m, s, ls, rs), RowCoef = data.RowCoef, C = output.Data, Ldc = units,
-                    Int16Output = output.Type == TfLiteType.Int16,
+                    Int16Output = output.Type == TfLiteType.Int16, Qu8 = output.Type == TfLiteType.UInt8,
                     // Exact mode: the reference kernel's double scale (default mode: XNNPACK's fp32 stage, or the
                     // multiplier for int16 output, which the delegate does not take).
                     FloatScale = data.ReferenceUInt8 ? fs : null,
@@ -2003,7 +2003,7 @@ internal static unsafe class QuantConv
                 fixed (int* ls = gd.LeftShift) fixed (int* rs = gd.RightShift)
                 {
                     var stage = gd.Stage(eb, m, s, ls, rs);
-                    var u8epi = new UInt8RequantEpilogue { Stage = stage, RowCoef = gd.RowCoef, C = (byte*)outB, Ldc = outC };
+                    var u8epi = new UInt8RequantEpilogue { Stage = stage, RowCoef = gd.RowCoef, C = (byte*)outB, Ldc = outC, Qu8 = true };
                     var ruyEpi = new RuyRequantEpilogue { Stage = stage, C = outB, Ldc = outC };
                     if (pointwise)
                     {
@@ -2257,7 +2257,7 @@ internal static unsafe partial class QuantDepthwise
                             if (bs != null) v += bs[oc];
                             if (fp32 != null)
                             {
-                                o[oc] = (byte)Requantize.Fp32Scalar(v, fp32[oc], outputOffset, data.ActMin, data.ActMax);
+                                o[oc] = (byte)Requantize.Qu8Scalar(v, fp32[oc], outputOffset, data.ActMin, data.ActMax);
                                 continue;
                             }
                             v = MultiplyByQuantizedMultiplier(v, mult, shift) + outputOffset;
@@ -2285,7 +2285,7 @@ internal static unsafe partial class QuantDepthwise
                                     acc += (fv + filterOffset) * (iv + inputOffset);
                                 }
                             if (bs != null) acc += bs[oc];
-                            if (fp32 != null) acc = Requantize.Fp32Scalar(acc, fp32[oc], outputOffset, data.ActMin, data.ActMax);
+                            if (fp32 != null) acc = Requantize.Qu8Scalar(acc, fp32[oc], outputOffset, data.ActMin, data.ActMax);
                             else
                             {
                                 acc = MultiplyByQuantizedMultiplier(acc, mult, shift) + outputOffset;

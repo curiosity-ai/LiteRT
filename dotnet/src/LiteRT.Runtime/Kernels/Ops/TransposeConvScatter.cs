@@ -44,6 +44,8 @@ public static unsafe partial class TransposeConvKernel
         public int* Mult, Shift;
         /// <summary>Scalar epilogue only (the reference path).</summary>
         public bool ScalarOnly;
+        /// <summary><see cref="ScatterEpilogue.Qd8"/>: <see cref="Qd8.ArmMr4"/> of XNNPACK's deconvolution.</summary>
+        public bool ArmMr4;
 
         public void Run(long start, long end) => Rows(in this, (int)start, (int)end);
     }
@@ -234,12 +236,12 @@ public static unsafe partial class TransposeConvKernel
                     for (long i = 0; i < (long)pixels * outC; i++)
                     {
                         int ch = (int)(i % outC);
-                        float v = Qd8.Epilogue((float)((int*)a.Acc)[p0 * outC + i] * a.Inv, a.Scales[ch], a.FBias != null ? a.FBias[ch] : 0f);
+                        float v = Qd8.Epilogue((float)((int*)a.Acc)[p0 * outC + i], a.Inv, a.Scales[ch], a.FBias != null ? a.FBias[ch] : 0f, a.ArmMr4);
                         ((float*)a.Out)[p0 * outC + i] = MathF.Min(MathF.Max(v, a.Min), a.Max);
                     }
                     break;
                 }
-                Qd8Epilogue((int*)a.Acc + p0 * outC, (float*)a.Out + p0 * outC, pixels, outC, a.Inv, a.Scales, a.FBias, a.Min, a.Max);
+                Qd8Epilogue((int*)a.Acc + p0 * outC, (float*)a.Out + p0 * outC, pixels, outC, a.Inv, a.Scales, a.FBias, a.Min, a.Max, a.ArmMr4);
                 break;
         }
     }

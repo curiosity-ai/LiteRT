@@ -34,6 +34,8 @@ internal unsafe struct Qd8ImageEpilogue : IInt8Epilogue
     public float* FilterScales;
     public float* Bias;
     public float ActMin, ActMax;
+    /// <summary><see cref="Qd8.ArmMr4"/> of the output pixels per image.</summary>
+    public bool ArmMr4;
 
     public readonly bool NeedsRowSums => false;
 
@@ -64,7 +66,7 @@ internal unsafe struct Qd8ImageEpilogue : IInt8Epilogue
             {
                 int n = n0 + j;
                 int dot = unchecked(ar[j] - RowSums[n] * Offset);
-                float v = Qd8.Epilogue((float)dot * InvScale, FilterScales[n], Bias[n]);
+                float v = Qd8.Epilogue((float)dot, InvScale, FilterScales[n], Bias[n], ArmMr4);
                 res[j] = MathF.Min(MathF.Max(v, ActMin), ActMax);
             }
         }
@@ -224,6 +226,7 @@ internal static unsafe class ConvQd8
                         {
                             Result = (float*)output.Data + (long)b * rows * outC, Ldc = outC, InvScale = inv, Offset = zp + 128,
                             RowSums = d.DwZeroSums, FilterScales = fs, Bias = (float*)bias.Data, ActMin = actMin, ActMax = actMax,
+                            ArmMr4 = Qd8.ArmMr4(rows),
                         },
                     };
                     int tasks = Math.Min(ctx.EffectiveNumThreads, outH);
@@ -246,6 +249,7 @@ internal static unsafe class ConvQd8
                         {
                             Result = (float*)output.Data + (long)b * rows * outC + g * cg, Ldc = outC, InvScale = inv, Offset = zp + 128,
                             RowSums = rs, FilterScales = fs + g * cg, Bias = (float*)bias.Data + g * cg, ActMin = actMin, ActMax = actMax,
+                            ArmMr4 = Qd8.ArmMr4(rows),
                         };
                         // The image holds q + 128; padding taps read zp + 128 (XNNPACK's zero buffer of the zero point).
                         var src = new QuantConv.Im2ColA

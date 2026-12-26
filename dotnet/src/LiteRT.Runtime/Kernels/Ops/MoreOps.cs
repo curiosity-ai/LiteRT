@@ -4,6 +4,7 @@
 // matrix_diag,matrix_set_diag,reverse_sequence,segment_sum,unsorted_segment,bucketize}.cc.
 using System.Numerics;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -297,6 +298,10 @@ public static unsafe partial class TransposeConvKernel
                 var epi = new ScatterArgs
                 {
                     Kind = ScatterEpilogue.Qd8, Acc = acc, Out = o + b * outImage, Inv = inv, Scales = sc, FBias = bd, Min = min, Max = max,
+                    // XNNPACK's deconvolution: a sub-convolution (stride > 1, stride <= kernel) picks mr by the batch size,
+                    // the igemm path by the output pixels.
+                    ArmMr4 = Qd8.ArmMr4(Math.Max(p.StrideHeight, p.StrideWidth) > 1 && p.StrideWidth <= fw && p.StrideHeight <= fh
+                        ? batches : (long)outH * outW),
                 };
                 if (ForceReference)
                     TransposeConvInt8Gemm(c, d, (sbyte*)q, w, IsConstantTensor(weights), 1, inH, inW, inC, outH, outW, outC, fh, fw, -zp, p, epi, 0);
@@ -307,6 +312,9 @@ public static unsafe partial class TransposeConvKernel
             return;
         }
         new Span<float>(o, checked((int)(batches * outImage))).Clear();
+        // Default mode on AArch64: upstream's aarch64 build (clang, contraction on) fuses reference_ops::HybridTransposeConv's
+        // `out += acc * scale * scaling_factor` into fma(acc * scale, scaling_factor, out); exact mode keeps the x86 build.
+        bool fuse = AdvSimd.Arm64.IsSupported && !c.CpuBackendContext.ExactRequantization;
         for (int b = 0; b < batches; b++)
         {
             HybridUtil.QuantizeRow(x + (long)b * imageSize, imageSize, q, imageSize, asymmetric: true, out float sf, out int offset);
@@ -326,7 +334,7 @@ public static unsafe partial class TransposeConvKernel
                                 for (int oc = 0; oc < outC; oc++)
                                 {
                                     int a = iv * w[(((long)oc * fh + ky) * fw + kx) * inC + ic];
-                                    dst[oc] += a * scales[oc] * sf;
+                                    dst[oc] = fuse ? MathF.FusedMultiplyAdd(a * scales[oc], sf, dst[oc]) : dst[oc] + a * scales[oc] * sf;
                                 }
                             }
                     }
@@ -342,7 +350,8 @@ public static unsafe partial class TransposeConvKernel
 
     /// <summary>out[p, c] = clamp(fma(float(acc[p, c]) · inv, scale[c], bias[c] or 0)), the qd8-f32-qc8w epilogue (mul + add without AVX2, Qd8.Epilogue).</summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
-    private static void Qd8Epilogue(int* acc, float* o, int pixels, int outC, float inv, float* scale, float* bias, float min, float max)
+    private static void Qd8Epilogue(int* acc, float* o, int pixels, int outC, float inv, float* scale, float* bias, float min, float max,
+        bool armMr4)
     {
         var vinv = Vector512.Create(inv);
         var vmin = Vector512.Create(min);
@@ -362,7 +371,7 @@ public static unsafe partial class TransposeConvKernel
                 }
             for (; ch < outC; ch++)
             {
-                float v = Qd8.Epilogue((float)a[ch] * inv, scale[ch], bias != null ? bias[ch] : 0f);
+                float v = Qd8.Epilogue((float)a[ch], inv, scale[ch], bias != null ? bias[ch] : 0f, armMr4);
                 d[ch] = MathF.Min(MathF.Max(v, min), max);
             }
         }

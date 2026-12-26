@@ -50,10 +50,19 @@ public unsafe class XnnpackTierKernelsTests
             Assert.Equal(U("sq_avx512"), BitConverter.SingleToUInt32Bits(ReduceKernel.XnnRsum2Avx512(x)));
             Assert.Equal(U("sq_avx"), BitConverter.SingleToUInt32Bits(ReduceKernel.XnnRsum2Avx(x)));
             Assert.Equal(U("sq_sse2"), BitConverter.SingleToUInt32Bits(ReduceKernel.XnnRsumSse2(x, square: true)));
-            // The dispatch picks XNNPACK's kernel for this machine (x86: avx512f, else avx, else sse2).
-            string tier = Avx512F.IsSupported ? "avx512" : Avx.IsSupported || !Sse2.IsSupported ? "avx" : "sse2";
-            Assert.Equal(U(tier), BitConverter.SingleToUInt32Bits(ReduceKernel.XnnRsum(x)));
-            Assert.Equal(U("sq_" + tier), BitConverter.SingleToUInt32Bits(ReduceKernel.XnnRsum2(x)));
+            // The dispatch picks XNNPACK's kernel for this machine (x86: avx512f, else avx, else sse2; aarch64: the neon
+            // kernel, checked against upstream's aarch64 outputs by GoldenTests.XnnpackArm64OutputsAreBitExact).
+            if (System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported)
+            {
+                Assert.Equal(ReduceKernel.XnnRsumNeon(x, square: false), ReduceKernel.XnnRsum(x));
+                Assert.Equal(ReduceKernel.XnnRsumNeon(x, square: true), ReduceKernel.XnnRsum2(x));
+            }
+            else
+            {
+                string tier = Avx512F.IsSupported ? "avx512" : Avx.IsSupported || !Sse2.IsSupported ? "avx" : "sse2";
+                Assert.Equal(U(tier), BitConverter.SingleToUInt32Bits(ReduceKernel.XnnRsum(x)));
+                Assert.Equal(U("sq_" + tier), BitConverter.SingleToUInt32Bits(ReduceKernel.XnnRsum2(x)));
+            }
             rows++;
         }
         Assert.Equal(260, rows);

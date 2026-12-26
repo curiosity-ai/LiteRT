@@ -217,6 +217,39 @@ public static class Requantize
         return (int)MathF.Round(f, MidpointRounding.ToEven) + outputOffset;
     }
 
+    /// <summary>
+    /// The uint8 (qu8) requantization of XNNPACK's micro-kernels for this machine: <see cref="Fp32Scalar"/> on x86
+    /// (minmax-fp32 kernels), <see cref="RndnuScalar"/> on AArch64 (qu8 GEMM / IGEMM, DWCONV and VMUL are the
+    /// minmax-rndnu neon kernels there: src/configs/gemm-config.c, dwconv-config.c, binary-elementwise-config.c).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Qu8Scalar(int acc, float scale, int outputOffset, int actMin, int actMax) =>
+        System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported
+            ? RndnuScalar(acc, scale, outputOffset, actMin, actMax)
+            : Fp32Scalar(acc, scale, outputOffset, actMin, actMax);
+
+    /// <summary>
+    /// XNNPACK's rndnu requantization (xnn_init_qu8_conv_minmax_rndnu_neon_params / xnn_init_qu8_mul_minmax_rndnu_neon_params
+    /// and the neon kernels): multiplier = the scale's 24-bit significand &lt;&lt; 7, shift = 126 − exponent split into
+    /// post = max(shift, 1) and pre = shift − post; vqshl(acc, −pre) (saturating left shift), vqdmulh (doubling high half,
+    /// truncated, saturating), vrshl by −post (rounding right shift, half up), vqmovn to int16, vqadd of the zero point,
+    /// vqmovun to uint8, then the clamp.
+    /// </summary>
+    public static int RndnuScalar(int acc, float scale, int outputOffset, int actMin, int actMax)
+    {
+        uint bits = BitConverter.SingleToUInt32Bits(scale);
+        int multiplier = (int)(((bits & 0x007FFFFFu) | 0x00800000u) << 7);
+        int shift = 127 + 31 - 32 - (int)(bits >> 23);
+        int post = Math.Max(shift, 1), pre = shift - post;
+        long a = Math.Clamp((long)acc << -pre, int.MinValue, int.MaxValue);
+        long h = Math.Min((2 * a * multiplier) >> 32, int.MaxValue);
+        long r = (h + (1L << (post - 1))) >> post;
+        int v16 = (int)Math.Clamp(r, short.MinValue, short.MaxValue);
+        v16 = Math.Clamp(v16 + outputOffset, short.MinValue, short.MaxValue);
+        int u8 = Math.Clamp(v16, 0, 255);
+        return Math.Min(Math.Max(u8, actMin), actMax);
+    }
+
     /// <summary>XNNPACK's requantization scale, computed in float: <c>input_scale · filter_scale[c] / output_scale</c>.</summary>
     public static float Fp32Scale(float inputScale, float filterScale, float outputScale) => inputScale * filterScale / outputScale;
 

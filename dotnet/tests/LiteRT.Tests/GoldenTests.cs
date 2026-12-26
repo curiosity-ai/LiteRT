@@ -94,9 +94,11 @@ public class GoldenTests(ITestOutputHelper output)
         // which XNNPACK's avx2 and NEON kernels share; its sse2 / sse41 kernels (x86 without AVX2) multiply and add
         // separately, like the port there (Qd8.Epilogue), so those tiers get the float tolerance. The *_builtin
         // TRANSPOSE_CONV case is not delegated: the builtin hybrid kernel (scalar float multiplies and adds after
-        // NeonAsymmetricQuantizeFloats) matches on every tier.
+        // NeonAsymmetricQuantizeFloats) matches on every x86 tier. On Arm64 the port follows upstream's aarch64 build
+        // (the 4x16c4 asm kernels' unfused epilogue, the fused builtin scatter), which XnnpackArm64OutputsAreBitExact
+        // checks; against the x86 recording the float tolerance applies.
         if (name.StartsWith("xnn_qd8_conv_", StringComparison.Ordinal) || name.StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal))
-            bitExact = Qd8.FusedEpilogue || name.EndsWith("_builtin", StringComparison.Ordinal);
+            bitExact = !System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported && (Qd8.FusedEpilogue || name.EndsWith("_builtin", StringComparison.Ordinal));
         if (System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && name.StartsWith("xnn_f32_", StringComparison.Ordinal)
             && !NeonSameAsX86XnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal)))
             bitExact = false;
@@ -124,7 +126,7 @@ public class GoldenTests(ITestOutputHelper output)
         // On Arm64 against upstream's aarch64 recording where the port follows it (the int8 ELU table differs there:
         // upstream's Arm64 build fuses its quantization into an fma), else against the x86 one.
         string key = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
-                     && Arm64XnnPrefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal)) && !Arm64Gaps.Contains(name)
+                     && HasArm64Recording(name) && !Arm64Gaps.Contains(name)
             ? "output_xnnpack_arm64_" : "output_xnnpack_";
         RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: true, xnnKey: key);
         RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: true, xnnKey: key);
@@ -195,40 +197,23 @@ public class GoldenTests(ITestOutputHelper output)
     /// features).</summary>
     private static readonly string[] Arm64XnnPrefixes = ["xnn_f32_", "xnn_q8_", "xnn_qd8_", "xnn_qb4w_", "avg_pool_xnn_"];
 
-    /// <summary>Cases whose aarch64 micro-kernels (or, for the int4 CONV_2D the delegate does not take, upstream's
-    /// aarch64 builtin kernel) the port does not reproduce; Arm64 runs the x86 arithmetic there (see to-do.md, "ARM64
-    /// under emulation").</summary>
+    /// <summary>Other cases with <c>output_xnnpack_arm64_*</c> (the quantized ones of <see cref="XnnQuantizedCases"/>).</summary>
+    private static readonly string[] Arm64XnnNames = ["q_mean_spatial", "q_add_mul_mean", "q_leaky_relu", "q_transpose_conv", "q_uint8_ops"];
+
+    private static bool HasArm64Recording(string name) =>
+        Arm64XnnPrefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal)) || Arm64XnnNames.Contains(name);
+
+    /// <summary>Cases whose aarch64 micro-kernels the port does not reproduce; Arm64 runs the x86 arithmetic there (see
+    /// to-do.md, "ARM64 under emulation").</summary>
     private static readonly HashSet<string> Arm64Gaps =
     [
-        // dwconv 25p8c__neonfma_acc2 (two partial chains per output).
-        "xnn_f32_dw5x5_same_c24",
-        // aarch64 f32 GEMM micro-kernels whose K loop splits the sums (for these shapes).
-        "xnn_f32_fc_m17_k128_n70", "xnn_f32_fc_m1_k200_n33",
-        // f32 rsum / rsum2 (neon summation order) in MEAN / SUM and the norm lowerings.
-        "xnn_f32_layer_norm_5x768", "xnn_f32_mean_7x1003", "xnn_f32_mean_squared_5x1003", "xnn_f32_mean_squared_7x37",
-        "xnn_f32_sum_squared_3x77", "xnn_f32_variance_no_sub_4x101", "xnn_f32_odml_rms_norm_1x12x896",
-        "xnn_f32_odml_rms_norm_1x8x64", "xnn_f32_odml_rms_norm_2x8x64_weight_1x64", "xnn_f32_odml_rms_norm_3x1003",
-        // SOFTMAX: raddstoreexpminusmax neonfma_rr1_p5_u16_acc2 and the neon rmax (the port keeps the builtin softmax).
-        "xnn_f32_softmax_3x8", "xnn_f32_softmax_4x3x77", "xnn_f32_softmax_5x1003", "xnn_f32_softmax_7x37",
-        "xnn_f32_odml_sdpa_decode_1x1x16x64_g4_s256", "xnn_f32_odml_sdpa_default_scale_1x2x4x128_g1_s17",
-        "xnn_f32_odml_sdpa_full_mask_1x2x4x20_s70", "xnn_f32_odml_sdpa_gqa_batch2_2x3x4x24_g2_s9",
-        "xnn_f32_odml_sdpa_gqa_logit_cap_1x4x6x16_g3_s33", "xnn_f32_odml_sdpa_gqa_prefill_1x7x8x32_g2_s40",
-        "xnn_f32_odml_sdpa_mha_1x1x8x16_s32", "xnn_f32_odml_sdpa_mqa_1x3x4x64_s24", "xnn_f32_odml_sdpa_no_mask_2x5x2x8_s5",
-        // int8 CONV_2D with int4 filters (builtin: ruy's aarch64 kernels requantize differently from its x86 ones).
-        "xnn_q8_i8_conv_int4_1x1_c40_relu", "xnn_q8_i8_conv_int4_3x3_c24", "xnn_q8_i8_conv_int4_pow2_ties",
-        "xnn_q8_i8_conv_int4_pow2_ties_1x1", "xnn_q8_i8_conv_int4_s2_valid_relu6",
-        // uint8 CONV_2D / DEPTHWISE_CONV_2D / MUL: aarch64's qu8 kernels requantize with rndnu (ties differ from fp32).
-        "xnn_q8_u8_conv_1x1", "xnn_q8_u8_dw_5x5_c48", "xnn_q8_u8_mul", "xnn_q8_u8_mul_bcast_relu6", "xnn_q8_u8_mul_rows",
-        // Dynamically quantized FULLY_CONNECTED / CONV_2D / TRANSPOSE_CONV with aarch64's qd8 / qb4w kernels.
-        "xnn_qb4w_m2_k2048_n96_b128", "xnn_qd8_conv_1x1_c1_oc1", "xnn_qd8_conv_1x1_fc_b2_c12_oc20_relu6",
-        "xnn_qd8_conv_1x1_fc_c32_oc40", "xnn_qd8_conv_1x1_s2_c16_oc24", "xnn_qd8_conv_3x3_dil2_same_c8_oc16",
-        "xnn_qd8_conv_3x3_same_c16_oc24", "xnn_qd8_conv_3x3_valid_s2_b2_pertensor", "xnn_qd8_conv_5x5_same_s2_stem_c3_oc32",
-        "xnn_qd8_conv_grouped_g2_3x3_c16_oc24_relu6", "xnn_qd8_tconv_s1_valid_b2_c6_oc5_relu",
-        "xnn_qd8_tconv_s3_same_k2_c20_oc16_builtin", "xnn_qd8_tconv_s3_same_k3_c20_oc16",
+        // Blockwise int4 FULLY_CONNECTED: upstream's aarch64 build runs KleidiAI's qp8 kernels there
+        // (kai_lhs_quant_pack_qai8dxp_f32, kai_matmul_clamp_f32_qai8dxp{1x4,4x4}_qsi4c32p4x4_*_neon_dotprod), not ported.
+        "xnn_qb4w_m2_k2048_n96_b128",
     ];
 
     public static IEnumerable<object[]> XnnArm64Cases() =>
-        Cases().Where(c => Arm64XnnPrefixes.Any(p => ((string)c[0]).StartsWith(p, StringComparison.Ordinal)) && !Arm64Gaps.Contains((string)c[0]));
+        Cases().Where(c => HasArm64Recording((string)c[0]) && !Arm64Gaps.Contains((string)c[0]));
 
     /// <summary>
     /// On Arm64 the default mode matches upstream's aarch64 XNNPACK path bit for bit (its neon / neonfma unary kernels,
@@ -324,9 +309,12 @@ public class GoldenTests(ITestOutputHelper output)
                 // Default mode follows XNNPACK where the delegate takes an op, so it may be as far from the builtin kernels as
                 // upstream's XNNPACK path is (deep int8 models compound one-step differences per op).
                 long builtinTol = BuiltinTolerance.GetValueOrDefault(name, 1);
-                if (io.TryGetValue($"output_xnnpack_{o}", out var xnnRef)) builtinTol = Math.Max(builtinTol, MaxLsbDiff(expected, xnnRef));
+                // On Arm64 against upstream's aarch64 XNNPACK recording where there is one.
+                string xk = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+                            && io.ContainsKey($"output_xnnpack_arm64_{o}") && !Arm64Gaps.Contains(name) ? "output_xnnpack_arm64_" : "output_xnnpack_";
+                if (io.TryGetValue($"{xk}{o}", out var xnnRef)) builtinTol = Math.Max(builtinTol, MaxLsbDiff(expected, xnnRef));
                 CompareWithinLsb(name, o, expected, actual, "builtin kernels", builtinTol);
-                if (io.TryGetValue($"output_xnnpack_{o}", out var xnn))
+                if (io.TryGetValue($"{xk}{o}", out var xnn))
                     CompareWithinLsb(name, o, xnn, actual, "XNNPACK", XnnpackTolerance.GetValueOrDefault(name, 1));
                 continue;
             }

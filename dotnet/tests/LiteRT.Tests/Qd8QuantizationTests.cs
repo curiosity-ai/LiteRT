@@ -159,6 +159,8 @@ public unsafe class Qd8QuantizationTests
                     float s = sc.Length == 1 ? sc[0] : sc[j], t = (float)dot * inv;
                     float fma = MathF.FusedMultiplyAdd(t, s, bs[j]), sep = t * s + bs[j];
                     float expected = MathF.Max(fused ? fma : sep, lo);
+                    // AArch64, batch > 1: the 4x16c4 asm kernel, acc · (s · inv) + bias.
+                    if (Qd8.ArmMr4(m)) expected = MathF.Max((float)dot * (s * inv) + bs[j], lo);
                     if (fma != sep) differFromOtherVariant++;
                     Assert.Equal(BitConverter.SingleToInt32Bits(expected), BitConverter.SingleToInt32Bits(o[r * n + j]));
                 }

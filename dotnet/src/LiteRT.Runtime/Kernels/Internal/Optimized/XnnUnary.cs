@@ -1251,7 +1251,8 @@ public static unsafe class XnnUnary
     /// <summary>True when the default mode can run float SOFTMAX in XNNPACK's arithmetic on this machine:
     /// XNNPACK's raddstoreexpminusmax: avx512f_rr2_p5_u64_acc2 with AVX-512F, avx2_rr2_p5_u32_acc2 with AVX2, else
     /// sse2_rr2_p5_u16_acc2 (also on AVX CPUs without AVX2).</summary>
-    public static bool SoftmaxSupported => Avx512F.IsSupported || (Fma.IsSupported && Avx2.IsSupported) || (Sse2.IsSupported && !Avx2.IsSupported);
+    public static bool SoftmaxSupported => Avx512F.IsSupported || (Fma.IsSupported && Avx2.IsSupported) || (Sse2.IsSupported && !Avx2.IsSupported)
+                                           || AdvSimd.Arm64.IsSupported;
 
     /// <summary>One softmax row (beta = 1) as XNNPACK's f32 softmax operator computes it.</summary>
     public static void SoftmaxRow(float* x, float* y, int n) => SoftmaxRow(x, y, n, false);
@@ -1270,6 +1271,17 @@ public static unsafe class XnnUnary
         // Port note: XNNPACK runs with DAZ, emulated by flushing subnormal inputs; the max pass detects whether the row
         // has any, so rows without them (all real ones) skip the per-element flush.
         float max = RowMax(x, n, out bool subnormalInputs);
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            // aarch64: neonfma_rr1_p5_u16_acc2, then vmulc (FPCR.FZ: every result flushed).
+            float nsum = subnormalInputs ? RaddStoreExpMinusMaxNeon<FtzInputOn>(x, y, n, max) : RaddStoreExpMinusMaxNeon<FtzInputOff>(x, y, n, max);
+            float nscale = 1.0f / nsum;
+            var vns = Vector128.Create(nscale);
+            int j = 0;
+            for (; j <= n - 4; j += 4) Ftz(AdvSimd.Multiply(Vector128.Load(y + j), vns)).Store(y + j);
+            for (; j < n; j++) y[j] = Ftz(y[j] * nscale);
+            return;
+        }
         float sum = subnormalInputs
             ? (Avx512F.IsSupported ? RaddStoreExpMinusMax512<FtzInputOn>(x, y, n, max)
                 : Avx2.IsSupported ? RaddStoreExpMinusMax256<FtzInputOn>(x, y, n, max) : RaddStoreExpMinusMax128<FtzInputOn>(x, y, n, max))
@@ -1434,6 +1446,20 @@ public static unsafe class XnnUnary
             var m128 = Sse.Max(vm.GetLower(), vm.GetUpper());
             for (int k = 0; k < 4; k++) max = Math.Max(max, m128.GetElement(k));
         }
+        else if (n >= 4 && AdvSimd.Arm64.IsSupported)
+        {
+            var vm = Vector128.Create(float.NegativeInfinity);
+            var fmin = Vector128.Create(FltMin);
+            var any = Vector128<float>.Zero;
+            for (; i <= n - 4; i += 4)
+            {
+                var v = Vector128.Load(x + i);
+                vm = AdvSimd.Max(vm, v);
+                any |= Vector128.LessThan(Vector128.Abs(v), fmin) & ~Vector128.Equals(v, Vector128<float>.Zero);
+            }
+            subnormal = any != Vector128<float>.Zero;
+            max = AdvSimd.Arm64.MaxAcross(vm).ToScalar();
+        }
         for (; i < n; i++)
         {
             if (x[i] != 0 && MathF.Abs(x[i]) < FltMin) subnormal = true;
@@ -1461,6 +1487,12 @@ public static unsafe class XnnUnary
             for (; i <= n - 8; i += 8) vm = Avx.Max(vm, Ftz(Vector256.Load(x + i)));
             var m128 = Sse.Max(vm.GetLower(), vm.GetUpper());
             for (int k = 0; k < 4; k++) max = Math.Max(max, m128.GetElement(k));
+        }
+        else if (n >= 4 && AdvSimd.Arm64.IsSupported)
+        {
+            var vm = Vector128.Create(float.NegativeInfinity);
+            for (; i <= n - 4; i += 4) vm = AdvSimd.Max(vm, Ftz(Vector128.Load(x + i)));
+            max = AdvSimd.Arm64.MaxAcross(vm).ToScalar();
         }
         for (; i < n; i++) max = Math.Max(max, Ftz(x[i]));
         return max;
@@ -1680,6 +1712,80 @@ public static unsafe class XnnUnary
         vacc = Sse.Add(vacc, Sse.MoveHighToLow(vacc, vacc));
         vacc = Sse.AddScalar(vacc, Sse.Shuffle(vacc, vacc, 0b10_11_00_01));
         return vacc.ToScalar();
+    }
+
+    /// <summary>neonfma_rr1_p5's exp(x - max) (one-step range reduction with -ln2), FPCR.FZ emulated.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> ExpMinusMaxNeon<TF>(Vector128<float> vi, Vector128<float> vmax) where TF : IFtzInput
+    {
+        var vmagic = Vector128.Create(F(0x4b40007f));
+        var vx = Ftz(AdvSimd.Subtract(TF.On ? Ftz(vi) : vi, vmax));
+        var vlow = AdvSimd.CompareLessThan(vx, Vector128.Create(F(0xc2aeac4f)));
+        // Port note: as in ExpMinusMax512, lanes below the cutoff are computed on x = 0 (no subnormal intermediates).
+        var vxc = AdvSimd.BitwiseClear(vx, vlow);
+        var vn = AdvSimd.FusedMultiplyAdd(vmagic, vxc, Vector128.Create(F(0x3fb8aa3b)));
+        var vs = Vector128.ShiftLeft(vn.AsInt32(), 23).AsSingle();
+        vn = AdvSimd.Subtract(vn, vmagic);
+        var vt = Ftz(AdvSimd.FusedMultiplyAdd(vxc, vn, Vector128.Create(F(0xbf317218))));
+        var vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3d2b9d0d)), Vector128.Create(F(0x3c07cfce)), vt);
+        vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3e2aad40)), vp, vt);
+        vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3efffee3)), vp, vt);
+        vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3f7ffffb)), vp, vt);
+        vt = Ftz(AdvSimd.Multiply(vt, vs));
+        var vf = Ftz(AdvSimd.FusedMultiplyAdd(vs, vp, vt));
+        return AdvSimd.BitwiseClear(vf, vlow);
+    }
+
+    /// <summary>xnn_f32_raddstoreexpminusmax_ukernel__neonfma_rr1_p5_u16_acc2 (aarch64): two accumulators over blocks
+    /// of 16 (summed), blocks of 4 into their sum, vaddvq (pairwise: (0 + 1) + (2 + 3)), then the tail's lanes 0 + 1
+    /// (vaddv) and lane 2 added to the scalar.</summary>
+    private static float RaddStoreExpMinusMaxNeon<TF>(float* x, float* y, int n, float max) where TF : IFtzInput
+    {
+        var vmax = Vector128.Create(max);
+        var vacc0 = Vector128<float>.Zero;
+        var vacc1 = Vector128<float>.Zero;
+        int i = 0;
+        for (; i <= n - 16; i += 16)
+        {
+            var vf0 = ExpMinusMaxNeon<TF>(Vector128.Load(x + i), vmax);
+            var vf1 = ExpMinusMaxNeon<TF>(Vector128.Load(x + i + 4), vmax);
+            var vf2 = ExpMinusMaxNeon<TF>(Vector128.Load(x + i + 8), vmax);
+            var vf3 = ExpMinusMaxNeon<TF>(Vector128.Load(x + i + 12), vmax);
+            vf0.Store(y + i);
+            vf1.Store(y + i + 4);
+            vf2.Store(y + i + 8);
+            vf3.Store(y + i + 12);
+            vacc0 = Ftz(AdvSimd.Add(vacc0, vf0));
+            vacc1 = Ftz(AdvSimd.Add(vacc1, vf1));
+            vacc0 = Ftz(AdvSimd.Add(vacc0, vf2));
+            vacc1 = Ftz(AdvSimd.Add(vacc1, vf3));
+        }
+        var vacc = Ftz(AdvSimd.Add(vacc0, vacc1));
+        for (; i <= n - 4; i += 4)
+        {
+            var vf = ExpMinusMaxNeon<TF>(Vector128.Load(x + i), vmax);
+            vf.Store(y + i);
+            vacc = Ftz(AdvSimd.Add(vacc, vf));
+        }
+        var p = Ftz(AdvSimd.Arm64.AddPairwise(vacc, vacc));
+        float acc = Ftz(p.GetElement(0) + p.GetElement(1));
+        if (i < n)
+        {
+            int rem = n - i;
+            float* buf = stackalloc float[4];
+            Tail(x + i, buf, rem, 4);
+            var vf = ExpMinusMaxNeon<TF>(Vector128.Load(buf), vmax);
+            vf.Store(buf);
+            new Span<float>(buf, rem).CopyTo(new Span<float>(y + i, rem));
+            int k = 0;
+            if ((rem & 2) != 0)
+            {
+                acc = Ftz(acc + Ftz(buf[0] + buf[1]));
+                k = 2;
+            }
+            if ((rem & 1) != 0) acc = Ftz(acc + buf[k]);
+        }
+        return acc;
     }
 }
 

@@ -224,7 +224,9 @@ internal static unsafe partial class OdmlComposites
                 // MQA (one KV head) is two fully connected layers in XNNPACK's lowering (dynamic weights k [S, H] and
                 // v [H, S]), the others batch matrix multiplies: the FC may take the nr2 kernel (x86 without AVX).
                 var kind = _g == 1 ? XnnGemmKind.FullyConnected : XnnGemmKind.BatchMatMul;
-                bool directV = _t <= DirectVRows && !Gemm.UsesC4(kind, _h);
+                // XNNPACK's batch: T rows per head for the batch matrix multiplies, N · T for MQA's fully connected layers.
+                int xnnM = _g == 1 ? _n * _t : _t;
+                bool directV = _t <= DirectVRows && !Gemm.UsesC4(kind, _h) && Gemm.ArmGemmOrder(kind, xnnM, _h) == Gemm.ArmOrder.Chain;
                 long packItems = directV ? groups : 2L * groups;
                 var pack = new PackTask { K = (float*)k.Data, V = (float*)v.Data, KPacks = _kPacks, VPacks = _vPacks, S = _s, G = _g, H = _h, Kind = kind };
                 if (threads > 1 && groups > 1 && (long)groups * _s * _h >= 1 << 15) ctx.ExecuteRanges((int)Math.Min(threads, packItems), packItems, ref pack);
@@ -236,7 +238,7 @@ internal static unsafe partial class OdmlComposites
                 {
                     Qs = qs, V = directV ? (float*)v.Data : null, Mask = HasMask ? (float*)GetInput(c, n, 3).Data : null, Out = (float*)output.Data, Logits = logits,
                     KPacks = _kPacks, VPacks = _vPacks, T = _t, N = _n, G = _g, H = _h, S = _s, Mb = _mb, Mn = _mn, Mt = _mt, Ms = _ms,
-                    HasCap = Cap.HasValue, CapValue = Cap ?? 0f, Heads = heads, Tasks = tasks, Ctx = ctx,
+                    HasCap = Cap.HasValue, CapValue = Cap ?? 0f, Heads = heads, Tasks = tasks, Ctx = ctx, XnnM = xnnM,
                     GemmCtx = tasks == 1 ? ctx : null,
                 };
                 if (tasks > 1) ctx.ExecuteRanges(tasks, tasks, ref task);
@@ -271,7 +273,7 @@ internal static unsafe partial class OdmlComposites
         {
             public float* Qs, V, Mask, Out, Logits;
             public PackedMatrix[] KPacks, VPacks;
-            public int T, N, G, H, S, Heads, Tasks;
+            public int T, N, G, H, S, Heads, Tasks, XnnM;
             public long Mb, Mn, Mt, Ms;
             public float CapValue;
             public bool HasCap;
@@ -296,7 +298,7 @@ internal static unsafe partial class OdmlComposites
                 long bg = bi * G + ni / (nh / G);
                 float inf = float.PositiveInfinity;
                 // logits [T, S] = q'[b, :, n, :] · kᵀ (rows of stride N·H).
-                Gemm.Run(t, s, h, Qs + (bi * t * nh + ni) * h, nh * h, KPacks[bg], l, s, null, -inf, inf, GemmCtx);
+                Gemm.Run(t, s, h, Qs + (bi * t * nh + ni) * h, nh * h, KPacks[bg], l, s, null, -inf, inf, GemmCtx, xnnM: XnnM);
                 for (int ti = 0; ti < t; ti++)
                 {
                     float* lr = l + (long)ti * s;
@@ -322,7 +324,7 @@ internal static unsafe partial class OdmlComposites
                 float* o = Out + (bi * t * nh + ni) * h;
                 if (V == null)
                 {
-                    Gemm.Run(t, h, s, l, s, VPacks[bg], o, nh * h, null, -inf, inf, GemmCtx);
+                    Gemm.Run(t, h, s, l, s, VPacks[bg], o, nh * h, null, -inf, inf, GemmCtx, xnnM: XnnM);
                     return;
                 }
                 long vs = (long)G * h;

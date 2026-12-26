@@ -20,6 +20,7 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 
 namespace LiteRT.Runtime.Kernels.Internal.Optimized;
 
@@ -76,6 +77,11 @@ public static unsafe class XnnDepthwise
         int sh = a.Sh, sw = a.Sw, dh = a.Dh, dw = a.Dw, padH = a.PadH, padW = a.PadW, mult = a.Mult;
         bool colMajor = a.ColumnMajor;
         int taps = fh * fw;
+        if (AdvSimd.Arm64.IsSupported && colMajor && taps > 9)
+        {
+            Acc2Rows(in a, start, end);
+            return;
+        }
         int vl = Vector<float>.Count;
         var vmin = new Vector<float>(a.Min);
         var vmax = new Vector<float>(a.Max);
@@ -617,6 +623,72 @@ public static unsafe class XnnDepthwise
         return z;
     }
 
+    /// <summary>
+    /// AArch64, 10 to 25 taps: xnn_f32_dwconv_minmax_ukernel_25p8c__neonfma_acc2 (src/configs/dwconv-config.c). The 25
+    /// tap slots (column-major taps, then slots past the window that read the zero buffer with zero weights) alternate
+    /// between two chains: p0 = bias + x0·k0 and the even slots (fused), p1 = x1·k1 (a product) and the odd slots
+    /// (fused); then p0 + p1, vmaxq(·, min), vminq(·, max). Padded taps read the zero buffer like XNNPACK's indirection.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Acc2Rows(in Args a, int start, int end)
+    {
+        const int slots = MaxUnipassTaps;
+        float* inData = a.In, f = a.Filter, bias = a.Bias;
+        int inH = a.InH, inW = a.InW, inC = a.InC, fh = a.Fh, outH = a.OutH, outW = a.OutW, outC = a.OutC;
+        int taps = a.Fh * a.Fw;
+        float* zero = ZeroBuffer(Math.Max(inC, outC));
+        float** xp = stackalloc float*[slots];
+        float** wp = stackalloc float*[slots];
+        var vmin = Vector128.Create(a.Min);
+        var vmax = Vector128.Create(a.Max);
+        for (int r = start; r < end; r++)
+        {
+            int b = r / outH, oy = r % outH;
+            float* inB = inData + (long)b * inH * inW * inC;
+            float* outRow = a.Out + ((long)b * outH + oy) * outW * outC;
+            int iy0 = oy * a.Sh - a.PadH;
+            for (int ox = 0; ox < outW; ox++)
+            {
+                int ix0 = ox * a.Sw - a.PadW;
+                for (int t = 0; t < slots; t++)
+                {
+                    if (t >= taps) { xp[t] = zero; wp[t] = zero; continue; }
+                    int kx = t / fh, ky = t % fh;
+                    int iy = iy0 + ky * a.Dh, ix = ix0 + kx * a.Dw;
+                    xp[t] = (uint)iy < (uint)inH && (uint)ix < (uint)inW ? inB + ((long)iy * inW + ix) * inC : zero;
+                    wp[t] = f + (long)(ky * a.Fw + kx) * outC;
+                }
+                float* dst = outRow + (long)ox * outC;
+                int c = 0;
+                for (; c <= outC - 4; c += 4)
+                {
+                    var p0 = bias != null ? Vector128.Load(bias + c) : Vector128<float>.Zero;
+                    p0 = AdvSimd.FusedMultiplyAdd(p0, Vector128.Load(xp[0] + c), Vector128.Load(wp[0] + c));
+                    var p1 = AdvSimd.Multiply(Vector128.Load(xp[1] + c), Vector128.Load(wp[1] + c));
+                    for (int t = 2; t < slots - 1; t += 2)
+                    {
+                        p0 = AdvSimd.FusedMultiplyAdd(p0, Vector128.Load(xp[t] + c), Vector128.Load(wp[t] + c));
+                        p1 = AdvSimd.FusedMultiplyAdd(p1, Vector128.Load(xp[t + 1] + c), Vector128.Load(wp[t + 1] + c));
+                    }
+                    p0 = AdvSimd.FusedMultiplyAdd(p0, Vector128.Load(xp[slots - 1] + c), Vector128.Load(wp[slots - 1] + c));
+                    AdvSimd.Min(AdvSimd.Max(AdvSimd.Add(p0, p1), vmin), vmax).Store(dst + c);
+                }
+                for (; c < outC; c++)
+                {
+                    float p0 = bias != null ? bias[c] : 0f;
+                    p0 = MathF.FusedMultiplyAdd(xp[0][c], wp[0][c], p0);
+                    float p1 = xp[1][c] * wp[1][c];
+                    for (int t = 2; t < slots; t++)
+                    {
+                        if ((t & 1) == 0) p0 = MathF.FusedMultiplyAdd(xp[t][c], wp[t][c], p0);
+                        else p1 = MathF.FusedMultiplyAdd(xp[t][c], wp[t][c], p1);
+                    }
+                    dst[c] = MathF.Min(MathF.Max(p0 + p1, a.Min), a.Max);
+                }
+            }
+        }
+    }
+
     /// <summary>Compile-time switches of the pixel-block kernels (the JIT specializes generic methods over structs).</summary>
     private interface IFlag { static abstract bool On { get; } }
     private struct FlagOn : IFlag { public static bool On => true; }
@@ -644,7 +716,9 @@ public static unsafe class XnnDepthwise
                 Volatile.Write(ref s_zeroPtr, (nint)nz);
                 Volatile.Write(ref s_zeroLength, len);
             }
-            return (float*)s_zeroPtr;
+            // Port note: a plain read of s_zeroPtr here returned the old (null) value under arm64 (qemu, tier-0 code)
+            // right after the Volatile.Write above; Volatile.Read returns the new one.
+            return (float*)Volatile.Read(ref s_zeroPtr);
         }
     }
 

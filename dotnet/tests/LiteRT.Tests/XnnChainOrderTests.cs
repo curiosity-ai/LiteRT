@@ -162,15 +162,17 @@ public unsafe class XnnChainOrderTests
     public void DepthwiseChainsMatch(int h, int w, int c, int k, int stride, TfLitePadding padding) =>
         DepthwiseChains(h, w, c, k, stride, padding);
 
-    /// <summary>5x5 windows (XNNPACK's 25-tap unipass kernel): on x86 one chain like the 3x3 ones. XNNPACK's aarch64
-    /// kernel (25p8c__neonfma_acc2) splits the taps over two accumulators, which the port does not reproduce.</summary>
-    [NotOnArm64Theory("XNNPACK's 25-tap depthwise kernel is 25p8c__neonfma_acc2 (two partial chains), not ported")]
+    /// <summary>5x5 windows (XNNPACK's 25-tap unipass kernel): on x86 one chain like the 3x3 ones; XNNPACK's aarch64
+    /// kernel (25p8c__neonfma_acc2) alternates the 25 tap slots between two chains (the odd one starts with a product)
+    /// and adds them. 4x4 windows (16 taps) take the same kernel with zero slots past the window.</summary>
+    [Theory]
     [InlineData(12, 14, 48, 5, 2, TfLitePadding.Same)]
     [InlineData(11, 13, 24, 5, 1, TfLitePadding.Same)]
+    [InlineData(9, 10, 22, 4, 1, TfLitePadding.Valid)]
     public void Depthwise5x5ChainsMatch(int h, int w, int c, int k, int stride, TfLitePadding padding) =>
-        DepthwiseChains(h, w, c, k, stride, padding);
+        DepthwiseChains(h, w, c, k, stride, padding, acc2: System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported);
 
-    private void DepthwiseChains(int h, int w, int c, int k, int stride, TfLitePadding padding)
+    private void DepthwiseChains(int h, int w, int c, int k, int stride, TfLitePadding padding, bool acc2 = false)
     {
         var rng = new Random(h * 17 + w * 3 + c + stride);
         float* x = (float*)NativeMemory.AlignedAlloc((nuint)(h * w * c * 4), 64);
@@ -187,15 +189,24 @@ public unsafe class XnnChainOrderTests
             for (int ox = 0; ox < ow; ox++)
                 for (int ch = 0; ch < c; ch++)
                 {
-                    float acc = b[ch];
+                    float acc = b[ch], odd = 0f;
+                    int slot = 0;
                     for (int kx = 0; kx < k; kx++)
-                        for (int ky = 0; ky < k; ky++)
+                        for (int ky = 0; ky < k; ky++, slot++)
                         {
                             int iy = oy * stride - pad.Height + ky, ix = ox * stride - pad.Width + kx;
                             float xv = (uint)iy < (uint)h && (uint)ix < (uint)w ? x[(iy * w + ix) * c + ch] : 0f;
                             float wv = f[(ky * k + kx) * c + ch];
-                            acc = fma ? MathF.FusedMultiplyAdd(xv, wv, acc) : xv * wv + acc;
+                            if (!acc2 || slot % 2 == 0) acc = fma ? MathF.FusedMultiplyAdd(xv, wv, acc) : xv * wv + acc;
+                            else odd = slot == 1 ? xv * wv : MathF.FusedMultiplyAdd(xv, wv, odd);
                         }
+                    if (acc2)
+                    {
+                        // Slots past the window (zero weights, zero buffer) add +0; then the two chains.
+                        for (; slot < 25; slot++)
+                            if (slot % 2 == 0) acc = MathF.FusedMultiplyAdd(0f, 0f, acc); else odd = MathF.FusedMultiplyAdd(0f, 0f, odd);
+                        acc += odd;
+                    }
                     // XNNPACK's sse kernels clamp maxps(acc, min) then minps(·, max); the same for finite accumulators.
                     want[(oy * ow + ox) * c + ch] = Clamp(acc, lo, hi);
                 }

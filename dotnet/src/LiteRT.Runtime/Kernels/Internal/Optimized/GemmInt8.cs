@@ -289,6 +289,9 @@ public unsafe struct UInt8RequantEpilogue : IInt8Epilogue
     /// <summary>reference_ops::FullyConnected (uint8): round(acc · (double)s_in · s_w / s_out) instead of the
     /// multiplier, half away from zero; null selects <see cref="Stage"/>.</summary>
     public double* FloatScale;
+    /// <summary>uint8 values of a qu8 operator (CONV_2D / FULLY_CONNECTED): the fp32 stage is
+    /// <see cref="Requantize.Qu8Scalar"/> (rndnu on AArch64); otherwise the int8 bytes of BATCH_MATMUL (qs8, fp32).</summary>
+    public bool Qu8;
 
     public readonly bool NeedsRowSums => true;
 
@@ -374,7 +377,8 @@ public unsafe struct UInt8RequantEpilogue : IInt8Epilogue
             {
                 int n = n0 + j;
                 int v = unchecked(acc[r * 16 + j] + RowCoef * rowSums[r] + st.EffectiveBias[n]);
-                C[(long)(m0 + r) * Ldc + n] = (byte)Requantize.Fp32Scalar(v, st.Scale[n], st.OutputOffset, st.ActMin, st.ActMax);
+                C[(long)(m0 + r) * Ldc + n] = (byte)(Qu8 ? Requantize.Qu8Scalar(v, st.Scale[n], st.OutputOffset, st.ActMin, st.ActMax)
+                    : Requantize.Fp32Scalar(v, st.Scale[n], st.OutputOffset, st.ActMin, st.ActMax));
             }
     }
 }
@@ -394,9 +398,13 @@ public unsafe struct RuyRequantEpilogue : IInt8Epilogue
 
     public readonly bool NeedsRowSums => false;
 
-    /// <summary>One value of ruy's fixed-point multiplier.</summary>
+    /// <summary>One value of ruy's fixed-point multiplier (its aarch64 kernels' on Arm64: <see cref="MultiplyArm64"/>).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int Multiply(int x, int multiplier, int shift)
+    public static int Multiply(int x, int multiplier, int shift) =>
+        System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported ? MultiplyArm64(x, multiplier, shift) : MultiplyX86(x, multiplier, shift);
+
+    /// <summary>ruy's x86 kernels (see the type's summary).</summary>
+    public static int MultiplyX86(int x, int multiplier, int shift)
     {
         int ls = Math.Max(shift, 0), rs = Math.Max(-shift, 0);
         long t = ((long)unchecked(x << ls) * multiplier + (1L << 30)) >> 31;
@@ -406,6 +414,20 @@ public unsafe struct RuyRequantEpilogue : IInt8Epilogue
             t = t > 0x7fffffffL - nudge ? 1L << (31 - rs) : (t + nudge) >> rs;
         }
         return unchecked((int)t);
+    }
+
+    /// <summary>
+    /// ruy's aarch64 kernels (kernel_arm64.cc, the int8 / int16 destination stage): sshl by max(shift, 0) (wrapping),
+    /// sqdmulh by the multiplier (doubling high half, truncated; saturates only for INT32_MIN · INT32_MIN), srshl by
+    /// min(shift, 0) (rounding right shift, half up). The int16 / int8 narrowing and the zero point's saturating add
+    /// that follow give the same values as adding the zero point and clamping.
+    /// </summary>
+    public static int MultiplyArm64(int x, int multiplier, int shift)
+    {
+        int ls = Math.Max(shift, 0), rs = Math.Max(-shift, 0);
+        int a = unchecked(x << ls);
+        long h = a == int.MinValue && multiplier == int.MinValue ? int.MaxValue : (2L * a * multiplier) >> 32;
+        return (int)(rs > 0 ? (h + (1L << (rs - 1))) >> rs : h);
     }
 
     public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)

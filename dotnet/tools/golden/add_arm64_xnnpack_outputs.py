@@ -4,7 +4,7 @@
 Usage (with an aarch64 Python that has ai-edge-litert and numpy, e.g. under qemu-user on x86-64):
     add_arm64_xnnpack_outputs.py <golden_dir> [name_filter]
 
-For every case whose name starts with one of PREFIXES, runs the model with OpResolverType.AUTO (the default CPU path:
+For every case whose name starts with one of PREFIXES (or is one of NAMES), runs the model with OpResolverType.AUTO (the default CPU path:
 the XNNPACK delegate with its aarch64 micro-kernels) on one thread and stores the outputs as output_xnnpack_arm64_<i>
 in its .npz; the other arrays are kept unchanged. Refuses to run on anything but aarch64.
 
@@ -22,6 +22,8 @@ import numpy as np
 from ai_edge_litert import interpreter as litert
 
 PREFIXES = ("xnn_f32_", "xnn_q8_", "xnn_qd8_", "xnn_qb4w_", "avg_pool_xnn_")
+# Quantized cases whose default mode follows XNNPACK (GoldenTests.XnnQuantizedCases).
+NAMES = ("q_mean_spatial", "q_add_mul_mean", "q_leaky_relu", "q_transpose_conv", "q_uint8_ops")
 
 
 def run(model_path, inputs, invokes):
@@ -45,7 +47,7 @@ def main():
     filt = sys.argv[2] if len(sys.argv) > 2 else ""
     for npz_path in sorted(glob.glob(os.path.join(out_dir, "*.npz"))):
         name = os.path.basename(npz_path)[:-4]
-        if not name.startswith(PREFIXES) or filt not in name:
+        if not (name.startswith(PREFIXES) or name in NAMES) or filt not in name:
             continue
         with np.load(npz_path) as z:
             arrays = {k: z[k] for k in z.files}

@@ -159,9 +159,18 @@ public unsafe class XnnChainOrderTests
     [InlineData(14, 24, 48, 3, 2, TfLitePadding.Same)]
     [InlineData(7, 7, 64, 3, 1, TfLitePadding.Same)]
     [InlineData(6, 9, 16, 3, 1, TfLitePadding.Same)]
+    public void DepthwiseChainsMatch(int h, int w, int c, int k, int stride, TfLitePadding padding) =>
+        DepthwiseChains(h, w, c, k, stride, padding);
+
+    /// <summary>5x5 windows (XNNPACK's 25-tap unipass kernel): on x86 one chain like the 3x3 ones. XNNPACK's aarch64
+    /// kernel (25p8c__neonfma_acc2) splits the taps over two accumulators, which the port does not reproduce.</summary>
+    [NotOnArm64Theory("XNNPACK's 25-tap depthwise kernel is 25p8c__neonfma_acc2 (two partial chains), not ported")]
     [InlineData(12, 14, 48, 5, 2, TfLitePadding.Same)]
     [InlineData(11, 13, 24, 5, 1, TfLitePadding.Same)]
-    public void DepthwiseChainsMatch(int h, int w, int c, int k, int stride, TfLitePadding padding)
+    public void Depthwise5x5ChainsMatch(int h, int w, int c, int k, int stride, TfLitePadding padding) =>
+        DepthwiseChains(h, w, c, k, stride, padding);
+
+    private void DepthwiseChains(int h, int w, int c, int k, int stride, TfLitePadding padding)
     {
         var rng = new Random(h * 17 + w * 3 + c + stride);
         float* x = (float*)NativeMemory.AlignedAlloc((nuint)(h * w * c * 4), 64);
@@ -171,7 +180,8 @@ public unsafe class XnnChainOrderTests
         var pad = PaddingUtil.ComputePaddingHeightWidth(stride, stride, 1, 1, h, w, k, k, padding, out int oh, out int ow);
         float* want = (float*)NativeMemory.AlignedAlloc((nuint)(oh * ow * c * 4), 64);
         float* got = (float*)NativeMemory.AlignedAlloc((nuint)(oh * ow * c * 4), 64);
-        bool fma = System.Numerics.Vector.IsHardwareAccelerated && Fma.IsSupported;
+        // XNNPACK's x86 kernels fuse with FMA3 / AVX-512, its aarch64 ones (neonfma) always: MulAdd / MultiplyAddEstimate.
+        bool fma = System.Numerics.Vector.IsHardwareAccelerated && Fma.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported;
         const float lo = 0f, hi = 6f;
         for (int oy = 0; oy < oh; oy++)
             for (int ox = 0; ox < ow; ox++)

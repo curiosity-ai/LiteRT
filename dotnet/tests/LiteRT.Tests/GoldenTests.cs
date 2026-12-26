@@ -115,14 +115,19 @@ public class GoldenTests(ITestOutputHelper output)
     /// Quantized kernels whose default mode is XNNPACK's arithmetic (int8 / uint8 MEAN and SUM, LEAKY_RELU, int8
     /// TRANSPOSE_CONV, uint8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / SUB / MUL, the int8 / uint8 LOGISTIC /
     /// TANH and int8 ELU tables) or, for nodes the delegate rejects (int4-filter depthwise), the builtin optimized kernels'
-    /// match upstream's default CPU path bit for bit (the same integers on every ISA).
+    /// match upstream's default CPU path bit for bit (the same integers on every x86 ISA; on Arm64 the aarch64 recording).
     /// </summary>
     [Theory]
     [MemberData(nameof(XnnQuantizedCases))]
     public void XnnpackQuantizedKernelsAreBitExact(string name)
     {
-        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: true);
-        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: true);
+        // On Arm64 against upstream's aarch64 recording where the port follows it (the int8 ELU table differs there:
+        // upstream's Arm64 build fuses its quantization into an fma), else against the x86 one.
+        string key = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+                     && Arm64XnnPrefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal)) && !Arm64Gaps.Contains(name)
+            ? "output_xnnpack_arm64_" : "output_xnnpack_";
+        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: true, xnnKey: key);
+        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: true, xnnKey: key);
     }
 
     public static IEnumerable<object[]> ExactF32Cases() =>
@@ -177,15 +182,69 @@ public class GoldenTests(ITestOutputHelper output)
         "xnn_f32_odml_sdpa_",
     ];
 
-    /// <summary>xnn_f32_ goldens whose kernel is the same SIMD template on NEON (with FMA) as on x86.</summary>
+    /// <summary>xnn_f32_ goldens whose kernel is the same SIMD template on NEON (with FMA) as on x86. (LEAKY_RELU is
+    /// not: XNNPACK's neon kernel blends on the sign bit like its avx / sse ones, so negative subnormals give -0 there
+    /// and pass through on AVX-512; <see cref="XnnpackArm64OutputsAreBitExact"/> checks it on Arm64.)</summary>
     private static readonly string[] NeonSameAsX86XnnCases =
     [
         "xnn_f32_tanh_", "xnn_f32_gelu_", "xnn_f32_exp_", "xnn_f32_sin_", "xnn_f32_cos_", "xnn_f32_hard_swish_",
-        "xnn_f32_leaky_relu_",
     ];
 
+    /// <summary>Golden families with upstream's aarch64 outputs (<c>output_xnnpack_arm64_*</c>,
+    /// tools/golden/add_arm64_xnnpack_outputs.py: the ai-edge-litert aarch64 wheel's XNNPACK under qemu, Neoverse-N1
+    /// features).</summary>
+    private static readonly string[] Arm64XnnPrefixes = ["xnn_f32_", "xnn_q8_", "xnn_qd8_", "xnn_qb4w_", "avg_pool_xnn_"];
+
+    /// <summary>Cases whose aarch64 micro-kernels (or, for the int4 CONV_2D the delegate does not take, upstream's
+    /// aarch64 builtin kernel) the port does not reproduce; Arm64 runs the x86 arithmetic there (see to-do.md, "ARM64
+    /// under emulation").</summary>
+    private static readonly HashSet<string> Arm64Gaps =
+    [
+        // dwconv 25p8c__neonfma_acc2 (two partial chains per output).
+        "xnn_f32_dw5x5_same_c24",
+        // aarch64 f32 GEMM micro-kernels whose K loop splits the sums (for these shapes).
+        "xnn_f32_fc_m17_k128_n70", "xnn_f32_fc_m1_k200_n33",
+        // f32 rsum / rsum2 (neon summation order) in MEAN / SUM and the norm lowerings.
+        "xnn_f32_layer_norm_5x768", "xnn_f32_mean_7x1003", "xnn_f32_mean_squared_5x1003", "xnn_f32_mean_squared_7x37",
+        "xnn_f32_sum_squared_3x77", "xnn_f32_variance_no_sub_4x101", "xnn_f32_odml_rms_norm_1x12x896",
+        "xnn_f32_odml_rms_norm_1x8x64", "xnn_f32_odml_rms_norm_2x8x64_weight_1x64", "xnn_f32_odml_rms_norm_3x1003",
+        // SOFTMAX: raddstoreexpminusmax neonfma_rr1_p5_u16_acc2 and the neon rmax (the port keeps the builtin softmax).
+        "xnn_f32_softmax_3x8", "xnn_f32_softmax_4x3x77", "xnn_f32_softmax_5x1003", "xnn_f32_softmax_7x37",
+        "xnn_f32_odml_sdpa_decode_1x1x16x64_g4_s256", "xnn_f32_odml_sdpa_default_scale_1x2x4x128_g1_s17",
+        "xnn_f32_odml_sdpa_full_mask_1x2x4x20_s70", "xnn_f32_odml_sdpa_gqa_batch2_2x3x4x24_g2_s9",
+        "xnn_f32_odml_sdpa_gqa_logit_cap_1x4x6x16_g3_s33", "xnn_f32_odml_sdpa_gqa_prefill_1x7x8x32_g2_s40",
+        "xnn_f32_odml_sdpa_mha_1x1x8x16_s32", "xnn_f32_odml_sdpa_mqa_1x3x4x64_s24", "xnn_f32_odml_sdpa_no_mask_2x5x2x8_s5",
+        // int8 CONV_2D with int4 filters (builtin: ruy's aarch64 kernels requantize differently from its x86 ones).
+        "xnn_q8_i8_conv_int4_1x1_c40_relu", "xnn_q8_i8_conv_int4_3x3_c24", "xnn_q8_i8_conv_int4_pow2_ties",
+        "xnn_q8_i8_conv_int4_pow2_ties_1x1", "xnn_q8_i8_conv_int4_s2_valid_relu6",
+        // uint8 CONV_2D / DEPTHWISE_CONV_2D / MUL: aarch64's qu8 kernels requantize with rndnu (ties differ from fp32).
+        "xnn_q8_u8_conv_1x1", "xnn_q8_u8_dw_5x5_c48", "xnn_q8_u8_mul", "xnn_q8_u8_mul_bcast_relu6", "xnn_q8_u8_mul_rows",
+        // Dynamically quantized FULLY_CONNECTED / CONV_2D / TRANSPOSE_CONV with aarch64's qd8 / qb4w kernels.
+        "xnn_qb4w_m2_k2048_n96_b128", "xnn_qd8_conv_1x1_c1_oc1", "xnn_qd8_conv_1x1_fc_b2_c12_oc20_relu6",
+        "xnn_qd8_conv_1x1_fc_c32_oc40", "xnn_qd8_conv_1x1_s2_c16_oc24", "xnn_qd8_conv_3x3_dil2_same_c8_oc16",
+        "xnn_qd8_conv_3x3_same_c16_oc24", "xnn_qd8_conv_3x3_valid_s2_b2_pertensor", "xnn_qd8_conv_5x5_same_s2_stem_c3_oc32",
+        "xnn_qd8_conv_grouped_g2_3x3_c16_oc24_relu6", "xnn_qd8_tconv_s1_valid_b2_c6_oc5_relu",
+        "xnn_qd8_tconv_s3_same_k2_c20_oc16_builtin", "xnn_qd8_tconv_s3_same_k3_c20_oc16",
+    ];
+
+    public static IEnumerable<object[]> XnnArm64Cases() =>
+        Cases().Where(c => Arm64XnnPrefixes.Any(p => ((string)c[0]).StartsWith(p, StringComparison.Ordinal)) && !Arm64Gaps.Contains((string)c[0]));
+
+    /// <summary>
+    /// On Arm64 the default mode matches upstream's aarch64 XNNPACK path bit for bit (its neon / neonfma unary kernels,
+    /// the FMA chains of the float GEMMs and depthwise convolutions, the int8 kernels and LUTs), except for
+    /// <see cref="Arm64Gaps"/>.
+    /// </summary>
+    [Arm64OnlyTheory("the expected values are upstream's aarch64 outputs")]
+    [MemberData(nameof(XnnArm64Cases))]
+    public void XnnpackArm64OutputsAreBitExact(string name)
+    {
+        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: true, xnnKey: "output_xnnpack_arm64_");
+        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: true, xnnKey: "output_xnnpack_arm64_");
+    }
+
     private unsafe void RunCase(string name, int numThreads, bool exact = true, bool againstXnnpack = false,
-        bool bitExact = false, bool xnnSlack = false)
+        bool bitExact = false, bool xnnSlack = false, string xnnKey = "output_xnnpack_")
     {
         var io = Npz.Load(CasePath(name, ".npz"));
         using var model = FlatBufferModel.BuildFromFile(CasePath(name, ".tflite"));
@@ -229,7 +288,7 @@ public class GoldenTests(ITestOutputHelper output)
             Assert.Equal(expected.Shape, actual.Dims);
             if (againstXnnpack)
             {
-                var want = io[$"output_xnnpack_{o}"];
+                var want = io[$"{xnnKey}{o}"];
                 if (bitExact)
                 {
                     var got = actual.AsBytes().ToArray();

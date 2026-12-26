@@ -28,7 +28,12 @@ public sealed class XnnFloat16OpsTests
             var expected = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(io[$"output_xnnpack_{i}"].Data).ToArray();
             var actual = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(it.OutputTensor(i).AsBytes()).ToArray();
             for (int k = 0; k < expected.Length; k++)
-                Assert.True(expected[k] == actual[k], $"output {i} [{k}]: 0x{actual[k]:x4} vs 0x{expected[k]:x4}");
+            {
+                // A NaN that the operation generates (0 / 0, inf - inf) is the CPU's default NaN: negative on x86 (the
+                // recording host), positive on Arm64 (where XNNPACK gives the same).
+                bool armDefaultNaN = System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && expected[k] == 0xfe00 && actual[k] == 0x7e00;
+                Assert.True(expected[k] == actual[k] || armDefaultNaN, $"output {i} [{k}]: 0x{actual[k]:x4} vs 0x{expected[k]:x4}");
+            }
         }
     }
 

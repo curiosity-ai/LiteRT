@@ -2926,6 +2926,9 @@ internal static unsafe class QuantActivations
     /// XNNPACK's table for an int8 / uint8 unary op without a quantized micro-kernel (init_lut_op_with_config: the
     /// reference kernel unary_ukernel_quantized run on all 256 values): x = ((float)q − zp_in) · s_in, y = f(x),
     /// out = round_float_to_int(y · (1 / s_out) + zp_out) (nearbyint, NaN → 0, saturated).
+    /// Port note: upstream's Arm64 builds (clang, floating-point contraction on) fuse y · (1 / s_out) + zp_out into one
+    /// fma in xnnpack::quantize; x86-64 builds without FMA cannot. The port does the same per architecture (checked on
+    /// Arm64 against upstream's aarch64 wheel: xnn_q8_i8_elu).
     /// </summary>
     public static byte[] PopulateXnnLut(TfLiteTensor input, TfLiteTensor output, Func<float, float> f)
     {
@@ -2937,8 +2940,8 @@ internal static unsafe class QuantActivations
         for (int q = minval; q <= maxval; q++)
         {
             float x = ((float)q - inZp) * inScale;
-            float v = f(x) * invOutScale;
-            v += outZp;
+            float v = System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported ? MathF.FusedMultiplyAdd(f(x), invOutScale, outZp)
+                : f(x) * invOutScale + outZp;
             v = float.IsNaN(v) ? 0f : MathF.Round(v, MidpointRounding.ToEven);
             int r = (int)MathF.Min(MathF.Max(v, minval), maxval);
             lut[(byte)q] = i8 ? (byte)(sbyte)r : (byte)r;

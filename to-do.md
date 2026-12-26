@@ -100,7 +100,8 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
       (`DOTNET_EnableAVX512=0`) and SSE (`DOTNET_EnableAVX2=0`) tiers. 1-thread min latency (ms),
       AVX-512 / AVX2 / SSE: mobilenet_v2 5.7/14.1/29.2, transformer 8.9/10.5/38.3,
       efficientnet_b0 3.5/5.9/12.5, mobilenet_v2_int8 4.2/16.8/77.1
-- [ ] uint8 / int16×int8 GEMM; AdvSimd SDOT (`Dp`) int8 tile (needs ARM hardware to validate)
+- [ ] uint8 / int16×int8 GEMM; AdvSimd SDOT (`Dp`) int8 tile (correctness can be checked under qemu, see "ARM64 under
+      emulation"; its speed needs ARM hardware)
 - [ ] Faster SSE-tier int8 (pmaddubsw-style tile) — SSE tier is a compatibility fallback only
 - [x] Hybrid (float activations × int8 weights) GEMM (`HybridEpilogue` on `GemmInt8`) + quantize helpers
 - [x] Float16 / BFloat16 conversion helpers (`HalfUtil`: RNE float <-> half / bfloat16, Eigen's NaN handling)
@@ -1261,8 +1262,9 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       AVX-512 variant computes the same lanes (tanh, gelu, exp, sin, cos, hard_swish; not logistic, elu, rsqrt, sqrt,
       softmax, log, leaky_relu, see `GoldenTests.Avx512OnlyXnnCases`). Other tiers are checked within tolerance only:
       the goldens are AVX-512 outputs, and the AVX `vrsqrtps` estimate is implementation-specific (Intel vs AMD).
-      RSQRT / SQRT / LOG / LOGISTIC / ELU / SOFTMAX on ARM (different NEON algorithms) are not ported and keep the
-      builtin ports there (LOGISTIC / SOFTMAX / ELU on AVX / SSE: see the 2026-12-25 entries below).
+      SOFTMAX on ARM (raddstoreexpminusmax neonfma_rr1_p5_u16_acc2) is not ported and keeps the builtin port there;
+      LOG / LOGISTIC / ELU / SQRT / RSQRT have their aarch64 kernels since 2026-12-26 (see "ARM64 under emulation";
+      LOGISTIC / SOFTMAX / ELU on AVX / SSE: see the 2026-12-25 entries below).
       XNNPACK runs every operator with denormals disabled (`PTHREADPOOL_FLAG_DISABLE_DENORMALS`: FTZ + DAZ).
       `XnnUnary` flushes subnormal inputs / outputs and the intermediates where it matters itself (the rsqrt Newton
       step's `y*y` for x > 2^126, `t*s` in the avx2 sigmoid and the softmax exp), so it needs no MXCSR change; the other
@@ -2081,8 +2083,71 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 4059 passing on each of the AVX-512, AVX2, AVX and SSE tiers (2026-12-26 c); extra goldens
-  (`LITERT_EXTRA_GOLDEN_DIR`, Sapphire Rapids set) 2414 / 2414.
+- `dotnet test` → 4095 passing (1 skipped: the Arm64-only theory) on each of the AVX-512, AVX2, AVX and SSE tiers
+  (2026-12-26 d); extra goldens (`LITERT_EXTRA_GOLDEN_DIR`, Sapphire Rapids set) 2414 / 2414. Arm64 under qemu:
+  4243 passing, 1 skipped (see "ARM64 under emulation").
+
+## ARM64 under emulation (2026-12-26)
+
+The Arm64 paths (AdvSimd kernels, the `Tier.Neon` XNNPACK unary kernels, the 128-bit int8 GEMM tile, the FMA
+choices) had never run. They now run under qemu-user on the x86 host.
+- [ ] How-to (for CLAUDE.md's Build & test section; not added there yet):
+  ```bash
+  apt-get install -y qemu-user-static libc6-arm64-cross libstdc++6-arm64-cross libgcc-s1-arm64-cross
+  bash dotnet-install.sh --channel 11.0 --quality preview --architecture arm64 --install-dir $HOME/.dotnet-arm64
+  # sysroot: /usr/aarch64-linux-gnu/lib -> $R/lib, plus libssl3t64 / libicu74 / zlib1g arm64 debs from
+  # ports.ubuntu.com unpacked into $R (dotnet test's SDK needs libssl; the runtime alone runs with invariant globalization)
+  mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc   # if not mounted; register qemu-aarch64 with the F flag
+  dotnet build -c Release -r linux-arm64 --self-contained false -o $OUT dotnet/tests/LiteRT.Tests   # x64 SDK
+  QEMU_LD_PREFIX=$R DOTNET_ROOT=$HOME/.dotnet-arm64 DOTNET_EnableWriteXorExecute=0 DOTNET_TieredCompilation=0 \
+    DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 $HOME/.dotnet-arm64/dotnet <in-process xunit runner> $OUT/LiteRT.Tests.dll
+  ```
+  qemu artefacts: (a) vstest's testhost crashes (SIGSEGV) right after start under qemu, so the suite runs through a
+  20-line in-process runner on `Xunit.Runners.AssemblyRunner` (xunit.runner.utility 2.9.3, scratch tool);
+  (b) with tiered compilation on, the process dies at random points (NullReferenceException inside xunit, different
+  test each run); `DOTNET_TieredCompilation=0` or `DOTNET_TC_CallCounting=0` avoids it (tier-up / call-counting stub
+  patching under qemu's translation cache; the full suite passes with either). `DOTNET_EnableHWIntrinsic=0` does not
+  start on arm64 (AdvSimd is the arm64 baseline). qemu's `max` CPU: .NET reports AdvSimd, AdvSimd.Arm64, Dp, Rdm, Crc32,
+  Aes, Sha256; no Sve (Vector<float>.Count = 4, Vector256 / Vector512 not accelerated). The full suite takes ~5 min.
+- [x] Results: 4243 pass, 1 skipped on Arm64 (also with `DOTNET_TC_CallCounting=0`, i.e. tier-0 code). The first run
+  had 15 failures, all in tests that assumed x86: `XnnChainOrderTests.DepthwiseChainsMatch` wrote the expected
+  chains without FMA on Arm64 (XNNPACK's aarch64 dwconv kernels are neonfma, as the port computes: fixed in the
+  test), and `XnnFloat16OpsTests` expected the x86 default NaN (0xfe00) where Arm64 generates 0x7e00 (accepted there).
+  No AdvSimd kernel computed anything different from its reference / scalar path; exact mode is bit-exact with the
+  (x86) goldens on Arm64 as on x86, the int8 GEMM's Vector128 tile included.
+- [x] Upstream's own aarch64 outputs: the ai-edge-litert 2.5.0 manylinux aarch64 wheel runs under qemu
+  (Ubuntu ports python3.12, QEMU_CPU=neoverse-n1). Every golden case was run with AUTO and with
+  BUILTIN_WITHOUT_DEFAULT_DELEGATES on aarch64 and on x86 and compared with the port on each (scratch tools):
+  default mode on Arm64 matched upstream's aarch64 AUTO bit for bit on 575 of 872 outputs before the fixes below, 597
+  after (567 of them identical on x86 too). New goldens: `output_xnnpack_arm64_*` in the 199 xnn_* / avg_pool_xnn_*
+  cases (`tools/golden/add_arm64_xnnpack_outputs.py`, run with the aarch64 wheel); `GoldenTests.
+  XnnpackArm64OutputsAreBitExact` checks the 150 that the port matches at 1 and 4 threads, on Arm64 only, and
+  `XnnpackQuantizedKernelsAreBitExact` uses them on Arm64.
+- [x] Fixed (default mode, Arm64 only; x86 output hashes of 47 models x 4 tiers unchanged):
+  - LEAKY_RELU's Neon kernel compared x < 0 like XNNPACK's avx512f kernel; XNNPACK's neon kernel blends on the sign
+    bit (vcltq_s32), so FPCR.FZ makes negative subnormals -0 (`XnnUnary.LeakyReluK.Neon`; it was in
+    `NeonSameAsX86XnnCases`, which compared it with the AVX-512 recording, and is no longer).
+  - LOG, LOGISTIC, ELU, SQRT, RSQRT ran the builtin kernels on Arm64. Now XNNPACK's aarch64 kernels: neon
+    rational_3_3_div (the fma3 template), aarch64_neonfma_rr1_p5_div, neonfma_rr1_p6 (separate s - 1 and
+    (p + s) · alpha), aarch64_neon_sqrt (vsqrtq) and scalar_sqrt (1 / sqrtf: aarch64 has no rsqrt kernel in the default
+    configuration), with the FTZ emulation (`XnnUnary.*K.Neon`). The odml.swiglu sigmoid follows.
+  - int8 ELU's table: upstream's aarch64 build (clang, contraction on) fuses `y · (1 / s_out) + zp` in
+    xnnpack::quantize; `QuantActivations.PopulateXnnLut` now does on Arm64 (the LOGISTIC / TANH tables still match).
+- [ ] Remaining Arm64 differences from upstream's aarch64 XNNPACK path (the port runs the x86 arithmetic there;
+  `GoldenTests.Arm64Gaps` lists the cases): dwconv 25p8c__neonfma_acc2 (5x5 depthwise: two partial chains;
+  `XnnChainOrderTests.Depthwise5x5ChainsMatch` is skipped on Arm64); aarch64 f32 GEMM micro-kernels for some shapes
+  (FC M=17 K=128, M=1 K=200: split K sums); f32 rsum / rsum2 (neon order: MEAN, SUM, the norm lowerings) and SOFTMAX
+  (neonfma_rr1_p5_u16_acc2, neon rmax; also SDPA); qd8 / qb4w dynamically quantized kernels (input quantization and
+  dot-product kernels); qu8 CONV_2D / DEPTHWISE_CONV_2D / MUL requantization (rndnu: ties); f16 kernels
+  (neonfp16arith); no FTZ / DAZ for the kernels that rely on MXCSR on x86 (`XnnFpu` is x64-only; FPCR.FZ would need
+  an arm64 thunk).
+- [ ] Upstream's builtin kernels differ between its aarch64 and x86 builds (33 of 229 integer golden outputs: ruy's
+  aarch64 requantization in CONV_2D (int4 filters), int8 LSTM (NEON vs NEON_2_SSE), uint8 -> int16 FULLY_CONNECTED,
+  int4 data ops; 308 of 636 float outputs: Eigen / ruy with FMA). Exact mode reproduces the x86 build on every
+  architecture, as CLAUDE.md defines it; reproducing the aarch64 build there would be a separate mode.
+- [ ] Not verifiable here: speed (qemu), real-hardware FPCR / NaN behaviour beyond qemu's emulation, XNNPACK's
+  choices that depend on the core (cortex-a55 / a75 asm kernels, i8mm, SVE / SME, KleidiAI); the recordings used
+  Neoverse-N1 features only.
 
 ## Performance status (CPU)
 

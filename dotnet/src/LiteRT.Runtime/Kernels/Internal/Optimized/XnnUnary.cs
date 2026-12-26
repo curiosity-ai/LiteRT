@@ -5,15 +5,17 @@
 //   src/f32-vgelu/rational-12-10.c.in      xnn_f32_vgelu_ukernel__{avx512f,fma3,avx,sse2,neon}_rational_12_10_div
 //   src/f32-vapproxgelu/rational-12-10.c.in  xnn_f32_vapproxgelu_ukernel__*_rational_12_10_div
 //   src/f32-vexp/rational-3-2.c.in         xnn_f32_vexp_ukernel__*_rational_3_2_div
-//   src/f32-vlog/rational-3-3.c.in         xnn_f32_vlog_ukernel__{avx512f,fma3,avx2,sse2}_rational_3_3_div
+//   src/f32-vlog/rational-3-3.c.in         xnn_f32_vlog_ukernel__{avx512f,fma3,avx2,sse2,neon}_rational_3_3_div
 //   src/f32-vsin/rational-5-4.c.in, gen/f32-vcos-*  xnn_f32_v{sin,cos}_ukernel__*_rational_5_4_div
 //   src/f32-vhswish/simd.c.in              xnn_f32_vhswish_ukernel__{avx512f,fma3,avx,sse2,neon}
 //   src/f32-vrsqrt/simd-rsqrt.c.in         xnn_f32_vrsqrt_ukernel__{avx512f,avx,sse2}_rsqrt
 //   src/f32-vsqrt/simd-rsqrt.c.in          xnn_f32_vsqrt_ukernel__{avx512f,avx,sse2}_rsqrt
+//   aarch64: xnn_f32_vsqrt_ukernel__aarch64_neon_sqrt (vsqrtq) and xnn_f32_vrsqrt_ukernel__scalar_sqrt (1 / sqrtf)
 //   src/f32-vsigmoid/avx512f-rr2-lut32-p2-perm2-scalef.c.in, avx2-rr1-p5.c.in, avx-rr2-p5.c.in,
-//     sse-rr2-lut64-p2-div.c.in (sse41 / sse2)   (div variants)
-//   src/f32-velu/avx512f-rr1-p6.c.in, avx2-rr1-lut4-p4-perm.c.in, avx-rr2-lut4-p4-perm.c.in, sse-rr2-lut16-p3.c.in
-//   src/f32-vlrelu/avx512f.c.in, avx.c.in, sse.c.in
+//     sse-rr2-lut64-p2-div.c.in (sse41 / sse2), neon-p5.c.in (aarch64_neonfma_rr1_p5_div)   (div variants)
+//   src/f32-velu/avx512f-rr1-p6.c.in, avx2-rr1-lut4-p4-perm.c.in, avx-rr2-lut4-p4-perm.c.in, sse-rr2-lut16-p3.c.in,
+//     neon-p6.c.in (neonfma_rr1_p6)
+//   src/f32-vlrelu/avx512f.c.in, avx.c.in, sse.c.in, neon.c.in
 //   src/f32-raddstoreexpminusmax/avx512f-rr2-p5, avx2-rr2-p5, sse2-rr2-p5 (u64_acc2 / u32_acc2 / u16_acc2)
 //     + operators/softmax-nc.c
 // The SIMD helper structs mirror src/xnnpack/simd/f32-{avx512f,fma3,avx,sse2,neon}.h. Every lane is computed
@@ -234,13 +236,13 @@ internal readonly struct XSNeon : IXnnSimd<Vector128<float>>
     public static Vector128<float> CmpGe(Vector128<float> a, Vector128<float> b) => Vector128.GreaterThanOrEqual(a, b);
     public static Vector128<float> CmpNeq(Vector128<float> a, Vector128<float> b) => Vector128.AndNot(Vector128.Equals(a, a) & Vector128.Equals(b, b), Vector128.Equals(a, b));
     public static Vector128<float> Rsqrt(Vector128<float> a) => throw new NotSupportedException();
-    public static Vector128<float> SignedGetExp(Vector128<float> a) => throw new NotSupportedException();
+    public static Vector128<float> SignedGetExp(Vector128<float> a) => XnnSimd.SignedGetExpBits<XSNeon, Vector128<float>>(a);
     public static Vector128<float> Ftz(Vector128<float> a) => XnnUnary.Ftz(a);
 }
 
 internal static class XnnSimd
 {
-    /// <summary>vlog's integer <c>xnn_signed_getexp_f32</c> (fma3 / avx2 / sse2): (sign|exp >> 8 arithmetic | 256.0f) - 383.</summary>
+    /// <summary>vlog's integer <c>xnn_signed_getexp_f32</c> (fma3 / avx2 / sse2 / neon): (sign|exp >> 8 arithmetic | 256.0f) - 383.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static TV SignedGetExpBits<TS, TV>(TV a) where TS : IXnnSimd<TV> where TV : struct
     {
@@ -675,6 +677,10 @@ public static unsafe class XnnUnary
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
         // Lanes differ from fma3 only for non-positive, denormal or infinite inputs (vgetexpps vs the integer trick).
+        // aarch64: neon_rational_3_3_div, the fma3 template with NEON's fused multiply-adds.
+        public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) => Core<XSNeon, Vector128<float>>(x);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static TV Core<TS, TV>(TV vx) where TS : IXnnSimd<TV> where TV : struct
@@ -813,6 +819,11 @@ public static unsafe class XnnUnary
         public static bool HasSse2 => true;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
+        // aarch64 has no rsqrt-estimate kernel in the default configuration: scalar_sqrt_u4, 1 / sqrtf(x).
+        public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) =>
+            AdvSimd.Arm64.Divide(Vector128.Create(1.0f), AdvSimd.Arm64.Sqrt(x));
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static TV Core<TS, TV>(TV vx) where TS : IXnnSimd<TV> where TV : struct =>
@@ -832,6 +843,10 @@ public static unsafe class XnnUnary
         public static bool HasSse2 => true;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
+        /// <summary>aarch64_neon_sqrt: vsqrtq_f32 (correctly rounded).</summary>
+        public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) => AdvSimd.Arm64.Sqrt(x);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static TV Core<TS, TV>(TV vx) where TS : IXnnSimd<TV> where TV : struct
@@ -1012,6 +1027,32 @@ public static unsafe class XnnUnary
             var vneg = System.Runtime.Intrinsics.X86.Sse2.ShiftRightArithmetic(vx.AsInt32(), 31).AsSingle();
             return Vector128.ConditionalSelect(vneg, vf, Sse.Subtract(vone, vf));
         }
+
+        public static bool HasNeon => true;
+
+        /// <summary>aarch64_neonfma_rr1_p5_div (src/f32-vsigmoid/neon-p5.c.in): the avx2 kernel's algorithm on z = |x|
+        /// (negated constants), zero where |x| exceeds the denormal cutoff (vcagtq), 1 - f unless x &lt; 0.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector128<float> Neon(Vector128<float> vx, Vector128<float> unused)
+        {
+            var vone = Vector128.Create(1.0f);
+            var vmagic = Vector128.Create(F(0x4b40007f)); // 0x1.8000FEp23f
+            var vz = AdvSimd.Abs(vx);
+            var vn = AdvSimd.FusedMultiplyAdd(vmagic, vz, Vector128.Create(F(0xbfb8aa3b))); // -0x1.715476p0f
+            var vs = Vector128.ShiftLeft(vn.AsInt32(), 23).AsSingle();
+            vn = AdvSimd.Subtract(vn, vmagic);
+            var vt = AdvSimd.FusedMultiplyAdd(vz, vn, Vector128.Create(F(0x3f317218)));      // 0x1.62E430p-1f
+            var vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3d2b9d0d)), Vector128.Create(F(0xbc07cfce)), vt);
+            vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0xbe2aad40)), vp, vt);
+            vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3efffee3)), vp, vt);
+            vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0xbf7ffffb)), vp, vt);
+            vt = Ftz(AdvSimd.Multiply(vt, vs)); // subnormal for |x| near the cutoff (FPCR.FZ flushes it)
+            var ve = AdvSimd.FusedMultiplyAdd(vs, vp, vt);
+            var vd = AdvSimd.Add(ve, vone);
+            var vf = AdvSimd.Arm64.Divide(ve, vd);
+            vf = Vector128.AndNot(vf, AdvSimd.AbsoluteCompareGreaterThan(vx, Vector128.Create(F(0x42aeac4f)))); // 0x1.5D589Ep+6f
+            return Vector128.ConditionalSelect(Vector128.LessThan(vx, Vector128<float>.Zero), vf, AdvSimd.Subtract(vone, vf));
+        }
     }
 
     /// <summary>xnn_table_exp2minus_k_over_64 (src/tables/exp2minus-k-over-64.c): 2^(-k/64), k = 0..63.</summary>
@@ -1145,6 +1186,31 @@ public static unsafe class XnnUnary
             var vm = System.Runtime.Intrinsics.X86.Sse2.CompareGreaterThan(Vector128<int>.Zero, vx.AsInt32()).AsSingle();
             return Sse.Or(Sse.And(ve, vm), Sse.AndNot(vm, Beta128(vx))); // x * beta
         }
+
+        public static bool HasNeon => true;
+
+        /// <summary>neonfma_rr1_p6 (src/f32-velu/neon-p6.c.in, aarch64): avx512f_rr1_p6's reduction and polynomial, but
+        /// s - 1 and (p + s) · alpha with separate roundings, x &lt; 0 by a float compare.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector128<float> Neon(Vector128<float> vx, Vector128<float> valpha)
+        {
+            var vmagic = Vector128.Create(F(0x4b40007f)); // 0x1.8000FEp23f
+            var vz = AdvSimd.Max(vx, Vector128.Create(F(0xc18aa123))); // prescale 1: x * 1 == x
+            var vn = AdvSimd.FusedMultiplyAdd(vmagic, vz, Vector128.Create(F(0x3fb8aa3b)));
+            var vs = Vector128.ShiftLeft(vn.AsInt32(), 23).AsSingle();
+            vn = AdvSimd.Subtract(vn, vmagic);
+            var vt = AdvSimd.FusedMultiplyAdd(vz, vn, Vector128.Create(F(0xbf317218)));
+            var vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3c0913c7)), Vector128.Create(F(0x3ab5b99c)), vt);
+            vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3d2aab8b)), vp, vt);
+            vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3e2aaa58)), vp, vt);
+            vp = AdvSimd.FusedMultiplyAdd(Vector128.Create(F(0x3effffff)), vp, vt);
+            vp = AdvSimd.Multiply(vp, vt);
+            vt = AdvSimd.Multiply(vt, vs);
+            vs = AdvSimd.Subtract(vs, Vector128.Create(1.0f));
+            vp = AdvSimd.FusedMultiplyAdd(vt, vp, vt);
+            var ve = AdvSimd.Multiply(AdvSimd.Add(vp, vs), valpha);
+            return Vector128.ConditionalSelect(Vector128.LessThan(vx, Vector128<float>.Zero), ve, Beta128(vx)); // x * beta
+        }
     }
 
     /// <summary>xnn_table_exp2minus_k_over_16 (src/tables/exp2minus-k-over-16.c): 2^(-k/16), k = 0..15.</summary>
@@ -1162,8 +1228,8 @@ public static unsafe class XnnUnary
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> s) =>
             Vector512.ConditionalSelect(Vector512.LessThan(Ftz(x), Vector512<float>.Zero), Ftz(Avx512F.Multiply(x, s)), x);
-        // The blend variants multiply every lane with the sign bit set, so DAZ turns negative subnormals into -0 * s;
-        // the compare variants (avx512f, neon) see them as zero and pass them through.
+        // The blend variants (avx, sse, neon: vcltq_s32 on the bits) multiply every lane with the sign bit set, so DAZ
+        // turns negative subnormals into -0 * s; the compare variant (avx512f) sees them as zero and passes them through.
         public static bool FlushDenormals => false;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> s) => System.Runtime.Intrinsics.X86.Avx.BlendVariable(x, Ftz(System.Runtime.Intrinsics.X86.Avx.Multiply(Ftz(x), s)), x);
@@ -1177,7 +1243,7 @@ public static unsafe class XnnUnary
         public static bool HasNeon => true;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Neon(Vector128<float> x, Vector128<float> s) =>
-            Vector128.ConditionalSelect(Vector128.LessThan(Ftz(x), Vector128<float>.Zero), Ftz(AdvSimd.Multiply(x, s)), x);
+            Vector128.ConditionalSelect(Vector128.ShiftRightArithmetic(x.AsInt32(), 31).AsSingle(), Ftz(AdvSimd.Multiply(Ftz(x), s)), x);
     }
 
     // ---- softmax (operators/softmax-nc.c: rmax, raddstoreexpminusmax, y *= 1 / sum) ----

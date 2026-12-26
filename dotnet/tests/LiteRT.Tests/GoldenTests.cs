@@ -97,7 +97,10 @@ public class GoldenTests(ITestOutputHelper output)
         // NeonAsymmetricQuantizeFloats) matches on every x86 tier. On Arm64 the port follows upstream's aarch64 build
         // (the 4x16c4 asm kernels' unfused epilogue, the fused builtin scatter), which XnnpackArm64OutputsAreBitExact
         // checks; against the x86 recording the float tolerance applies.
-        if (name.StartsWith("xnn_qd8_conv_", StringComparison.Ordinal) || name.StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal))
+        // The same holds for the dynamically quantized FULLY_CONNECTED cases (xnn_qd8_fc_*; on Arm64 KleidiAI's qp8
+        // kernels, FullyConnectedQd8.UsesKai).
+        if (name.StartsWith("xnn_qd8_conv_", StringComparison.Ordinal) || name.StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal)
+            || name.StartsWith("xnn_qd8_fc_", StringComparison.Ordinal))
             bitExact = !System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported && (Qd8.FusedEpilogue || name.EndsWith("_builtin", StringComparison.Ordinal));
         if (System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && name.StartsWith("xnn_f32_", StringComparison.Ordinal)
             && !NeonSameAsX86XnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal)))
@@ -205,12 +208,7 @@ public class GoldenTests(ITestOutputHelper output)
 
     /// <summary>Cases whose aarch64 micro-kernels the port does not reproduce; Arm64 runs the x86 arithmetic there (see
     /// to-do.md, "ARM64 under emulation").</summary>
-    private static readonly HashSet<string> Arm64Gaps =
-    [
-        // Blockwise int4 FULLY_CONNECTED: upstream's aarch64 build runs KleidiAI's qp8 kernels there
-        // (kai_lhs_quant_pack_qai8dxp_f32, kai_matmul_clamp_f32_qai8dxp{1x4,4x4}_qsi4c32p4x4_*_neon_dotprod), not ported.
-        "xnn_qb4w_m2_k2048_n96_b128",
-    ];
+    private static readonly HashSet<string> Arm64Gaps = [];
 
     public static IEnumerable<object[]> XnnArm64Cases() =>
         Cases().Where(c => HasArm64Recording((string)c[0]) && !Arm64Gaps.Contains((string)c[0]));

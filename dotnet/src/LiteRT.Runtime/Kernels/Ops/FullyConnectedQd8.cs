@@ -8,6 +8,11 @@
 //   the qd8-f32-qc{8,4}w GEMM epilogue of the x86 / ARM SIMD kernels (e.g. gen/*-avx512amx.c, *-avx512vnni.c):
 //   out = fma(float(acc) * input_inv_scale, filter_scale[n], bias[n]), clamped to the activation range; the sse2 /
 //   sse41 kernels (x86 without AVX2) multiply and add separately instead (Qd8.Epilogue).
+// On AArch64 with dot products upstream runs int8 / int4 weights through KleidiAI instead (FullyConnectedQd8.UsesKai;
+// KleidiAI 0ec849c4 kai/ukernels/matmul/pack/kai_lhs_quant_pack_qai8dxp_f32.c, matmul_clamp_f32_qai8dxp_qsi8cxp/
+// kai_matmul_clamp_f32_qai8dxp{1x4,4x4}_qsi8cxp4x4_*_neon_dotprod.c, matmul_clamp_f32_qai8dxp_qsi4cxp/
+// kai_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod.c, kai_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_
+// neon_dotprod_asm.S): the same exact sums and parameters, a different per-element rounding and an unfused epilogue.
 // Port note: the builtin hybrid kernels (HybridOps.cs, FullyConnected4Bit) quantize activations differently; they are
 // kept for InterpreterOptions.ExactRequantization = true, like the int8 requantization default.
 using System.Runtime.CompilerServices;
@@ -555,9 +560,24 @@ internal static unsafe class FullyConnectedQd8
         public int[] ZeroPoints = [];
         /// <summary>The output stage keeps NaN outputs (<see cref="KeepsNaN"/>); otherwise they become the lower bound.</summary>
         public bool KeepNaN;
+        /// <summary>KleidiAI's qp8 arithmetic (<see cref="UsesKai"/>).</summary>
+        public bool Kai;
 
         public void Dispose() => Gemm.Dispose();
     }
+
+    /// <summary>
+    /// Whether upstream runs this node through KleidiAI: on AArch64 with dot products, src/subgraph.c
+    /// xnn_subgraph_optimize_packed_lhs gives a fully connected node with a qdint8 input, fp32 output and qcint8 / qcint4
+    /// weights the packed type qpint8 (xnn_init_qp8_f32_qc8w_gemm_config / _qc4w_: kai 1x4c4 / 16x4c4 mstep4 for qc8w,
+    /// 1x4c8s2 / 16x4c8s2 mstep4 for qc4w; int2 has only SME2 kernels). The input is then packed by
+    /// kai_lhs_quant_pack_qai8dxp_f32 (<see cref="FullyConnectedQb4w.QuantizeRowKai"/>: x · scale rounded half away from
+    /// zero, where XNNPACK's convert uses lrintf), and every batch size runs kai_matmul_clamp_f32_qai8dxp*_qsi8cxp4x4 /
+    /// _qsi4cxp4x4 (*_neon_dotprod): the exact int32 sum (plus rsum · -zp), then float · (rhs_scale · lhs_scale), then
+    /// + bias, unfused (the <see cref="Qd8.ArmMr4"/> epilogue, also for one row).
+    /// </summary>
+    public static bool UsesKai(TfLiteType filterType) =>
+        AdvSimd.Arm64.IsSupported && Dp.IsSupported && filterType is TfLiteType.Int8 or TfLiteType.Int4;
 
     /// <summary>
     /// Whether XNNPACK's qd8 GEMM for this filter type keeps a NaN output through its clamp: on Linux x86-64 with
@@ -614,10 +634,21 @@ internal static unsafe class FullyConnectedQd8
         public byte* Dst;
         public int* Zp;
         public int K, Kp;
+        public bool Kai;
         public readonly void Run(long start, long end)
         {
             for (long r = start; r < end; r++)
-                Qd8.QuantizeRowFast(X + r * K, K, Dst + r * Kp, Kp, out Zp[r], out Inv[r]);
+            {
+                byte* dst = Dst + r * Kp;
+                if (Kai)
+                {
+                    // Signed q, then q + 128 for the u8 x s8 GEMM; the padding contributes nothing (zero weights).
+                    FullyConnectedQb4w.QuantizeRowKai(X + r * K, K, (sbyte*)dst, out Zp[r], out Inv[r]);
+                    for (int i = 0; i < K; i++) dst[i] ^= 0x80;
+                    for (int i = K; i < Kp; i++) dst[i] = 0;
+                }
+                else Qd8.QuantizeRowFast(X + r * K, K, dst, Kp, out Zp[r], out Inv[r]);
+            }
         }
     }
 
@@ -639,7 +670,7 @@ internal static unsafe class FullyConnectedQd8
         fixed (int* zp0 = d.ZeroPoints)
         {
             // Rows are quantized independently (xnn_compute_f32_qx8_convert runs per batch in parallel too).
-            var q = new QuantizeRowsTask { X = x, K = k, Kp = w.Kp, Dst = d.Gemm.QuantizedInput, Zp = zp0, Inv = inv0 };
+            var q = new QuantizeRowsTask { X = x, K = k, Kp = w.Kp, Dst = d.Gemm.QuantizedInput, Zp = zp0, Inv = inv0, Kai = d.Kai };
             var cpu = c.CpuBackendContext;
             int threads = cpu.EffectiveNumThreads;
             if (threads > 1 && rows >= 2 && (long)rows * k >= 1 << 15) cpu.ExecuteRanges(Math.Min(threads, rows), rows, ref q);
@@ -655,7 +686,7 @@ internal static unsafe class FullyConnectedQd8
             {
                 Result = (float*)output.Data, Ldc = units, InvScales = inv, ZeroPoints = zp, RowSums = rs, FilterScales = fs,
                 Bias = bias != null ? (float*)bias.Data : null, ActMin = actMin, ActMax = actMax, KeepNaN = d.KeepNaN,
-                ArmMr4 = Qd8.ArmMr4(rows),
+                ArmMr4 = d.Kai || Qd8.ArmMr4(rows),
             };
             GemmInt8.Run(rows, units, d.Gemm.QuantizedInput, w.Kp, w, in epi, c.CpuBackendContext);
         }

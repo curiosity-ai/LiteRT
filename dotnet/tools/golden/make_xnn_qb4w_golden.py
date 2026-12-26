@@ -33,6 +33,9 @@ CASES = [
     ("keepdims_2x3_k64_n20", (2, 3, 64), 20, 32, False, None, True, True),
     ("zero_rows_scales_k128_n12", (4, 128), 12, 64, True, None, True, False),
     ("m2_k2048_n96_b128", (2, 2048), 96, 128, False, None, True, False),
+    # Non-negative rows that are mostly tiny (zero point -128, q - zp near 0): the output is a small difference of the
+    # block sums and the zero point term, so the kernels' rounding of each (x86 qd8 / qdu8, aarch64 KleidiAI) shows.
+    ("cancel_m4_k1024_n64_b32", (4, 1024), 64, 32, False, None, True, False),
 ]
 
 
@@ -76,9 +79,20 @@ def main():
     for name, shape, units, bs, v2, act, bias, keep in CASES:
         zero = name.startswith("zero_")
         model = build(shape, units, bs, v2, act, bias, keep, zero)
-        x = (rng.standard_normal(shape) * 2).astype(np.float32)
-        flat = x.reshape(-1, shape[-1])
-        flat[-1] += 3.0  # an all-positive-ish row: zero point near the low end
+        if name.startswith("cancel_"):
+            k = shape[-1]
+            x = np.zeros(shape, np.float32)
+            x[0] = np.abs(rng.standard_normal(k)) * 0.01
+            x[0, 7] = 3
+            x[1] = rng.random(k) * 0.02 + 0.001
+            x[2, ::97] = rng.random(len(range(0, k, 97))) * 0.5
+            x[2, k // 2] = 4
+            x[3] = rng.random(k)
+            flat = x.reshape(-1, k)
+        else:
+            x = (rng.standard_normal(shape) * 2).astype(np.float32)
+            flat = x.reshape(-1, shape[-1])
+            flat[-1] += 3.0  # an all-positive-ish row: zero point near the low end
         if zero:
             flat[0] = 0  # an all-zero row (scale 1, zero point 0)
         builtin = run(model, x, litert.OpResolverType.BUILTIN_WITHOUT_DEFAULT_DELEGATES)

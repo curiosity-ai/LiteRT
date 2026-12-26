@@ -2162,11 +2162,38 @@ choices) had never run. They now run under qemu-user on the x86 host.
     the default-mode golden checks use them on Arm64.
   - qemu / JIT artefact: `XnnDepthwise.ZeroBuffer` returned null on its first call under arm64 tier-0 code (a plain
     static read right after the Volatile.Write); it now reads with Volatile.Read.
-- [ ] Remaining Arm64 differences: blockwise int4 FULLY_CONNECTED (`xnn_qb4w_m2_k2048_n96_b128`, the one case in
-  `Arm64Gaps`): upstream's aarch64 wheel is built with KleidiAI, and xnn_subgraph_optimize_packed_lhs turns qb4w FCs
-  into qp8_f32_qb4w (kai_lhs_quant_pack_qai8dxp_f32, kai_matmul_clamp_f32_qai8dxp{1x4,4x4}_qsi4c32p4x4_*_neon_dotprod,
-  1500 lines of asm; KleidiAI 0ec849c4 sources fetched to scratch, not ported). The other 8 qb4w goldens happen to
-  match with the x86 sse arithmetic. f16 kernels (neonfp16arith; no golden exercises them on Arm64).
+- [x] KleidiAI on Arm64 (2026-12-26 f; `GoldenTests.Arm64Gaps` is empty now). Routing read from XNNPACK 3d9b1d60
+  (the wheel's build: same fingerprint ids, `Fully Connected (NC, QP8, F32, QB4W)` strings in libpywrap_litert_common.so)
+  and confirmed with new aarch64 recordings: src/subgraph.c xnn_subgraph_optimize_packed_lhs marks a fully connected
+  (or batch matrix multiply) node with a qdint8 input and fp32 output qpint8 + XNN_FLAG_INLINE_LHS_PACKING whenever
+  `xnn_init_qp8_f32_<w>_gemm_config()` has a kernel (src/configs/gemm-config.c, XNN_ENABLE_KLEIDIAI on aarch64). With
+  dot products and no i8mm / SME (Neoverse-N1, the recordings) that is:
+  - qb4w (kernel zero point 0 or 8; macOS: 8 only): kai_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4x4_1x4_neon_dotprod
+    (batch 1) / qai8dxp4x4_qsi4c32p4x4_16x4 (mr 4, its opt32 entry for bl = 32), all the same float steps:
+    v = fma(float(Σ q·w), bf16 scale, v) per block from 0, v = fma(rsum, -zp, v), v · (1 / scale) + bias, fmax / fmin.
+    Ported as `FullyConnectedQb4w.Variant.Kai` (selected on Arm64 with `Dp`): kai_lhs_quant_pack_qai8dxp_f32's row
+    quantization (vcvta: x · scale rounded half away, then + rintf(zp), saturating), the RHS rsum of
+    kai_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0 after XNNPACK's XOR 0x88 of signed nibbles (8-value partials · scale, exact
+    products), sdot on the nibbles << 4. `xnn_qb4w_m2_k2048_n96_b128` now matches; the other 8 qb4w goldens already did
+    (their few blocks per output round the same either way: upstream's aarch64 and x86 outputs are identical on 7 of
+    them). New golden `xnn_qb4w_cancel_m4_k1024_n64_b32` (non-negative rows, zero point -128: the block sums and the
+    zero-point term nearly cancel; aarch64 and x86 differ in 109 of 256 outputs).
+  - qc8w (int8 per-channel weights; also 1x1 CONV_2D, which xnn_define_convolution_2d turns into a fully connected
+    node): kai qai8dxp1x4_qsi8cxp4x4_1x4 / qai8dxp4x4_qsi8cxp4x4_16x4 (mstep 4); qc4w: qai8dxp1x4_qsi4cxp4x4_1x4 /
+    qai8dxp4x8_qsi4cxp4x4_16x4x32. Integer sum + rsum · -zp, float · (rhs_scale · lhs_scale), + bias, unfused for every
+    batch size. `FullyConnectedQd8.UsesKai` (Arm64 + `Dp`, int8 / int4 filters): the kai row quantization and the
+    unfused epilogue also for one row (was the C 1x16c4 fma). Not covered by any golden before: new
+    `xnn_qd8_fc_*` (`tools/golden/make_xnn_qd8_fc_golden.py`, 6 cases, int8 / int4, batch 1 and more, rows with
+    half-integer ties) differ from upstream's aarch64 recording in 5 of 6 before, match after; x86 bit-exact like the
+    xnn_qd8_conv cases.
+  - SME / SME2 only (not on the recording CPU, not ported): qp8_f32_qc2w, qp8_f16_qc8w, pf32 / pf16 GEMM and IGEMM,
+    pqs8_qc8w / qc4w (int8 FC and conv), kai f32 depthwise 9pvc. i8mm (Neoverse-N2 / V1, Apple M2+): qb4w 1x4c16s2 /
+    16x4c16s2, qc8w 1x4c8 / 16x4c8, qc4w 1x8c16s2 / 8x8c16s2 (kr 16 / 8; per-output arithmetic likely the same, not
+    checked), not ported: the port follows the dotprod kernels there.
+- [ ] Dynamic-range (float x int8) BATCH_MATMUL in default mode still runs the builtin hybrid kernel on every
+  architecture; the delegate takes it (VisitBatchMatMulNode: qdint8 input, qint8 / qcint8 weights), XNNPACK runs qd8
+  on x86 and KleidiAI qp8 (qcint8) on aarch64 (found while checking the KleidiAI routes; no XNNPACK golden yet).
+- [ ] f16 kernels (neonfp16arith) on Arm64: no golden exercises them.
 - [x] FTZ on Linux arm64 (2026-12-26 e): `XnnFpu` maps a second thunk there (mrs / msr FPCR, FZ | FZ16, as
   pthreadpool's disable_fpu_denormals), with `__clear_cache` from libgcc_s after mapping (`NativeCode.MapExecutable`
   takes the code's architecture; null elsewhere, then the emulation stays). The default mode's XNNPACK scopes and the

@@ -1,6 +1,6 @@
 // Randomized checks of the blockwise int4 FULLY_CONNECTED in XNNPACK's arithmetic (FullyConnectedQb4w): the packed
 // SIMD kernels of every variant this CPU can run equal the scalar reference of that variant bit for bit (the Avx512Vnni
-// variant with and without the native vpdpbusd panels).
+// variant with and without the native vpdpbusd panels; the Kai variant everywhere, sdot on Arm64).
 using System.Runtime.InteropServices;
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
@@ -27,11 +27,13 @@ public unsafe class FullyConnectedQb4wTests
     [InlineData(2, 4)]
     [InlineData(3, 1)]
     [InlineData(3, 4)]
+    [InlineData(4, 1)]
+    [InlineData(4, 4)]
     public void PackedKernelsMatchReference(int variantIndex, int threads)
     {
         // 0 = Avx512Vnni, 1 = Avx2, 2 = Sse (FullyConnectedQb4w.Variant is internal); 3 = Avx512Vnni without the native
-        // kernel (the managed AVX-512BW panels).
-        var variant = (FullyConnectedQb4w.Variant)(variantIndex % 3);
+        // kernel (the managed AVX-512BW panels); 4 = Kai (KleidiAI's AArch64 dotprod arithmetic, portable kernel).
+        var variant = variantIndex == 4 ? FullyConnectedQb4w.Variant.Kai : (FullyConnectedQb4w.Variant)(variantIndex % 3);
         if (!FullyConnectedQb4w.CanRun(variant)) return;
         bool disable = variantIndex == 3;
         FullyConnectedQb4w.DisableNative = disable;

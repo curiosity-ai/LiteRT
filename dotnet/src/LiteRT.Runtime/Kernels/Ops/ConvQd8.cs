@@ -146,7 +146,7 @@ internal static unsafe class ConvQd8
         int oc = filter.Dims[0], k = filter.Dims[1] * filter.Dims[2] * filter.Dims[3];
         if (IsFullyConnected(p, filter, groups))
         {
-            d.Fc = new FullyConnectedQd8.Data();
+            d.Fc = new FullyConnectedQd8.Data { Kai = FullyConnectedQd8.UsesKai(TfLiteType.Int8) };
             d.FcParams.Activation = p.Activation;
             FullyConnectedQd8.Prepare(filter, oc, k, d.Fc);
         }

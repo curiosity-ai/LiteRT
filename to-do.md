@@ -1263,11 +1263,10 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       the goldens are AVX-512 outputs, and the AVX `vrsqrtps` estimate is implementation-specific (Intel vs AMD).
       RSQRT / SQRT / LOG / LOGISTIC / ELU / SOFTMAX on ARM (different NEON algorithms) are not ported and keep the
       builtin ports there (LOGISTIC / SOFTMAX / ELU on AVX / SSE: see the 2026-12-25 entries below).
-      XNNPACK runs every operator with denormals disabled (`PTHREADPOOL_FLAG_DISABLE_DENORMALS`: FTZ + DAZ). .NET
-      cannot set MXCSR, so `XnnUnary` flushes subnormal inputs / outputs and the intermediates where it matters (the
-      rsqrt Newton step's `y*y` for x > 2^126, `t*s` in the avx2 sigmoid and the softmax exp). The earlier XNNPACK-order
-      kernels (GEMM, depthwise, average pool, rsum) do not emulate FTZ / DAZ yet, so they can differ from XNNPACK on
-      subnormal inputs or results.
+      XNNPACK runs every operator with denormals disabled (`PTHREADPOOL_FLAG_DISABLE_DENORMALS`: FTZ + DAZ).
+      `XnnUnary` flushes subnormal inputs / outputs and the intermediates where it matters itself (the rsqrt Newton
+      step's `y*y` for x > 2^126, `t*s` in the avx2 sigmoid and the softmax exp), so it needs no MXCSR change; the other
+      XNNPACK-order kernels set FTZ + DAZ like XNNPACK (`XnnFpu`, see the 2026-12-25 FTZ / DAZ entry below).
       Speed vs. the previous default path (single thread, AVX-512, best of 3 on a noisy VM): 256K floats in cache:
       0.3-0.8x the time for all except SQRT 1.5x (estimate + Newton step + masks instead of `vsqrtps`) and HARD_SWISH
       0.94x; 16M floats (memory-bound): 0.1-0.9x except RSQRT 1.2x and LOGISTIC 1.14x (XNNPACK divides where the old
@@ -1330,15 +1329,106 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       tier keeps the previous tier's kernels where no branch is taken); `XnnpackTierKernelsTests`
       `UnaryOperatorMatchesThisTiersXnnpack` / `Int4FullyConnectedMatchesThisTiersXnnpack` (1 and 4 threads) pass on
       all four tiers and fail with the LOGISTIC, GELU, ELU or qd8 epilogue changes reverted.
-- [ ] ELU on the SSE tier: NaN payloads of negative NaN inputs can differ from XNNPACK (see above).
-- [ ] FTZ emulation in the other XNNPACK-order kernels flushes |y| < FLT_MIN after rounding to the subnormal format;
-      FTZ flushes results that are tiny at full precision (the GELU / HARD_SWISH fix above). Not seen in the exhaustive unary checks; softmax /
-      GEMM / depthwise / rsum are not checked exhaustively. On ARM (FPCR.FZ) the rule is not verified.
-- [ ] FTZ / DAZ emulation for the other XNNPACK-order float kernels (GEMM / IGEMM, depthwise, average pool, rsum,
-      BATCH_MATMUL when ported).
+- [x] FTZ / DAZ in the default mode's XNNPACK-order float ops (2026-12-25).
+      What XNNPACK does: `xnn_run_operator` (src/operator-run.c) passes `PTHREADPOOL_FLAG_DISABLE_DENORMALS` to every
+      `pthreadpool_parallelize_*` call; pthreadpool then saves the FPU state, sets MXCSR |= 0x8040 (FTZ + DAZ; AArch64:
+      FPCR.FZ + FZ16) and restores it afterwards, on the calling thread (inline path, `range <= 1` or no pool) and on
+      every worker (`run_thread_function` in src/pthreads.c). Confirmed with the harness: an XNNPACK runtime invoked
+      without the caller setting MXCSR, at 1 and 4 pool threads, flushes `subnormal * 2^100` to 0 (IEEE: 0x2b118000).
+      x86 semantics, measured on this host: DAZ reads subnormal operands of arithmetic, compare, min / max (maxps then
+      returns its second operand: two zeros), roundps / roundscale, getexp, rcp14, cvtps2pd as signed zeros; blends and
+      bitwise ops are unaffected, as is vcvtph2ps (f16 subnormals stay exact); FTZ flushes a result that is tiny after
+      rounding to 24 bits with an unbounded exponent, i.e. also exact tiny products (2^-65 * 2^-65) and products that
+      round up to FLT_MIN in the subnormal format ((4095 * 2^-75) * (4097 * 2^-75) -> 0; FMA alike); vcvtps2ph ignores
+      FTZ.
+      Port: `XnnFpu` (XnnDenormals.cs) maps two 27 / 10-byte machine-code functions (stmxcsr / ldmxcsr; .NET exposes no
+      MXCSR access; Linux x64 like the AMX / VNNI blobs) and sets FTZ + DAZ around the default mode's XNNPACK-order
+      kernels (`using var ftz = XnnFpu.Enter()`, nested scopes are no-ops): Gemm.Run / RunBatched for packs made in the
+      default mode (FULLY_CONNECTED, CONV_2D 1x1 / im2col, BATCH_MATMUL incl. the small-M path, the lowered SDPA),
+      XnnDepthwise, the small-C direct conv, the qd8 / qb4w FULLY_CONNECTED and CONV_2D, the dynamic-range
+      TRANSPOSE_CONV, XNNPACK average pool, MEAN / SUM rsum rows, the lowered composites (rms_norm, SDPA), float ADD / SUB /
+      MUL / DIV / SQUARED_DIFFERENCE / MAXIMUM / MINIMUM and PRELU. The worker pool sets the same bits on its workers for
+      the tasks of a scope (`WorkerPool.Run(..., ftz)`) and clears them when a worker starts (threads inherit MXCSR from
+      their creator, which can be inside a scope: found by `FlushToZeroReachesPoolWorkersOnlyInsideAScope`).
+      Emulating FTZ / DAZ instead (written first, then replaced): the GEMM / depthwise kernels cannot tell cheaply when
+      a chain could see a subnormal (a sufficient test needs the smallest nonzero |activation| of every row, a pass over
+      the input), and that pass cost 8% (GEMM) and 3.5% (depthwise) of float MobileNetV2 T=1 here; setting MXCSR costs a
+      few ns per op.
+      Fixes found along the way (the subnormal-rich cases exposed them; some are not about subnormals):
+      * x86 without AVX: XNNPACK's f32 GEMM config is sse 4x8 load1 (nr 8) but FULLY_CONNECTED switches to the nr2
+        config, `xnn_f32_gemm_minmax_ukernel_4x2c4__sse`, when `xnn_use_nr2(8, 2, N)` (N < 8, or N % 8 leaves more than
+        1% overcompute and N % 2 less: N = 5, 70, 300 ...), and CONV_2D does for fewer than 8 output channels (IGEMM
+        4x2c4: the k loop restarts per tap). The c4 kernels keep four k-lane partial sums per output (bias in lane 0),
+        add (l0 + l2) + (l1 + l3), mask the activations where the packed weight is zero in a tap's last block, and clamp
+        minps(max) then maxps(min). The port ran its 4x8 order there: 2899 / 23556 FC outputs and 230 / 11592 conv
+        outputs differed on normal data on the SSE tier. Now `Gemm.XnnC4` (scalar, through XnnDenormals) for those
+        shapes, and the sse gemm / igemm clamp order (min then max) elsewhere on that tier.
+      * The XNNPACK delegate's activation range is [-inf, +inf] without an activation and [0, +inf] for RELU
+        (ConvertActivationToOutputRange); the port clamped to ±FLT_MAX, turning inf outputs into FLT_MAX (DIV with
+        RELU: 216 / 162 outputs of the cases). Default mode: `CalculateActivationRange(act, xnn: true, ...)` for FC, conv,
+        depthwise, qd8 / qb4w FC, conv, transpose conv, average / max pool, binary ops; BATCH_MATMUL passes ±inf.
+      * The GEMM epilogue added +0 for "no bias" (and bias-first chains), which turns a -0 result (possible under FTZ)
+        into +0; it adds -0 now (the identity).
+      * Depthwise edge pixels and the small-C direct conv skipped padded taps; XNNPACK multiplies its zero buffer there,
+        which turns a flushed -0 accumulator into +0 when the weight is positive (the chains can then only differ in the
+        sign of a zero result: a later nonzero product resynchronizes them). Depthwise edge pixels whose chain ends at
+        ±0 are recomputed with a zero buffer for the padded taps (always reading it cost ~25% of the depthwise time of
+        f_efficientnet_b0, whose 5x5 layers on 7x7 / 14x14 maps are mostly edge pixels); the small-C conv multiplies
+        zeros for its edge pixels and vertically padded rows. The depthwise clamp is XNNPACK's dwconv order
+        (vmaxps(min, acc), vminps(max, ·); sse: maxps(acc, min), minps(·, max)).
+      * MAXIMUM / MINIMUM: maxps / minps return the DAZ-flushed zero (the port returned the raw subnormal); XNNPACK
+        runs b op a ("ropc") when input 1 is broadcast along the innermost output dimension (`XnnFlipsOperands`).
+      * Ops XNNPACK takes that the port runs as builtin kernels (default mode now XNNPACK's): NEG is 0 - x (+0 for ±0
+        and subnormals, NaN quieted), ROUND is roundps (ties to even, -0 for -0.5 <= x < 0: 506 / 4099 normal values
+        differed, the builtin RoundToNearest gives +0), FLOOR / CEIL of subnormals (DAZ: ±0, not -1 / 1), SQUARE
+        (FTZ), RELU / RELU6 / RELU_N1_TO_1 (vmaxps(min, x) / vminps(max, ·) on the flushed input: -0 and NaN pass), PRELU
+        (avx512f multiplies the lanes with x < 0 under DAZ, so negative subnormals pass unchanged; the avx / sse2 kernels
+        select by the sign bit), MAX_POOL_2D inputs (DAZ, no initial -FLT_MAX).
+      Checked with a single-op harness (port vs the pinned XNNPACK through its subgraph API, tier emulated, FTZ + DAZ;
+      three input profiles: normal, tiny (subnormals, 2^-126..2^-107, ±0, ±FLT_MIN, moderate values) and mixed (values
+      near 2^-63 so products land near FLT_MIN, subnormals, biases ~1e-30)), mismatching elements tiny / mixed per
+      tier (avx512 / avx2 / avx / sse; normal-profile mismatches noted), before -> after:
+      FC f32 1050/4, 1050/4, 1043/4, 1234/1326 (+2899 normal on sse) -> 0; CONV_2D 540/10, 540/10, 526/10,
+      544/158 (+230 normal on sse) -> 0; DEPTHWISE 3175/122, 3175/122, 3174/132, 3172/132 -> 0; BATCH_MATMUL 296/0,
+      296/0, 295/0, 295/0 -> 0; qd8 FC 0/16 -> 0; AVERAGE_POOL 346/1 -> 0; MEAN 1/0 -> 0; SUM, SOFTMAX 0 -> 0;
+      ADD 917/118, SUB 843/158, MUL 387/332, DIV 1554/693, SQUARED_DIFFERENCE 0/201, MAXIMUM 448/174, MINIMUM 409/228,
+      PRELU 253/139 (avx512) and 122/97 -> 0; NEG 1684/1003, SQUARE 0/674, FLOOR 745/291, CEIL 737/324, ROUND
+      1605/1322 (+506 normal), RELU 1450/636, RELU6 1410/571, RELU_N1_TO_1 1470/637 -> 0 (all tiers alike); ABS 0;
+      MAX_POOL 163/56 -> 52/21, all of them the sign of a zero result (see the open item below). Also at 4 port / 4
+      XNNPACK threads with cases large enough for the pools.
+      Golden: `xnnpack_f32_tier_golden.c` "denormals" (47 cases: FC incl. the nr2 shapes, conv 1x1 / im2col / IGEMM
+      with C % 4 != 0 / small-C, depthwise incl. depth multiplier 2 and 5x5, average pool, the binary ops incl. the
+      flipped broadcast and DIV + RELU, the unary ops, PRELU, MEAN / SUM, qd8 FC, BATCH_MATMUL incl. small-M, SOFTMAX;
+      hashes for cases with more than 400 outputs); `XnnpackTierKernelsTests.SubnormalRichOpsMatchThisTiersXnnpack`
+      (1 and 4 threads) and `FlushToZeroReachesPoolWorkersOnlyInsideAScope` pass on all four tiers; they fail with
+      FTZ off (most FC / conv / depthwise / binary / PRELU / BATCH_MATMUL cases), without the worker propagation (4
+      threads), without the sse nr2 kernel (sse tier) or without the depthwise zero-result recomputation.
+      Cost (Sapphire Rapids 4 cores @ 2.1 GHz, a noisy shared host; tools/LiteRT.BenchmarkModel, 0.5 s warm-up, 1.5 s
+      timed, base and new alternating, median of the per-run medians, new / base): final code, 9 rounds:
+      mobilenet_v2 T=1 1.001, T=4 1.020; transformer T=1 1.023, T=4 0.948; f_efficientnet_b0 T=1 0.985, T=4 0.980
+      (an earlier 9-round run: 1.028 / 1.014, 0.998 / 0.992, 0.993 / 1.014). Per op type (op profiling, 6-8 rounds,
+      fastest run): mobilenet_v2 CONV_2D 1.014, DEPTHWISE 0.96-0.99, FC 1.03; transformer FC 1.01, SOFTMAX 1.01, MEAN
+      1.07-1.18 (~25 us of ~10 ms), total 1.02. A scope costs ~9 ns. Recomputing every depthwise edge pixel with the
+      zero buffer instead cost f_efficientnet_b0 5-8% (DEPTHWISE +28%), hence the -0 check.
+- [ ] MAX_POOL_2D under DAZ: when a window's maximum is zero, XNNPACK's result is the zero its 9-input max tree
+      (`f32-maxpool/maxpool.c.in`: max(max(i0, i1), i8), max(i2, i3), ... with maxps returning the second operand for
+      two zeros, extra passes merging into the output, edge-clamped indirection) picks, which can be -0 where the port
+      (DAZ'd inputs, raster order) gives +0 or the reverse: 52 / 5019 and 21 / 5019 values in the tiny / mixed
+      profiles, all zero signs. Not reproduced.
+- [ ] Platforms without `XnnFpu` (Windows, macOS, ARM, x86 without the mapped code): the kernels run without FTZ /
+      DAZ, so subnormal inputs or results can differ from XNNPACK there (XnnUnary, the qd8 / c4 scalar paths and the
+      DAZ emulations of MAXIMUM / MINIMUM / clamp / NEG / ROUND / FLOOR / CEIL / SQUARE / MAX_POOL still match).
+      Windows x64 could use the same code with the Microsoft x64 ABI (no red zone) or `_controlfp_s(_DN_FLUSH)`; untested.
+- [ ] ELU on the SSE tier: the NaN payload of negative NaN inputs depends on the element's position in XNNPACK too.
+      Its `sse2_rr2_lut16_p3_u12` kernel is unrolled 3x and GCC commutes the third stream's addps / mulps differently:
+      for x = 0xff800804 elements 8..11 of every 12 give 0x7fd837f0 (the quieted table-derived NaN), the others
+      0xffc00804 (x quieted), and the tail loop the latter (checked with the harness); its thread tiles shift that
+      phase. Not reproduced (10,241 of 2^32 inputs in the exhaustive check, NaN payloads only).
+- [ ] XNNPACK-order float ops not covered by the FTZ / DAZ work: f16 ops (XnnHalfUnary, HalfOps; f32 arithmetic of
+      f16 values is rarely subnormal), float TRANSPOSE_CONV, MEAN / SUM over non-last axes (not XNNPACK's order), the
+      dynamic-weight small-M FULLY_CONNECTED path (TensorPrimitives.Dot).
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
-      visible (BATCH_MATMUL; the unary ops XNNPACK takes that are still builtin ports: ABS / NEG / SQUARE / ROUND / CEIL /
-      FLOOR are exact either way). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs NEON), so this can only match per
+      visible (BATCH_MATMUL). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs NEON), so this can only match per
       ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA (separate multiply and add), the
       port uses FMA like XNNPACK.
 - [ ] Testing note: in .NET 11 `DOTNET_EnableAVX512F=0` no longer disables AVX-512 (`Avx512F.IsSupported` stays true);

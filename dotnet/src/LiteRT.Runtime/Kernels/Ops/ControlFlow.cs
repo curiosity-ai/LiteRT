@@ -274,6 +274,8 @@ public static unsafe class IfKernel
         var d = (OpData)n.UserData!;
         if (d.Lowered)
         {
+            // XNNPACK's operators run with FTZ + DAZ.
+            using var ftz = Internal.Optimized.XnnFpu.Enter();
             d.Lowering!.Eval(c, n);
             return TfLiteStatus.Ok;
         }

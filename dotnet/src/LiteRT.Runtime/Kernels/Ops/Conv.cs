@@ -253,10 +253,11 @@ public static unsafe class ConvKernel
             for (int g = 0; g < data.Groups; g++) data.Packed[g] = new PackedMatrix();
             data.PackedSource = 0;
         }
-        if (IsConstantTensor(filter) && data.PackedSource != (nint)filter.Data)
+        var xnn = context.CpuBackendContext.ExactRequantization ? XnnGemmKind.None : XnnGemmKind.Convolution;
+        if (IsConstantTensor(filter) && (data.PackedSource != (nint)filter.Data || data.Packed[0].Xnn != xnn))
         {
             for (int g = 0; g < data.Groups; g++)
-                data.Packed[g].PackRowMajorNK((float*)filter.Data + (long)g * cg * kg, cg, kg, kg);
+                data.Packed[g].PackRowMajorNK((float*)filter.Data + (long)g * cg * kg, cg, kg, kg, xnn, filterInputChannel);
             data.PackedSource = (nint)filter.Data;
         }
         else if (!IsConstantTensor(filter))
@@ -284,7 +285,7 @@ public static unsafe class ConvKernel
                     context.CpuBackendContext);
             else
             {
-                CalculateActivationRange(p.Activation, out float dmin, out float dmax);
+                CalculateActivationRange(p.Activation, !context.CpuBackendContext.ExactRequantization, out float dmin, out float dmax);
                 DepthwiseConvKernel.DepthwiseConvFloat(input, data.DwFilter!, bias, output, data.DwParams, data.Padding, data.DwMultiplier,
                     dmin, dmax, context.CpuBackendContext);
             }
@@ -324,9 +325,9 @@ public static unsafe class ConvKernel
         int kg = fh * fw * fc;
         if (data.PackedSource == 0)
             for (int g = 0; g < groups; g++)
-                data.Packed[g].PackRowMajorNK((float*)filter.Data + (long)g * cg * kg, cg, kg, kg);
+                data.Packed[g].PackRowMajorNK((float*)filter.Data + (long)g * cg * kg, cg, kg, kg, XnnGemmKind.Convolution, fc);
 
-        CalculateActivationRange(p.Activation, out float min, out float max);
+        CalculateActivationRange(p.Activation, xnn: true, out float min, out float max);
         float* inData = (float*)input.Data;
         float* outData = (float*)output.Data;
         float* biasData = bias != null ? (float*)bias.Data : null;
@@ -592,9 +593,11 @@ internal static unsafe class DirectSmallC
         public void Run(long start, long end) => Rows(in A, (int)start, (int)end);
     }
 
+    /// <summary>The FMA chains of XNNPACK's IGEMM (bias first, taps in (ky, kx, ic) order), with its FTZ + DAZ.</summary>
     public static void Eval(TfLiteTensor input, TfLiteTensor output, TfLiteConvParams p, int fh, int fw, TfLitePaddingValues pad,
         float[] packedW, float[] packedBias, float lo, float hi, CpuBackendContext ctx)
     {
+        using var ftz = XnnFpu.Enter();
         fixed (float* w = packedW) fixed (float* bv = packedBias)
         {
             var a = new Args
@@ -643,9 +646,11 @@ internal static unsafe class DirectSmallC
                 var b0 = Vector512.Load(a.Bias + cb);
                 var b1 = Vector512.Load(a.Bias + cb + 16);
                 int ox = 0;
+                // Rows with vertically padded taps run the per-pixel path (padded taps multiply zeros there).
+                bool vpad = kys != 0 || kye != fh;
                 for (; ox < outW; ox++)
                 {
-                    if (ox == oxa)
+                    if (ox == oxa && !vpad)
                     {
                         if (outC - cb <= 16)
                         {
@@ -679,19 +684,20 @@ internal static unsafe class DirectSmallC
                         }
                         if (ox >= outW) break;
                     }
-                    // One output pixel, taps outside the image skipped.
+                    // One output pixel; taps outside the image multiply zeros, like XNNPACK's zero buffer (that only
+                    // matters for a -0 accumulator, possible under FTZ).
                     Vector512<float> s0 = b0, s1 = b1;
                     int ix0 = ox * sw - padW;
-                    for (int ky = kys; ky < kye; ky++)
+                    for (int ky = 0; ky < fh; ky++)
                         for (int kx = 0; kx < fw; kx++)
                         {
                             int ix = ix0 + kx;
-                            if ((uint)ix >= (uint)inW) continue;
+                            bool inside = (uint)ix < (uint)inW && ky >= kys && ky < kye;
                             float* xp = inB + ((long)(iy0 + ky) * inW + ix) * inC;
                             float* wp = a.W + (long)((ky * fw + kx) * inC) * outCp + cb;
                             for (int ic = 0; ic < inC; ic++)
                             {
-                                var xv = Vector512.Create(xp[ic]);
+                                var xv = inside ? Vector512.Create(xp[ic]) : Vector512<float>.Zero;
                                 s0 = Vector512.FusedMultiplyAdd(xv, Vector512.Load(wp + (long)ic * outCp), s0);
                                 s1 = Vector512.FusedMultiplyAdd(xv, Vector512.Load(wp + (long)ic * outCp + 16), s1);
                             }

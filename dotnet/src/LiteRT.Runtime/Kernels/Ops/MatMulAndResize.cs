@@ -144,8 +144,8 @@ public static unsafe partial class BatchMatMulKernel
                     float* r = Rhs + BR[b] * RhsMat;
                     if (BR[b] != prevRb)
                     {
-                        if (AdjY) pack.PackRowMajorNK(r, n, k, k);
-                        else pack.PackRowMajorKN(r, n, k, n);
+                        if (AdjY) pack.PackRowMajorNK(r, n, k, k, XnnGemmKind.BatchMatMul);
+                        else pack.PackRowMajorKN(r, n, k, n, XnnGemmKind.BatchMatMul);
                         prevRb = BR[b];
                     }
                     float* a = l;
@@ -156,7 +156,7 @@ public static unsafe partial class BatchMatMulKernel
                                 scratch[(long)i * k + j] = l[(long)j * m + i];
                         a = scratch;
                     }
-                    Gemm.Run(m, n, k, a, k, pack, Out + b * m * n, n, null, float.MinValue, float.MaxValue, null);
+                    Gemm.Run(m, n, k, a, k, pack, Out + b * m * n, n, null, float.NegativeInfinity, float.PositiveInfinity, null);
                 }
             }
         }
@@ -410,8 +410,8 @@ public static unsafe partial class BatchMatMulKernel
             for (long i = start; i < end; i++)
             {
                 float* r = Rhs + Distinct[i] * RhsMat;
-                if (AdjY) Packs[i].PackRowMajorNK(r, N, K, K);   // rhs is [N, K]
-                else Packs[i].PackRowMajorKN(r, N, K, N);        // rhs is [K, N]
+                if (AdjY) Packs[i].PackRowMajorNK(r, N, K, K, XnnGemmKind.BatchMatMul);   // rhs is [N, K]
+                else Packs[i].PackRowMajorKN(r, N, K, N, XnnGemmKind.BatchMatMul);        // rhs is [K, N]
             }
         }
     }
@@ -533,6 +533,8 @@ public static unsafe partial class BatchMatMulKernel
             EvalFloatExact(data, lhs, rhs, output, p.AdjX, p.AdjY, m, nn, k, batches, nb, ls, rs, outBatch, lhsMat, rhsMat, cpu);
             return TfLiteStatus.Ok;
         }
+        // XNNPACK's batch matrix multiply (FTZ + DAZ).
+        using var ftz = XnnFpu.Enter();
         int threads = cpu.EffectiveNumThreads;
         if (p.AdjY && !p.AdjX && m <= SmallMRowsMax && System.Runtime.Intrinsics.X86.Avx.IsSupported && !ForceReference)
         {
@@ -610,8 +612,8 @@ public static unsafe partial class BatchMatMulKernel
             float* r = (float*)rhs.Data + rb * rhsMat;
             if (rb != prevRb)
             {
-                if (p.AdjY) data.Packed.PackRowMajorNK(r, nn, k, k);   // rhs is [N, K]
-                else data.Packed.PackRowMajorKN(r, nn, k, nn);        // rhs is [K, N]
+                if (p.AdjY) data.Packed.PackRowMajorNK(r, nn, k, k, XnnGemmKind.BatchMatMul);   // rhs is [N, K]
+                else data.Packed.PackRowMajorKN(r, nn, k, nn, XnnGemmKind.BatchMatMul);        // rhs is [K, N]
                 prevRb = rb;
             }
             float* a = l;
@@ -624,7 +626,7 @@ public static unsafe partial class BatchMatMulKernel
                 a = data.LhsScratch;
             }
             Gemm.Run(m, nn, k, a, k, data.Packed, (float*)output.Data + b * m * nn, nn, null,
-                float.MinValue, float.MaxValue, cpu);
+                float.NegativeInfinity, float.PositiveInfinity, cpu);
             for (int d = nb - 1; d >= 0; d--)
             {
                 lb += ls[d]; rb += rs[d];

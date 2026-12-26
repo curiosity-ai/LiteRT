@@ -249,9 +249,10 @@ public static unsafe class FullyConnectedKernel
         if (input.Type != TfLiteType.Float32 || hybrid) { }
         else if (IsConstantTensor(filter))
         {
-            if (!data.PackedIsConstant || data.PackedSource != (nint)filter.Data)
+            var xnn = context.CpuBackendContext.ExactRequantization ? XnnGemmKind.None : XnnGemmKind.FullyConnected;
+            if (!data.PackedIsConstant || data.PackedSource != (nint)filter.Data || data.Packed.Xnn != xnn)
             {
-                data.Packed.PackRowMajorNK((float*)filter.Data, numUnits, filter.Dims[1], filter.Dims[1]);
+                data.Packed.PackRowMajorNK((float*)filter.Data, numUnits, filter.Dims[1], filter.Dims[1], xnn);
                 data.PackedIsConstant = true;
                 data.PackedSource = (nint)filter.Data;
             }
@@ -425,7 +426,7 @@ public static unsafe class FullyConnectedKernel
         int k = filter.Dims[1];
         int n = filter.Dims[0];
         int m = (int)(input.NumElements / k);
-        CalculateActivationRange(p.Activation, out float min, out float max);
+        CalculateActivationRange(p.Activation, !context.CpuBackendContext.ExactRequantization, out float min, out float max);
         if (context.CpuBackendContext.ExactRequantization)
         {
             // optimized_ops::FullyConnected: cpu_backend_gemm, which x86 builds run on Eigen, then BiasAndClamp (or the
@@ -460,7 +461,7 @@ public static unsafe class FullyConnectedKernel
             return TfLiteStatus.Ok;
         }
         if (!data.PackedIsConstant)
-            data.Packed.PackRowMajorNK((float*)filter.Data, n, k, k);
+            data.Packed.PackRowMajorNK((float*)filter.Data, n, k, k, XnnGemmKind.FullyConnected);
         // Port note: outside exact mode the FMA chains start at the bias like XNNPACK's f32 GEMM (upstream's default CPU
         // path); exact mode adds the bias after the chain like the builtin kernels.
         Gemm.Run(m, n, k, (float*)input.Data, k, data.Packed, (float*)output.Data, n,

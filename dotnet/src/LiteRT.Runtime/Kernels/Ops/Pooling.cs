@@ -10,7 +10,9 @@ namespace LiteRT.Runtime.Kernels.Ops;
 
 public static unsafe class PoolingKernel
 {
-    private enum PoolType { Average, Max, L2 }
+    /// <summary>XnnMax: MAX_POOL_2D as XNNPACK's maxpool computes it under DAZ (default mode): subnormal inputs read as
+    /// signed zeros, no initial value, infinite activation bounds.</summary>
+    private enum PoolType { Average, Max, L2, XnnMax }
 
     private sealed class OpData
     {
@@ -84,7 +86,9 @@ public static unsafe class PoolingKernel
         }
         if (input.Type != TfLiteType.Float32)
             return UnsupportedType(input.Type, type switch { PoolType.Average => "AVERAGE_POOL_2D", PoolType.Max => "MAX_POOL_2D", _ => "L2_POOL_2D" });
-        CalculateActivationRange(p.Activation, out float min, out float max);
+        bool xnnMax = type == PoolType.Max && !context.CpuBackendContext.ExactRequantization;
+        CalculateActivationRange(p.Activation, data.Xnn || xnnMax, out float min, out float max);
+        if (xnnMax) type = PoolType.XnnMax;
         if (data.Xnn)
         {
             EvalXnnAverage(context, node, data, p, input, output, min, max);
@@ -97,6 +101,7 @@ public static unsafe class PoolingKernel
     private static void EvalXnnAverage(TfLiteContext context, TfLiteNode node, OpData data, TfLitePoolParams p,
         TfLiteTensor input, TfLiteTensor output, float min, float max)
     {
+        using var ftz = XnnFpu.Enter(); // XNNPACK's operators run with FTZ + DAZ
         int b = input.Dims[0], h = input.Dims[1], w = input.Dims[2], c = input.Dims[3];
         int oh = output.Dims[1], ow = output.Dims[2];
         var ctx = context.CpuBackendContext;
@@ -183,7 +188,8 @@ public static unsafe class PoolingKernel
                     for (; c < depth && depth >= vl; c += vl)
                     {
                         c = Math.Min(c, depth - vl);
-                        Vector<float> acc = type == PoolType.Max ? new Vector<float>(float.MinValue) : Vector<float>.Zero;
+                        Vector<float> acc = type == PoolType.Max ? new Vector<float>(float.MinValue)
+                            : type == PoolType.XnnMax ? new Vector<float>(float.NegativeInfinity) : Vector<float>.Zero;
                         for (int fy = fyStart; fy < fyEnd; fy++)
                         {
                             int iy = inYOrigin + fy;
@@ -194,6 +200,7 @@ public static unsafe class PoolingKernel
                                 acc = type switch
                                 {
                                     PoolType.Max => Vector.ConditionalSelect(Vector.LessThan(acc, v), v, acc),
+                                    PoolType.XnnMax => XnnMaxStep(acc, v),
                                     PoolType.L2 => acc + v * v,
                                     _ => acc + v,
                                 };
@@ -207,7 +214,7 @@ public static unsafe class PoolingKernel
                     }
                     for (; c < depth; c++)
                     {
-                        float acc = type == PoolType.Max ? float.MinValue : 0f;
+                        float acc = type == PoolType.Max ? float.MinValue : type == PoolType.XnnMax ? float.NegativeInfinity : 0f;
                         for (int fy = fyStart; fy < fyEnd; fy++)
                         {
                             int iy = inYOrigin + fy;
@@ -218,6 +225,7 @@ public static unsafe class PoolingKernel
                                 acc = type switch
                                 {
                                     PoolType.Max => acc < v ? v : acc,
+                                    PoolType.XnnMax => acc < XnnDenormals.Daz(v) ? XnnDenormals.Daz(v) : acc,
                                     PoolType.L2 => acc + v * v,
                                     _ => acc + v,
                                 };
@@ -232,12 +240,29 @@ public static unsafe class PoolingKernel
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<float> XnnMaxStep(Vector<float> acc, Vector<float> v)
+    {
+        v = XnnMaximumOp.DazV(v);
+        return Vector.ConditionalSelect(Vector.LessThan(acc, v), v, acc);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<float> XnnMaxStep(Vector512<float> acc, Vector512<float> v)
+    {
+        var bits = v.AsUInt32();
+        v = Vector512.ConditionalSelect(Vector512.LessThan(bits & Vector512.Create(0x7FFFFFFFu), Vector512.Create(XnnDenormals.FltMinBits)),
+            bits & Vector512.Create(0x80000000u), bits).AsSingle();
+        return Vector512.ConditionalSelect(Vector512.LessThan(acc, v), v, acc);
+    }
+
     /// <summary>16 channels of one output: the same per-channel operations as the scalar loop, in the same order.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Channels512(PoolType type, float* src, float* dst, int fyStart, int fyEnd, int fxStart, int fxEnd, long rowStride,
         int depth, int count, float actMin, float actMax)
     {
-        var acc = type == PoolType.Max ? Vector512.Create(float.MinValue) : Vector512<float>.Zero;
+        var acc = type == PoolType.Max ? Vector512.Create(float.MinValue)
+            : type == PoolType.XnnMax ? Vector512.Create(float.NegativeInfinity) : Vector512<float>.Zero;
         for (int fy = fyStart; fy < fyEnd; fy++)
         {
             float* row = src + fy * rowStride;
@@ -247,6 +272,7 @@ public static unsafe class PoolingKernel
                 acc = type switch
                 {
                     PoolType.Max => Vector512.ConditionalSelect(Vector512.LessThan(acc, v), v, acc),
+                    PoolType.XnnMax => XnnMaxStep(acc, v),
                     PoolType.L2 => acc + v * v,
                     _ => acc + v,
                 };

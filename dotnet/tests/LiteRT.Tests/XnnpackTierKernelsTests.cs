@@ -2,7 +2,8 @@
 // f32 rsum / rsum2 (avx512f / avx / sse2), LOGISTIC (avx512f / avx2 / avx / sse41) and SOFTMAX (avx512f / avx2 / sse2
 // raddstoreexpminusmax) micro-kernels, and, built through XNNPACK's subgraph API per tier, the float unary operators
 // (LOGISTIC up to |x| = FLT_MAX, GELU, approximate GELU, HARD_SWISH, TANH, EXP, LOG, SIN, COS, RSQRT, SQRT, ELU,
-// LEAKY_RELU) and the dynamically quantized int4 FULLY_CONNECTED (per-channel qc4w and blockwise qb4w filters).
+// LEAKY_RELU), the dynamically quantized int4 FULLY_CONNECTED (per-channel qc4w and blockwise qb4w filters), and
+// subnormal-rich cases of the default mode's XNNPACK-order float ops, which run with XNNPACK's FTZ + DAZ (XnnFpu).
 // Golden: tools/golden/xnnpack_f32_tier_golden.c, linked against the pinned XNNPACK; the inputs are its LCG. The suite
 // runs on every tier (DOTNET_EnableAVX512=0 / AVX2=0 / AVX=0), so each variant is checked on one of them.
 using System.Runtime.Intrinsics.X86;
@@ -12,6 +13,7 @@ using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using LiteRT.Runtime.Kernels.Ops;
+using LiteRT.Schema.Tflite;
 using Xunit;
 
 namespace LiteRT.Tests;
@@ -279,5 +281,327 @@ public unsafe class XnnpackTierKernelsTests
             ci++;
         }
         Assert.Equal(18, ci);
+    }
+
+    // ---- subnormal-rich ops (the generator's den_value / den_run) ----
+
+    private static float DenValue(int prof, int role)
+    {
+        uint r = Next(), sign = r & 0x80000000u, k = (r >> 8) % 100;
+        uint a = Next() >> 9, b = Next() >> 9;
+        if (prof == 1)
+        {
+            if (k < 35) return FromBits(sign | (a % 0x7FFFFFu + 1));
+            if (k < 65) return FromBits(sign | ((1 + a % 20) << 23) | b);
+            if (k < 75) return sign != 0 ? -0.0f : 0.0f;
+            if (k < 80) return FromBits(sign | 0x00800000u);
+            return FromBits(sign | ((100 + a % 60) << 23) | b);
+        }
+        if (k < 15) return FromBits(sign | (a % 0x7FFFFFu + 1));
+        if (k < 55) return FromBits(sign | ((62 + a % 5) << 23) | b);
+        if (k < 65) return 0.0f;
+        if (k < 70) return FromBits(sign | ((1 + a % 3) << 23) | b);
+        return Uniform(-2.0f, 2.0f) * (role == 2 ? 1e-30f : 1.0f);
+    }
+
+    private static float[] DenFill(int n, int prof, int role)
+    {
+        var x = new float[n];
+        for (int i = 0; i < n; i++) x[i] = DenValue(prof, role);
+        return x;
+    }
+
+    private static int SameOut(int input, int k, int stride, bool same) => same ? (input + stride - 1) / stride : (input - k) / stride + 1;
+
+    private static TfLiteFusedActivation Act(int a) => a switch
+    {
+        0 => TfLiteFusedActivation.None, 1 => TfLiteFusedActivation.Relu, 2 => TfLiteFusedActivation.Relu6, _ => TfLiteFusedActivation.ReluN1To1,
+    };
+
+    /// <summary>A tensor of a single-op graph: dims, then float data or int8 data with per-channel scales; constant or
+    /// a graph input.</summary>
+    private sealed record OpTensor(int[] Dims, float[]? F = null, sbyte[]? Q = null, float[]? Scale = null, bool Const = false, int[]? I32 = null);
+
+    /// <summary>Runs one builtin op in the default mode (XNNPACK-order kernels) and returns its float output.</summary>
+    private static float[] RunOp(BuiltinOperator op, object? builtinData, OpTensor?[] inputs, int[] outDims, int threads)
+    {
+        var it = new Interpreter(new DefaultErrorReporter());
+        var buffers = new List<nint>();
+        try
+        {
+            it.AddSubgraphs(1);
+            var sg = it.PrimarySubgraph;
+            sg.AddTensors(inputs.Length + 1, out int t0);
+            var nodeIn = new int[inputs.Length];
+            var dynamic = new List<int>();
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                var t = inputs[i];
+                if (t == null) { nodeIn[i] = -1; continue; }
+                nodeIn[i] = t0 + i;
+                if (!t.Const)
+                {
+                    sg.SetTensorParametersReadWrite(t0 + i, TfLiteType.Float32, $"in{i}", t.Dims, new TfLiteQuantization());
+                    dynamic.Add(t0 + i);
+                    continue;
+                }
+                long bytes = t.Q != null ? t.Q.Length : t.I32 != null ? t.I32.Length * 4L : t.F!.Length * 4L;
+                byte* buf = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(bytes, 4), 64);
+                buffers.Add((nint)buf);
+                var span = new Span<byte>(buf, (int)bytes);
+                if (t.Q != null) MemoryMarshal.AsBytes(t.Q.AsSpan()).CopyTo(span);
+                else if (t.I32 != null) MemoryMarshal.AsBytes(t.I32.AsSpan()).CopyTo(span);
+                else MemoryMarshal.AsBytes(t.F.AsSpan()).CopyTo(span);
+                var quant = t.Q == null ? new TfLiteQuantization() : new TfLiteQuantization
+                {
+                    Type = TfLiteQuantizationType.AffineQuantization,
+                    Params = new TfLiteAffineQuantization { Scale = t.Scale!, ZeroPoint = new int[t.Scale!.Length] },
+                };
+                var type = t.Q != null ? TfLiteType.Int8 : t.I32 != null ? TfLiteType.Int32 : TfLiteType.Float32;
+                sg.SetTensorParametersReadOnly(t0 + i, type, $"c{i}", t.Dims, quant, buf, bytes, null);
+            }
+            int to = t0 + inputs.Length;
+            sg.SetTensorParametersReadWrite(to, TfLiteType.Float32, "out", outDims, new TfLiteQuantization());
+            sg.AddNodeWithParameters(nodeIn, [to], [], default, false, builtinData, new BuiltinOpResolver().FindOp(op, 1)!);
+            sg.SetInputs(dynamic.ToArray());
+            sg.SetOutputs([to]);
+            it.SetNumThreads(threads);
+            it.ApplyOptions(new InterpreterOptions { ExactRequantization = false });
+            Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+            int di = 0;
+            foreach (var t in inputs)
+                if (t is { Const: false }) t.F!.CopyTo(it.InputTensor(di++).AsSpan<float>());
+            Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+            return it.OutputTensor(0).AsSpan<float>().ToArray();
+        }
+        finally
+        {
+            it.Dispose();
+            foreach (var b in buffers) NativeMemory.AlignedFree((void*)b);
+        }
+    }
+
+    private static string Fnv1a(float[] y)
+    {
+        ulong h = 1469598103934665603ul;
+        foreach (float v in y)
+        {
+            uint b = BitConverter.SingleToUInt32Bits(v);
+            for (int j = 0; j < 4; j++) { h ^= (b >> (8 * j)) & 0xFF; h *= 1099511628211ul; }
+        }
+        return h.ToString("x16");
+    }
+
+    /// <summary>The generator's den_run for case <paramref name="ci"/> through the port.</summary>
+    private static float[] RunDenCase(int ci, string op, int prof, int[] p, int threads)
+    {
+        _s = 31337u + 101u * (uint)ci;
+        switch (op)
+        {
+            case "fc":
+            {
+                int m = p[0], k = p[1], n = p[2];
+                var x = DenFill(m * k, prof, 0); var w = DenFill(n * k, prof, 1); var b = p[3] != 0 ? DenFill(n, prof, 2) : null;
+                return RunOp(BuiltinOperator.FullyConnected, new TfLiteFullyConnectedParams { Activation = Act(p[4]) },
+                    [new([m, k], x), new([n, k], w, Const: true), b == null ? null : new([n], b, Const: true)], [m, n], threads);
+            }
+            case "conv":
+            case "dw":
+            {
+                bool dw = op == "dw";
+                int h = p[0], wd = p[1], ch = p[2], kk = p[4], st = p[5], act = p[7];
+                bool same = p[6] != 0;
+                int oc = dw ? ch * p[3] : p[3], oh = SameOut(h, kk, st, same), ow = SameOut(wd, kk, st, same);
+                var x = DenFill(h * wd * ch, prof, 0); var f = DenFill(oc * kk * kk * (dw ? 1 : ch), prof, 1); var b = DenFill(oc, prof, 2);
+                var pad = same ? TfLitePadding.Same : TfLitePadding.Valid;
+                object pars = dw
+                    ? new TfLiteDepthwiseConvParams { Padding = pad, StrideHeight = st, StrideWidth = st, DilationHeightFactor = 1, DilationWidthFactor = 1, DepthMultiplier = p[3], Activation = Act(act) }
+                    : new TfLiteConvParams { Padding = pad, StrideHeight = st, StrideWidth = st, DilationHeightFactor = 1, DilationWidthFactor = 1, Activation = Act(act) };
+                return RunOp(dw ? BuiltinOperator.DepthwiseConv2D : BuiltinOperator.Conv2D, pars,
+                    [new([1, h, wd, ch], x), new(dw ? [1, kk, kk, oc] : [oc, kk, kk, ch], f, Const: true), new([oc], b, Const: true)],
+                    [1, oh, ow, oc], threads);
+            }
+            case "avgpool":
+            {
+                int h = p[0], wd = p[1], ch = p[2], kk = p[3], st = p[4];
+                bool same = p[5] != 0;
+                var x = DenFill(h * wd * ch, prof, 0);
+                return RunOp(BuiltinOperator.AveragePool2D, new TfLitePoolParams
+                {
+                    Padding = same ? TfLitePadding.Same : TfLitePadding.Valid, StrideHeight = st, StrideWidth = st, FilterHeight = kk,
+                    FilterWidth = kk, Activation = TfLiteFusedActivation.None,
+                }, [new([1, h, wd, ch], x)], [1, SameOut(h, kk, st, same), SameOut(wd, kk, st, same), ch], threads);
+            }
+            case "bin":
+            {
+                int[] da = p.AsSpan(3, p[2]).ToArray(), db = p.AsSpan(7, p[6]).ToArray();
+                int ro = Math.Max(da.Length, db.Length);
+                var dout = new int[ro];
+                for (int i = 0; i < ro; i++)
+                {
+                    int ia = i - (ro - da.Length), ib = i - (ro - db.Length);
+                    dout[i] = Math.Max(ia >= 0 ? da[ia] : 1, ib >= 0 ? db[ib] : 1);
+                }
+                var a = DenFill(da.Aggregate(1, (x, y) => x * y), prof, 0); var b = DenFill(db.Aggregate(1, (x, y) => x * y), prof, 1);
+                var act = Act(p[1]);
+                (BuiltinOperator bop, object? pars) = p[0] switch
+                {
+                    0 => (BuiltinOperator.Add, (object?)new TfLiteAddParams { Activation = act }),
+                    1 => (BuiltinOperator.Sub, new TfLiteSubParams { Activation = act }),
+                    2 => (BuiltinOperator.Mul, new TfLiteMulParams { Activation = act }),
+                    3 => (BuiltinOperator.Div, new TfLiteDivParams { Activation = act }),
+                    4 => (BuiltinOperator.SquaredDifference, null),
+                    5 => (BuiltinOperator.Maximum, null),
+                    _ => (BuiltinOperator.Minimum, null),
+                };
+                return RunOp(bop, pars, [new(da, a), new(db, b)], dout, threads);
+            }
+            case "unary":
+            {
+                int n = p[1];
+                var x = DenFill(n, prof, 0);
+                var uop = p[0] switch
+                {
+                    0 => BuiltinOperator.Neg, 1 => BuiltinOperator.Square, 2 => BuiltinOperator.Floor, 3 => BuiltinOperator.Ceil,
+                    4 => BuiltinOperator.Round, 5 => BuiltinOperator.Relu, 6 => BuiltinOperator.Relu6, _ => BuiltinOperator.ReluN1To1,
+                };
+                return RunOp(uop, null, [new([n], x)], [n], threads);
+            }
+            case "prelu":
+            {
+                int rows = p[0], ch = p[1];
+                var x = DenFill(rows * ch, prof, 0); var al = DenFill(ch, prof, 1);
+                return RunOp(BuiltinOperator.Prelu, null, [new([rows, ch], x), new([ch], al, Const: true)], [rows, ch], threads);
+            }
+            case "reduce":
+            {
+                int rows = p[1], cols = p[2];
+                var x = DenFill(rows * cols, prof, 0);
+                return RunOp(p[0] != 0 ? BuiltinOperator.Mean : BuiltinOperator.Sum, new TfLiteReducerParams { KeepDims = true },
+                    [new([rows, cols], x), new([1], Const: true, I32: [1])], [rows, 1], threads);
+            }
+            case "qd8":
+            {
+                int m = p[0], k = p[1], n = p[2];
+                var x = DenFill(m * k, prof, 0);
+                var q = new sbyte[n * k];
+                for (int i = 0; i < q.Length; i++) q[i] = (sbyte)(Next() >> 24);
+                var sc = new float[n];
+                for (int i = 0; i < n; i++) sc[i] = Uniform(0.001f, 0.05f) * (prof == 2 ? 1e-30f : 1.0f);
+                var b = p[3] != 0 ? DenFill(n, prof, 2) : null;
+                return RunOp(BuiltinOperator.FullyConnected, new TfLiteFullyConnectedParams { Activation = TfLiteFusedActivation.None },
+                    [new([m, k], x), new([n, k], Q: q, Scale: sc, Const: true), b == null ? null : new([n], b, Const: true)], [m, n], threads);
+            }
+            case "bmm":
+            {
+                int bt = p[0], m = p[1], k = p[2], n = p[3];
+                bool adj = p[4] != 0;
+                var a = DenFill(bt * m * k, prof, 0); var b = DenFill(bt * k * n, prof, 1);
+                return RunOp(BuiltinOperator.BatchMatmul, new TfLiteBatchMatMulParams { AdjY = adj },
+                    [new([bt, m, k], a), new(adj ? [bt, n, k] : [bt, k, n], b)], [bt, m, n], threads);
+            }
+            default: // softmax
+            {
+                int rows = p[0], n = p[1];
+                var x = DenFill(rows * n, prof, 0);
+                if (prof == 1) for (int i = 0; i < x.Length; i += 5) x[i] = -Uniform(80.0f, 100.0f);
+                return RunOp(BuiltinOperator.Softmax, new TfLiteSoftmaxParams { Beta = 1 }, [new([rows, n], x)], [rows, n], threads);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Subnormal-rich inputs (subnormal activations / weights / biases, products and sums in the subnormal range, ±0,
+    /// ±FLT_MIN) through every default-mode XNNPACK-order float op: bit-exact with XNNPACK's operator for this machine's
+    /// tier, which runs with MXCSR FTZ + DAZ (the port sets them too, XnnFpu, on the pool's workers as well: the large
+    /// cases run multithreaded at 4 threads). MAX_POOL_2D is not included (XNNPACK's max tree can give the other zero
+    /// sign when a window's maximum is a zero of either sign).
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void SubnormalRichOpsMatchThisTiersXnnpack(int threads)
+    {
+        if (!Sse2.IsSupported || !XnnFpu.Available) return; // x86 recordings; FTZ / DAZ are set on Linux x64 only
+        string tier = Simd512.IsSupported ? "avx512" : Fma.IsSupported && Avx2.IsSupported ? "avx2" : Avx.IsSupported ? "avx" : "sse";
+        int ci = 0;
+        var failures = new List<string>();
+        foreach (var c in Golden.GetProperty("denormals").EnumerateArray())
+        {
+            string op = c.GetProperty("op").GetString()!;
+            int prof = c.GetProperty("prof").GetInt32();
+            int[] p = c.GetProperty("p").EnumerateArray().Select(e => e.GetInt32()).ToArray();
+            var y = RunDenCase(ci, op, prof, p, threads);
+            Assert.Equal(c.GetProperty("n").GetInt32(), y.Length);
+            string label = $"case {ci} {op} p{prof} [{string.Join(",", p)}]";
+            if (c.GetProperty("hash").GetInt32() != 0)
+            {
+                if (c.GetProperty(tier).GetString() != Fnv1a(y)) failures.Add($"{label}: output hash differs");
+            }
+            else
+            {
+                var expected = Bits(c.GetProperty(tier));
+                var got = Bits(y);
+                int bad = 0, first = -1;
+                for (int i = 0; i < got.Length; i++)
+                    if (expected[i] != got[i]) { bad++; if (first < 0) first = i; }
+                if (bad != 0) failures.Add($"{label}: {bad} of {got.Length} differ, first [{first}] expected {expected[first]:x8} got {got[first]:x8}");
+            }
+            ci++;
+        }
+        Assert.Equal(47, ci);
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
+    private static float s_tiny = MathF.ScaleB(1f, -70);
+
+    private struct FlushProbe : IParticipantRangeTask
+    {
+        public int* Arrived, Flushed, Ran;
+        public int Participants;
+        public void Run(int participant, long start, long end)
+        {
+            // Wait until every participant holds a task, so each of them runs one (2 s at most).
+            Interlocked.Increment(ref *Arrived);
+            long until = System.Diagnostics.Stopwatch.GetTimestamp() + 2 * System.Diagnostics.Stopwatch.Frequency;
+            while (Volatile.Read(ref *Arrived) < Participants && System.Diagnostics.Stopwatch.GetTimestamp() < until) Thread.SpinWait(10);
+            float r = s_tiny * s_tiny; // 2^-140: subnormal, or 0 under FTZ
+            Ran[participant] = 1;
+            Flushed[participant] = r == 0f ? 1 : 0;
+        }
+    }
+
+    /// <summary>XnnFpu's FTZ + DAZ reach the pool's workers for the tasks of a scope (like pthreadpool), and are gone
+    /// after it, on the caller and on the workers.</summary>
+    [Fact]
+    public void FlushToZeroReachesPoolWorkersOnlyInsideAScope()
+    {
+        if (!XnnFpu.Available) return;
+        using var cpu = new CpuBackendContext { MaxNumThreads = 4 };
+        int n = cpu.EffectiveNumThreads;
+        if (n < 2) return;
+        int* arrived = stackalloc int[1];
+        int* flushed = stackalloc int[n];
+        int* ran = stackalloc int[n];
+        bool Probe(bool scope)
+        {
+            *arrived = 0;
+            for (int i = 0; i < n; i++) { flushed[i] = -1; ran[i] = 0; }
+            var t = new FlushProbe { Arrived = arrived, Flushed = flushed, Ran = ran, Participants = n };
+            using (scope ? XnnFpu.Enter() : default)
+                cpu.ExecuteParticipantRanges(n, n, ref t);
+            int workers = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (ran[i] == 0) continue;
+                if (i > 0) workers++;
+                Assert.Equal(scope ? 1 : 0, flushed[i]);
+            }
+            return workers > 0;
+        }
+        Assert.NotEqual(0f, s_tiny * s_tiny);
+        Assert.True(Probe(scope: true), "no pool worker ran a task");
+        Assert.True(Probe(scope: false), "no pool worker ran a task");
+        Assert.NotEqual(0f, s_tiny * s_tiny);
     }
 }

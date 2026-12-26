@@ -263,10 +263,11 @@ public static unsafe partial class TransposeConvKernel
         float* o = (float*)output.Data;
         float* bd = bias != null ? (float*)bias.Data : null;
         float[] scales = d.HybridScales!;
-        CalculateActivationRange(p.Activation, out float min, out float max);
+        CalculateActivationRange(p.Activation, d.XnnHybrid, out float min, out float max);
         byte* q = d.HybridInput.Get<byte>(Math.Max(imageSize, 1));
         if (d.XnnHybrid)
         {
+            using var ftz = Internal.Optimized.XnnFpu.Enter(); // XNNPACK's operators run with FTZ + DAZ
             int* acc = d.HybridAcc.Get<int>(Math.Max(outImage, 1));
             fixed (float* sc = scales)
             for (int b = 0; b < batches; b++)

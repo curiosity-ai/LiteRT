@@ -39,6 +39,33 @@ public readonly struct MinimumOp<T> : IBinaryOp<T> where T : unmanaged, INumber<
     public static T Invoke(T a, T b) => a < b ? a : b;
     public static Vector<T> Invoke(Vector<T> a, Vector<T> b) => Vector.ConditionalSelect(Vector.LessThan(a, b), a, b);
 }
+/// <summary>XNNPACK's f32 vmax / vmin: maxps / minps under DAZ (a subnormal operand reads as a signed zero, and the
+/// result is that zero), emulated so the result does not depend on XnnFpu.</summary>
+public readonly struct XnnMaximumOp : IBinaryOp<float>
+{
+    public static float Invoke(float a, float b) => XnnDenormals.MaxPs(a, b);
+    public static Vector<float> Invoke(Vector<float> a, Vector<float> b)
+    {
+        a = DazV(a); b = DazV(b);
+        return Vector.ConditionalSelect(Vector.GreaterThan(a, b), a, b);
+    }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static Vector<float> DazV(Vector<float> x)
+    {
+        var bits = x.As<float, uint>();
+        var tiny = Vector.LessThan(bits & new Vector<uint>(0x7FFFFFFF), new Vector<uint>(XnnDenormals.FltMinBits));
+        return Vector.ConditionalSelect(tiny, bits & new Vector<uint>(0x80000000), bits).As<uint, float>();
+    }
+}
+public readonly struct XnnMinimumOp : IBinaryOp<float>
+{
+    public static float Invoke(float a, float b) => XnnDenormals.MinPs(a, b);
+    public static Vector<float> Invoke(Vector<float> a, Vector<float> b)
+    {
+        a = XnnMaximumOp.DazV(a); b = XnnMaximumOp.DazV(b);
+        return Vector.ConditionalSelect(Vector.LessThan(a, b), a, b);
+    }
+}
 public readonly struct SquaredDifferenceOp<T> : IBinaryOp<T> where T : unmanaged, INumber<T>
 {
     public static T Invoke(T a, T b) { T d = a - b; return d * d; }
@@ -125,10 +152,35 @@ internal static class BinaryKernel
             output.Dims, output.AsSpan<T>(), clamp, context.CpuBackendContext);
     }
 
-    public static Clamp<float> FloatClamp(TfLiteFusedActivation act)
+    /// <summary>Float ADD / SUB / MUL / DIV / SQUARED_DIFFERENCE / MAXIMUM / MINIMUM: outside exact mode upstream runs
+    /// them through XNNPACK, whose operators run with FTZ + DAZ (XnnFpu); its elementwise kernels are single IEEE
+    /// operations (squared difference: subtract, then multiply), so the builtin functors give its results then.</summary>
+    public static void RunXnnFloat<TOp>(TfLiteContext context, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output, Clamp<float> clamp)
+        where TOp : IBinaryOp<float>
+    {
+        using var ftz = context.CpuBackendContext.ExactRequantization ? default : XnnFpu.Enter();
+        Run<float, TOp>(context, in1, in2, output, clamp);
+    }
+
+    /// <summary>XNNPACK's binary-elementwise-nd.c runs its "ropc" kernel (b op a with b the vector) when input 1 is
+    /// broadcast along the innermost non-unit output dimension; for MAXIMUM / MINIMUM that swaps maxps / minps's operands
+    /// (which matters for two zeros, flushed subnormals included, and NaN).</summary>
+    public static bool XnnFlipsOperands(TfLiteTensor in1, TfLiteTensor output)
+    {
+        int ro = output.Dims.Length, r1 = in1.Dims.Length;
+        for (int j = ro - 1; j >= 0; j--)
+        {
+            if (output.Dims[j] == 1) continue;
+            int i = j - (ro - r1);
+            return i < 0 || in1.Dims[i] == 1;
+        }
+        return false;
+    }
+
+    public static Clamp<float> FloatClamp(TfLiteFusedActivation act, bool xnn = false)
     {
         if (act == TfLiteFusedActivation.None) return Clamp<float>.None;
-        CalculateActivationRange(act, out float min, out float max);
+        CalculateActivationRange(act, xnn, out float min, out float max);
         return new Clamp<float>(min, max);
     }
 
@@ -187,7 +239,7 @@ public static class AddKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         switch (o.Type)
         {
-            case TfLiteType.Float32: BinaryKernel.Run<float, AddOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation)); break;
+            case TfLiteType.Float32: BinaryKernel.RunXnnFloat<AddOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation, !c.CpuBackendContext.ExactRequantization)); break;
             case TfLiteType.Int32: BinaryKernel.Run<int, AddOp<int>>(c, a, b, o, BinaryKernel.IntClamp(p.Activation)); break;
             case TfLiteType.Int64: BinaryKernel.Run<long, AddOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
             case TfLiteType.Int8:
@@ -233,7 +285,7 @@ public static class SubKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         switch (o.Type)
         {
-            case TfLiteType.Float32: BinaryKernel.Run<float, SubOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation)); break;
+            case TfLiteType.Float32: BinaryKernel.RunXnnFloat<SubOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation, !c.CpuBackendContext.ExactRequantization)); break;
             case TfLiteType.Int32: BinaryKernel.Run<int, SubOp<int>>(c, a, b, o, BinaryKernel.IntClamp(p.Activation)); break;
             case TfLiteType.Int64: BinaryKernel.Run<long, SubOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
             case TfLiteType.Int8:
@@ -286,7 +338,7 @@ public static class MulKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         switch (o.Type)
         {
-            case TfLiteType.Float32: BinaryKernel.Run<float, MulOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation)); break;
+            case TfLiteType.Float32: BinaryKernel.RunXnnFloat<MulOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation, !c.CpuBackendContext.ExactRequantization)); break;
             case TfLiteType.Int32: BinaryKernel.Run<int, MulOp<int>>(c, a, b, o, BinaryKernel.IntClamp(p.Activation)); break;
             case TfLiteType.Int64: BinaryKernel.Run<long, MulOp<long>>(c, a, b, o, BinaryKernel.LongClamp(p.Activation)); break;
             case TfLiteType.Int8:
@@ -320,7 +372,7 @@ public static class DivKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         switch (o.Type)
         {
-            case TfLiteType.Float32: BinaryKernel.Run<float, DivOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation)); break;
+            case TfLiteType.Float32: BinaryKernel.RunXnnFloat<DivOp<float>>(c, a, b, o, BinaryKernel.FloatClamp(p.Activation, !c.CpuBackendContext.ExactRequantization)); break;
             case TfLiteType.Int32:
                 BinaryKernel.CheckNoZeroDenominator<int>(b);
                 BinaryKernel.Run<int, DivOp<int>>(c, a, b, o, BinaryKernel.IntClamp(p.Activation));
@@ -344,7 +396,11 @@ public static class MaximumMinimumKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         switch (o.Type)
         {
-            case TfLiteType.Float32: BinaryKernel.Run<float, MaximumOp<float>>(c, a, b, o, default); break;
+            case TfLiteType.Float32:
+                if (c.CpuBackendContext.ExactRequantization) BinaryKernel.Run<float, MaximumOp<float>>(c, a, b, o, default);
+                else if (BinaryKernel.XnnFlipsOperands(a, o)) BinaryKernel.RunXnnFloat<XnnMaximumOp>(c, b, a, o, default);
+                else BinaryKernel.RunXnnFloat<XnnMaximumOp>(c, a, b, o, default);
+                break;
             case TfLiteType.Int32: BinaryKernel.Run<int, MaximumOp<int>>(c, a, b, o, default); break;
             case TfLiteType.Int64: BinaryKernel.Run<long, MaximumOp<long>>(c, a, b, o, default); break;
             case TfLiteType.Int8: BinaryKernel.Run<sbyte, MaximumOp<sbyte>>(c, a, b, o, default); break;
@@ -360,7 +416,11 @@ public static class MaximumMinimumKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         switch (o.Type)
         {
-            case TfLiteType.Float32: BinaryKernel.Run<float, MinimumOp<float>>(c, a, b, o, default); break;
+            case TfLiteType.Float32:
+                if (c.CpuBackendContext.ExactRequantization) BinaryKernel.Run<float, MinimumOp<float>>(c, a, b, o, default);
+                else if (BinaryKernel.XnnFlipsOperands(a, o)) BinaryKernel.RunXnnFloat<XnnMinimumOp>(c, b, a, o, default);
+                else BinaryKernel.RunXnnFloat<XnnMinimumOp>(c, a, b, o, default);
+                break;
             case TfLiteType.Int32: BinaryKernel.Run<int, MinimumOp<int>>(c, a, b, o, default); break;
             case TfLiteType.Int64: BinaryKernel.Run<long, MinimumOp<long>>(c, a, b, o, default); break;
             case TfLiteType.Int8: BinaryKernel.Run<sbyte, MinimumOp<sbyte>>(c, a, b, o, default); break;
@@ -388,7 +448,7 @@ public static class SquaredDifferenceKernel
         var a = GetInput(c, n, 0); var b = GetInput(c, n, 1); var o = GetOutput(c, n, 0);
         switch (o.Type)
         {
-            case TfLiteType.Float32: BinaryKernel.Run<float, SquaredDifferenceOp<float>>(c, a, b, o, default); break;
+            case TfLiteType.Float32: BinaryKernel.RunXnnFloat<SquaredDifferenceOp<float>>(c, a, b, o, default); break;
             case TfLiteType.Int32: BinaryKernel.Run<int, SquaredDifferenceOp<int>>(c, a, b, o, default); break;
             case TfLiteType.Int8: QuantArith.Eval(QuantArith.Op.SquaredDiff, ((BinaryOpData)n.UserData!).Quant!, a, b, o, c.CpuBackendContext); break;
             default: return UnsupportedType(o.Type, "SQUARED_DIFFERENCE");

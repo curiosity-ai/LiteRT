@@ -255,8 +255,8 @@ internal static unsafe partial class OdmlComposites
                     int bg = (int)(item % groups);
                     long b = bg / G, g = bg % G;
                     long offset = (b * S * G + g) * H;
-                    if (item < groups) KPacks[bg].PackRowMajorNK(K + offset, S, H, G * H);  // W[s, h] = k[b, s, g, h]
-                    else VPacks[bg].PackRowMajorKN(V + offset, H, S, G * H);                 // W[h, s] = v[b, s, g, h]
+                    if (item < groups) KPacks[bg].PackRowMajorNK(K + offset, S, H, G * H, XnnGemmKind.BatchMatMul);  // W[s, h] = k[b, s, g, h]
+                    else VPacks[bg].PackRowMajorKN(V + offset, H, S, G * H, XnnGemmKind.BatchMatMul);                 // W[h, s] = v[b, s, g, h]
                 }
             }
         }

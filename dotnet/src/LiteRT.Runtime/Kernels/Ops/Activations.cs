@@ -29,11 +29,32 @@ public readonly struct ReluRangeOp<TRange> : IUnaryOp<float> where TRange : IRan
     }
 }
 
+/// <summary>XNNPACK's clamp (RELU / RELU6 / RELU_N1_TO_1 / RELU_0_TO_1, default mode) under DAZ: vmaxps(min, x) then
+/// vminps(max, ·) on the flushed input (a subnormal reads as a signed zero; -0 and NaN pass through).</summary>
+public readonly struct XnnClampOp<TRange> : IUnaryOp<float> where TRange : IRange
+{
+    public static float Invoke(float x)
+    {
+        x = XnnDenormals.Daz(x);
+        x = TRange.Lower > x ? TRange.Lower : x;
+        return TRange.Upper < x ? TRange.Upper : x;
+    }
+    public static Vector<float> Invoke(Vector<float> x)
+    {
+        var up = new Vector<float>(TRange.Upper);
+        var lo = new Vector<float>(TRange.Lower);
+        x = XnnMaximumOp.DazV(x);
+        x = Vector.ConditionalSelect(Vector.GreaterThan(lo, x), lo, x);
+        return Vector.ConditionalSelect(Vector.LessThan(up, x), up, x);
+    }
+}
+
 public interface IRange
 {
     static abstract float Lower { get; }
     static abstract float Upper { get; }
 }
+public readonly struct Range0ToInf : IRange { public static float Lower => 0f; public static float Upper => float.PositiveInfinity; }
 public readonly struct Range0To6 : IRange { public static float Lower => 0f; public static float Upper => 6f; }
 public readonly struct RangeN1To1 : IRange { public static float Lower => -1f; public static float Upper => 1f; }
 public readonly struct Range0To1 : IRange { public static float Lower => 0f; public static float Upper => 1f; }
@@ -272,11 +293,14 @@ public static class ActivationsKernel
     };
 
     public static TfLiteRegistration RegisterRelu() =>
-        MakeRelu("RELU", 0f, float.PositiveInfinity, (c, n) => Unary<ReluOp>(c, n, "RELU"), TfLiteInPlaceOp.Input0Shared);
+        MakeRelu("RELU", 0f, float.PositiveInfinity, (c, n) => c.CpuBackendContext.ExactRequantization
+            ? Unary<ReluOp>(c, n, "RELU") : Unary<XnnClampOp<Range0ToInf>>(c, n, "RELU"), TfLiteInPlaceOp.Input0Shared);
     public static TfLiteRegistration RegisterRelu6() =>
-        MakeRelu("RELU6", 0f, 6f, (c, n) => Unary<ReluRangeOp<Range0To6>>(c, n, "RELU6"), TfLiteInPlaceOp.Input0Shared);
+        MakeRelu("RELU6", 0f, 6f, (c, n) => c.CpuBackendContext.ExactRequantization
+            ? Unary<ReluRangeOp<Range0To6>>(c, n, "RELU6") : Unary<XnnClampOp<Range0To6>>(c, n, "RELU6"), TfLiteInPlaceOp.Input0Shared);
     public static TfLiteRegistration RegisterReluN1To1() =>
-        MakeRelu("RELU_N1_TO_1", -1f, 1f, (c, n) => Unary<ReluRangeOp<RangeN1To1>>(c, n, "RELU_N1_TO_1"), TfLiteInPlaceOp.None);
+        MakeRelu("RELU_N1_TO_1", -1f, 1f, (c, n) => c.CpuBackendContext.ExactRequantization
+            ? Unary<ReluRangeOp<RangeN1To1>>(c, n, "RELU_N1_TO_1") : Unary<XnnClampOp<RangeN1To1>>(c, n, "RELU_N1_TO_1"), TfLiteInPlaceOp.None);
     public static TfLiteRegistration RegisterRelu0To1() =>
         MakeRelu("RELU_0_TO_1", 0f, 1f, (c, n) => Unary<ReluRangeOp<Range0To1>>(c, n, "RELU_0_TO_1"), TfLiteInPlaceOp.None);
     private sealed class LutData { public byte[]? Lut; public Int16Kernels.TanhLogisticData? Int16; }
@@ -504,11 +528,36 @@ public static class ActivationsKernel
                 return TfLiteStatus.Ok;
             }
             if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "PRELU");
+            if (!c.CpuBackendContext.ExactRequantization)
+            {
+                using var ftz = XnnFpu.Enter();
+                Elementwise.BroadcastBinary<float, XnnPreluOp>(input.Dims, input.AsReadOnlySpan<float>(), alpha.Dims,
+                    alpha.AsReadOnlySpan<float>(), output.Dims, output.AsSpan<float>(), default, c.CpuBackendContext);
+                return TfLiteStatus.Ok;
+            }
             Elementwise.BroadcastBinary<float, PreluOp>(input.Dims, input.AsReadOnlySpan<float>(), alpha.Dims,
                 alpha.AsReadOnlySpan<float>(), output.Dims, output.AsSpan<float>(), default, c.CpuBackendContext);
             return TfLiteStatus.Ok;
         },
     };
+
+    /// <summary>XNNPACK's f32 vprelu under FTZ + DAZ: avx512f multiplies the lanes with x &lt; 0 (a DAZ compare, so
+    /// negative subnormals pass through unchanged); the avx / sse2 kernels select x * slope by the sign bit of x
+    /// (blendv / an integer compare), so negative subnormals and -0 take the product.</summary>
+    private readonly struct XnnPreluOp : IBinaryOp<float>
+    {
+        public static float Invoke(float x, float a)
+        {
+            bool neg = Simd512.IsSupported ? XnnDenormals.Daz(x) < 0f : BitConverter.SingleToInt32Bits(x) < 0;
+            return neg ? XnnDenormals.Mul(x, a) : x;
+        }
+        public static Vector<float> Invoke(Vector<float> x, Vector<float> a)
+        {
+            Vector<int> neg = Simd512.IsSupported ? Vector.LessThan(XnnMaximumOp.DazV(x), Vector<float>.Zero)
+                : Vector.LessThan(x.As<float, int>(), Vector<int>.Zero);
+            return Vector.ConditionalSelect(neg, x * a, x);
+        }
+    }
 
     private readonly struct PreluOp : IBinaryOp<float>
     {

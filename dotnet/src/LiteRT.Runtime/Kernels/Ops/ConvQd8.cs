@@ -159,6 +159,7 @@ internal static unsafe class ConvQd8
     public static void Eval(TfLiteContext c, TfLiteConvParams p, TfLitePaddingValues pad, TfLiteTensor input, TfLiteTensor filter,
         TfLiteTensor bias, TfLiteTensor output, Data d)
     {
+        using var ftz = XnnFpu.Enter(); // XNNPACK's operators run with FTZ + DAZ
         if (d.Fc != null)
         {
             FullyConnectedQd8.Eval(c, d.FcParams, input, bias, output, d.Fc);
@@ -177,7 +178,7 @@ internal static unsafe class ConvQd8
             d.Image = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(imageSize, 64), 64);
             d.ImageCapacity = imageSize;
         }
-        CalculateActivationRange(p.Activation, out float actMin, out float actMax);
+        CalculateActivationRange(p.Activation, xnn: true, out float actMin, out float actMax);
         var ctx = c.CpuBackendContext;
         fixed (float* fs = d.FilterScales)
         {

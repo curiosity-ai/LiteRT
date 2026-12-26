@@ -292,6 +292,7 @@ internal static unsafe class FullyConnectedQb4w
     public static void Eval(TfLiteContext c, TfLiteFullyConnectedParams p, TfLiteTensor input, TfLiteTensor? bias,
         TfLiteTensor output, Data d)
     {
+        using var ftz = XnnFpu.Enter(); // XNNPACK's operators run with FTZ + DAZ
         int k = d.K;
         int rows = (int)(input.NumElements / k);
         if (rows == 0) return;
@@ -304,7 +305,7 @@ internal static unsafe class FullyConnectedQb4w
         int* qs = d.Variant == Variant.Avx512Vnni ? d.QSum.Get<int>((long)rows * d.Blocks) : null;
         var cpu = c.CpuBackendContext;
         int threads = cpu.EffectiveNumThreads;
-        CalculateActivationRange(p.Activation, out float actMin, out float actMax);
+        CalculateActivationRange(p.Activation, xnn: true, out float actMin, out float actMax);
         fixed (float* inv = d.InvScales)
         fixed (int* zp = d.ZeroPoints)
         {

@@ -7,7 +7,11 @@
 //  - depth multiplier 1 and at most 25 taps: XNNPACK's unipass dwconv visits the taps column-major (kernel_x outer,
 //    kernel_y inner); 1x1 windows (vmulcaddc) are the same single multiply-add;
 //  - otherwise (depth multiplier > 1 or larger windows) XNNPACK runs a grouped IGEMM whose k order is row-major.
-// Padded taps read XNNPACK's zero buffer and add a zero product, which leaves the chain unchanged, so they are skipped.
+// Padded taps read XNNPACK's zero buffer and add a zero product. That leaves the chain unchanged except for a -0
+// accumulator (possible under FTZ), which a +0 product turns into +0; any later nonzero product makes the two chains
+// equal again, and an extra product can only turn -0 into +0, never the reverse, so they can only differ where the
+// chain without the padded taps ends at -0. Edge pixels skip the padded taps and are recomputed with the zero buffer
+// when a chain ends at -0.
 // Port note: XNNPACK computes 16 channels per step of one pixel; the port computes Vector<float>.Count channels of up
 // to four pixels per step. Each lane's chain is the same, so the results are identical. Without FMA hardware
 // MultiplyAddEstimate multiplies and adds separately, as XNNPACK's SSE / AVX kernels do.
@@ -47,8 +51,10 @@ public static unsafe class XnnDepthwise
         int rows = batches * outH;
         int threads = ctx?.EffectiveNumThreads ?? 1;
         long work = (long)rows * outW * outC * fh * fw;
-        if (threads <= 1 || work < 1 << 15 || rows < 2) { a.Run(0, rows); return; }
-        ctx!.ExecuteRanges(Math.Min(threads * 2, rows), rows, ref a);
+        // XNNPACK's operators run with FTZ + DAZ.
+        using var ftz = XnnFpu.Enter();
+        if (threads <= 1 || work < 1 << 15 || rows < 2) a.Run(0, rows);
+        else ctx!.ExecuteRanges(Math.Min(threads * 2, rows), rows, ref a);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -140,10 +146,10 @@ public static unsafe class XnnDepthwise
                     a2 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 2 * pxStride), w, a2);
                     a3 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 3 * pxStride), w, a3);
                 }
-                Vector512.Min(Vector512.Max(a0, lo), hi).Store(dst + ch);
-                Vector512.Min(Vector512.Max(a1, lo), hi).Store(dst + c + ch);
-                Vector512.Min(Vector512.Max(a2, lo), hi).Store(dst + 2L * c + ch);
-                Vector512.Min(Vector512.Max(a3, lo), hi).Store(dst + 3L * c + ch);
+                Clamp512(a0, lo, hi).Store(dst + ch);
+                Clamp512(a1, lo, hi).Store(dst + c + ch);
+                Clamp512(a2, lo, hi).Store(dst + 2L * c + ch);
+                Clamp512(a3, lo, hi).Store(dst + 3L * c + ch);
             }
         }
         Interior4Tail(p0, pxStride, f, bias, dst, rel, tapIx, taps, c, ch, min, max);
@@ -170,10 +176,10 @@ public static unsafe class XnnDepthwise
                 a2 = Vector.MultiplyAddEstimate(Unsafe.ReadUnaligned<Vector<float>>(x + 2 * pxStride), w, a2);
                 a3 = Vector.MultiplyAddEstimate(Unsafe.ReadUnaligned<Vector<float>>(x + 3 * pxStride), w, a3);
             }
-            Unsafe.WriteUnaligned(dst + ch, Vector.Min(Vector.Max(a0, vmin), vmax));
-            Unsafe.WriteUnaligned(dst + c + ch, Vector.Min(Vector.Max(a1, vmin), vmax));
-            Unsafe.WriteUnaligned(dst + 2L * c + ch, Vector.Min(Vector.Max(a2, vmin), vmax));
-            Unsafe.WriteUnaligned(dst + 3L * c + ch, Vector.Min(Vector.Max(a3, vmin), vmax));
+            Unsafe.WriteUnaligned(dst + ch, ClampV(a0, vmin, vmax));
+            Unsafe.WriteUnaligned(dst + c + ch, ClampV(a1, vmin, vmax));
+            Unsafe.WriteUnaligned(dst + 2L * c + ch, ClampV(a2, vmin, vmax));
+            Unsafe.WriteUnaligned(dst + 3L * c + ch, ClampV(a3, vmin, vmax));
         }
         for (; ch < c; ch++)
             for (int q = 0; q < 4; q++)
@@ -181,7 +187,7 @@ public static unsafe class XnnDepthwise
                 float* x0 = p0 + q * pxStride + ch;
                 float acc = bias != null ? bias[ch] : 0f;
                 for (int j = 0; j < taps; j++) acc = MulAdd(x0[rel[j]], f[(long)tapIx[j] * c + ch], acc);
-                dst[(long)q * c + ch] = MathF.Min(MathF.Max(acc, min), max);
+                dst[(long)q * c + ch] = ClampS(acc, min, max);
             }
     }
 
@@ -263,10 +269,10 @@ public static unsafe class XnnDepthwise
                 a1 = Vector512.FusedMultiplyAdd(x23, w8, a1);
                 a2 = Vector512.FusedMultiplyAdd(x24, w8, a2);
                 a3 = Vector512.FusedMultiplyAdd(x25, w8, a3);
-                Vector512.Min(Vector512.Max(a0, lo), hi).Store(d);
-                Vector512.Min(Vector512.Max(a1, lo), hi).Store(d + px);
-                Vector512.Min(Vector512.Max(a2, lo), hi).Store(d + 2 * px);
-                Vector512.Min(Vector512.Max(a3, lo), hi).Store(d + 3 * px);
+                Clamp512(a0, lo, hi).Store(d);
+                Clamp512(a1, lo, hi).Store(d + px);
+                Clamp512(a2, lo, hi).Store(d + 2 * px);
+                Clamp512(a3, lo, hi).Store(d + 3 * px);
             }
         }
         if (ch < c)
@@ -345,10 +351,10 @@ public static unsafe class XnnDepthwise
             a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 3 * px), w, a1);
             a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 4 * px), w, a2);
             a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 5 * px), w, a3);
-            Vector512.Min(Vector512.Max(a0, lo), hi).Store(dst + ch);
-            Vector512.Min(Vector512.Max(a1, lo), hi).Store(dst + c + ch);
-            Vector512.Min(Vector512.Max(a2, lo), hi).Store(dst + 2L * c + ch);
-            Vector512.Min(Vector512.Max(a3, lo), hi).Store(dst + 3L * c + ch);
+            Clamp512(a0, lo, hi).Store(dst + ch);
+            Clamp512(a1, lo, hi).Store(dst + c + ch);
+            Clamp512(a2, lo, hi).Store(dst + 2L * c + ch);
+            Clamp512(a3, lo, hi).Store(dst + 3L * c + ch);
         }
         if (ch < c)
         {
@@ -360,7 +366,9 @@ public static unsafe class XnnDepthwise
         }
     }
 
-    /// <summary>One output pixel, any position and depth multiplier: the valid taps in chain order.</summary>
+    /// <summary>One output pixel, any position and depth multiplier: the valid taps in chain order; when a chain ends
+    /// at -0 and taps were padded, again with every tap, the padded ones reading a zero buffer (like XNNPACK's
+    /// indirection buffer), which only changes the sign of such zeros.</summary>
     private static void Edge(in Args a, float* inB, float* outRow, int iy0, int ox, int* tapIx, int* tapY, int* tapX,
         long* off, int* ix, int taps, int vl, Vector<float> vmin, Vector<float> vmax)
     {
@@ -374,20 +382,34 @@ public static unsafe class XnnDepthwise
             ix[n] = tapIx[t];
             n++;
         }
-        Pixel(inB, a.Filter, a.Bias, outRow + (long)ox * a.OutC, off, ix, n, a.OutC, a.Mult, vl, vmin, vmax, a.Min, a.Max);
+        float* dst = outRow + (long)ox * a.OutC;
+        if (!Pixel(inB, a.Filter, a.Bias, dst, off, ix, n, a.OutC, a.Mult, vl, vmin, vmax, a.Min, a.Max) || n == taps) return;
+        long zeroOff = (long)(ZeroBuffer(a.InC) - inB);
+        n = 0;
+        for (int t = 0; t < taps; t++)
+        {
+            int iy = iy0 + tapY[t], xx = ix0 + tapX[t];
+            off[n] = (uint)iy >= (uint)a.InH || (uint)xx >= (uint)a.InW ? zeroOff : ((long)iy * a.InW + xx) * a.InC;
+            ix[n] = tapIx[t];
+            n++;
+        }
+        Pixel(inB, a.Filter, a.Bias, dst, off, ix, n, a.OutC, a.Mult, vl, vmin, vmax, a.Min, a.Max);
     }
 
+    /// <summary>Returns whether a chain ended at -0 (before the clamp).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void Pixel(float* inB, float* f, float* bias, float* dst, long* inOff, int* tapIx, int n, int outC,
+    private static bool Pixel(float* inB, float* f, float* bias, float* dst, long* inOff, int* tapIx, int n, int outC,
         int mult, int vl, Vector<float> vmin, Vector<float> vmax, float min, float max)
     {
         if (mult == 1)
         {
             int c = 0;
+            var zero = Vector<uint>.Zero;
             if (Simd512.IsSupported)
             {
                 var lo = Vector512.Create(min);
                 var hi = Vector512.Create(max);
+                var z512 = Vector512<uint>.Zero;
                 // Four channel blocks at a time: four independent chains hide the multiply-add latency.
                 for (; c <= outC - 64; c += 64)
                 {
@@ -406,10 +428,12 @@ public static unsafe class XnnDepthwise
                         c2 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 32), Vector512.Load(w + 32), c2);
                         c3 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 48), Vector512.Load(w + 48), c3);
                     }
-                    Vector512.Min(Vector512.Max(c0, lo), hi).Store(dst + c);
-                    Vector512.Min(Vector512.Max(c1, lo), hi).Store(dst + c + 16);
-                    Vector512.Min(Vector512.Max(c2, lo), hi).Store(dst + c + 32);
-                    Vector512.Min(Vector512.Max(c3, lo), hi).Store(dst + c + 48);
+                    z512 |= Vector512.Equals(c0.AsUInt32(), NegZero512) | Vector512.Equals(c1.AsUInt32(), NegZero512) |
+                            Vector512.Equals(c2.AsUInt32(), NegZero512) | Vector512.Equals(c3.AsUInt32(), NegZero512);
+                    Clamp512(c0, lo, hi).Store(dst + c);
+                    Clamp512(c1, lo, hi).Store(dst + c + 16);
+                    Clamp512(c2, lo, hi).Store(dst + c + 32);
+                    Clamp512(c3, lo, hi).Store(dst + c + 48);
                 }
                 for (; c <= outC - 32; c += 32)
                 {
@@ -422,16 +446,19 @@ public static unsafe class XnnDepthwise
                         c0 = Vector512.FusedMultiplyAdd(Vector512.Load(x), Vector512.Load(w), c0);
                         c1 = Vector512.FusedMultiplyAdd(Vector512.Load(x + 16), Vector512.Load(w + 16), c1);
                     }
-                    Vector512.Min(Vector512.Max(c0, lo), hi).Store(dst + c);
-                    Vector512.Min(Vector512.Max(c1, lo), hi).Store(dst + c + 16);
+                    z512 |= Vector512.Equals(c0.AsUInt32(), NegZero512) | Vector512.Equals(c1.AsUInt32(), NegZero512);
+                    Clamp512(c0, lo, hi).Store(dst + c);
+                    Clamp512(c1, lo, hi).Store(dst + c + 16);
                 }
                 for (; c <= outC - 16; c += 16)
                 {
                     var acc = bias != null ? Vector512.Load(bias + c) : Vector512<float>.Zero;
                     for (int j = 0; j < n; j++)
                         acc = Vector512.FusedMultiplyAdd(Vector512.Load(inB + inOff[j] + c), Vector512.Load(f + (long)tapIx[j] * outC + c), acc);
-                    Vector512.Min(Vector512.Max(acc, lo), hi).Store(dst + c);
+                    z512 |= Vector512.Equals(acc.AsUInt32(), NegZero512);
+                    Clamp512(acc, lo, hi).Store(dst + c);
                 }
+                if (z512 != Vector512<uint>.Zero) zero = Vector<uint>.AllBitsSet;
             }
             for (; c <= outC - vl; c += vl)
             {
@@ -439,24 +466,86 @@ public static unsafe class XnnDepthwise
                 for (int j = 0; j < n; j++)
                     acc = Vector.MultiplyAddEstimate(Unsafe.ReadUnaligned<Vector<float>>(inB + inOff[j] + c),
                         Unsafe.ReadUnaligned<Vector<float>>(f + (long)tapIx[j] * outC + c), acc);
-                Unsafe.WriteUnaligned(dst + c, Vector.Min(Vector.Max(acc, vmin), vmax));
+                zero |= Vector.Equals(acc.As<float, uint>(), new Vector<uint>(0x80000000u));
+                Unsafe.WriteUnaligned(dst + c, ClampV(acc, vmin, vmax));
             }
+            bool anyZero = zero != Vector<uint>.Zero;
             for (; c < outC; c++)
             {
                 float acc = bias != null ? bias[c] : 0f;
                 for (int j = 0; j < n; j++) acc = MulAdd(inB[inOff[j] + c], f[(long)tapIx[j] * outC + c], acc);
-                dst[c] = MathF.Min(MathF.Max(acc, min), max);
+                anyZero |= BitConverter.SingleToUInt32Bits(acc) == 0x80000000u;
+                dst[c] = ClampS(acc, min, max);
             }
-            return;
+            return anyZero;
         }
         // Depth multiplier > 1: output channel oc reads input channel oc / mult (grouped IGEMM, row-major taps).
+        bool z = false;
         for (int oc = 0; oc < outC; oc++)
         {
             int icn = oc / mult;
             float acc = bias != null ? bias[oc] : 0f;
             for (int j = 0; j < n; j++) acc = MulAdd(inB[inOff[j] + icn], f[(long)tapIx[j] * outC + oc], acc);
-            dst[oc] = MathF.Min(MathF.Max(acc, min), max);
+            z |= BitConverter.SingleToUInt32Bits(acc) == 0x80000000u;
+            dst[oc] = ClampS(acc, min, max);
         }
+        return z;
+    }
+
+    private static Vector512<uint> NegZero512 { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(0x80000000u); }
+
+    private static nint s_zeroPtr;
+    private static int s_zeroLength;
+    private static readonly object s_zeroLock = new();
+
+    /// <summary>At least <paramref name="n"/> zeros (never freed or written; grows under a lock).</summary>
+    private static float* ZeroBuffer(int n)
+    {
+        // The length is published after the pointer: a length read first guarantees a buffer at least that long.
+        if (Volatile.Read(ref s_zeroLength) >= n) return (float*)Volatile.Read(ref s_zeroPtr);
+        lock (s_zeroLock)
+        {
+            if (s_zeroLength < n)
+            {
+                int len = Math.Max(n, 1024);
+                float* nz = (float*)System.Runtime.InteropServices.NativeMemory.AlignedAlloc((nuint)len * sizeof(float), 64);
+                new Span<float>(nz, len).Clear();
+                // Older buffers stay allocated: other threads may still read them.
+                Volatile.Write(ref s_zeroPtr, (nint)nz);
+                Volatile.Write(ref s_zeroLength, len);
+            }
+            return (float*)s_zeroPtr;
+        }
+    }
+
+    // XNNPACK's dwconv clamp: avx512f / fma3 / avx: vmaxps(vmin, acc) then vminps(vmax, ·); sse: maxps(acc, vmin) then
+    // minps(·, vmax) (they differ for NaN and, under FTZ, for a -0 accumulator).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<float> Clamp512(Vector512<float> v, Vector512<float> lo, Vector512<float> hi) =>
+        System.Runtime.Intrinsics.X86.Avx512F.Min(hi, System.Runtime.Intrinsics.X86.Avx512F.Max(lo, v));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector<float> ClampV(Vector<float> v, Vector<float> lo, Vector<float> hi)
+    {
+        if (System.Runtime.Intrinsics.X86.Sse.IsSupported && !System.Runtime.Intrinsics.X86.Avx.IsSupported)
+        {
+            v = Vector.ConditionalSelect(Vector.GreaterThan(v, lo), v, lo);
+            return Vector.ConditionalSelect(Vector.LessThan(v, hi), v, hi);
+        }
+        v = Vector.ConditionalSelect(Vector.GreaterThan(lo, v), lo, v);
+        return Vector.ConditionalSelect(Vector.LessThan(hi, v), hi, v);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float ClampS(float v, float lo, float hi)
+    {
+        if (System.Runtime.Intrinsics.X86.Sse.IsSupported && !System.Runtime.Intrinsics.X86.Avx.IsSupported)
+        {
+            v = v > lo ? v : lo;
+            return v < hi ? v : hi;
+        }
+        v = lo > v ? lo : v;
+        return hi < v ? hi : v;
     }
 
     /// <summary>The scalar chain step: fused where the vector path fuses (MultiplyAddEstimate's choice).</summary>

@@ -33,6 +33,39 @@ public readonly struct RoundF : IUnaryOp<float>
     public static Vector<float> Invoke(Vector<float> x) => throw new NotSupportedException();
     public static bool IsVectorizable => false;
 }
+// XNNPACK's kernels for the ops below as they run under DAZ (default mode; upstream delegates the ops to XNNPACK):
+// a subnormal input reads as a signed zero. NEG is 0 - x there (vneg: +0 for +-0 and subnormals, NaN quieted), ROUND
+// is roundps (ties to even, -0 for -0.5 < x < 0), SQUARE flushes a subnormal x * x (FTZ; x * x never rounds to
+// FLT_MIN from below, so the flush is exact).
+public readonly struct XnnNegF : IUnaryOp<float>
+{
+    public static float Invoke(float x) => 0f - XnnDenormals.Daz(x);
+    public static Vector<float> Invoke(Vector<float> x) => Vector<float>.Zero - XnnMaximumOp.DazV(x);
+}
+public readonly struct XnnFloorF : IUnaryOp<float>
+{
+    public static float Invoke(float x) => MathF.Floor(XnnDenormals.Daz(x));
+    public static Vector<float> Invoke(Vector<float> x) => Vector.Floor(XnnMaximumOp.DazV(x));
+}
+public readonly struct XnnCeilF : IUnaryOp<float>
+{
+    public static float Invoke(float x) => MathF.Ceiling(XnnDenormals.Daz(x));
+    public static Vector<float> Invoke(Vector<float> x) => Vector.Ceiling(XnnMaximumOp.DazV(x));
+}
+public readonly struct XnnRoundF : IUnaryOp<float>
+{
+    public static float Invoke(float x) => MathF.Round(XnnDenormals.Daz(x), MidpointRounding.ToEven);
+    public static Vector<float> Invoke(Vector<float> x) => Vector.Round(XnnMaximumOp.DazV(x));
+}
+public readonly struct XnnSquareF : IUnaryOp<float>
+{
+    public static float Invoke(float x) { float y = x * x; return y < XnnDenormals.FltMin ? 0f : y; }
+    public static Vector<float> Invoke(Vector<float> x)
+    {
+        var y = x * x;
+        return Vector.ConditionalSelect(Vector.LessThan(y, new Vector<float>(XnnDenormals.FltMin)), Vector<float>.Zero, y);
+    }
+}
 public readonly struct SignOp<T> : IUnaryOp<T> where T : unmanaged, INumber<T>
 {
     public static T Invoke(T x)
@@ -112,12 +145,18 @@ public static unsafe class UnaryKernels
     /// <summary>elementwise.cc RSQRT: float, int8 (GetInvSqrtQuantizedMultiplierExp) or int16 (LUT).</summary>
     public static TfLiteRegistration RegisterRsqrt() => Quantizable<RsqrtF>(QuantUnary.Op.Rsqrt, "RSQRT", XnnUnary.Rsqrt);
 
-    public static TfLiteRegistration RegisterSquare() => Float<SquareF>("SQUARE");
+    public static TfLiteRegistration RegisterSquare() => Float<SquareF>("SQUARE", Xnn<XnnSquareF>);
     public static TfLiteRegistration RegisterSin() => Float<SinF>("SIN", XnnUnary.Sin);
     public static TfLiteRegistration RegisterCos() => Float<CosF>("COS", XnnUnary.Cos);
-    public static TfLiteRegistration RegisterFloor() => Float<FloorF>("FLOOR");
-    public static TfLiteRegistration RegisterCeil() => Float<CeilF>("CEIL");
-    public static TfLiteRegistration RegisterRound() => Float<RoundF>("ROUND");
+    public static TfLiteRegistration RegisterFloor() => Float<FloorF>("FLOOR", Xnn<XnnFloorF>);
+    public static TfLiteRegistration RegisterCeil() => Float<CeilF>("CEIL", Xnn<XnnCeilF>);
+    public static TfLiteRegistration RegisterRound() => Float<RoundF>("ROUND", Xnn<XnnRoundF>);
+
+    private static bool Xnn<TOp>(ReadOnlySpan<float> x, Span<float> y, CpuBackendContext? ctx) where TOp : IUnaryOp<float>
+    {
+        Elementwise.Unary<float, TOp>(x, y, ctx);
+        return true;
+    }
 
     public static TfLiteRegistration RegisterAbs() => new()
     {
@@ -147,6 +186,8 @@ public static unsafe class UnaryKernels
             var output = GetOutput(c, n, 0);
             switch (input.Type)
             {
+                case TfLiteType.Float32 when !c.CpuBackendContext.ExactRequantization:
+                    Elementwise.Unary<float, XnnNegF>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext); break;
                 case TfLiteType.Float32: Elementwise.Unary<float, NegOp<float>>(input.AsReadOnlySpan<float>(), output.AsSpan<float>()); break;
                 case TfLiteType.Int32: Elementwise.Unary<int, NegOp<int>>(input.AsReadOnlySpan<int>(), output.AsSpan<int>()); break;
                 case TfLiteType.Int64: Elementwise.Unary<long, NegOp<long>>(input.AsReadOnlySpan<long>(), output.AsSpan<long>()); break;

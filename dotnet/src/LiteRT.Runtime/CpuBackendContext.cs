@@ -3,6 +3,7 @@
 // spin-then-block fork-join pool. Task partitioning is deterministic in *what* each task
 // computes, so results never depend on which thread ran a task.
 using System.Runtime.CompilerServices;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
 
 namespace LiteRT.Runtime;
 
@@ -81,7 +82,7 @@ public sealed class CpuBackendContext : IDisposable
             return;
         }
         _pool ??= new WorkerPool(EffectiveNumThreads);
-        _pool.Run(taskCount, total, &Trampoline<T>, Unsafe.AsPointer(ref body));
+        _pool.Run(taskCount, total, &Trampoline<T>, Unsafe.AsPointer(ref body), XnnFpu.Active);
     }
 
     /// <summary>
@@ -100,7 +101,7 @@ public sealed class CpuBackendContext : IDisposable
             return;
         }
         _pool ??= new WorkerPool(EffectiveNumThreads);
-        _pool.Run(taskCount, total, &ParticipantTrampoline<T>, Unsafe.AsPointer(ref body));
+        _pool.Run(taskCount, total, &ParticipantTrampoline<T>, Unsafe.AsPointer(ref body), XnnFpu.Active);
     }
 
     private static unsafe void Trampoline<T>(void* state, int participant, long start, long end) where T : struct, IRangeTask
@@ -151,6 +152,7 @@ internal sealed unsafe class WorkerPool : IDisposable
     private volatile bool _shutdown;
     private delegate*<void*, int, long, long, void> _fn;
     private void* _state;
+    private bool _ftz;
     private long _total;
     private int _taskCount;
     /// <summary>Tasks per item (1 unless the job has more than <see cref="MaxItems"/> tasks).</summary>
@@ -197,12 +199,15 @@ internal sealed unsafe class WorkerPool : IDisposable
 
     public int Size { get; }
 
-    public void Run(int taskCount, long total, delegate*<void*, int, long, long, void> fn, void* state)
+    /// <summary>Runs a job; <paramref name="ftz"/>: the workers run its tasks with MXCSR FTZ + DAZ (the caller's
+    /// <see cref="XnnFpu"/> scope, like pthreadpool's PTHREADPOOL_FLAG_DISABLE_DENORMALS).</summary>
+    public void Run(int taskCount, long total, delegate*<void*, int, long, long, void> fn, void* state, bool ftz = false)
     {
         lock (_runLock)
         {
             _fn = fn;
             _state = state;
+            _ftz = ftz;
             _total = total;
             _taskCount = taskCount;
             int perItem = (taskCount + MaxItems - 1) / MaxItems;
@@ -253,6 +258,19 @@ internal sealed unsafe class WorkerPool : IDisposable
     /// </summary>
     private void Work(int participant, int gen)
     {
+        // The caller (participant 0) is already inside its scope.
+        if (participant != 0 && _ftz)
+        {
+            uint csr = XnnFpu.WorkerEnter();
+            try { WorkCore(participant, gen); }
+            finally { XnnFpu.WorkerExit(csr); }
+            return;
+        }
+        WorkCore(participant, gen);
+    }
+
+    private void WorkCore(int participant, int gen)
+    {
         var fn = _fn;
         void* state = _state;
         long total = _total;
@@ -288,6 +306,8 @@ internal sealed unsafe class WorkerPool : IDisposable
     private void WorkerLoop(object? id)
     {
         int participant = (int)id!;
+        // New threads inherit the creator's MXCSR, and the pool can be created inside an XnnFpu scope.
+        XnnFpu.ClearOnThisThread();
         int seen = 0;
         while (true)
         {

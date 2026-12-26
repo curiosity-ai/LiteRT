@@ -114,7 +114,7 @@ public static unsafe class DepthwiseConvKernel
             QuantDepthwise.Eval(input, filter, bias, output, p, data.Padding, data.DepthMultiplier, data.Quant!, context.CpuBackendContext);
             return TfLiteStatus.Ok;
         }
-        CalculateActivationRange(p.Activation, out float min, out float max);
+        CalculateActivationRange(p.Activation, !context.CpuBackendContext.ExactRequantization, out float min, out float max);
         DepthwiseConvFloat(input, filter, bias, output, p, data.Padding, data.DepthMultiplier, min, max, context.CpuBackendContext);
         return TfLiteStatus.Ok;
     }

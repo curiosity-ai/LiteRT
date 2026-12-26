@@ -617,6 +617,8 @@ public static unsafe class ReduceKernel
         if (inner == 1)
         {
             var rows = new LastAxisRows { In = inp, Out = outp, Red = (int)red, Type = type, Exact = ctx?.ExactRequantization ?? true, ManyRows = outer > 1 };
+            // Default mode: XNNPACK's rsum, under its FTZ + DAZ.
+            using var ftz = rows.Exact ? default : XnnFpu.Enter();
             // Port note: upstream's reduction is single-threaded. Rows are split across the backend's threads like the
             // row-split kernels around it (layer norm after a FULLY_CONNECTED), so each core reads the rows it wrote.
             int threads = ctx?.EffectiveNumThreads ?? 1;

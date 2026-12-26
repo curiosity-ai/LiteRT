@@ -174,6 +174,18 @@ public static unsafe class KernelUtil
         }
     }
 
+    /// <summary><see cref="CalculateActivationRange(TfLiteFusedActivation, out float, out float)"/>, or with
+    /// <paramref name="xnn"/> (default mode: the op runs as XNNPACK's) the XNNPACK delegate's
+    /// ConvertActivationToOutputRange: no activation and RELU leave infinities alone ([-inf, +inf], [0, +inf]).</summary>
+    public static void CalculateActivationRange(TfLiteFusedActivation activation, bool xnn, out float min, out float max)
+    {
+        CalculateActivationRange(activation, out min, out max);
+        if (!xnn) return;
+        if (activation is not (TfLiteFusedActivation.Relu or TfLiteFusedActivation.Relu6 or TfLiteFusedActivation.ReluN1To1))
+            min = float.NegativeInfinity;
+        if (activation is not (TfLiteFusedActivation.Relu6 or TfLiteFusedActivation.ReluN1To1)) max = float.PositiveInfinity;
+    }
+
     /// <summary>Port of <c>CalculateActivationRange&lt;int32_t&gt;</c> / int64.</summary>
     public static void CalculateActivationRange(TfLiteFusedActivation activation, out int min, out int max)
     {

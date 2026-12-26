@@ -3,6 +3,9 @@
 //   C[M,N] = A[M,K] · Wᵀ  where W is [N,K] row-major (TFLite filter layout),
 // with W pre-packed into NR-wide column panels ([panel][k][NR]) and an MR×NR register-blocked
 // micro-kernel using Vector<float> FMA. Bias add and activation clamp are fused in the epilogue.
+// Default mode, x86 without AVX: also XNNPACK's nr2 kernels, src/f32-gemm/gen/f32-gemm-4x2c4-minmax-sse.c and
+// src/f32-igemm/gen/f32-igemm-4x2c4-minmax-sse.c (selection: src/configs/gemm-config.c f32_gemm_nr2_config,
+// src/operators/fully-connected-nc.c / convolution-nhwc.c, src/microkernel-utils.c xnn_use_nr2).
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -11,11 +14,32 @@ using System.Runtime.Intrinsics.X86;
 
 namespace LiteRT.Runtime.Kernels.Internal.Optimized;
 
+/// <summary>Which XNNPACK operator a default-mode GEMM stands for (it then runs with XNNPACK's FTZ + DAZ and, on x86
+/// without AVX, XNNPACK's nr2 micro-kernel choice).</summary>
+public enum XnnGemmKind
+{
+    /// <summary>Not an XNNPACK-order GEMM (exact mode, other kernels): IEEE arithmetic.</summary>
+    None,
+    /// <summary>FULLY_CONNECTED (static or dynamic filter): fully-connected-nc.c, xnn_use_nr2.</summary>
+    FullyConnected,
+    /// <summary>CONV_2D: convolution-nhwc.c (nr2 when the group has fewer output channels than nr).</summary>
+    Convolution,
+    /// <summary>BATCH_MATMUL and other GEMMs XNNPACK runs with its default f32 GEMM config.</summary>
+    BatchMatMul,
+}
+
 /// <summary>W [N,K] packed into column panels of width <see cref="Gemm.NR"/>.</summary>
 public sealed unsafe class PackedMatrix : IDisposable
 {
     public int N { get; private set; }
     public int K { get; private set; }
+
+    /// <summary>Default mode: the GEMM runs as this XNNPACK operator, with its FTZ + DAZ (<see cref="XnnFpu"/>) and,
+    /// on x86 without AVX, its nr2 micro-kernel choice.</summary>
+    public XnnGemmKind Xnn { get; private set; }
+
+    /// <summary>Input channels per tap of a convolution (XNNPACK's IGEMM restarts its k loop per tap); K otherwise.</summary>
+    public int TapChannels { get; private set; }
     public float* Data { get; private set; }
     private long _capacity;
 
@@ -45,10 +69,12 @@ public sealed unsafe class PackedMatrix : IDisposable
         TailWidth = tail;
     }
 
-    /// <summary>Packs W given as rows of length K with row stride <paramref name="ldw"/> (W[n,k] = w[n*ldw + k]).</summary>
-    public void PackRowMajorNK(float* w, int n, int k, int ldw)
+    /// <summary>Packs W given as rows of length K with row stride <paramref name="ldw"/> (W[n,k] = w[n*ldw + k]).
+    /// <paramref name="xnn"/>: see <see cref="Xnn"/>; <paramref name="tapChannels"/>: see <see cref="TapChannels"/>.</summary>
+    public void PackRowMajorNK(float* w, int n, int k, int ldw, XnnGemmKind xnn = XnnGemmKind.None, int tapChannels = 0)
     {
         EnsureCapacity(n, k);
+        SetXnn(xnn, tapChannels);
         int nr = Gemm.NR;
         for (int p = 0; p < Panels; p++)
         {
@@ -101,10 +127,11 @@ public sealed unsafe class PackedMatrix : IDisposable
         Avx.Store(dst + 7L * ldd, Avx.Permute2x128(u3, u7, 0x31));
     }
 
-    /// <summary>Packs W given as [K,N] row-major (W[n,k] = w[k*ldw + n]).</summary>
-    public void PackRowMajorKN(float* w, int n, int k, int ldw)
+    /// <summary>Packs W given as [K,N] row-major (W[n,k] = w[k*ldw + n]); <paramref name="xnn"/>: see <see cref="Xnn"/>.</summary>
+    public void PackRowMajorKN(float* w, int n, int k, int ldw, XnnGemmKind xnn = XnnGemmKind.None)
     {
         EnsureCapacity(n, k);
+        SetXnn(xnn, 0);
         int nr = Gemm.NR;
         for (int p = 0; p < Panels; p++)
         {
@@ -120,6 +147,12 @@ public sealed unsafe class PackedMatrix : IDisposable
                 for (; j < pw; j++) d[j] = 0f;
             }
         }
+    }
+
+    private void SetXnn(XnnGemmKind xnn, int tapChannels)
+    {
+        Xnn = xnn;
+        TapChannels = tapChannels > 0 ? tapChannels : K;
     }
 
     public void Dispose()
@@ -157,12 +190,27 @@ public static unsafe class Gemm
     /// <summary>C[m, n] = clamp(Σ_k A[m,k]·W[n,k] + bias[n], min, max). Each output is one FMA chain over k in
     /// order. With <paramref name="biasFirst"/> the chain starts at bias[n] (XNNPACK's f32 GEMM / IGEMM micro-kernels,
     /// whose packed weights lead with the bias); otherwise it starts at zero and the bias is added after the chain
-    /// (the builtin kernels' epilogue).</summary>
+    /// (the builtin kernels' epilogue).
+    /// <para>With <see cref="PackedMatrix.Xnn"/> set (default mode) the kernels run with XNNPACK's FTZ + DAZ
+    /// (<see cref="XnnFpu"/>), and on x86 without AVX the shapes for which XNNPACK picks its nr2 micro-kernel (4x2c4:
+    /// four k-lane partial sums per output) run <see cref="XnnC4"/>.</para></summary>
     public static void Run(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
         float* bias, float actMin, float actMax, CpuBackendContext? ctx, bool biasFirst = false)
     {
         if (m == 0 || n == 0) return;
         biasFirst &= bias != null;
+        if (w.Xnn != XnnGemmKind.None && UsesC4(w.Xnn, n))
+        {
+            XnnC4(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax);
+            return;
+        }
+        using var ftz = w.Xnn != XnnGemmKind.None ? XnnFpu.Enter() : default;
+        RunCore(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx, biasFirst);
+    }
+
+    private static void RunCore(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
+        float* bias, float actMin, float actMax, CpuBackendContext? ctx, bool biasFirst)
+    {
         if (n <= 8 && w.TailWidth == 8 && Fma.IsSupported)
         {
             RunNarrow(m, n, k, a, lda, w, c, ldc, bias, actMin, actMax, ctx, biasFirst);
@@ -177,6 +225,7 @@ public static unsafe class Gemm
         {
             M = m, N = n, K = k, A = a, Lda = lda, W = w.Data, C = c, Ldc = ldc, Bias = bias, ActMin = actMin, ActMax = actMax,
             Panels = w.Panels, RowBlocks = (m + MR - 1) / MR, TailWidth = w.TailWidth, BiasFirst = biasFirst,
+            XnnSse = w.Xnn != XnnGemmKind.None && Sse.IsSupported && !Avx.IsSupported,
         };
         // Tile order: when A is small enough to stay cache resident, sweep panel-major so each packed
         // W panel is loaded once; otherwise sweep row-block-major so each A block is loaded once.
@@ -235,11 +284,11 @@ public static unsafe class Gemm
     {
         int nr = g.TailWidth, rowsPer = NarrowRows, n = g.N, k = g.K, lda = g.Lda;
         float* bv = stackalloc float[8];
-        for (int j = 0; j < 8; j++) bv[j] = g.Bias != null && j < n ? g.Bias[j] : 0f;
+        for (int j = 0; j < 8; j++) bv[j] = g.Bias != null ? (j < n ? g.Bias[j] : 0f) : -0f;
         var bias = Vector256.Load(bv);
-        // Bias first: every chain starts at the bias and the epilogue adds zero.
+        // Bias first: every chain starts at the bias and the epilogue adds -0 (the identity, also for a -0 result).
         var init = g.BiasFirst ? bias : Vector256<float>.Zero;
-        if (g.BiasFirst) bias = Vector256<float>.Zero;
+        if (g.BiasFirst) bias = Vector256.Create(-0f);
         var lo = Vector256.Create(g.ActMin);
         var hi = Vector256.Create(g.ActMax);
         float* tmp = stackalloc float[8];
@@ -352,9 +401,9 @@ public static unsafe class Gemm
     {
         int nr = g.TailWidth, n = g.N, k = g.K, lda = g.Lda;
         var mask = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(n)).AsSingle();
-        var bias = g.Bias != null ? Avx512F.MaskLoad(g.Bias, mask, Vector512<float>.Zero) : Vector512<float>.Zero;
+        var bias = g.Bias != null ? Avx512F.MaskLoad(g.Bias, mask, Vector512<float>.Zero) : Vector512.Create(-0f);
         var init = g.BiasFirst ? bias : Vector512<float>.Zero;
-        if (g.BiasFirst) bias = Vector512<float>.Zero;
+        if (g.BiasFirst) bias = Vector512.Create(-0f);
         var lo = Vector512.Create(g.ActMin);
         var hi = Vector512.Create(g.ActMax);
         for (long blk = start; blk < end; blk++)
@@ -448,11 +497,14 @@ public static unsafe class Gemm
         if (m == 0 || n == 0 || batches == 0) return true;
         var w0 = packs[packOf[0]];
         if ((n <= 8 && w0.TailWidth == 8 && Fma.IsSupported) || (n <= 16 && Use512 && w0.TailWidth == 16)) return false;
+        if (w0.Xnn != XnnGemmKind.None && UsesC4(w0.Xnn, n)) return false;
+        using var ftz = w0.Xnn != XnnGemmKind.None ? XnnFpu.Enter() : default;
         var task = new BatchedTilesTask { A = a, PackOf = packOf, Packs = packs, C = c, CStride = cStride };
         var args = new Args
         {
-            M = m, N = n, K = k, Lda = lda, Ldc = ldc, ActMin = float.MinValue, ActMax = float.MaxValue,
+            M = m, N = n, K = k, Lda = lda, Ldc = ldc, ActMin = float.NegativeInfinity, ActMax = float.PositiveInfinity,
             Panels = w0.Panels, RowBlocks = (m + MR - 1) / MR, TailWidth = w0.TailWidth,
+            XnnSse = w0.Xnn != XnnGemmKind.None && Sse.IsSupported && !Avx.IsSupported,
         };
         long packedBytes = (long)w0.Panels * k * NR * sizeof(float);
         args.PanelMajor = packedBytes > (256 << 10);
@@ -502,6 +554,8 @@ public static unsafe class Gemm
         public float* A, W, C, Bias;
         public float ActMin, ActMax;
         public bool PanelMajor, BiasFirst;
+        /// <summary>XNNPACK's sse kernels' clamp order (x86 without AVX, default mode).</summary>
+        public bool XnnSse;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -533,11 +587,11 @@ public static unsafe class Gemm
             }
             else if (rows == mr && cols == nr)
             {
-                Kernel6(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf);
+                Kernel6(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf, g.XnnSse);
             }
             else
             {
-                KernelEdge(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf);
+                KernelEdge(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf, g.XnnSse);
             }
         }
     }
@@ -549,11 +603,29 @@ public static unsafe class Gemm
         Avx512F.Min(hi, Avx512F.Max(lo, x));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector<float> Clamp(Vector<float> x, Vector<float> lo, Vector<float> hi)
+    private static Vector<float> Clamp(Vector<float> x, Vector<float> lo, Vector<float> hi, bool sse)
     {
-        // std::min(std::max(x, lo), hi) with std:: semantics.
+        if (sse)
+        {
+            // XNNPACK's sse gemm / igemm: minps(acc, max) then maxps(acc, min) (NaN -> max; -0 -> +0 for min = 0).
+            x = Vector.ConditionalSelect(Vector.LessThan(x, hi), x, hi);
+            return Vector.ConditionalSelect(Vector.GreaterThan(x, lo), x, lo);
+        }
+        // std::min(std::max(x, lo), hi) with std:: semantics (= the avx kernels' vmaxps(min, acc), vminps(max, ·)).
         x = Vector.ConditionalSelect(Vector.LessThan(x, lo), lo, x);
         return Vector.ConditionalSelect(Vector.LessThan(hi, x), hi, x);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float Clamp(float x, float lo, float hi, bool sse)
+    {
+        if (sse)
+        {
+            x = x < hi ? x : hi;
+            return x > lo ? x : lo;
+        }
+        x = x < lo ? lo : x;
+        return hi < x ? hi : x;
     }
 
     private static Vector512<float> LaneIndex { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(0f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15); }
@@ -598,7 +670,8 @@ public static unsafe class Gemm
             // Partial panel: masked bias loads and masked stores (packed W is zero padded).
             var m0 = Vector512.LessThan(LaneIndex, Vector512.Create((float)cols));
             var m1 = Vector512.LessThan(LaneIndex, Vector512.Create((float)(cols - 16)));
-            Vector512<float> pb0 = default, pb1 = default;
+            // No bias (or bias first): add -0, the identity (it keeps a -0 result, unlike +0).
+            Vector512<float> pb0 = Vector512.Create(-0f), pb1 = pb0;
             if (bias != null)
             {
                 pb0 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, m0, Vector512<float>.Zero);
@@ -614,7 +687,7 @@ public static unsafe class Gemm
             StoreMasked(c, c70, c71, pb0, pb1, lo, hi, m0, m1);
             return;
         }
-        Vector512<float> bias0 = default, bias1 = default;
+        Vector512<float> bias0 = Vector512.Create(-0f), bias1 = bias0;
         if (bias != null) { bias0 = Vector512.Load(bias); bias1 = Vector512.Load(bias + 16); }
         Clamp(c00 + bias0, lo, hi).Store(c); Clamp(c01 + bias1, lo, hi).Store(c + 16); c += ldc;
         Clamp(c10 + bias0, lo, hi).Store(c); Clamp(c11 + bias1, lo, hi).Store(c + 16); c += ldc;
@@ -644,9 +717,9 @@ public static unsafe class Gemm
         int cols, bool biasFirst)
     {
         var mask = Vector512.LessThan(LaneIndex, Vector512.Create((float)cols));
-        var pb = bias != null ? System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, mask, Vector512<float>.Zero) : Vector512<float>.Zero;
+        var pb = bias != null ? System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, mask, Vector512<float>.Zero) : Vector512.Create(-0f);
         var init = biasFirst ? pb : Vector512<float>.Zero;
-        if (biasFirst) pb = Vector512<float>.Zero;
+        if (biasFirst) pb = Vector512.Create(-0f);
         var lo = Vector512.Create(actMin);
         var hi = Vector512.Create(actMax);
         if (rows == 8)
@@ -691,14 +764,14 @@ public static unsafe class Gemm
         var hi = Vector512.Create(actMax);
         var m0 = Vector512.LessThan(LaneIndex, Vector512.Create((float)cols));
         var m1 = Vector512.LessThan(LaneIndex, Vector512.Create((float)(cols - 16)));
-        Vector512<float> pb0 = default, pb1 = default;
+        Vector512<float> pb0 = Vector512.Create(-0f), pb1 = pb0;
         if (bias != null)
         {
             pb0 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, m0, Vector512<float>.Zero);
             pb1 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias + 16, m1, Vector512<float>.Zero);
         }
         Vector512<float> i0 = default, i1 = default;
-        if (biasFirst) { i0 = pb0; i1 = pb1; pb0 = default; pb1 = default; }
+        if (biasFirst) { i0 = pb0; i1 = pb1; pb0 = Vector512.Create(-0f); pb1 = pb0; }
         for (int r = 0; r < rows; r++)
         {
             float* ar = a + (long)r * lda;
@@ -717,7 +790,7 @@ public static unsafe class Gemm
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void Kernel6(int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax,
-        bool biasFirst)
+        bool biasFirst, bool sse)
     {
         int vl = Vector<float>.Count;
         Vector<float> i0 = default, i1 = default;
@@ -749,7 +822,7 @@ public static unsafe class Gemm
             av = new Vector<float>(a5[kk]);
             c50 = Vector.MultiplyAddEstimate(av, b0, c50); c51 = Vector.MultiplyAddEstimate(av, b1, c51);
         }
-        Vector<float> bias0 = default, bias1 = default;
+        Vector<float> bias0 = new(-0f), bias1 = bias0;
         if (bias != null)
         {
             bias0 = Unsafe.ReadUnaligned<Vector<float>>(bias);
@@ -757,25 +830,25 @@ public static unsafe class Gemm
         }
         var lo = new Vector<float>(actMin);
         var hi = new Vector<float>(actMax);
-        Store(c, c00, c01, bias0, bias1, lo, hi, vl);
-        Store(c + ldc, c10, c11, bias0, bias1, lo, hi, vl);
-        Store(c + 2 * ldc, c20, c21, bias0, bias1, lo, hi, vl);
-        Store(c + 3 * ldc, c30, c31, bias0, bias1, lo, hi, vl);
-        Store(c + 4 * ldc, c40, c41, bias0, bias1, lo, hi, vl);
-        Store(c + 5 * ldc, c50, c51, bias0, bias1, lo, hi, vl);
+        Store(c, c00, c01, bias0, bias1, lo, hi, vl, sse);
+        Store(c + ldc, c10, c11, bias0, bias1, lo, hi, vl, sse);
+        Store(c + 2 * ldc, c20, c21, bias0, bias1, lo, hi, vl, sse);
+        Store(c + 3 * ldc, c30, c31, bias0, bias1, lo, hi, vl, sse);
+        Store(c + 4 * ldc, c40, c41, bias0, bias1, lo, hi, vl, sse);
+        Store(c + 5 * ldc, c50, c51, bias0, bias1, lo, hi, vl, sse);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Store(float* c, Vector<float> v0, Vector<float> v1, Vector<float> b0, Vector<float> b1,
-        Vector<float> lo, Vector<float> hi, int vl)
+        Vector<float> lo, Vector<float> hi, int vl, bool sse)
     {
-        Unsafe.WriteUnaligned(c, Clamp(v0 + b0, lo, hi));
-        Unsafe.WriteUnaligned(c + vl, Clamp(v1 + b1, lo, hi));
+        Unsafe.WriteUnaligned(c, Clamp(v0 + b0, lo, hi, sse));
+        Unsafe.WriteUnaligned(c + vl, Clamp(v1 + b1, lo, hi, sse));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void KernelEdge(int rows, int cols, int k, float* a, int lda, float* b, float* c, int ldc,
-        float* bias, float actMin, float actMax, bool biasFirst)
+        float* bias, float actMin, float actMax, bool biasFirst, bool sse)
     {
         int nr = NR;
         float* tmp = stackalloc float[nr];
@@ -817,8 +890,66 @@ public static unsafe class Gemm
             float* cr = c + (long)r * ldc;
             for (int j = 0; j < cols; j++)
             {
-                float v = tmp[j] + (bias != null ? bias[j] : 0f);
-                cr[j] = KernelUtil.ActivationFunctionWithMinMax(v, actMin, actMax);
+                float v = tmp[j] + (bias != null ? bias[j] : -0f);
+                cr[j] = Clamp(v, actMin, actMax, sse);
+            }
+        }
+    }
+
+    // ---- default mode, x86 without AVX: XNNPACK's nr2 micro-kernel ----
+
+    /// <summary>On x86 without AVX XNNPACK's f32 GEMM config is sse_load1 4x8 (nr 8) and its nr2 config sse 4x2c4:
+    /// FULLY_CONNECTED switches to nr2 when xnn_use_nr2(8, 2, N), CONV_2D when the group has fewer than 8 output
+    /// channels (src/configs/gemm-config.c, operators/fully-connected-nc.c, convolution-nhwc.c).</summary>
+    private static bool UsesC4(XnnGemmKind kind, int n)
+    {
+        if (Avx.IsSupported || !Sse.IsSupported) return false;
+        return kind switch
+        {
+            XnnGemmKind.FullyConnected => 8 > n || ((2 - n % 2) % 2 < (8 - n % 8) % 8 && (8 - n % 8) % 8 * 100 > n),
+            XnnGemmKind.Convolution => n < 8,
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// xnn_f32_gemm_minmax_ukernel_4x2c4__sse / xnn_f32_igemm_minmax_ukernel_4x2c4__sse under FTZ + DAZ: per output,
+    /// four partial sums over k = 4i + j (lane 0 starts at the bias), multiply then add; a convolution restarts the k
+    /// loop at every tap of <see cref="PackedMatrix.TapChannels"/> channels, and the last block of a tap masks the
+    /// activations where the packed weight is zero; then (l0 + l2) + (l1 + l3) and minps(·, max), maxps(·, min).
+    /// </summary>
+    private static void XnnC4(int m, int n, int k, float* a, int lda, PackedMatrix w, float* c, int ldc,
+        float* bias, float actMin, float actMax)
+    {
+        int nr = NR, kc = w.TapChannels, taps = k / kc;
+        float* l = stackalloc float[4];
+        for (int r = 0; r < m; r++)
+        {
+            float* ar = a + (long)r * lda;
+            for (int j = 0; j < n; j++)
+            {
+                int p = j / nr, pj = j % nr, pw = p == w.Panels - 1 ? w.TailWidth : nr;
+                float* wp = w.Data + (long)p * k * nr + pj;
+                l[0] = bias != null ? XnnDenormals.Daz(bias[j]) : 0f;
+                l[1] = l[2] = l[3] = 0f;
+                for (int t = 0; t < taps; t++)
+                {
+                    int k0 = t * kc, q = 0;
+                    for (; q + 4 <= kc; q += 4)
+                        for (int e = 0; e < 4; e++)
+                            l[e] = XnnDenormals.Add(l[e], XnnDenormals.Mul(ar[k0 + q + e], wp[(long)(k0 + q + e) * pw]));
+                    if (q < kc)
+                        for (int e = 0; e < 4; e++)
+                        {
+                            // Lanes past the tap read zero-padded weights (and arbitrary activations, masked).
+                            float wv = q + e < kc ? wp[(long)(k0 + q + e) * pw] : 0f;
+                            float av = XnnDenormals.Daz(wv) == 0f ? 0f : ar[k0 + q + e];
+                            l[e] = XnnDenormals.Add(l[e], XnnDenormals.Mul(av, wv));
+                        }
+                }
+                float v = XnnDenormals.Add(XnnDenormals.Add(l[0], l[2]), XnnDenormals.Add(l[1], l[3]));
+                v = v < actMax ? v : actMax;   // minps(v, max)
+                c[(long)r * ldc + j] = v > actMin ? v : actMin; // maxps(v, min)
             }
         }
     }

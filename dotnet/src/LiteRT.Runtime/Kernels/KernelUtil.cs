@@ -174,6 +174,21 @@ public static unsafe class KernelUtil
         }
     }
 
+    /// <summary>The XNNPACK delegate's output range of a node that runs as XNNPACK's operator (default mode), after the
+    /// clamp nodes XNNPACK's subgraph merged into it (Subgraph.FuseXnnClamps); marks the merged bounds as applied, so
+    /// the elided clamp nodes copy this node's output.</summary>
+    internal static void XnnActivationRange(TfLiteNode? node, TfLiteFusedActivation activation, out float min, out float max)
+    {
+        if (node is { XnnFusedClamp: true })
+        {
+            min = node.XnnFusedMin;
+            max = node.XnnFusedMax;
+            node.XnnFusedApplied = true;
+            return;
+        }
+        CalculateActivationRange(activation, true, out min, out max);
+    }
+
     /// <summary><see cref="CalculateActivationRange(TfLiteFusedActivation, out float, out float)"/>, or with
     /// <paramref name="xnn"/> (default mode: the op runs as XNNPACK's) the XNNPACK delegate's
     /// ConvertActivationToOutputRange: no activation and RELU leave infinities alone ([-inf, +inf], [0, +inf]).</summary>

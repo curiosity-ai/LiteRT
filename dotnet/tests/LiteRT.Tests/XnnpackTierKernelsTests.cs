@@ -335,6 +335,8 @@ public unsafe class XnnpackTierKernelsTests
     /// <summary>Runs one builtin op in the default mode (XNNPACK-order kernels) and returns its float output.</summary>
     private static float[] RunOp(BuiltinOperator op, object? builtinData, OpTensor?[] inputs, int[] outDims, int threads)
     {
+        int[]? tail = s_tail;
+        s_tail = null;
         var it = new Interpreter(new DefaultErrorReporter());
         var buffers = new List<nint>();
         try
@@ -373,6 +375,7 @@ public unsafe class XnnpackTierKernelsTests
             int to = t0 + inputs.Length;
             sg.SetTensorParametersReadWrite(to, TfLiteType.Float32, "out", outDims, new TfLiteQuantization());
             sg.AddNodeWithParameters(nodeIn, [to], [], default, false, builtinData, new BuiltinOpResolver().FindOp(op, 1)!);
+            if (tail != null) to = AddTail(sg, to, outDims, tail, buffers);
             sg.SetInputs(dynamic.ToArray());
             sg.SetOutputs([to]);
             it.SetNumThreads(threads);
@@ -391,6 +394,69 @@ public unsafe class XnnpackTierKernelsTests
         }
     }
 
+    /// <summary>QUANTIZE float -> int8 / uint8 (per tensor) in the default mode; the integers as floats.</summary>
+    private static float[] RunQuantize(float[] x, float scale, int zeroPoint, bool u8, int threads)
+    {
+        var it = new Interpreter(new DefaultErrorReporter());
+        try
+        {
+            it.AddSubgraphs(1);
+            var sg = it.PrimarySubgraph;
+            sg.AddTensors(2, out int t0);
+            sg.SetTensorParametersReadWrite(t0, TfLiteType.Float32, "in", [x.Length], new TfLiteQuantization());
+            sg.SetTensorParametersReadWrite(t0 + 1, u8 ? TfLiteType.UInt8 : TfLiteType.Int8, "out", [x.Length], new TfLiteQuantization
+            {
+                Type = TfLiteQuantizationType.AffineQuantization,
+                Params = new TfLiteAffineQuantization { Scale = [scale], ZeroPoint = [zeroPoint] },
+            });
+            sg.AddNodeWithParameters([t0], [t0 + 1], [], default, false, null, new BuiltinOpResolver().FindOp(BuiltinOperator.Quantize, 1)!);
+            sg.SetInputs([t0]);
+            sg.SetOutputs([t0 + 1]);
+            it.SetNumThreads(threads);
+            it.ApplyOptions(new InterpreterOptions { ExactRequantization = false });
+            Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+            x.CopyTo(it.InputTensor(0).AsSpan<float>());
+            Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+            var q = it.OutputTensor(0).AsSpan<byte>();
+            var y = new float[q.Length];
+            for (int i = 0; i < y.Length; i++) y[i] = u8 ? q[i] : (sbyte)q[i];
+            return y;
+        }
+        finally { it.Dispose(); }
+    }
+
+    /// <summary>The next <see cref="RunOp"/> appends this tail (the generator's add_tail) to its op.</summary>
+    [ThreadStatic] private static int[]? s_tail;
+
+    private static readonly float[] TailConstants = [0f, -0f, 6f, -1f];
+
+    /// <summary>The generator's add_tail: kind 1 RELU, 2 RELU6, 3 RELU_N1_TO_1, 4 MAXIMUM(x, c), 5 MAXIMUM(c, x),
+    /// 6 MINIMUM(x, c), 7 MINIMUM(c, x) (constant scalar c of shape [1]), 8 RELU then RELU6; returns the new output.</summary>
+    private static int AddTail(Subgraph sg, int x, int[] dims, int[] tail, List<nint> buffers)
+    {
+        var resolver = new BuiltinOpResolver();
+        sg.AddTensors(3, out int e0);
+        int final = e0;
+        sg.SetTensorParametersReadWrite(final, TfLiteType.Float32, "final", dims, new TfLiteQuantization());
+        if (tail[0] is <= 3 or 8)
+        {
+            int mid = tail[0] == 8 ? e0 + 1 : final;
+            if (tail[0] == 8) sg.SetTensorParametersReadWrite(mid, TfLiteType.Float32, "mid", dims, new TfLiteQuantization());
+            var first = tail[0] switch { 2 => BuiltinOperator.Relu6, 3 => BuiltinOperator.ReluN1To1, _ => BuiltinOperator.Relu };
+            sg.AddNodeWithParameters([x], [mid], [], default, false, null, resolver.FindOp(first, 1)!);
+            if (tail[0] == 8) sg.AddNodeWithParameters([mid], [final], [], default, false, null, resolver.FindOp(BuiltinOperator.Relu6, 1)!);
+            return final;
+        }
+        float* c = (float*)NativeMemory.AlignedAlloc(64, 64);
+        buffers.Add((nint)c);
+        *c = TailConstants[tail[1]];
+        sg.SetTensorParametersReadOnly(e0 + 2, TfLiteType.Float32, "c", [1], new TfLiteQuantization(), (byte*)c, 4, null);
+        var mop = tail[0] is 4 or 5 ? BuiltinOperator.Maximum : BuiltinOperator.Minimum;
+        bool scalarFirst = tail[0] is 5 or 7;
+        sg.AddNodeWithParameters(scalarFirst ? [e0 + 2, x] : [x, e0 + 2], [final], [], default, false, null, resolver.FindOp(mop, 1)!);
+        return final;
+    }
+
     private static string Fnv1a(float[] y)
     {
         ulong h = 1469598103934665603ul;
@@ -403,11 +469,39 @@ public unsafe class XnnpackTierKernelsTests
     }
 
     /// <summary>The generator's den_run for case <paramref name="ci"/> through the port.</summary>
-    private static float[] RunDenCase(int ci, string op, int prof, int[] p, int threads)
+    private static float[] RunDenCase(int ci, string op, int prof, int[] p, int threads, int[]? tail = null)
     {
         _s = 31337u + 101u * (uint)ci;
+        s_tail = tail;
         switch (op)
         {
+            case "resize":
+            {
+                int h = p[0], wd = p[1], ch = p[2], oh = p[3], ow = p[4];
+                var x = DenFill(2 * h * wd * ch, prof, 0);
+                if (p[6] != 0) NanFill(x);
+                return RunOp(BuiltinOperator.ResizeBilinear, new TfLiteResizeBilinearParams { AlignCorners = p[5] == 1, HalfPixelCenters = p[5] == 2 },
+                    [new([2, h, wd, ch], x), new([2], Const: true, I32: [oh, ow])], [2, oh, ow, ch], threads);
+            }
+            case "quant":
+            {
+                float sc = new[] { 0.05f, 0.0078125f, 1f / 3f, 0.02f, 2.5f }[p[0]];
+                int n = p[3];
+                var x = DenFill(n, prof, 0);
+                for (int i = 1; i < n; i += 7) x[i] = (MathF.Round(Uniform(-300f, 300f)) + 0.5f) * sc;
+                for (int i = 3; i < n; i += 11) x[i] = Uniform(-1e6f, 1e6f);
+                if (p[4] != 0) NanFill(x);
+                return RunQuantize(x, sc, p[1], p[2] != 0, threads);
+            }
+            case "binc":
+            {
+                int n = p[3];
+                var x = DenFill(n, prof, 0);
+                if (p[4] != 0) NanFill(x);
+                var cst = new OpTensor([1], [TailConstants[p[1]]], Const: true);
+                var xin = new OpTensor([n], x);
+                return RunOp(p[0] == 5 ? BuiltinOperator.Maximum : BuiltinOperator.Minimum, null, p[2] != 0 ? [cst, xin] : [xin, cst], [n], threads);
+            }
             case "fc":
             {
                 int m = p[0], k = p[1], n = p[2];
@@ -560,7 +654,10 @@ public unsafe class XnnpackTierKernelsTests
     /// tier, which runs with MXCSR FTZ + DAZ (the port sets them too, XnnFpu, on the pool's workers as well: the large
     /// cases run multithreaded at 4 threads), including MAX_POOL_2D (XNNPACK's 9-tap max tree picks the sign of a zero
     /// maximum; NaNs give 0xFFFFFFFF), AVERAGE_POOL_2D with NaNs (the clamp's maxps drops them), 1x1 pools (copies),
-    /// FULLY_CONNECTED with dynamic weights, TRANSPOSE_CONV and SUM / MEAN / REDUCE_MAX / REDUCE_MIN over any axes.
+    /// FULLY_CONNECTED with dynamic weights, TRANSPOSE_CONV and SUM / MEAN / REDUCE_MAX / REDUCE_MIN over any axes,
+    /// RESIZE_BILINEAR, MAXIMUM / MINIMUM with a static scalar (XNNPACK's clamp: a -0 constant is +0, NaN passes) and
+    /// ops followed by a RELU-like / MAXIMUM / MINIMUM tail that XNNPACK's subgraph merges into the op's bounds, and
+    /// QUANTIZE float -> int8 / uint8 (XNNPACK's convert: x · (1 / scale), round to nearest even, NaN -> the maximum).
     /// </summary>
     [Theory]
     [InlineData(1)]
@@ -576,9 +673,10 @@ public unsafe class XnnpackTierKernelsTests
             string op = c.GetProperty("op").GetString()!;
             int prof = c.GetProperty("prof").GetInt32();
             int[] p = c.GetProperty("p").EnumerateArray().Select(e => e.GetInt32()).ToArray();
-            var y = RunDenCase(ci, op, prof, p, threads);
+            int[]? tail = c.TryGetProperty("tail", out var tl) ? tl.EnumerateArray().Select(e => e.GetInt32()).ToArray() : null;
+            var y = RunDenCase(ci, op, prof, p, threads, tail);
             Assert.Equal(c.GetProperty("n").GetInt32(), y.Length);
-            string label = $"case {ci} {op} p{prof} [{string.Join(",", p)}]";
+            string label = $"case {ci} {op} p{prof} [{string.Join(",", p)}]{(tail != null ? $" tail [{string.Join(",", tail)}]" : "")}";
             if (c.GetProperty("hash").GetInt32() != 0)
             {
                 if (c.GetProperty(tier).GetString() != Fnv1a(y)) failures.Add($"{label}: output hash differs");
@@ -594,7 +692,7 @@ public unsafe class XnnpackTierKernelsTests
             }
             ci++;
         }
-        Assert.Equal(81, ci);
+        Assert.Equal(108, ci);
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 

@@ -157,12 +157,12 @@ internal static unsafe class ConvQd8
     }
 
     public static void Eval(TfLiteContext c, TfLiteConvParams p, TfLitePaddingValues pad, TfLiteTensor input, TfLiteTensor filter,
-        TfLiteTensor bias, TfLiteTensor output, Data d)
+        TfLiteTensor bias, TfLiteTensor output, Data d, TfLiteNode? node = null)
     {
         using var ftz = XnnFpu.Enter(); // XNNPACK's operators run with FTZ + DAZ
         if (d.Fc != null)
         {
-            FullyConnectedQd8.Eval(c, d.FcParams, input, bias, output, d.Fc);
+            FullyConnectedQd8.Eval(c, d.FcParams, input, bias, output, d.Fc, node);
             return;
         }
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
@@ -178,7 +178,7 @@ internal static unsafe class ConvQd8
             d.Image = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(imageSize, 64), 64);
             d.ImageCapacity = imageSize;
         }
-        CalculateActivationRange(p.Activation, xnn: true, out float actMin, out float actMax);
+        XnnActivationRange(node, p.Activation, out float actMin, out float actMax);
         var ctx = c.CpuBackendContext;
         fixed (float* fs = d.FilterScales)
         {

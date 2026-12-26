@@ -285,7 +285,9 @@ public static unsafe class ConvKernel
                     context.CpuBackendContext);
             else
             {
-                CalculateActivationRange(p.Activation, !context.CpuBackendContext.ExactRequantization, out float dmin, out float dmax);
+                float dmin, dmax;
+                if (context.CpuBackendContext.ExactRequantization) CalculateActivationRange(p.Activation, out dmin, out dmax);
+                else XnnActivationRange(node, p.Activation, out dmin, out dmax);
                 DepthwiseConvKernel.DepthwiseConvFloat(input, data.DwFilter!, bias, output, data.DwParams, data.Padding, data.DwMultiplier,
                     dmin, dmax, context.CpuBackendContext);
             }
@@ -293,7 +295,7 @@ public static unsafe class ConvKernel
         }
         if (data.Qd8 != null)
         {
-            ConvQd8.Eval(context, p, data.Padding, input, filter, bias!, output, data.Qd8);
+            ConvQd8.Eval(context, p, data.Padding, input, filter, bias!, output, data.Qd8, node);
             return TfLiteStatus.Ok;
         }
         if (input.Type == TfLiteType.Float32 && filter.Type != TfLiteType.Float32)
@@ -327,7 +329,7 @@ public static unsafe class ConvKernel
             for (int g = 0; g < groups; g++)
                 data.Packed[g].PackRowMajorNK((float*)filter.Data + (long)g * cg * kg, cg, kg, kg, XnnGemmKind.Convolution, fc);
 
-        CalculateActivationRange(p.Activation, xnn: true, out float min, out float max);
+        XnnActivationRange(node, p.Activation, out float min, out float max);
         float* inData = (float*)input.Data;
         float* outData = (float*)output.Data;
         float* biasData = bias != null ? (float*)bias.Data : null;

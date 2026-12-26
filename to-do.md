@@ -1497,16 +1497,75 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
 - [ ] XNNPACK-order float ops not covered by the FTZ / DAZ work: f16 ops (XnnHalfUnary, HalfOps; f32 arithmetic of
       f16 values is rarely subnormal). (TRANSPOSE_CONV, SUM / MEAN over any axes and the dynamic-weight FC: done
       2026-12-26.)
-- [ ] Float ops the XNNPACK delegate takes that the default mode still runs as builtin kernels (found 2026-12-26 by
-      comparing the delegate's VisitNode list with the port's routes): RESIZE_BILINEAR (XNNPACK's ibilinear kernels;
-      not checked against the harness yet). And XNNPACK's subgraph fuses a standalone RELU / RELU6 / RELU_N1_TO_1 into
-      its producer (convolution, deconvolution, fully connected, average / max pool: `has_clamp` in subgraph.c) and
-      elides spurious clamps: the fused bounds clamp in the producer's epilogue (maxps(acc, min): a NaN becomes min;
-      a max pool with more than 9 taps applies the lower bound in its first pass only), where the port runs the
-      separate clamp (NaN passes). Only NaNs and zero signs can differ.
-- [ ] Float TRANSPOSE_CONV in the default mode at 4 threads with 17+ output channels: the im2col chunks of the
-      XNNPACK-order path cost ~30 % on the decoder's 32-channel layer against the old TransposeConvV2 GEMM + scatter
-      (T=1 is faster). An indirect GEMM (rows read in place, accumulating across taps) would avoid the copies.
+- [x] Float ops the XNNPACK delegate takes that the default mode still ran as builtin kernels, and XNNPACK's clamp
+      rewrites (2026-12-26 b; checked per x86 tier with the harness — pinned XNNPACK through the subgraph API like the
+      delegate, FTZ + DAZ, normal / subnormal-rich / mixed inputs, each also with NaNs — at 1 and 4 threads on both
+      sides). Mismatching elements before -> after, per tier avx512 / avx2 / avx / sse:
+      * RESIZE_BILINEAR (`XnnResizeBilinear`, was reference_ops::ResizeBilinear; a constant size tensor, like
+        VisitResizeBilinearNode): xnn_indirection_init_resize_bilinear2d_hwc_f32's source pixels and weights (align
+        corners: scale (in - 1) / (out - 1); legacy: in / out, y · scale capped at in - 1; half pixel: y · scale +
+        (0.5 · scale - 0.5) clamped to [0, in - 1]) and the ibilinear sse kernel every x86 tier uses (top = tl + (tr -
+        tl) · αx, bottom likewise, out = top + (bottom - top) · αy, multiplies and adds, no FMA). 30 shapes × legacy /
+        align_corners / half_pixel_centers (up- and downscale, 1x1 in or out, 33 channels): 114993/104355/173877/
+        155539/106625/97410 of 1687644 (normal / +NaN, tiny / +NaN, mixed / +NaN) on every tier -> 0.
+      * QUANTIZE float -> int8 / uint8, per tensor (`XnnConvert`, was AffineQuantize: round half away of x / scale):
+        the f32-qs8 / qu8 vcvt kernels of every tier: x · (1 / scale) (DAZ), minps(·, 32767) (NaN -> 32767),
+        cvtps2dq (round to nearest even, INT_MIN below range), packssdw, paddsw zero point, packsswb / packuswb. 5
+        scale / zero point cases with ties and out-of-range inputs: 134/285/181/308/149/261 of 30930 on every tier ->
+        0. Not for a Float16 input (HalfDispatch widens it; XNNPACK would run its f16 -> qs8 convert, not ported).
+      * MAXIMUM / MINIMUM with a static scalar operand (`XnnClamps.StaticScalarClamp`):
+        optimize_common_subgraphs_min_max_to_clamp makes it the clamp node [c, +inf] / [-inf, c] (either operand
+        order; not when the scalar has the higher rank), and a zero constant is read back as +0 (IS_ZERO): MAXIMUM(x,
+        -0) gives +0 for negative x, NaN passes the clamp where vmaxps(x, c) returned c. maxc 531/677/965/1096/725/801
+        of 24744, minc 0/108/254/302/71/184 of 18558 on every tier -> 0.
+      * Clamp merging (`Subgraph.FuseXnnClamps`, optimize_common_subgraphs_merge_clamps): a clamp node (RELU / RELU6 /
+        RELU_N1_TO_1, a 1x1 pool, MAXIMUM / MINIMUM with a static scalar) whose input has no other reader and is not a
+        graph output folds into the bounds of its producer when that has them (CONV_2D, DEPTHWISE_CONV_2D,
+        FULLY_CONNECTED incl. dynamic weights / qd8 / qb4w, TRANSPOSE_CONV, AVERAGE_POOL_2D, MAX_POOL_2D: has_clamp),
+        chains of clamps into the same producer (bounds min(max(bound, lo), hi)); the producer applies them through
+        `KernelUtil.XnnActivationRange` and the elided node copies its input (nothing when it was in place). The pools
+        and the sse GEMMs clamp with maxps(acc, min), so a -0 against a zero bound becomes +0 there; the clamp node
+        kept -0. Producer + tail pairs (none / relu / relu6 / relu_n1_to_1 / max(x, 0) / max(0, x) / max(x, -0) /
+        min(x, 6) / min(-1, x) / relu then relu6, producers with no / relu / relu6 activation), mismatches from the
+        tails before: pools (2x2 s2, 3x3 s1, avg and max) with a clamp tail 29 + 8 + 220 + 243 on every tier, the sse
+        tier's conv / FC / TRANSPOSE_CONV with a max(0, x) tail 1 (-0 outputs are rare in the data), all producers
+        with a MAXIMUM / MINIMUM tail 1.4k-29k per producer -> 0, except two producer-only NaN issues that are there
+        without any tail too (below). A clamp merged into a clamp gives the same bits as both nodes (checked: relu /
+        relu6 / 1x1 pools after clamps, binary ops with an activation), so those stay separate.
+      Golden: 27 more "denormals" cases (108): 8 RESIZE_BILINEAR, 4 MAXIMUM / MINIMUM with a scalar, 10 ops with a
+      "tail" (the generator's add_tail), 5 QUANTIZE; turning each fix off fails 8, 3, 5 (+3 on the sse tier) and 5 of
+      them on every tier. `XnnClampFusionTests`: merge, chains, scalar clamps, exact mode, graph-output and two-reader
+      inputs. LiteRT suite 4059 / 4059 on every tier, extra goldens 2414 / 2414. Golden models whose default-mode
+      outputs changed (hashes over normal / subnormal / NaN inputs, 518 models, 1 and 4 threads): RESIZE_BILINEAR
+      (resize_bilinear, resize_bilinear_align, gpu_noop_transforms) and float-input int8 models (QUANTIZE: q_float_io,
+      q_sum_prod, q_broadcast_binary, q_broadcast_long_rows, q_e2e_attention, q_e2e_cnn) only.
+      Not checked against XNNPACK yet: CAST f32 <-> f16 (the delegate takes dynamic float casts: F16C / DAZ on
+      subnormal inputs), DEQUANTIZE (int8 -> f32 single rounding should match; f16 -> f32 static weights only), the
+      STABLEHLO_COMPOSITE SDPA / RMS norm / SwiGLU subgraphs, the MediaPipe custom ops beyond their `mp_*` goldens.
+- [ ] AVX tier (no AVX2) FULLY_CONNECTED / CONV_2D / TRANSPOSE_CONV with two or more NaNs in one output's chain: the
+      NaN payload differs (XNNPACK's avx kernels keep the accumulator's NaN, the port the product's: 264 of 672 conv,
+      60 of 60 FC outputs of the NaN-injected harness cases). Swapping the add operands in Gemm's non-FMA
+      MultiplyAddEstimate path (Avx.Add / Sse.Add either order) changed nothing: the JIT picks the order itself.
+- [ ] Dynamically quantized (qd8) FULLY_CONNECTED with NaNs in an input row: the row's quantization parameters
+      differ from XNNPACK's (2611/2599/2064/5400 of 10800 outputs in the NaN variants on avx512 / avx2 / avx / sse).
+- [x] Float TRANSPOSE_CONV in the default mode at 4 threads (2026-12-26 b): the regression of the XNNPACK-order path
+      was the work split (every task took every Tasks-th chunk, so the planar rows a task read came from other cores'
+      BuildPlanar shares and the outputs of a band went to four cores) and the transposed path's scalar scatter.
+      Items are now ordered by their position in the phase (phase row for the planar blocks) and split into
+      contiguous shares (`BuildOrder`), and the [out_c, pixels] blocks go back to NHWC through 8x8 register transposes
+      (`Scatter`). Same chains, bit-identical outputs (hashes of the decoder, its three layers and the TRANSPOSE_CONV
+      goldens on all four tiers at 1 and 4 threads). Decoder per node at T=4 vs the commit before the XNNPACK-order
+      path: layer 1 (32 channels, direct) 139 -> 108 us, layer 2 (16 channels, planar) 345 -> 262 us, layer 3 (8
+      channels) 354 -> 208 us, the RELU 10 -> 8 us; whole model 0.69x that commit. The FULLY_CONNECTED of
+      fp16_weights_cnn (M 1, K 1024, N 10, DEQUANTIZE weights) packs once (checked: one PackRowMajorNK per session);
+      its 1.7 us is one dependent FMA chain of 1024 per output (XNNPACK's 1x16 kernel; a bare 1024-FMA chain takes
+      1.44 us on this host), so it cannot get faster bit-identically.
+      Cost of this round (Sapphire Rapids, 4 cores @ 2.1 GHz, tools/LiteRT.BenchmarkModel, previous commit and new
+      alternating, 9 rounds, median of the per-run medians, new / previous; noise about ±3 %, more at T=4): T=1
+      TRANSPOSE_CONV decoder 0.880, RESIZE_BILINEAR 80x80x64 -> 160x160 0.186 (2.90 -> 0.54 ms), conv / pools /
+      RESIZE_BILINEAR model 0.789, fp16_weights_cnn 1.00 (3 us), q_mobilenet_v3_small 1.045 (QUANTIZE 12.7 -> 12.6 us
+      in an op profile; whole model min 0.966 / median 1.010 in a 7-round rerun), q_efficientnet_b0 1.012, f_resnet50
+      0.998, mobilenet_v2 1.006; T=4 0.743, 0.072, 0.581, 0.75 (3 vs 4 us), 1.039, 1.007, 0.975, 0.983.
 - [ ] NaN payloads of SUM / MEAN outputs with two or more NaN inputs (x86 addps returns its first operand's NaN; which
       operand comes first is the compiler's choice in both XNNPACK and the JIT).
 - [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
@@ -1934,7 +1993,8 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 4033 passing (AVX-512, AVX2, AVX and SSE tiers).
+- `dotnet test` → 4059 passing on each of the AVX-512, AVX2, AVX and SSE tiers (2026-12-26 b); extra goldens
+  (`LITERT_EXTRA_GOLDEN_DIR`, Sapphire Rapids set) 2414 / 2414.
 
 ## Performance status (CPU)
 

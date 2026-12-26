@@ -27,6 +27,16 @@ public static unsafe class PoolingKernel
         public int ScratchIndex = -1;
     }
 
+    /// <summary>A float pool that XNNPACK runs as a clamp node (1x1 window, default mode) and its bounds.</summary>
+    internal static bool IsXnnClamp(TfLiteNode node, out float lo, out float hi)
+    {
+        lo = float.NegativeInfinity;
+        hi = float.PositiveInfinity;
+        if (node.UserData is not OpData { XnnCopy: true } || node.BuiltinData is not TfLitePoolParams p) return false;
+        CalculateActivationRange(p.Activation, true, out lo, out hi);
+        return true;
+    }
+
     public static TfLiteRegistration RegisterAverage() => Make(PoolType.Average);
     public static TfLiteRegistration RegisterMax() => Make(PoolType.Max);
     public static TfLiteRegistration RegisterL2() => Make(PoolType.L2);
@@ -92,7 +102,9 @@ public static unsafe class PoolingKernel
         }
         if (input.Type != TfLiteType.Float32)
             return UnsupportedType(input.Type, type switch { PoolType.Average => "AVERAGE_POOL_2D", PoolType.Max => "MAX_POOL_2D", _ => "L2_POOL_2D" });
-        CalculateActivationRange(p.Activation, data.Xnn || data.XnnMax || data.XnnCopy, out float min, out float max);
+        float min, max;
+        if (data.Xnn || data.XnnMax) XnnActivationRange(node, p.Activation, out min, out max);
+        else CalculateActivationRange(p.Activation, data.XnnCopy, out min, out max);
         if (data.XnnCopy)
         {
             EvalXnnClamp(input, output, p.Activation != TfLiteFusedActivation.None, min, max);

@@ -54,6 +54,8 @@ public static unsafe partial class TransposeConvKernel
         public bool AnyPlanar;
         public nint BiasSource;
         public PackedMatrix[] SlotPacks = [];
+        /// <summary>The (phase, chunk) items of one batch image in the order the tasks split them (see BuildOrder).</summary>
+        public int[] OrderPhase = [], OrderChunk = [];
 
         public bool Matches(float* w, int fh, int fw, int inC, int inH, int inW, int outC, int outH, int outW, int sh, int sw,
             int padH, int padW) =>
@@ -134,6 +136,7 @@ public static unsafe partial class TransposeConvKernel
                 phases.Add(ph);
             }
         plan.Phases = phases.ToArray();
+        plan.OrderPhase = plan.OrderChunk = [];
         plan.PT = plan.PB = plan.PL = plan.PR = 0;
         plan.AnyPlanar = false;
         foreach (var ph in plan.Phases)
@@ -219,8 +222,29 @@ public static unsafe partial class TransposeConvKernel
             PadH = d.Padding.Height, PadW = d.Padding.Width, Batches = batches, Tasks = tasks, Items = items, APer = aPer, CPer = cPer,
             A = plan.A.Get<float>(tasks * aPer), C = plan.C.Get<float>(tasks * cPer),
         };
+        if (plan.OrderPhase.Length != items / batches) BuildOrder(plan, items / batches);
         if (tasks > 1) ctx.ExecuteRanges(tasks, tasks, ref t);
         else t.Run(0, 1);
+    }
+
+    /// <summary>Orders one batch image's (phase, chunk) items by their position in the phase (chunk / chunks, which for
+    /// the planar blocks is the phase row), then by phase, so that contiguous shares of the items cover nearby output
+    /// rows of every phase: each task reads the input rows its own <see cref="BuildPlanar"/> share wrote and writes
+    /// a band of output rows (that the next op's contiguous split reads on the same core), and the phases' different
+    /// tap counts spread evenly over the tasks.</summary>
+    private static void BuildOrder(XnnF32Plan plan, long perBatch)
+    {
+        var keys = new (double Pos, int Phase, int Chunk)[perBatch];
+        int n = 0;
+        for (int i = 0; i < plan.Phases.Length; i++)
+        {
+            var p = plan.Phases[i];
+            for (int c = 0; c < p.Chunks; c++) keys[n++] = ((double)c / p.Chunks, i, c);
+        }
+        Array.Sort(keys, (x, y) => x.Pos != y.Pos ? x.Pos.CompareTo(y.Pos) : x.Phase != y.Phase ? x.Phase.CompareTo(y.Phase) : x.Chunk.CompareTo(y.Chunk));
+        plan.OrderPhase = new int[perBatch];
+        plan.OrderChunk = new int[perBatch];
+        for (int i = 0; i < perBatch; i++) { plan.OrderPhase[i] = keys[i].Phase; plan.OrderChunk[i] = keys[i].Chunk; }
     }
 
     /// <summary>planar[b, ic, y + pt, x + pl] = input[b, y, x, ic], zero margins; rows in parallel.</summary>
@@ -296,18 +320,17 @@ public static unsafe partial class TransposeConvKernel
         /// <summary>Task <c>slot</c> takes every Tasks-th item and its own scratch.</summary>
         public readonly void Run(long start, long end)
         {
+            // Contiguous shares of the items in position order (see BuildOrder).
+            var order = Plan.OrderPhase;
+            long perBatch = order.Length;
             for (long slot = start; slot < end; slot++)
-                for (long w = slot; w < Items; w += Tasks)
+                for (long w = slot * Items / Tasks, we = (slot + 1) * Items / Tasks; w < we; w++)
                 {
-                    long r = w;
-                    foreach (var ph in Plan.Phases)
-                    {
-                        long n = ph.Chunks * Batches;
-                        if (r >= n) { r -= n; continue; }
-                        if (ph.Planar) PlanarChunk(ph, (int)(r / ph.Chunks), r % ph.Chunks, C + slot * CPer, (int)slot);
-                        else Chunk(ph, (int)(r / ph.Chunks), r % ph.Chunks * ph.Rows, A + slot * APer, C + slot * CPer, (int)slot);
-                        break;
-                    }
+                    long e = w % perBatch;
+                    var ph = Plan.Phases[order[e]];
+                    int b = (int)(w / perBatch), chunk = Plan.OrderChunk[e];
+                    if (ph.Planar) PlanarChunk(ph, b, chunk, C + slot * CPer, (int)slot);
+                    else Chunk(ph, b, (long)chunk * ph.Rows, A + slot * APer, C + slot * CPer, (int)slot);
                 }
         }
 
@@ -342,11 +365,7 @@ public static unsafe partial class TransposeConvKernel
             Gemm.Run(outC, m, k, ph.Wt.As<float>(), k, pack, cbuf, m, NegZero, Min, Max, null, biasFirst: true);
             int oy = ph.Oy0 + j * ph.Sy;
             float* orow = Output + ((long)b * OutH + oy) * OutW * outC;
-            for (int q = 0; q < m; q++)
-            {
-                float* dst = orow + (long)(ph.Ox0 + (i0 + q) * ph.Sx) * outC;
-                for (int oc = 0; oc < outC; oc++) dst[oc] = cbuf[(long)oc * m + q];
-            }
+            Scatter(cbuf, m, orow + (long)(ph.Ox0 + i0 * ph.Sx) * outC, ph.Sx * outC, outC);
         }
 
         private readonly void Chunk(XnnF32Phase ph, int b, long first, float* a, float* cbuf, int slot)
@@ -391,12 +410,14 @@ public static unsafe partial class TransposeConvKernel
                 pack.PackRowMajorNK(a, (int)m, k, lda, XnnGemmKind.BatchMatMul);
                 Gemm.Run(outC, (int)m, k, ph.Wt.As<float>(), k, pack, cbuf, (int)m, NegZero, Min, Max, null, biasFirst: true);
                 j = (int)(first / ph.Mx); i = (int)(first % ph.Mx);
-                for (long q = 0; q < m; q++)
+                for (long q = 0; q < m;)
                 {
+                    // The run of pixels left in this phase row.
+                    int run = (int)Math.Min(m - q, ph.Mx - i);
                     float* dst = obase + ((long)(ph.Oy0 + j * ph.Sy) * OutW + ph.Ox0 + i * ph.Sx) * outC;
-                    float* src0 = cbuf + q;
-                    for (int oc = 0; oc < outC; oc++) dst[oc] = src0[oc * m];
-                    if (++i == ph.Mx) { i = 0; j++; }
+                    Scatter(cbuf + q, (int)m, dst, ph.Sx * outC, outC, run);
+                    q += run; i += run;
+                    if (i == ph.Mx) { i = 0; j++; }
                 }
                 return;
             }
@@ -410,6 +431,25 @@ public static unsafe partial class TransposeConvKernel
             }
         }
     
+        /// <summary>dst[q · ldd + oc] = src[oc · lds + q] for q &lt; n (default: lds) and oc &lt; outC: the transposed GEMM's
+        /// [out_c, pixels] block back to NHWC pixels (8x8 register transposes; bit moves only).</summary>
+        private static void Scatter(float* src, int lds, float* dst, int ldd, int outC, int n = -1)
+        {
+            if (n < 0) n = lds;
+            int q = 0;
+            if (Avx.IsSupported)
+                for (; q + 8 <= n; q += 8)
+                {
+                    int oc = 0;
+                    for (; oc + 8 <= outC; oc += 8)
+                        PackedMatrix.Transpose8x8(src + (long)oc * lds + q, lds, dst + (long)q * ldd + oc, ldd);
+                    for (; oc < outC; oc++)
+                        for (int qq = q; qq < q + 8; qq++) dst[(long)qq * ldd + oc] = src[(long)oc * lds + qq];
+                }
+            for (; q < n; q++)
+                for (int oc = 0; oc < outC; oc++) dst[(long)q * ldd + oc] = src[(long)oc * lds + q];
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         private static void Copy(float* dst, float* src, int n)
         {

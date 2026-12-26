@@ -365,7 +365,7 @@ public static unsafe class FullyConnectedKernel
         if (output.NumElements == 0) return TfLiteStatus.Ok;
         if (data.Qb4w != null)
         {
-            FullyConnectedQb4w.Eval(context, p, input, bias, output, data.Qb4w);
+            FullyConnectedQb4w.Eval(context, p, input, bias, output, data.Qb4w, node);
             return TfLiteStatus.Ok;
         }
         if (data.Blockwise != null)
@@ -408,7 +408,7 @@ public static unsafe class FullyConnectedKernel
         }
         if (data.Qd8 != null)
         {
-            FullyConnectedQd8.Eval(context, p, input, bias, output, data.Qd8);
+            FullyConnectedQd8.Eval(context, p, input, bias, output, data.Qd8, node);
             return TfLiteStatus.Ok;
         }
         if (data.Hybrid != null && filter.Type != TfLiteType.Float32 && input.Type == TfLiteType.Float32)
@@ -429,7 +429,9 @@ public static unsafe class FullyConnectedKernel
         int k = filter.Dims[1];
         int n = filter.Dims[0];
         int m = (int)(input.NumElements / k);
-        CalculateActivationRange(p.Activation, !context.CpuBackendContext.ExactRequantization, out float min, out float max);
+        float min, max;
+        if (context.CpuBackendContext.ExactRequantization) CalculateActivationRange(p.Activation, out min, out max);
+        else XnnActivationRange(node, p.Activation, out min, out max);
         if (context.CpuBackendContext.ExactRequantization)
         {
             // optimized_ops::FullyConnected: cpu_backend_gemm, which x86 builds run on Eigen, then BiasAndClamp (or the

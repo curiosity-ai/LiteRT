@@ -1216,7 +1216,12 @@ public static unsafe class ResizeKernel
             {
                 var p = (TfLiteResizeBilinearParams)n.BuiltinData!;
                 if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "RESIZE_BILINEAR");
-                Bilinear(input, output, p.AlignCorners, p.HalfPixelCenters);
+                // Port note: upstream's default CPU path delegates a float RESIZE_BILINEAR with a constant size to
+                // XNNPACK (VisitResizeBilinearNode); outside exact mode the port runs XNNPACK's resize.
+                if (!c.CpuBackendContext.ExactRequantization && IsConstantTensor(size))
+                    XnnResizeBilinear.Run((float*)input.Data, (float*)output.Data, input.Dims[0], input.Dims[1], input.Dims[2],
+                        input.Dims[3], output.Dims[1], output.Dims[2], p.AlignCorners, p.HalfPixelCenters, c.CpuBackendContext);
+                else Bilinear(input, output, p.AlignCorners, p.HalfPixelCenters);
             }
             else
             {

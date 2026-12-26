@@ -395,7 +395,8 @@ internal static unsafe class FullyConnectedQd8
         }
     }
 
-    public static void Eval(TfLiteContext c, TfLiteFullyConnectedParams p, TfLiteTensor input, TfLiteTensor? bias, TfLiteTensor output, Data d)
+    public static void Eval(TfLiteContext c, TfLiteFullyConnectedParams p, TfLiteTensor input, TfLiteTensor? bias, TfLiteTensor output, Data d,
+        TfLiteNode? node = null)
     {
         using var ftz = XnnFpu.Enter(); // XNNPACK's operators run with FTZ + DAZ
         var w = d.Gemm.Packed;
@@ -418,7 +419,7 @@ internal static unsafe class FullyConnectedQd8
             if (threads > 1 && rows >= 2 && (long)rows * k >= 1 << 15) cpu.ExecuteRanges(Math.Min(threads, rows), rows, ref q);
             else q.Run(0, rows);
         }
-        CalculateActivationRange(p.Activation, xnn: true, out float actMin, out float actMax);
+        XnnActivationRange(node, p.Activation, out float actMin, out float actMax);
         fixed (float* inv = d.InvScales)
         fixed (int* zp = d.ZeroPoints)
         fixed (int* rs = w.RowSums)

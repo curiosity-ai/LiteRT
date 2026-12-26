@@ -105,6 +105,10 @@ internal static unsafe class HalfDispatch
     /// QUANTIZE from Float16: upstream widens the input to float32 (exactly) and quantizes it as float32. The
     /// wrapper widens input 0 into a per-node buffer and runs <paramref name="reg"/> on the float32 view.
     /// </summary>
+    /// <summary>Set while <see cref="WidenHalfInput"/> prepares the wrapped kernel on a widened Float16 input (the
+    /// kernel sees Float32), e.g. to keep a float-only default-mode route off half inputs.</summary>
+    [ThreadStatic] internal static bool PreparingWidenedHalf;
+
     public static TfLiteRegistration WidenHalfInput(TfLiteRegistration reg)
     {
         var r = reg.Clone();
@@ -117,8 +121,9 @@ internal static unsafe class HalfDispatch
             long bytes = t.Bytes;
             t.Type = TfLiteType.Float32;
             t.Bytes = t.NumElements * 4;
+            PreparingWidenedHalf = true;
             try { return reg.Prepare?.Invoke(c, n) ?? TfLiteStatus.Ok; }
-            finally { t.Type = TfLiteType.Float16; t.Bytes = bytes; }
+            finally { t.Type = TfLiteType.Float16; t.Bytes = bytes; PreparingWidenedHalf = false; }
         };
         r.Invoke = (c, n) =>
         {

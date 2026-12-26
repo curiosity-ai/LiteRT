@@ -383,8 +383,10 @@ public static class DivKernel
     }
 }
 
-/// <summary>Port of tflite/kernels/maximum_minimum.cc.</summary>
-public static class MaximumMinimumKernel
+/// <summary>Port of tflite/kernels/maximum_minimum.cc.
+/// Port note: outside exact mode a float MAXIMUM / MINIMUM with a static scalar operand runs as the clamp node
+/// XNNPACK's subgraph turns it into (<see cref="XnnClamps.StaticScalarClamp"/>).</summary>
+public static unsafe class MaximumMinimumKernel
 {
     public static TfLiteRegistration RegisterMaximum() => BinaryKernel.Make(Prepare, EvalMax);
     public static TfLiteRegistration RegisterMinimum() => BinaryKernel.Make(Prepare, EvalMin);
@@ -398,6 +400,8 @@ public static class MaximumMinimumKernel
         {
             case TfLiteType.Float32:
                 if (c.CpuBackendContext.ExactRequantization) BinaryKernel.Run<float, MaximumOp<float>>(c, a, b, o, default);
+                else if (XnnClamps.StaticScalarClamp(a, b, true, out int side, out float lo, out float hi))
+                    XnnClamps.Apply((float*)(side == 0 ? a : b).Data, (float*)o.Data, o.NumElements, lo, hi, c.CpuBackendContext);
                 else if (BinaryKernel.XnnFlipsOperands(a, o)) BinaryKernel.RunXnnFloat<XnnMaximumOp>(c, b, a, o, default);
                 else BinaryKernel.RunXnnFloat<XnnMaximumOp>(c, a, b, o, default);
                 break;
@@ -418,6 +422,8 @@ public static class MaximumMinimumKernel
         {
             case TfLiteType.Float32:
                 if (c.CpuBackendContext.ExactRequantization) BinaryKernel.Run<float, MinimumOp<float>>(c, a, b, o, default);
+                else if (XnnClamps.StaticScalarClamp(a, b, false, out int side, out float lo, out float hi))
+                    XnnClamps.Apply((float*)(side == 0 ? a : b).Data, (float*)o.Data, o.NumElements, lo, hi, c.CpuBackendContext);
                 else if (BinaryKernel.XnnFlipsOperands(a, o)) BinaryKernel.RunXnnFloat<XnnMinimumOp>(c, b, a, o, default);
                 else BinaryKernel.RunXnnFloat<XnnMinimumOp>(c, a, b, o, default);
                 break;

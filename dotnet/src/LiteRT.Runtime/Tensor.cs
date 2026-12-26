@@ -224,4 +224,8 @@ public sealed class TfLiteNode
     public bool MightHaveSideEffect;
     /// <summary>The delegate that owns this node, for delegate kernel nodes (<c>node->delegate</c>).</summary>
     public TfLiteDelegate? Delegate;
+    /// <summary>Default mode: the bounds of the clamp nodes XNNPACK merges into this node's output clamp
+    /// (Subgraph.FuseXnnClamps), and whether this invocation applied them (KernelUtil.XnnActivationRange).</summary>
+    internal bool XnnFusedClamp, XnnFusedApplied;
+    internal float XnnFusedMin, XnnFusedMax;
 }

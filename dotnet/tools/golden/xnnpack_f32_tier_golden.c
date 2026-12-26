@@ -19,7 +19,12 @@
 //     / ROUND / RELU / RELU6 / RELU_N1_TO_1, MEAN / SUM, dynamically quantized FULLY_CONNECTED (qcint8), BATCH_MATMUL
 //     and SOFTMAX; since 2026-12-26 also MAX_POOL_2D (incl. NaNs, multi-pass windows, the separable decomposition, 1x1),
 //     AVERAGE_POOL_2D with NaNs / relu / 1x1, FULLY_CONNECTED with a dynamic filter, TRANSPOSE_CONV (subconvolution and
-//     stride-1 / stride-above-kernel deconvolution) and SUM / MEAN / REDUCE_MAX / REDUCE_MIN over any axes. Cases with more than 400 outputs (or marked, multithreaded in the port) record an FNV-1a hash of
+//     stride-1 / stride-above-kernel deconvolution) and SUM / MEAN / REDUCE_MAX / REDUCE_MIN over any axes; later
+//     RESIZE_BILINEAR (legacy / align_corners / half_pixel_centers), MAXIMUM / MINIMUM with a static scalar (a clamp
+//     in XNNPACK's subgraph) and ops followed by a clamp-like tail node that the subgraph merges into their bounds
+//     ("tail": pools, CONV_2D, FULLY_CONNECTED, TRANSPOSE_CONV, DEPTHWISE_CONV_2D), and QUANTIZE f32 -> int8 / uint8
+//     (recorded as the integer values). Cases with more than 400 outputs
+//     (or marked, multithreaded in the port) record an FNV-1a hash of
 //     the output bits instead of the outputs.
 // Build XNNPACK X (static, -ffp-contract=off; KleidiAI is ARM-only) and link against it:
 //   cmake -G Ninja -S $X -B $B -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off
@@ -65,7 +70,9 @@ static void emit(const char* key, const float* y, int n, int last) {
 
 // ---- operators through the subgraph API, per tier ----
 static const char* tier_key[4] = {"avx512", "avx2", "avx", "sse"};
+static void add_tail(xnn_subgraph_t sg);
 static void run_subgraph(xnn_subgraph_t sg, int nio, void* const* ptrs) {
+  add_tail(sg);
   xnn_runtime_t rt = NULL;
   if (xnn_create_runtime_v4(sg, NULL, NULL, NULL, XNN_FLAG_DONT_SPIN_WORKERS, &rt) != xnn_status_success) abort();
   if (xnn_reshape_runtime(rt) != xnn_status_success) abort();
@@ -120,7 +127,7 @@ static uint32_t const_value(xnn_subgraph_t sg, size_t rank, const size_t* d, con
   uint32_t v; if (xnn_define_tensor_value(sg, xnn_datatype_fp32, rank, d, data, XNN_INVALID_VALUE_ID, 0, &v)) abort(); return v;
 }
 #define IN0(rank, d) ext_value(sg, rank, d, 0, XNN_VALUE_FLAG_EXTERNAL_INPUT)
-#define OUT(rank, d, id) ext_value(sg, rank, d, id, XNN_VALUE_FLAG_EXTERNAL_OUTPUT)
+#define OUT(rank, d, id) out_value(sg, rank, d, id)
 static const float act_lo[4] = {-INFINITY, 0.0f, 0.0f, -1.0f}, act_hi[4] = {INFINITY, INFINITY, 6.0f, 1.0f};
 
 
@@ -209,7 +216,9 @@ static void nan_fill(float* x, int n) {
 }
 
 // op, profile, params (see den_run), hash (record a hash instead of the outputs).
-struct den_case { const char* op; int prof; int p[9]; int hash; };
+// tail (2026-12-26): a clamp-like node after the op, which XNNPACK's subgraph merges into the op's bounds or turns into
+// a clamp (see add_tail); {kind, constant index}.
+struct den_case { const char* op; int prof; int p[9]; int hash; int tail[2]; };
 static const struct den_case den_cases[] = {
   // fc: m, k, n, bias, act
   {"fc", 1, {5, 33, 40, 1, 1}}, {"fc", 2, {3, 16, 6, 0, 0}}, {"fc", 1, {2, 24, 70, 1, 0}}, {"fc", 2, {17, 64, 16, 1, 2}},
@@ -258,8 +267,55 @@ static const struct den_case den_cases[] = {
   {"rednd", 1, {0, 4, 1, 33, 1, 2, 0}}, {"rednd", 1, {2, 2, 5, 6, 7, 10, 1}}, {"rednd", 2, {3, 2, 5, 6, 7, 1, 0}},
   {"rednd", 1, {2, 1, 1, 3, 200, 8, 1}}, {"rednd", 1, {3, 1, 2, 3, 130, 10, 0}}, {"rednd", 1, {1, 2, 3, 4, 5, 15, 0}},
   {"rednd", 2, {0, 1, 3, 20, 70, 2, 0}},
+  // (2026-12-26 b) resize: h, w, c, out h, out w, mode (0 legacy, 1 align_corners, 2 half_pixel_centers), nan; 2 images
+  {"resize", 1, {4, 5, 3, 8, 10, 0, 0}}, {"resize", 2, {5, 4, 8, 7, 9, 1, 0}}, {"resize", 0, {6, 6, 16, 3, 4, 2, 0}},
+  {"resize", 1, {10, 8, 33, 23, 17, 2, 1}}, {"resize", 0, {9, 7, 12, 4, 2, 0, 1}}, {"resize", 2, {1, 1, 6, 4, 5, 1, 0}},
+  {"resize", 0, {16, 16, 32, 32, 32, 2, 0}, 1}, {"resize", 1, {3, 3, 5, 3, 3, 1, 1}},
+  // binc: MAXIMUM / MINIMUM with a static scalar (XNNPACK: a clamp): op (5 max, 6 min), constant index, scalar first, n, nan
+  {"binc", 1, {5, 1, 0, 299, 0}}, {"binc", 0, {5, 0, 1, 299, 1}}, {"binc", 2, {6, 2, 0, 299, 1}}, {"binc", 1, {6, 3, 1, 299, 0}},
+  // ops followed by a tail that XNNPACK merges into their bounds (pools: maxps(acc, min); the sse GEMMs likewise)
+  {"avgpool", 1, {8, 8, 16, 2, 2, 0, 0, 0}, 0, {1, 0}}, {"avgpool", 1, {7, 9, 20, 3, 1, 1, 0, 1}, 0, {8, 0}},
+  {"maxpool", 1, {8, 8, 16, 2, 2, 2, 0, 0, 0}, 0, {2, 0}}, {"maxpool", 2, {7, 9, 20, 3, 3, 1, 1, 0, 1}, 0, {4, 1}},
+  {"maxpool", 1, {6, 6, 21, 5, 5, 1, 1, 0, 0}, 1, {5, 0}}, {"avgpool", 1, {8, 7, 12, 1, 1, 1, 1, 0}, 0, {3, 0}},
+  {"conv", 1, {6, 6, 2, 8, 1, 1, 1, 0}, 0, {1, 0}}, {"fc", 1, {6, 2, 24, 1, 0}, 0, {5, 0}},
+  {"tconv", 1, {5, 4, 2, 12, 3, 2, 1, 0, 1}, 0, {5, 0}}, {"dw", 1, {6, 6, 16, 1, 3, 1, 1, 0}, 0, {1, 0}},
+  // quant: QUANTIZE f32 -> int8 / uint8 (xnn_unary_convert; recorded as the integers): scale index, zero point, uint8,
+  // n, nan (ties at every 7th, out-of-range values at every 11th input)
+  {"quant", 0, {0, 3, 0, 1031, 1}}, {"quant", 1, {1, -128, 0, 299, 0}}, {"quant", 2, {2, 0, 0, 299, 1}},
+  {"quant", 0, {3, 128, 1, 517, 1}}, {"quant", 0, {4, 7, 1, 299, 0}},
 };
 enum { NDEN = sizeof(den_cases) / sizeof(den_cases[0]) };
+
+// The case's tail: OUT of the op becomes an internal value and the tail node (defined in run_subgraph) writes the
+// external output. Kinds: 1 relu, 2 relu6, 3 relu_n1_to_1 (clamps), 4 maximum(x, c), 5 maximum(c, x), 6 minimum(x, c),
+// 7 minimum(c, x) (static scalar c, rank 1), 8 relu then relu6. Constants: 0, -0, 6, -1.
+static int g_tail, g_tailc; static uint32_t g_tail_out = XNN_INVALID_VALUE_ID, g_tail_in; static size_t g_tail_rank, g_tail_dims[6];
+static float g_tail_scalar[16];
+static uint32_t out_value(xnn_subgraph_t sg, size_t rank, const size_t* d, uint32_t id) {
+  if (!g_tail) return ext_value(sg, rank, d, id, XNN_VALUE_FLAG_EXTERNAL_OUTPUT);
+  uint32_t v; if (xnn_define_tensor_value(sg, xnn_datatype_fp32, rank, d, NULL, XNN_INVALID_VALUE_ID, 0, &v)) abort();
+  g_tail_out = id; g_tail_in = v; g_tail_rank = rank; memcpy(g_tail_dims, d, rank * sizeof(size_t)); return v;
+}
+static void add_tail(xnn_subgraph_t sg) {
+  if (!g_tail || g_tail_out == XNN_INVALID_VALUE_ID) return;
+  uint32_t o = ext_value(sg, g_tail_rank, g_tail_dims, g_tail_out, XNN_VALUE_FLAG_EXTERNAL_OUTPUT);
+  g_tail_out = XNN_INVALID_VALUE_ID;
+  static const float cs[4] = {0.0f, -0.0f, 6.0f, -1.0f};
+  union xnn_unary_params up; memset(&up, 0, sizeof up);
+  if (g_tail <= 3 || g_tail == 8) {
+    uint32_t mid = o;
+    if (g_tail == 8 && xnn_define_tensor_value(sg, xnn_datatype_fp32, g_tail_rank, g_tail_dims, NULL, XNN_INVALID_VALUE_ID, 0, &mid)) abort();
+    up.clamp.min = g_tail == 3 ? -1.0f : 0.0f; up.clamp.max = g_tail == 2 ? 6.0f : g_tail == 3 ? 1.0f : INFINITY;
+    if (xnn_define_unary(sg, xnn_unary_clamp, &up, g_tail_in, mid, 0)) abort();
+    if (g_tail == 8) { up.clamp.min = 0.0f; up.clamp.max = 6.0f; if (xnn_define_unary(sg, xnn_unary_clamp, &up, mid, o, 0)) abort(); }
+    return;
+  }
+  size_t sd[1] = {1}; g_tail_scalar[0] = cs[g_tailc];
+  uint32_t c = const_value(sg, 1, sd, g_tail_scalar);
+  enum xnn_binary_operator op = g_tail <= 5 ? xnn_binary_maximum : xnn_binary_minimum;
+  int first = g_tail == 5 || g_tail == 7;
+  if (xnn_define_binary(sg, op, NULL, first ? c : g_tail_in, first ? g_tail_in : c, o, 0)) abort();
+}
 
 static int same_out(int in, int k, int st, int same) { return same ? (in + st - 1) / st : (in - k) / st + 1; }
 
@@ -283,6 +339,8 @@ static int den_count(const struct den_case* c) {
     return n;
   }
   if (!strcmp(c->op, "unary")) return p[1];
+  if (!strcmp(c->op, "resize")) return 2 * p[3] * p[4] * p[2];
+  if (!strcmp(c->op, "binc") || !strcmp(c->op, "quant")) return p[3];
   if (!strcmp(c->op, "prelu")) return p[0] * p[1];
   if (!strcmp(c->op, "reduce")) return p[1];
   if (!strcmp(c->op, "bmm")) return p[0] * p[1] * p[3];
@@ -293,7 +351,45 @@ static void den_run(int ci, float* y) {
   const struct den_case* c = &den_cases[ci];
   const int* p = c->p; const int prof = c->prof;
   s = 31337u + 101u * (uint32_t)ci;
+  g_tail = c->tail[0]; g_tailc = c->tail[1]; g_tail_out = XNN_INVALID_VALUE_ID;
   xnn_subgraph_t sg; if (xnn_create_subgraph(4, 0, &sg)) abort();
+  if (!strcmp(c->op, "resize")) {
+    // VisitResizeBilinearNode: align_corners -> ALIGN_CORNERS, else no half_pixel_centers -> TENSORFLOW_LEGACY_MODE.
+    int h = p[0], w = p[1], ch = p[2], oh = p[3], ow = p[4], mode = p[5];
+    float* x = den_fill(2 * h * w * ch, prof, 0);
+    if (p[6]) nan_fill(x, 2 * h * w * ch);
+    size_t xd[4] = {2, h, w, ch}, od[4] = {2, oh, ow, ch};
+    uint32_t in = IN0(4, xd), out = OUT(4, od, 1);
+    uint32_t fl = mode == 1 ? XNN_FLAG_ALIGN_CORNERS : mode == 0 ? XNN_FLAG_TENSORFLOW_LEGACY_MODE : 0;
+    if (xnn_define_static_resize_bilinear_2d(sg, oh, ow, in, out, fl)) abort();
+    void* ptrs[2] = {x, y}; run_subgraph(sg, 2, ptrs); free(x); return;
+  }
+  if (!strcmp(c->op, "quant")) {
+    static const float scales[5] = {0.05f, 0.0078125f, 1.0f / 3.0f, 0.02f, 2.5f};
+    int n = p[3]; const float sc = scales[p[0]]; float* x = den_fill(n, prof, 0);
+    for (int i = 1; i < n; i += 7) x[i] = (rintf(uniform(-300.0f, 300.0f)) + 0.5f) * sc;
+    for (int i = 3; i < n; i += 11) x[i] = uniform(-1e6f, 1e6f);
+    if (p[4]) nan_fill(x, n);
+    size_t d[1] = {n}; uint32_t in = IN0(1, d), out;
+    if (xnn_define_quantized_tensor_value(sg, p[2] ? xnn_datatype_quint8 : xnn_datatype_qint8, p[1], sc, 1, d, NULL, 1,
+                                          XNN_VALUE_FLAG_EXTERNAL_OUTPUT, &out)) abort();
+    if (xnn_define_unary(sg, xnn_unary_convert, NULL, in, out, 0)) abort();
+    uint8_t* q = calloc((size_t)n + 64, 1);
+    void* ptrs[2] = {x, q}; run_subgraph(sg, 2, ptrs);
+    for (int i = 0; i < n; i++) y[i] = p[2] ? (float)q[i] : (float)(int8_t)q[i];
+    free(x); free(q); return;
+  }
+  if (!strcmp(c->op, "binc")) {
+    static const float cs[4] = {0.0f, -0.0f, 6.0f, -1.0f};
+    static float sc[16];
+    int n = p[3]; float* x = den_fill(n, prof, 0);
+    if (p[4]) nan_fill(x, n);
+    sc[0] = cs[p[1]];
+    size_t d[1] = {n}, sd[1] = {1};
+    uint32_t in = IN0(1, d), out = OUT(1, d, 1), cid = const_value(sg, 1, sd, sc);
+    if (xnn_define_binary(sg, p[0] == 5 ? xnn_binary_maximum : xnn_binary_minimum, NULL, p[2] ? cid : in, p[2] ? in : cid, out, 0)) abort();
+    void* ptrs[2] = {x, y}; run_subgraph(sg, 2, ptrs); free(x); return;
+  }
   if (!strcmp(c->op, "fc")) {
     int m = p[0], k = p[1], n = p[2];
     float* x = den_fill(m * k, prof, 0); float* w = den_fill(n * k, prof, 1); float* b = p[3] ? den_fill(n, prof, 2) : NULL;
@@ -515,6 +611,7 @@ static void subgraph_sections(void) {
     printf("%s{\"op\":\"%s\",\"prof\":%d,\"p\":[", ci ? "," : "", c->op, c->prof);
     for (int i = 0; i < 9; i++) printf("%s%d", i ? "," : "", c->p[i]);
     printf("],\"n\":%d,\"hash\":%d,", n, hash);
+    if (c->tail[0]) printf("\"tail\":[%d,%d],", c->tail[0], c->tail[1]);
     for (int t = 0; t < 4; t++) {
       const float* y = all + t * per_tier + off;
       if (hash) printf("\"%s\":\"%016llx\"%s", tier_key[t], (unsigned long long)fnv1a(y, n), t == 3 ? "" : ",");

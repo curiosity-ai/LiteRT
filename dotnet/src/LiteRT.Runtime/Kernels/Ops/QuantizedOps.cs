@@ -66,6 +66,8 @@ public static unsafe class QuantizeKernel
         /// <summary>Default mode, int8 -> int8 / uint8 -> uint8 the XNNPACK delegate takes: qs8 / qu8 vcvt parameters.</summary>
         public bool Xnn;
         public int XnnMultiplier, XnnShift, XnnBias;
+        /// <summary>Float input, per-tensor int8 / uint8 output, default mode: XNNPACK's convert (<see cref="XnnConvert"/>).</summary>
+        public bool XnnF32;
         /// <summary>Default mode, other int8 / uint8 -> int8 / uint8 requantizations: optimized_ops::Requantize, whose
         /// NEON loop (NEON_2_SSE on x86) does the first size / 16 · 16 values.</summary>
         public bool Neon;
@@ -212,6 +214,11 @@ public static unsafe class QuantizeKernel
                 Ensure(output.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16 or TfLiteType.Int4 or TfLiteType.UInt4);
                 if (PackedInt.IsPacked(output.Type))
                     EnsureMsg(output.Quantization.Affine!.Scale.Length == 1, $"Per-channel QUANTIZE to {output.Type.GetName()} is not supported.");
+                // Port note: upstream's default CPU path delegates a float QUANTIZE to a per-tensor int8 / uint8 output to
+                // XNNPACK (xnn_unary_convert); outside exact mode the port runs XNNPACK's conversion (XnnConvert).
+                // (A Float16 input, widened by HalfDispatch, would be XNNPACK's f16 -> qs8 convert: not ported.)
+                data.XnnF32 = !c.CpuBackendContext.ExactRequantization && output.Type is TfLiteType.Int8 or TfLiteType.UInt8
+                    && output.Quantization.Affine!.Scale.Length == 1 && NumDimensions(input) <= 6 && !HalfDispatch.PreparingWidenedHalf;
             }
             else
             {
@@ -266,6 +273,12 @@ public static unsafe class QuantizeKernel
                     int v = (int)TfLiteRound(src[i] / pc.Scale[ch]) + zpc;
                     Store(output, i, Math.Min(Math.Max(v, min), max));
                 }
+                return TfLiteStatus.Ok;
+            }
+            if (data.XnnF32 && input.Type == TfLiteType.Float32)
+            {
+                XnnConvert.Quantize((float*)input.Data, output.Data, count, output.Params.Scale, zp, output.Type == TfLiteType.UInt8,
+                    c.CpuBackendContext);
                 return TfLiteStatus.Ok;
             }
             if (input.Type == TfLiteType.Float32)

@@ -173,14 +173,14 @@ public static unsafe partial class TransposeConvKernel
             }
             if (weights.Type == TfLiteType.Int8)
             {
-                EvalHybrid(c, data, input, weights, bias, output, p);
+                EvalHybrid(c, data, input, weights, bias, output, p, n);
                 return TfLiteStatus.Ok;
             }
             int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2];
             float* o = (float*)output.Data;
             if (data.XnnFloat)
             {
-                CalculateActivationRange(p.Activation, true, out float xmin, out float xmax);
+                XnnActivationRange(n, p.Activation, out float xmin, out float xmax);
                 TransposeConvXnnF32(c, data, (float*)input.Data, (float*)weights.Data, bias != null ? (float*)bias.Data : null, o,
                     batches, inH, inW, inC, outH, outW, outC, fh, fw, p, xmin, xmax);
                 return TfLiteStatus.Ok;
@@ -267,7 +267,7 @@ public static unsafe partial class TransposeConvKernel
     /// as float((q − offset)·w) · scale[c] · scaling_factor in its loop order before the bias and the clamp.
     /// </summary>
     private static void EvalHybrid(TfLiteContext c, OpData d, TfLiteTensor input, TfLiteTensor weights, TfLiteTensor? bias,
-        TfLiteTensor output, TfLiteTransposeConvParams p)
+        TfLiteTensor output, TfLiteTransposeConvParams p, TfLiteNode node)
     {
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
         int outC = weights.Dims[0], fh = weights.Dims[1], fw = weights.Dims[2];
@@ -279,7 +279,9 @@ public static unsafe partial class TransposeConvKernel
         float* o = (float*)output.Data;
         float* bd = bias != null ? (float*)bias.Data : null;
         float[] scales = d.HybridScales!;
-        CalculateActivationRange(p.Activation, d.XnnHybrid, out float min, out float max);
+        float min, max;
+        if (d.XnnHybrid) XnnActivationRange(node, p.Activation, out min, out max);
+        else CalculateActivationRange(p.Activation, out min, out max);
         byte* q = d.HybridInput.Get<byte>(Math.Max(imageSize, 1));
         if (d.XnnHybrid)
         {

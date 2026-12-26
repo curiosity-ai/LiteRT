@@ -602,6 +602,17 @@ public static unsafe class Gemm
             {
                 Kernel6(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf, g.XnnSse);
             }
+            else if (cols == nr && rows > 1)
+            {
+                // Two to four rows at a time; a single row (alone or left over) stays on KernelEdge, where repeating it
+                // would only add work to the weight stream.
+                int r = 0;
+                for (; rows - r >= 2; r += 4)
+                    Edge4V(Math.Min(4, rows - r), k, ap + (long)r * lda, lda, bp, cp + (long)r * ldc, ldc, biasP, actMin, actMax, bf,
+                        g.XnnSse);
+                if (r < rows)
+                    KernelEdge(rows - r, cols, k, ap + (long)r * lda, lda, bp, cp + (long)r * ldc, ldc, biasP, actMin, actMax, bf, g.XnnSse);
+            }
             else
             {
                 KernelEdge(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf, g.XnnSse);
@@ -902,20 +913,84 @@ public static unsafe class Gemm
             av = new Vector<float>(a5[kk]);
             c50 = Vector.MultiplyAddEstimate(av, b0, c50); c51 = Vector.MultiplyAddEstimate(av, b1, c51);
         }
-        Vector<float> bias0 = new(-0f), bias1 = bias0;
-        if (bias != null)
-        {
-            bias0 = Unsafe.ReadUnaligned<Vector<float>>(bias);
-            bias1 = Unsafe.ReadUnaligned<Vector<float>>(bias + vl);
-        }
         var lo = new Vector<float>(actMin);
         var hi = new Vector<float>(actMax);
+        if (bias == null)
+        {
+            // Bias first (or none): the epilogue's + -0 is the identity (see Kernel8x32), so it is skipped.
+            StoreNoBias(c, c00, c01, lo, hi, vl, sse);
+            StoreNoBias(c + ldc, c10, c11, lo, hi, vl, sse);
+            StoreNoBias(c + 2 * ldc, c20, c21, lo, hi, vl, sse);
+            StoreNoBias(c + 3 * ldc, c30, c31, lo, hi, vl, sse);
+            StoreNoBias(c + 4 * ldc, c40, c41, lo, hi, vl, sse);
+            StoreNoBias(c + 5 * ldc, c50, c51, lo, hi, vl, sse);
+            return;
+        }
+        var bias0 = Unsafe.ReadUnaligned<Vector<float>>(bias);
+        var bias1 = Unsafe.ReadUnaligned<Vector<float>>(bias + vl);
         Store(c, c00, c01, bias0, bias1, lo, hi, vl, sse);
         Store(c + ldc, c10, c11, bias0, bias1, lo, hi, vl, sse);
         Store(c + 2 * ldc, c20, c21, bias0, bias1, lo, hi, vl, sse);
         Store(c + 3 * ldc, c30, c31, bias0, bias1, lo, hi, vl, sse);
         Store(c + 4 * ldc, c40, c41, bias0, bias1, lo, hi, vl, sse);
         Store(c + 5 * ldc, c50, c51, bias0, bias1, lo, hi, vl, sse);
+    }
+
+    /// <summary>One to four rows of a full-width panel (the partial row block of <see cref="Kernel6"/>): the same
+    /// chains and epilogue, the rows past <paramref name="rows"/> repeating the last one (computed, not stored), so
+    /// eight multiply-add chains run per pass instead of two.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Edge4V(int rows, int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin,
+        float actMax, bool biasFirst, bool sse)
+    {
+        int vl = Vector<float>.Count;
+        Vector<float> i0 = default, i1 = default;
+        if (biasFirst)
+        {
+            i0 = Unsafe.ReadUnaligned<Vector<float>>(bias);
+            i1 = Unsafe.ReadUnaligned<Vector<float>>(bias + vl);
+            bias = null;
+        }
+        Vector<float> c00 = i0, c01 = i1, c10 = i0, c11 = i1, c20 = i0, c21 = i1, c30 = i0, c31 = i1;
+        float* a0 = a, a1 = rows > 1 ? a0 + lda : a0, a2 = rows > 2 ? a1 + lda : a1, a3 = rows > 3 ? a2 + lda : a2;
+        int nr = 2 * vl;
+        for (int kk = 0; kk < k; kk++)
+        {
+            var b0 = Unsafe.ReadUnaligned<Vector<float>>(b);
+            var b1 = Unsafe.ReadUnaligned<Vector<float>>(b + vl);
+            b += nr;
+            var av = new Vector<float>(a0[kk]);
+            c00 = Vector.MultiplyAddEstimate(av, b0, c00); c01 = Vector.MultiplyAddEstimate(av, b1, c01);
+            av = new Vector<float>(a1[kk]);
+            c10 = Vector.MultiplyAddEstimate(av, b0, c10); c11 = Vector.MultiplyAddEstimate(av, b1, c11);
+            av = new Vector<float>(a2[kk]);
+            c20 = Vector.MultiplyAddEstimate(av, b0, c20); c21 = Vector.MultiplyAddEstimate(av, b1, c21);
+            av = new Vector<float>(a3[kk]);
+            c30 = Vector.MultiplyAddEstimate(av, b0, c30); c31 = Vector.MultiplyAddEstimate(av, b1, c31);
+        }
+        var lo = new Vector<float>(actMin);
+        var hi = new Vector<float>(actMax);
+        if (bias == null)
+        {
+            StoreNoBias(c, c00, c01, lo, hi, vl, sse);
+            if (rows > 1) StoreNoBias(c + ldc, c10, c11, lo, hi, vl, sse);
+            if (rows > 2) StoreNoBias(c + 2 * ldc, c20, c21, lo, hi, vl, sse);
+            if (rows > 3) StoreNoBias(c + 3 * ldc, c30, c31, lo, hi, vl, sse);
+            return;
+        }
+        var bias0 = Unsafe.ReadUnaligned<Vector<float>>(bias);
+        var bias1 = Unsafe.ReadUnaligned<Vector<float>>(bias + vl);
+        Store(c, c00, c01, bias0, bias1, lo, hi, vl, sse);
+        if (rows > 1) Store(c + ldc, c10, c11, bias0, bias1, lo, hi, vl, sse);
+        if (rows > 2) Store(c + 2 * ldc, c20, c21, bias0, bias1, lo, hi, vl, sse);
+        if (rows > 3) Store(c + 3 * ldc, c30, c31, bias0, bias1, lo, hi, vl, sse);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreNoBias(float* c, Vector<float> v0, Vector<float> v1, Vector<float> lo, Vector<float> hi, int vl, bool sse)
+    {
+        Unsafe.WriteUnaligned(c, Clamp(v0, lo, hi, sse));
+        Unsafe.WriteUnaligned(c + vl, Clamp(v1, lo, hi, sse));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

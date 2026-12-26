@@ -11,7 +11,9 @@
 // accumulator (possible under FTZ), which a +0 product turns into +0; any later nonzero product makes the two chains
 // equal again, and an extra product can only turn -0 into +0, never the reverse, so they can only differ where the
 // chain without the padded taps ends at -0. Edge pixels skip the padded taps and are recomputed with the zero buffer
-// when a chain ends at -0.
+// when a chain ends at -0. The 3x3 pixel-block kernels (stride 1 / 2) also run the rows cut by the top / bottom padding
+// and the four-pixel blocks at either end of a row that reach one column into the padding: there the padded taps read
+// zeros (a zero row, zero vectors), so their chains are XNNPACK's with the zero products included.
 // Port note: XNNPACK computes 16 channels per step of one pixel; the port computes Vector<float>.Count channels of up
 // to four pixels per step. Each lane's chain is the same, so the results are identical. Without FMA hardware
 // MultiplyAddEstimate multiplies and adds separately, as XNNPACK's SSE / AVX kernels do.
@@ -98,6 +100,19 @@ public static unsafe class XnnDepthwise
         int oxLo = Math.Min(outW, (padW + sw - 1) / sw);
         int oxHi = Math.Max(oxLo, Math.Min(outW, (inW - 1 - (fw - 1) * dw + padW) / sw + 1));
         if (inW - 1 - (fw - 1) * dw + padW < 0) oxHi = oxLo;
+        // 3x3 windows without dilation, stride 1 or 2: rows whose window is cut by the top / bottom padding run the
+        // same pixel blocks with the padded input rows read from a zero row, like XNNPACK's indirection buffer points
+        // padded taps at its zero buffer (the chains then hold the same zero products).
+        bool k3 = Simd512.IsSupported && fh == 3 && fw == 3 && (sw == 1 || sw == 2) && dh == 1 && dw == 1 && colMajor;
+        float* zeroRow = k3 && (padH > 0 || (outH - 1) * sh + 2 - padH >= inH) ? ZeroBuffer(inW * inC) : null;
+        long inRow = (long)inW * inC;
+        // Left / right blocks of four pixels whose windows reach one column into the padding (16-channel blocks only:
+        // the channel tails go through Interior4Tail, which reads every tap).
+        bool leftBlock = k3 && inC % 16 == 0 && padW == 1 && oxLo == 1 && oxHi >= 4;
+        int rightStart = outW - 4;
+        bool rightBlock = k3 && inC % 16 == 0 && oxHi == outW - 1 && rightStart >= (leftBlock ? 4 : oxLo) &&
+                          (long)(outW - 1) * sw - padW + 2 == inW && (rightStart - (leftBlock ? 4 : oxLo)) % 4 == 0;
+        float* zeroCol = leftBlock || rightBlock ? ZeroBuffer(inC) : null;
         for (int r = start; r < end; r++)
         {
             int b = r / outH, oy = r % outH;
@@ -106,27 +121,53 @@ public static unsafe class XnnDepthwise
             int iy0 = oy * sh - padH;
             bool rowInterior = iy0 >= 0 && iy0 + (fh - 1) * dh < inH;
             int ox = 0;
-            if (rowInterior && mult == 1)
+            if (k3 && (rowInterior || zeroRow != null))
+            {
+                float* r0 = (uint)iy0 < (uint)inH ? inB + iy0 * inRow : zeroRow;
+                float* r1 = (uint)(iy0 + 1) < (uint)inH ? inB + (iy0 + 1) * inRow : zeroRow;
+                float* r2 = (uint)(iy0 + 2) < (uint)inH ? inB + (iy0 + 2) * inRow : zeroRow;
+                if (leftBlock)
+                {
+                    // Pixels 0 .. 3 with only pixel 0's first window column in the left padding (zero vectors there).
+                    long x0 = -(long)padW * inC;
+                    if (sw == 1) Interior4K3S1<FlagOn, FlagOff>(r0 + x0, r1 + x0, r2 + x0, zeroCol, fData, bData, outRow, outC, a.Min, a.Max);
+                    else Interior4K3S2<FlagOn, FlagOff>(r0 + x0, r1 + x0, r2 + x0, zeroCol, fData, bData, outRow, outC, a.Min, a.Max);
+                    ox = 4;
+                }
+                for (; ox < oxLo; ox++) Edge(a, inB, outRow, iy0, ox, tapIx, tapY, tapX, off, ix, taps, vl, vmin, vmax);
+                if (sw == 1 && oxHi - ox >= 4)
+                {
+                    int blocks = (oxHi - ox) / 4;
+                    long x0 = (long)(ox - padW) * inC;
+                    if (3L * inW * inC * sizeof(float) < RowBandBytes)
+                        RowK3S1(r0 + x0, r1 + x0, r2 + x0, fData, bData, outRow + (long)ox * outC, outC, blocks, a.Min, a.Max);
+                    else
+                        for (int bk = 0; bk < blocks; bk++, x0 += 4L * inC)
+                            Interior4K3S1<FlagOff, FlagOff>(r0 + x0, r1 + x0, r2 + x0, null, fData, bData, outRow + (long)(ox + 4 * bk) * outC,
+                                outC, a.Min, a.Max);
+                    ox += 4 * blocks;
+                }
+                if (sw == 2)
+                    for (; ox + 4 <= oxHi; ox += 4)
+                    {
+                        long x0 = (long)(ox * 2 - padW) * inC;
+                        Interior4K3S2<FlagOff, FlagOff>(r0 + x0, r1 + x0, r2 + x0, null, fData, bData, outRow + (long)ox * outC, outC,
+                            a.Min, a.Max);
+                    }
+                if (rightBlock && ox == rightStart)
+                {
+                    // Pixels outW - 4 .. outW - 1 with only the last pixel's last window column in the right padding.
+                    long x0 = (long)(ox * sw - padW) * inC;
+                    if (sw == 1) Interior4K3S1<FlagOff, FlagOn>(r0 + x0, r1 + x0, r2 + x0, zeroCol, fData, bData, outRow + (long)ox * outC, outC, a.Min, a.Max);
+                    else Interior4K3S2<FlagOff, FlagOn>(r0 + x0, r1 + x0, r2 + x0, zeroCol, fData, bData, outRow + (long)ox * outC, outC, a.Min, a.Max);
+                    ox += 4;
+                }
+                for (; ox < outW; ox++) Edge(a, inB, outRow, iy0, ox, tapIx, tapY, tapX, off, ix, taps, vl, vmin, vmax);
+            }
+            else if (rowInterior && mult == 1)
             {
                 for (; ox < oxLo; ox++) Edge(a, inB, outRow, iy0, ox, tapIx, tapY, tapX, off, ix, taps, vl, vmin, vmax);
                 float* rowBase = inB + (long)iy0 * inW * inC;
-                bool k3s1 = Simd512.IsSupported && fh == 3 && fw == 3 && sw == 1 && dh == 1 && dw == 1 && colMajor;
-                if (k3s1 && oxHi - ox >= 4)
-                {
-                    int blocks = (oxHi - ox) / 4;
-                    if (3L * inW * inC * sizeof(float) < RowBandBytes)
-                        RowK3S1(rowBase + (long)(ox - padW) * inC, (long)inW * inC, fData, bData, outRow + (long)ox * outC, outC,
-                            blocks, a.Min, a.Max);
-                    else
-                        for (int bk = 0; bk < blocks; bk++)
-                            Interior4K3S1(rowBase + (long)(ox + 4 * bk - padW) * inC, (long)inW * inC, fData, bData,
-                                outRow + (long)(ox + 4 * bk) * outC, outC, a.Min, a.Max);
-                    ox += 4 * blocks;
-                }
-                if (Simd512.IsSupported && fh == 3 && fw == 3 && sw == 2 && dh == 1 && dw == 1 && colMajor)
-                    for (; ox + 4 <= oxHi; ox += 4)
-                        Interior4K3S2(rowBase + (long)(ox * 2 - padW) * inC, (long)inW * inC, fData, bData, outRow + (long)ox * outC,
-                            outC, a.Min, a.Max);
                 for (; ox + 4 <= oxHi; ox += 4)
                 {
                     float* p0 = rowBase + (long)(ox * sw - padW) * inC;
@@ -213,7 +254,7 @@ public static unsafe class XnnDepthwise
     /// so the nine weight vectors stay in registers, pixel blocks inside; every pixel's chain is still the bias, then the
     /// taps column-major (kx outer, ky inner).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void RowK3S1(float* p0, long rowStride, float* f, float* bias, float* dst, int c, int blocks, float min, float max)
+    private static void RowK3S1(float* p0, float* p1, float* p2, float* f, float* bias, float* dst, int c, int blocks, float min, float max)
     {
         var lo = Vector512.Create(min);
         var hi = Vector512.Create(max);
@@ -226,11 +267,10 @@ public static unsafe class XnnDepthwise
             var w0 = Vector512.Load(fc); var w1 = Vector512.Load(fc + 1L * c); var w2 = Vector512.Load(fc + 2L * c);
             var w3 = Vector512.Load(fc + 3L * c); var w4 = Vector512.Load(fc + 4L * c); var w5 = Vector512.Load(fc + 5L * c);
             var w6 = Vector512.Load(fc + 6L * c); var w7 = Vector512.Load(fc + 7L * c); var w8 = Vector512.Load(fc + 8L * c);
-            float* r0 = p0 + ch;
+            float* r0 = p0 + ch, r1 = p1 + ch, r2 = p2 + ch;
             float* d = dst + ch;
-            for (int bk = 0; bk < blocks; bk++, r0 += 4 * px, d += 4 * px)
+            for (int bk = 0; bk < blocks; bk++, r0 += 4 * px, r1 += 4 * px, r2 += 4 * px, d += 4 * px)
             {
-                float* r1 = r0 + rowStride, r2 = r1 + rowStride;
                 // The 3 x 6 input window, loaded once (18 distinct vectors for the 36 multiply-adds).
                 var x00 = Vector512.Load(r0);
                 var x01 = Vector512.Load(r0 + 1 * px);
@@ -295,23 +335,31 @@ public static unsafe class XnnDepthwise
         }
         if (ch < c)
             for (int bk = 0; bk < blocks; bk++)
-                Interior4K3S1Tail(p0 + bk * 4 * px, rowStride, f, bias, dst + bk * 4 * px, c, ch, min, max);
+                Interior4K3S1Tail(p0 + bk * 4 * px, p1 + bk * 4 * px, p2 + bk * 4 * px, f, bias, dst + bk * 4 * px, c, ch, min, max);
     }
 
-    private static void Interior4K3S1Tail(float* p0, long rowStride, float* f, float* bias, float* dst, int c, int ch, float min, float max)
+    private static void Interior4K3S1Tail(float* p0, float* p1, float* p2, float* f, float* bias, float* dst, int c, int ch, float min, float max)
     {
         long px = c;
         long* rel = stackalloc long[9];
         int* tapIx = stackalloc int[9];
-        for (int t = 0; t < 9; t++) { int kx = t / 3, ky = t % 3; tapIx[t] = ky * 3 + kx; rel[t] = ky * rowStride + kx * px; }
+        K3Taps(p0, p1, p2, px, rel, tapIx);
         Interior4Tail(p0, px, f, bias, dst, rel, tapIx, 9, c, ch, min, max);
+    }
+
+    /// <summary>Chain order (column-major) of a 3x3 window whose rows start at p0 / p1 / p2: offsets relative to p0.</summary>
+    private static void K3Taps(float* p0, float* p1, float* p2, long px, long* rel, int* tapIx)
+    {
+        long d1 = p1 - p0, d2 = p2 - p0;
+        for (int t = 0; t < 9; t++) { int kx = t / 3, ky = t % 3; tapIx[t] = ky * 3 + kx; rel[t] = (ky == 0 ? 0 : ky == 1 ? d1 : d2) + kx * px; }
     }
 
     /// <summary>3x3, stride 2, no dilation: four adjacent interior pixels read a 3 x 9 input window, swept column by
     /// column (each input vector loaded once); each pixel's chain still runs column-major (kx outer, ky inner) from the
     /// bias.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void Interior4K3S2(float* p0, long rowStride, float* f, float* bias, float* dst, int c, float min, float max)
+    private static void Interior4K3S2<TL, TR>(float* p0, float* p1, float* p2, float* z, float* f, float* bias, float* dst, int c,
+        float min, float max) where TL : struct, IFlag where TR : struct, IFlag
     {
         int ch = 0;
         var lo = Vector512.Create(min);
@@ -325,10 +373,11 @@ public static unsafe class XnnDepthwise
             var w6 = Vector512.Load(fc + 6L * c); var w7 = Vector512.Load(fc + 7L * c); var w8 = Vector512.Load(fc + 8L * c);
             var init = bias != null ? Vector512.Load(bias + ch) : Vector512<float>.Zero;
             Vector512<float> a0 = init, a1 = init, a2 = init, a3 = init;
-            float* r0 = p0 + ch, r1 = r0 + rowStride, r2 = r1 + rowStride;
+            float* r0 = p0 + ch, r1 = p1 + ch, r2 = p2 + ch;
             Vector512<float> x0, x1, x2;
             // Column j of the window: pixel q uses it as kx = j - 2q.
-            x0 = Vector512.Load(r0); x1 = Vector512.Load(r1); x2 = Vector512.Load(r2);
+            if (TL.On) { x0 = Vector512.Load(z + ch); x1 = x0; x2 = x0; }
+            else { x0 = Vector512.Load(r0); x1 = Vector512.Load(r1); x2 = Vector512.Load(r2); }
             a0 = Vector512.FusedMultiplyAdd(x0, w0, a0); a0 = Vector512.FusedMultiplyAdd(x1, w3, a0); a0 = Vector512.FusedMultiplyAdd(x2, w6, a0);
             x0 = Vector512.Load(r0 + px); x1 = Vector512.Load(r1 + px); x2 = Vector512.Load(r2 + px);
             a0 = Vector512.FusedMultiplyAdd(x0, w1, a0); a0 = Vector512.FusedMultiplyAdd(x1, w4, a0); a0 = Vector512.FusedMultiplyAdd(x2, w7, a0);
@@ -347,7 +396,8 @@ public static unsafe class XnnDepthwise
             a3 = Vector512.FusedMultiplyAdd(x0, w0, a3); a3 = Vector512.FusedMultiplyAdd(x1, w3, a3); a3 = Vector512.FusedMultiplyAdd(x2, w6, a3);
             x0 = Vector512.Load(r0 + 7 * px); x1 = Vector512.Load(r1 + 7 * px); x2 = Vector512.Load(r2 + 7 * px);
             a3 = Vector512.FusedMultiplyAdd(x0, w1, a3); a3 = Vector512.FusedMultiplyAdd(x1, w4, a3); a3 = Vector512.FusedMultiplyAdd(x2, w7, a3);
-            x0 = Vector512.Load(r0 + 8 * px); x1 = Vector512.Load(r1 + 8 * px); x2 = Vector512.Load(r2 + 8 * px);
+            if (TR.On) { x0 = Vector512.Load(z + ch); x1 = x0; x2 = x0; }
+            else { x0 = Vector512.Load(r0 + 8 * px); x1 = Vector512.Load(r1 + 8 * px); x2 = Vector512.Load(r2 + 8 * px); }
             a3 = Vector512.FusedMultiplyAdd(x0, w2, a3); a3 = Vector512.FusedMultiplyAdd(x1, w5, a3); a3 = Vector512.FusedMultiplyAdd(x2, w8, a3);
             Clamp512(a0, lo, hi).Store(dst + ch);
             Clamp512(a1, lo, hi).Store(dst + c + ch);
@@ -358,7 +408,7 @@ public static unsafe class XnnDepthwise
         {
             long* rel = stackalloc long[9];
             int* tapIx = stackalloc int[9];
-            for (int t = 0; t < 9; t++) { int kx = t / 3, ky = t % 3; tapIx[t] = ky * 3 + kx; rel[t] = ky * rowStride + kx * px; }
+            K3Taps(p0, p1, p2, px, rel, tapIx);
             Interior4Tail(p0, 2 * px, f, bias, dst, rel, tapIx, 9, c, ch, min, max);
         }
     }
@@ -366,7 +416,8 @@ public static unsafe class XnnDepthwise
     /// <summary>3x3, stride 1, no dilation: four adjacent interior pixels share a 3 x 6 input window, loaded once per
     /// channel block; each pixel's chain still runs column-major (kx outer, ky inner) from the bias.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void Interior4K3S1(float* p0, long rowStride, float* f, float* bias, float* dst, int c, float min, float max)
+    private static void Interior4K3S1<TL, TR>(float* p0, float* p1, float* p2, float* z, float* f, float* bias, float* dst, int c,
+        float min, float max) where TL : struct, IFlag where TR : struct, IFlag
     {
         int ch = 0;
         var lo = Vector512.Create(min);
@@ -376,22 +427,22 @@ public static unsafe class XnnDepthwise
         {
             var init = bias != null ? Vector512.Load(bias + ch) : Vector512<float>.Zero;
             Vector512<float> a0 = init, a1 = init, a2 = init, a3 = init;
-            float* r0 = p0 + ch, r1 = r0 + rowStride, r2 = r1 + rowStride, fc = f + ch;
+            float* r0 = p0 + ch, r1 = p1 + ch, r2 = p2 + ch, fc = f + ch;
             // Column kx of the window holds inputs at columns kx .. kx + 3 for pixels 0 .. 3; per pixel the chain
             // runs kx outer, ky inner (written out so the accumulators stay in registers).
             Vector512<float> w;
             w = Vector512.Load(fc + 0L * c);
-            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 0), w, a0);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(TL.On ? z + ch : r0), w, a0);
             a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 1 * px), w, a1);
             a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 2 * px), w, a2);
             a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 3 * px), w, a3);
             w = Vector512.Load(fc + 3L * c);
-            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 0), w, a0);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(TL.On ? z + ch : r1), w, a0);
             a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 1 * px), w, a1);
             a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 2 * px), w, a2);
             a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 3 * px), w, a3);
             w = Vector512.Load(fc + 6L * c);
-            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 0), w, a0);
+            a0 = Vector512.FusedMultiplyAdd(Vector512.Load(TL.On ? z + ch : r2), w, a0);
             a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 1 * px), w, a1);
             a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 2 * px), w, a2);
             a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 3 * px), w, a3);
@@ -414,17 +465,17 @@ public static unsafe class XnnDepthwise
             a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 2 * px), w, a0);
             a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 3 * px), w, a1);
             a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 4 * px), w, a2);
-            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r0 + 5 * px), w, a3);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(TR.On ? z + ch : r0 + 5 * px), w, a3);
             w = Vector512.Load(fc + 5L * c);
             a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 2 * px), w, a0);
             a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 3 * px), w, a1);
             a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 4 * px), w, a2);
-            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r1 + 5 * px), w, a3);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(TR.On ? z + ch : r1 + 5 * px), w, a3);
             w = Vector512.Load(fc + 8L * c);
             a0 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 2 * px), w, a0);
             a1 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 3 * px), w, a1);
             a2 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 4 * px), w, a2);
-            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(r2 + 5 * px), w, a3);
+            a3 = Vector512.FusedMultiplyAdd(Vector512.Load(TR.On ? z + ch : r2 + 5 * px), w, a3);
             Clamp512(a0, lo, hi).Store(dst + ch);
             Clamp512(a1, lo, hi).Store(dst + c + ch);
             Clamp512(a2, lo, hi).Store(dst + 2L * c + ch);
@@ -435,7 +486,7 @@ public static unsafe class XnnDepthwise
             // Channel tail: the generic interior block on the remaining channels.
             long* rel = stackalloc long[9];
             int* tapIx = stackalloc int[9];
-            for (int t = 0; t < 9; t++) { int kx = t / 3, ky = t % 3; tapIx[t] = ky * 3 + kx; rel[t] = ky * rowStride + kx * px; }
+            K3Taps(p0, p1, p2, px, rel, tapIx);
             Interior4Tail(p0, px, f, bias, dst, rel, tapIx, 9, c, ch, min, max);
         }
     }
@@ -565,6 +616,11 @@ public static unsafe class XnnDepthwise
         }
         return z;
     }
+
+    /// <summary>Compile-time switches of the pixel-block kernels (the JIT specializes generic methods over structs).</summary>
+    private interface IFlag { static abstract bool On { get; } }
+    private struct FlagOn : IFlag { public static bool On => true; }
+    private struct FlagOff : IFlag { public static bool On => false; }
 
     private static Vector512<uint> NegZero512 { [MethodImpl(MethodImplOptions.AggressiveInlining)] get => Vector512.Create(0x80000000u); }
 

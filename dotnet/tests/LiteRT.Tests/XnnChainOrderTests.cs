@@ -155,6 +155,10 @@ public unsafe class XnnChainOrderTests
     [InlineData(17, 23, 40, 3, 2, TfLitePadding.Same)]
     [InlineData(16, 30, 96, 3, 2, TfLitePadding.Same)]
     [InlineData(15, 27, 19, 3, 2, TfLitePadding.Valid)]
+    [InlineData(17, 31, 32, 3, 2, TfLitePadding.Same)]
+    [InlineData(14, 24, 48, 3, 2, TfLitePadding.Same)]
+    [InlineData(7, 7, 64, 3, 1, TfLitePadding.Same)]
+    [InlineData(6, 9, 16, 3, 1, TfLitePadding.Same)]
     [InlineData(12, 14, 48, 5, 2, TfLitePadding.Same)]
     [InlineData(11, 13, 24, 5, 1, TfLitePadding.Same)]
     public void DepthwiseChainsMatch(int h, int w, int c, int k, int stride, TfLitePadding padding)

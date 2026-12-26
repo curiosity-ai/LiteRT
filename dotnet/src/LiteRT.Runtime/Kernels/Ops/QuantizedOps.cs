@@ -68,6 +68,9 @@ public static unsafe class QuantizeKernel
         public int XnnMultiplier, XnnShift, XnnBias;
         /// <summary>Float input, per-tensor int8 / uint8 output, default mode: XNNPACK's convert (<see cref="XnnConvert"/>).</summary>
         public bool XnnF32;
+        /// <summary>Float16 input (widened by HalfDispatch), per-tensor int8 / uint8 output, default mode: XNNPACK's
+        /// f16 -> qs8 / qu8 convert (<see cref="XnnConvert.QuantizeHalf"/>).</summary>
+        public bool XnnF16;
         /// <summary>Default mode, other int8 / uint8 -> int8 / uint8 requantizations: optimized_ops::Requantize, whose
         /// NEON loop (NEON_2_SSE on x86) does the first size / 16 · 16 values.</summary>
         public bool Neon;
@@ -216,9 +219,11 @@ public static unsafe class QuantizeKernel
                     EnsureMsg(output.Quantization.Affine!.Scale.Length == 1, $"Per-channel QUANTIZE to {output.Type.GetName()} is not supported.");
                 // Port note: upstream's default CPU path delegates a float QUANTIZE to a per-tensor int8 / uint8 output to
                 // XNNPACK (xnn_unary_convert); outside exact mode the port runs XNNPACK's conversion (XnnConvert).
-                // (A Float16 input, widened by HalfDispatch, would be XNNPACK's f16 -> qs8 convert: not ported.)
-                data.XnnF32 = !c.CpuBackendContext.ExactRequantization && output.Type is TfLiteType.Int8 or TfLiteType.UInt8
-                    && output.Quantization.Affine!.Scale.Length == 1 && NumDimensions(input) <= 6 && !HalfDispatch.PreparingWidenedHalf;
+                // A Float16 input (widened by HalfDispatch) runs XNNPACK's f16 -> qs8 / qu8 convert instead.
+                bool xnn = !c.CpuBackendContext.ExactRequantization && output.Type is TfLiteType.Int8 or TfLiteType.UInt8
+                    && output.Quantization.Affine!.Scale.Length == 1 && NumDimensions(input) <= 6;
+                data.XnnF32 = xnn && !HalfDispatch.PreparingWidenedHalf;
+                data.XnnF16 = xnn && HalfDispatch.PreparingWidenedHalf;
             }
             else
             {
@@ -273,6 +278,12 @@ public static unsafe class QuantizeKernel
                     int v = (int)TfLiteRound(src[i] / pc.Scale[ch]) + zpc;
                     Store(output, i, Math.Min(Math.Max(v, min), max));
                 }
+                return TfLiteStatus.Ok;
+            }
+            if (data.XnnF16 && input.Type == TfLiteType.Float32)
+            {
+                XnnConvert.QuantizeHalf((float*)input.Data, output.Data, count, output.Params.Scale, zp, output.Type == TfLiteType.UInt8,
+                    c.CpuBackendContext);
                 return TfLiteStatus.Ok;
             }
             if (data.XnnF32 && input.Type == TfLiteType.Float32)

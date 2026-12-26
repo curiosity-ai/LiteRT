@@ -221,9 +221,12 @@ internal static unsafe partial class OdmlComposites
                 // Port note: for a few query rows (decode) v is not packed: probs · v runs as one multiply-add per (s, h)
                 // into the output row, s in order (the same chains as the GEMM), streaming v's rows.
                 int groups = _b * _g;
-                bool directV = _t <= DirectVRows;
+                // MQA (one KV head) is two fully connected layers in XNNPACK's lowering (dynamic weights k [S, H] and
+                // v [H, S]), the others batch matrix multiplies: the FC may take the nr2 kernel (x86 without AVX).
+                var kind = _g == 1 ? XnnGemmKind.FullyConnected : XnnGemmKind.BatchMatMul;
+                bool directV = _t <= DirectVRows && !Gemm.UsesC4(kind, _h);
                 long packItems = directV ? groups : 2L * groups;
-                var pack = new PackTask { K = (float*)k.Data, V = (float*)v.Data, KPacks = _kPacks, VPacks = _vPacks, S = _s, G = _g, H = _h };
+                var pack = new PackTask { K = (float*)k.Data, V = (float*)v.Data, KPacks = _kPacks, VPacks = _vPacks, S = _s, G = _g, H = _h, Kind = kind };
                 if (threads > 1 && groups > 1 && (long)groups * _s * _h >= 1 << 15) ctx.ExecuteRanges((int)Math.Min(threads, packItems), packItems, ref pack);
                 else pack.Run(0, packItems);
                 long work = (long)heads * _t * _s * _h;
@@ -246,6 +249,7 @@ internal static unsafe partial class OdmlComposites
             public float* K, V;
             public PackedMatrix[] KPacks, VPacks;
             public int S, G, H;
+            public XnnGemmKind Kind;
 
             public readonly void Run(long start, long end)
             {
@@ -255,8 +259,8 @@ internal static unsafe partial class OdmlComposites
                     int bg = (int)(item % groups);
                     long b = bg / G, g = bg % G;
                     long offset = (b * S * G + g) * H;
-                    if (item < groups) KPacks[bg].PackRowMajorNK(K + offset, S, H, G * H, XnnGemmKind.BatchMatMul);  // W[s, h] = k[b, s, g, h]
-                    else VPacks[bg].PackRowMajorKN(V + offset, H, S, G * H, XnnGemmKind.BatchMatMul);                 // W[h, s] = v[b, s, g, h]
+                    if (item < groups) KPacks[bg].PackRowMajorNK(K + offset, S, H, G * H, Kind);  // W[s, h] = k[b, s, g, h]
+                    else VPacks[bg].PackRowMajorKN(V + offset, H, S, G * H, Kind);                 // W[h, s] = v[b, s, g, h]
                 }
             }
         }
@@ -328,6 +332,11 @@ internal static unsafe partial class OdmlComposites
                     float* orow = o + (long)ti * nh * h, p = l + (long)ti * s;
                     new Span<float>(orow, h).Clear();
                     for (int si = 0; si < s; si++) Axpy(p[si], vg + si * vs, orow, h);
+                    // XNNPACK's sse GEMMs (x86 without AVX) clamp with minps(acc, +inf) then maxps(acc, -inf): a NaN
+                    // output becomes +inf there (Gemm does the same).
+                    if (!Avx.IsSupported && Sse.IsSupported)
+                        for (int i = 0; i < h; i++)
+                            if (float.IsNaN(orow[i])) orow[i] = inf;
                 }
             }
 

@@ -20,7 +20,9 @@
 // Port note: the delegate checks the node when it is delegated (the model's shapes); the port does the same checks in
 // Init, on the shapes the model was built with, and keeps the result. Later resizes reshape the lowered ops like
 // XNNPACK's reshape (output = input shape, or the halved last dimension for the split form). Messages leave out
-// upstream's node index. FP16 swiglu runs XNNPACK's f16 kernels (XnnHalfUnary).
+// upstream's node index. FP16 swiglu runs XNNPACK's f16 kernels (XnnHalfUnary); on x86 without F16C XNNPACK has none,
+// and its fp16 -> fp32 fallback rewrite (src/subgraph/rewrites/cvt_to_fp32.cc) runs the composites' f16 ops in fp32
+// (XnnHalfUnary.Fp32Fallback).
 using System.Runtime.CompilerServices;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
@@ -216,7 +218,7 @@ internal static unsafe partial class OdmlComposites
                     X = x, X16 = (Half*)input.Data, W = weight == null ? null : (float*)weight.Data, Inv = inv, Out = output.Data,
                     WeightRowOffset = wro, WeightChannelStride = _weightChannelStride, C = _channels, Eps = Epsilon,
                     Scale = 1.0f / _channels, Half = half,
-                    MultiplyInFp32 = half && Epsilon <= 2.5e-10f,
+                    MultiplyInFp32 = half && Epsilon <= 2.5e-10f, Fp32Fallback = half && XnnHalfUnary.Fp32Fallback,
                 };
                 int threads = ctx.EffectiveNumThreads;
                 bool parallel = threads > 1 && _rows >= threads && (long)_rows * _channels >= 1 << 13;
@@ -243,7 +245,7 @@ internal static unsafe partial class OdmlComposites
             public int* WeightRowOffset;
             public int WeightChannelStride, C, Phase;
             public float Eps, Scale;
-            public bool Half, MultiplyInFp32;
+            public bool Half, MultiplyInFp32, Fp32Fallback;
 
             [MethodImpl(MethodImplOptions.AggressiveOptimization)]
             public readonly void Run(long start, long end)
@@ -275,6 +277,29 @@ internal static unsafe partial class OdmlComposites
                     }
                     Half* o16 = (Half*)Out + r * c;
                     Half* w16 = W == null ? null : (Half*)W + WeightRowOffset[r];
+                    if (Fp32Fallback)
+                    {
+                        // No f16 kernels (x86 without F16C): XNNPACK's fp32 fallback keeps the products in fp32 and
+                        // converts to f16 only at the convert nodes and the output (NaN -> 0x7E00).
+                        ushort* ob = (ushort*)o16;
+                        if (MultiplyInFp32)
+                            for (int i = 0; i < c; i++)
+                            {
+                                float norm = x[i] * inv;
+                                ob[i] = w16 == null ? XnnHalfUnary.NarrowNoF16C(norm)
+                                    : XnnHalfUnary.NarrowNoF16C((float)BitConverter.UInt16BitsToHalf(XnnHalfUnary.NarrowNoF16C(norm)) * (float)w16[i * ws]);
+                            }
+                        else
+                        {
+                            float inv16 = (float)BitConverter.UInt16BitsToHalf(XnnHalfUnary.NarrowNoF16C(inv));
+                            for (int i = 0; i < c; i++)
+                            {
+                                float norm = x[i] * inv16;
+                                ob[i] = XnnHalfUnary.NarrowNoF16C(w16 == null ? norm : norm * (float)w16[i * ws]);
+                            }
+                        }
+                        continue;
+                    }
                     if (MultiplyInFp32)
                     {
                         // norm_f32 = x_f32 · inv_rms, then convert (and the FP16 weight multiply).
@@ -309,16 +334,18 @@ internal static unsafe partial class OdmlComposites
         public bool HasSecondInput;
         private float[] _scratch = [];
         private Half[] _scratch16 = [];
+        private float[] _in32 = [], _up32 = [], _out32 = [];
 
         /// <summary>VisitSwigluCompositeNode's checks (subgraph == nullptr).</summary>
         public static Swiglu? Check(TfLiteContext c, TfLiteNode n, byte[] attributes, out string? reason)
         {
             reason = CheckNode(c, n, attributes, out var activation, out bool hasSecondInput);
-            // Port note: x86 XNNPACK has an f16 sigmoid only with AVX2; without it the f16 subgraph cannot be created and
-            // upstream's delegate fails, so the port runs the decomposition.
+            // Port note: on x86 without F16C XNNPACK runs the f16 subgraph in fp32 (XnnHalfUnary.Fp32Fallback); the
+            // port has XNNPACK's f16 sigmoid only for x86 AVX2 (not the other architectures' kernels), so elsewhere it
+            // runs the decomposition.
             if (reason == null && GetInput(c, n, 0).Type == TfLiteType.Float16 && activation == GluActivation.Silu &&
-                !XnnHalfUnary.SigmoidSupported)
-                reason = "Port note: no XNNPACK f16 sigmoid on this machine (AVX2)";
+                !XnnHalfUnary.SigmoidSupported && !XnnHalfUnary.Fp32Fallback)
+                reason = "Port note: no port of XNNPACK's f16 sigmoid for this machine";
             return reason == null ? new Swiglu { Activation = activation, HasSecondInput = hasSecondInput } : null;
         }
 
@@ -417,10 +444,15 @@ internal static unsafe partial class OdmlComposites
                 EvalHalf(c, n, input0, output, count);
                 return;
             }
-            int gate = output.Dims[^1], rows = count / gate;
-            float* x = (float*)input0.Data, o = (float*)output.Data;
-            float* up = HasSecondInput ? (float*)GetInput(c, n, 1).Data : null;
-            var ctx = c.CpuBackendContext;
+            int gate = output.Dims[^1];
+            EvalFloat((float*)input0.Data, HasSecondInput ? (float*)GetInput(c, n, 1).Data : null, (float*)output.Data, count, gate,
+                c.CpuBackendContext);
+        }
+
+        /// <summary>The fp32 subgraph: x [rows, 2 · gate] (or gate and up [rows, gate]) -> o [rows, gate].</summary>
+        private void EvalFloat(float* x, float* up, float* o, int count, int gate, CpuBackendContext ctx)
+        {
+            int rows = count / gate;
             fixed (float* g = _scratch)
             {
                 // 1. gate, up = even_split(x, -1): the gate halves, contiguous.
@@ -466,6 +498,26 @@ internal static unsafe partial class OdmlComposites
         private void EvalHalf(TfLiteContext c, TfLiteNode n, TfLiteTensor input0, TfLiteTensor output, int count)
         {
             int gate = output.Dims[^1], rows = count / gate;
+            if (XnnHalfUnary.Fp32Fallback)
+            {
+                // No f16 kernels (x86 without F16C): XNNPACK's fp32 fallback widens the inputs, runs the fp32 subgraph
+                // and converts the output to f16 once.
+                long inCount = input0.NumElements;
+                if (_in32.Length != inCount) _in32 = new float[inCount];
+                if (_up32.Length != (HasSecondInput ? count : 0)) _up32 = new float[HasSecondInput ? count : 0];
+                if (_out32.Length != count) _out32 = new float[count];
+                fixed (float* xi = _in32, ui = _up32, oi = _out32)
+                {
+                    System.Numerics.Tensors.TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>(input0.Data, (int)inCount),
+                        new Span<float>(xi, (int)inCount));
+                    if (HasSecondInput)
+                        System.Numerics.Tensors.TensorPrimitives.ConvertToSingle(new ReadOnlySpan<Half>(GetInput(c, n, 1).Data, count),
+                            new Span<float>(ui, count));
+                    EvalFloat(xi, HasSecondInput ? ui : null, oi, count, gate, c.CpuBackendContext);
+                    XnnHalfUnary.NarrowNoF16C(oi, (ushort*)output.Data, count);
+                }
+                return;
+            }
             Half* x = (Half*)input0.Data, o = (Half*)output.Data;
             Half* up = HasSecondInput ? (Half*)GetInput(c, n, 1).Data : null;
             if (_scratch16.Length != count) _scratch16 = new Half[count];

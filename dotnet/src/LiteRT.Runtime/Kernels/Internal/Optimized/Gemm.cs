@@ -911,7 +911,7 @@ public static unsafe class Gemm
     /// <summary>On x86 without AVX XNNPACK's f32 GEMM config is sse_load1 4x8 (nr 8) and its nr2 config sse 4x2c4:
     /// FULLY_CONNECTED switches to nr2 when xnn_use_nr2(8, 2, N), CONV_2D when the group has fewer than 8 output
     /// channels (src/configs/gemm-config.c, operators/fully-connected-nc.c, convolution-nhwc.c).</summary>
-    private static bool UsesC4(XnnGemmKind kind, int n)
+    internal static bool UsesC4(XnnGemmKind kind, int n)
     {
         if (Avx.IsSupported || !Sse.IsSupported) return false;
         return kind switch

@@ -3,7 +3,8 @@
 //   tflite/delegates/xnnpack/xnnpack_delegate.cc VisitFullyConnectedNode (convert to qdint8, then fully connected
 //   with qcint8 / qcint4 / qcint2 weights), and from XNNPACK (the commit LiteRT-LM pins, 3d9b1d60):
 //   src/xnnpack/quantization.h xnn_qd8_asymmetric_quantization_params / xnn_f32_qd8_asymmetric_quantization_params,
-//   src/operator-run.c xnn_compute_f32_qx8_convert, src/f32-qs8-vcvt/scalar-lrintf.c.in (per-row quantization), and
+//   src/operator-run.c xnn_compute_f32_qx8_convert, src/f32-rminmax/gen/f32-rminmax-{avx512f-u64,avx-u32,sse-u16}-acc4.c
+//   (the row's min / max), src/f32-qs8-vcvt/scalar-lrintf.c.in (per-row quantization), and
 //   the qd8-f32-qc{8,4}w GEMM epilogue of the x86 / ARM SIMD kernels (e.g. gen/*-avx512amx.c, *-avx512vnni.c):
 //   out = fma(float(acc) * input_inv_scale, filter_scale[n], bias[n]), clamped to the activation range; the sse2 /
 //   sse41 kernels (x86 without AVX2) multiply and add separately instead (Qd8.Epilogue).
@@ -29,19 +30,41 @@ internal static unsafe class Qd8
     public static void QuantizationParams(float min, float max, out float scale, out int zeroPoint, out float invScale)
     {
         const float qmin = sbyte.MinValue, qmax = sbyte.MaxValue;
-        float rmin = MathF.Min(0.0f, min);
-        float rmax = MathF.Max(0.0f, max);
+        // math_min_f32(a, b) = b < a ? b : a, math_max_f32(a, b) = b < a ? a : b on x86 (NaN: see MinF / MaxF).
+        float rmin = MinF(0.0f, min);
+        float rmax = MaxF(0.0f, max);
         scale = rmin == rmax ? 1.0f : (qmax - qmin) / (rmax - rmin);
         float descaledMin = rmin * scale;
         float descaledMax = rmax * scale;
         float zeroPointFromMinError = qmin + descaledMin;
         float zeroPointFromMaxError = qmax + descaledMax;
         float zp = zeroPointFromMinError + zeroPointFromMaxError > 0 ? qmin - descaledMin : qmax - descaledMax;
-        zp = MathF.Max(zp, qmin);
-        zp = MathF.Min(zp, qmax);
+        zp = MaxF(zp, qmin);
+        zp = MinF(zp, qmax);
         zeroPoint = (sbyte)(int)MathF.Round(zp, MidpointRounding.ToEven); // (int8_t) lrintf(zero_point)
         invScale = 1.0f / scale;
     }
+
+    /// <summary>
+    /// The clamp of XNNPACK's C qd8 GEMMs' output stage on x86: _mm*_max_ps(acc, min) then _mm*_min_ps(acc, max), so a
+    /// NaN output (e.g. from a row whose maximum was NaN) becomes the lower bound (ARM: fmax / fmin keep it).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float ClampEpilogue(float v, float min, float max) =>
+        X86Base.IsSupported ? MinPs(MaxPs(v, min), max) : MathF.Min(MathF.Max(v, min), max);
+
+    // XNNPACK's math_min_f32 / math_max_f32 (src/xnnpack/math.h, x86 and other non-ARMv8 targets).
+    // Port note: ARMv8 builds use fminf / fmaxf there (a NaN operand gives the other one); only NaN rows differ.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float MinF(float a, float b) => b < a ? b : a;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float MaxF(float a, float b) => b < a ? a : b;
+
+    // minps / maxps on one lane: the second operand unless the first compares below (above) it, so b where either is NaN.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float MinPs(float a, float b) => a < b ? a : b;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float MaxPs(float a, float b) => a > b ? a : b;
 
     /// <summary>
     /// Port of <c>xnn_compute_f32_qx8_convert</c> for one row: min / max (rminmax), the parameters, and
@@ -68,64 +91,167 @@ internal static unsafe class Qd8
     public static float Epilogue(float scaledAcc, float filterScale, float bias) =>
         FusedEpilogue ? MathF.FusedMultiplyAdd(scaledAcc, filterScale, bias) : scaledAcc * filterScale + bias;
 
-    /// <summary>xnn_f32_rminmax: min / max of n values (±infinity for n = 0).</summary>
-    /// <remarks>Port note: one pass with vminps / vmaxps like XNNPACK's rminmax kernels (System.Numerics.Tensors'
-    /// IEEE Min / Max took ~14x longer); min and max are exact in any order, so only NaN inputs could differ.</remarks>
+    /// <summary>
+    /// xnn_f32_rminmax: min / max of n values (±infinity for n = 0), XNNPACK's x86 kernel of this machine with its
+    /// operand order (src/f32-rminmax/gen/f32-rminmax-{avx512f-u64,avx-u32,sse-u16}-acc4.c): four accumulators over
+    /// blocks of four vectors, combined (0, 1), (2, 3), then (0, 2), single vectors, the tail broadcast (avx512f / avx)
+    /// or in lane 0 (sse), and the horizontal reduction (avx512f: GCC's _mm512_reduce_min_ps; avx / sse:
+    /// xnn_reduce_min_f32). vminps / vmaxps return the second operand where either is NaN, so these orders decide
+    /// which NaN survives (a NaN in the running accumulator is dropped by the next element, one in the element kept).
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void MinMax(float* x, int n, out float mn, out float mx)
     {
-        mn = float.PositiveInfinity;
-        mx = float.NegativeInfinity;
+        if (n <= 0) { mn = float.PositiveInfinity; mx = float.NegativeInfinity; return; }
+        if (Simd512.IsSupported) { MinMax512(x, n, out mn, out mx); return; }
+        if (Avx.IsSupported) { MinMaxAvx(x, n, out mn, out mx); return; }
+        if (Sse.IsSupported) { MinMaxSse(x, n, out mn, out mx); return; }
+        var span = new ReadOnlySpan<float>(x, n);
+        mn = System.Numerics.Tensors.TensorPrimitives.Min(span);
+        mx = System.Numerics.Tensors.TensorPrimitives.Max(span);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MinMax512(float* x, int n, out float mn, out float mx)
+    {
+        var a0 = Vector512.Create(float.PositiveInfinity);
+        var b0 = Vector512.Create(float.NegativeInfinity);
+        var a1 = a0; var a2 = a0; var a3 = a0;
+        var b1 = b0; var b2 = b0; var b3 = b0;
         int i = 0;
-        if (Avx.IsSupported && n >= 8)
+        for (; i + 64 <= n; i += 64)
         {
-            var a = Vector256.Create(float.PositiveInfinity);
-            var b = Vector256.Create(float.NegativeInfinity);
-            if (Simd512.IsSupported && n >= 32)
-            {
-                var a0 = Vector512.Create(float.PositiveInfinity);
-                var a1 = a0;
-                var b0 = Vector512.Create(float.NegativeInfinity);
-                var b1 = b0;
-                for (; i + 32 <= n; i += 32)
-                {
-                    var v0 = Vector512.Load(x + i);
-                    var v1 = Vector512.Load(x + i + 16);
-                    a0 = Avx512F.Min(a0, v0);
-                    a1 = Avx512F.Min(a1, v1);
-                    b0 = Avx512F.Max(b0, v0);
-                    b1 = Avx512F.Max(b1, v1);
-                }
-                a0 = Avx512F.Min(a0, a1);
-                b0 = Avx512F.Max(b0, b1);
-                a = Avx.Min(a0.GetLower(), a0.GetUpper());
-                b = Avx.Max(b0.GetLower(), b0.GetUpper());
-            }
-            for (; i + 8 <= n; i += 8)
-            {
-                var v = Vector256.Load(x + i);
-                a = Avx.Min(a, v);
-                b = Avx.Max(b, v);
-            }
-            var m = Sse.Min(a.GetLower(), a.GetUpper());
-            m = Sse.Min(m, Sse.Shuffle(m, m, 0x4E));
-            mn = Sse.Min(m, Sse.Shuffle(m, m, 0xB1)).ToScalar();
-            var h = Sse.Max(b.GetLower(), b.GetUpper());
-            h = Sse.Max(h, Sse.Shuffle(h, h, 0x4E));
-            mx = Sse.Max(h, Sse.Shuffle(h, h, 0xB1)).ToScalar();
+            var v0 = Vector512.Load(x + i);
+            var v1 = Vector512.Load(x + i + 16);
+            var v2 = Vector512.Load(x + i + 32);
+            var v3 = Vector512.Load(x + i + 48);
+            a0 = Avx512F.Min(a0, v0); b0 = Avx512F.Max(b0, v0);
+            a1 = Avx512F.Min(a1, v1); b1 = Avx512F.Max(b1, v1);
+            a2 = Avx512F.Min(a2, v2); b2 = Avx512F.Max(b2, v2);
+            a3 = Avx512F.Min(a3, v3); b3 = Avx512F.Max(b3, v3);
         }
-        else if (n > 0)
+        a0 = Avx512F.Min(a0, a1); b0 = Avx512F.Max(b0, b1);
+        a2 = Avx512F.Min(a2, a3); b2 = Avx512F.Max(b2, b3);
+        a0 = Avx512F.Min(a0, a2); b0 = Avx512F.Max(b0, b2);
+        for (; i + 16 <= n; i += 16)
         {
-            var span = new ReadOnlySpan<float>(x, n);
-            mn = System.Numerics.Tensors.TensorPrimitives.Min(span);
-            mx = System.Numerics.Tensors.TensorPrimitives.Max(span);
-            return;
+            var v = Vector512.Load(x + i);
+            a0 = Avx512F.Min(a0, v); b0 = Avx512F.Max(b0, v);
         }
-        for (; i < n; i++)
+        if (i < n)
         {
-            mn = MathF.Min(mn, x[i]);
-            mx = MathF.Max(mx, x[i]);
+            TailFold(x + i, n - i, out float tn, out float tx, out bool nanN, out bool nanX);
+            a0 = nanN ? Vector512.Create(tn) : Avx512F.Min(a0, Vector512.Create(tn));
+            b0 = nanX ? Vector512.Create(tx) : Avx512F.Max(b0, Vector512.Create(tx));
         }
+        // _mm512_reduce_min_ps (GCC): t3 = min(hi256, lo256), t6 = min(hi128(t3), lo128(t3)), t8 = min(t6, t6[2, 3, 0, 1]),
+        // t10 = min(t8, t8[1, 0, 1, 0]); lane 0.
+        var t3 = Avx.Min(a0.GetUpper(), a0.GetLower());
+        var t6 = Sse.Min(t3.GetUpper(), t3.GetLower());
+        var t8 = Sse.Min(t6, Sse.Shuffle(t6, t6, 0x4E));
+        mn = Sse.Min(t8, Sse.Shuffle(t8, t8, 0x11)).ToScalar();
+        var u3 = Avx.Max(b0.GetUpper(), b0.GetLower());
+        var u6 = Sse.Max(u3.GetUpper(), u3.GetLower());
+        var u8 = Sse.Max(u6, Sse.Shuffle(u6, u6, 0x4E));
+        mx = Sse.Max(u8, Sse.Shuffle(u8, u8, 0x11)).ToScalar();
+    }
+
+    /// <summary>
+    /// The broadcast tail of the avx512f / avx rminmax kernels (acc = min(acc, set1(x_j)) for each remaining x_j) as one
+    /// vector step: minps returns its second operand unless the first compares below it, so folding the tail alone
+    /// (tn = min(min(x_0, x_1), ...)) and then min(acc, tn) is the same, except that a NaN in the tail resets the
+    /// running value (min(acc, NaN) = NaN, min(NaN, x) = x): then the result is the tail's fold alone.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void TailFold(float* t, int m, out float tn, out float tx, out bool nanN, out bool nanX)
+    {
+        tn = tx = t[0];
+        bool nan = float.IsNaN(t[0]);
+        for (int j = 1; j < m; j++)
+        {
+            float v = t[j];
+            tn = MinPs(tn, v);
+            tx = MaxPs(tx, v);
+            nan |= float.IsNaN(v);
+        }
+        nanN = nanX = nan;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MinMaxAvx(float* x, int n, out float mn, out float mx)
+    {
+        var a0 = Vector256.Create(float.PositiveInfinity);
+        var b0 = Vector256.Create(float.NegativeInfinity);
+        var a1 = a0; var a2 = a0; var a3 = a0;
+        var b1 = b0; var b2 = b0; var b3 = b0;
+        int i = 0;
+        for (; i + 32 <= n; i += 32)
+        {
+            var v0 = Vector256.Load(x + i);
+            var v1 = Vector256.Load(x + i + 8);
+            var v2 = Vector256.Load(x + i + 16);
+            var v3 = Vector256.Load(x + i + 24);
+            a0 = Avx.Min(a0, v0); b0 = Avx.Max(b0, v0);
+            a1 = Avx.Min(a1, v1); b1 = Avx.Max(b1, v1);
+            a2 = Avx.Min(a2, v2); b2 = Avx.Max(b2, v2);
+            a3 = Avx.Min(a3, v3); b3 = Avx.Max(b3, v3);
+        }
+        a0 = Avx.Min(a0, a1); b0 = Avx.Max(b0, b1);
+        a2 = Avx.Min(a2, a3); b2 = Avx.Max(b2, b3);
+        a0 = Avx.Min(a0, a2); b0 = Avx.Max(b0, b2);
+        for (; i + 8 <= n; i += 8)
+        {
+            var v = Vector256.Load(x + i);
+            a0 = Avx.Min(a0, v); b0 = Avx.Max(b0, v);
+        }
+        if (i < n)
+        {
+            TailFold(x + i, n - i, out float tn, out float tx, out bool nanN, out bool nanX);
+            a0 = nanN ? Vector256.Create(tn) : Avx.Min(a0, Vector256.Create(tn));
+            b0 = nanX ? Vector256.Create(tx) : Avx.Max(b0, Vector256.Create(tx));
+        }
+        // xnn_reduce_min_f32 (avx): m = min(lo128, hi128); m = min(m, movehl(m, m)); min_ss(m, movehdup(m)).
+        var m = Sse.Min(a0.GetLower(), a0.GetUpper());
+        m = Sse.Min(m, Sse.MoveHighToLow(m, m));
+        mn = Sse.MinScalar(m, Sse3.MoveHighAndDuplicate(m)).ToScalar();
+        var h = Sse.Max(b0.GetLower(), b0.GetUpper());
+        h = Sse.Max(h, Sse.MoveHighToLow(h, h));
+        mx = Sse.MaxScalar(h, Sse3.MoveHighAndDuplicate(h)).ToScalar();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MinMaxSse(float* x, int n, out float mn, out float mx)
+    {
+        var a0 = Vector128.Create(float.PositiveInfinity);
+        var b0 = Vector128.Create(float.NegativeInfinity);
+        var a1 = a0; var a2 = a0; var a3 = a0;
+        var b1 = b0; var b2 = b0; var b3 = b0;
+        int i = 0;
+        for (; i + 16 <= n; i += 16)
+        {
+            var v0 = Sse.LoadVector128(x + i);
+            var v1 = Sse.LoadVector128(x + i + 4);
+            var v2 = Sse.LoadVector128(x + i + 8);
+            var v3 = Sse.LoadVector128(x + i + 12);
+            a0 = Sse.Min(a0, v0); b0 = Sse.Max(b0, v0);
+            a1 = Sse.Min(a1, v1); b1 = Sse.Max(b1, v1);
+            a2 = Sse.Min(a2, v2); b2 = Sse.Max(b2, v2);
+            a3 = Sse.Min(a3, v3); b3 = Sse.Max(b3, v3);
+        }
+        a0 = Sse.Min(a0, a1); b0 = Sse.Max(b0, b1);
+        a2 = Sse.Min(a2, a3); b2 = Sse.Max(b2, b3);
+        a0 = Sse.Min(a0, a2); b0 = Sse.Max(b0, b2);
+        for (; i + 4 <= n; i += 4)
+        {
+            var v = Sse.LoadVector128(x + i);
+            a0 = Sse.Min(a0, v); b0 = Sse.Max(b0, v);
+        }
+        // The tail goes into lane 0 only (min_ss / max_ss).
+        float l0 = a0.GetElement(0), h0 = b0.GetElement(0);
+        for (; i < n; i++) { l0 = MinPs(l0, x[i]); h0 = MaxPs(h0, x[i]); }
+        // xnn_reduce_min_f32 (sse2): m = min(a, movehl(a, a)); min_ss(m, m[1]).
+        mn = MinPs(MinPs(l0, a0.GetElement(2)), MinPs(a0.GetElement(1), a0.GetElement(3)));
+        mx = MaxPs(MaxPs(h0, b0.GetElement(2)), MaxPs(b0.GetElement(1), b0.GetElement(3)));
     }
 
     /// <summary><c>q = lrintf(clamp(x * scale, -128 - zp, 127 - zp)) + zp</c>, written as q + 128.</summary>
@@ -143,7 +269,7 @@ internal static unsafe class Qd8
             var vz = Vector512.Create(zeroPoint + 128);
             for (; i + 16 <= n; i += 16)
             {
-                var v = Avx512F.Min(Avx512F.Max(Vector512.Load(x + i) * vs, vlo), vhi);
+                var v = Avx512F.Max(Avx512F.Min(Vector512.Load(x + i) * vs, vhi), vlo);
                 Avx512F.ConvertToVector128Byte(Avx512F.ConvertToVector512Int32(v) + vz).Store(dst + i);
             }
         }
@@ -156,10 +282,10 @@ internal static unsafe class Qd8
             var order = Vector256.Create(0, 4, 1, 5, 2, 6, 3, 7);
             for (; i + 32 <= n; i += 32)
             {
-                var q0 = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i) * vs, vlo), vhi)) + vz;
-                var q1 = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i + 8) * vs, vlo), vhi)) + vz;
-                var q2 = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i + 16) * vs, vlo), vhi)) + vz;
-                var q3 = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i + 24) * vs, vlo), vhi)) + vz;
+                var q0 = Avx.ConvertToVector256Int32(Avx.Max(Avx.Min(Vector256.Load(x + i) * vs, vhi), vlo)) + vz;
+                var q1 = Avx.ConvertToVector256Int32(Avx.Max(Avx.Min(Vector256.Load(x + i + 8) * vs, vhi), vlo)) + vz;
+                var q2 = Avx.ConvertToVector256Int32(Avx.Max(Avx.Min(Vector256.Load(x + i + 16) * vs, vhi), vlo)) + vz;
+                var q3 = Avx.ConvertToVector256Int32(Avx.Max(Avx.Min(Vector256.Load(x + i + 24) * vs, vhi), vlo)) + vz;
                 var b = Avx2.PackUnsignedSaturate(Avx2.PackSignedSaturate(q0, q1), Avx2.PackSignedSaturate(q2, q3));
                 Avx2.PermuteVar8x32(b.AsInt32(), order).AsByte().Store(dst + i);
             }
@@ -173,7 +299,7 @@ internal static unsafe class Qd8
             var vz = Vector256.Create(zeroPoint + 128);
             for (; i + 8 <= n; i += 8)
             {
-                var q = Avx.ConvertToVector256Int32(Avx.Min(Avx.Max(Vector256.Load(x + i) * vs, vlo), vhi)) + vz;
+                var q = Avx.ConvertToVector256Int32(Avx.Max(Avx.Min(Vector256.Load(x + i) * vs, vhi), vlo)) + vz;
                 var w = Sse2.PackSignedSaturate(q.GetLower(), q.GetUpper());
                 *(ulong*)(dst + i) = Sse2.PackUnsignedSaturate(w, w).AsUInt64().ToScalar();
             }
@@ -194,7 +320,7 @@ internal static unsafe class Qd8
         }
         for (; i < n; i++)
         {
-            float v = MathF.Min(MathF.Max(x[i] * scale, lo), hi);
+            float v = MaxPs(MinPs(x[i] * scale, hi), lo);
             dst[i] = (byte)((int)MathF.Round(v, MidpointRounding.ToEven) + zeroPoint + 128);
         }
     }
@@ -256,7 +382,7 @@ internal static unsafe class Qd8
     /// <summary><c>lrintf(clamp(x * scale, lo, hi)) + zp + 128</c> for 8 floats (round half to even, like lrintf).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<int> Q(float* x, Vector256<float> vs, Vector256<float> vlo, Vector256<float> vhi, Vector256<int> vz) =>
-        Vector256.ConvertToInt32(Vector256.Round(Vector256.Min(Vector256.Max(Vector256.Load(x) * vs, vlo), vhi))) + vz;
+        Vector256.ConvertToInt32(Vector256.Round(Avx.Max(Avx.Min(Vector256.Load(x) * vs, vhi), vlo))) + vz;
 }
 
 /// <summary>
@@ -273,6 +399,8 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
     public float* FilterScales;
     public float* Bias;
     public float ActMin, ActMax;
+    /// <summary>NaN outputs stay NaN (<see cref="FullyConnectedQd8.KeepsNaN"/>); else they become <see cref="ActMin"/>.</summary>
+    public bool KeepNaN;
 
     public readonly bool NeedsRowSums => false;
 
@@ -293,7 +421,8 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
                 int row = m0 + r;
                 var dot = Vector512.Load(acc + r * 16) - rs * Vector512.Create(ZeroPoints[row] + 128);
                 var v = Vector512.FusedMultiplyAdd(Vector512.ConvertToSingle(dot) * Vector512.Create(InvScales[row]), fs, b);
-                Qd8Vec.Store(Result + (long)row * Ldc + n0, Vector512.Min(Vector512.Max(v, lo), hi), mask, cols);
+                Qd8Vec.Store(Result + (long)row * Ldc + n0,
+                    KeepNaN ? Vector512.Min(Vector512.Max(v, lo), hi) : Avx512F.Min(Avx512F.Max(v, lo), hi), mask, cols);
             }
             return;
         }
@@ -309,7 +438,7 @@ internal unsafe struct Qd8Epilogue : IInt8Epilogue
                 int n = n0 + j;
                 int dot = unchecked(ar[j] - RowSums[n] * off);
                 float v = Qd8.Epilogue((float)dot * inv, FilterScales[n], Bias != null ? Bias[n] : 0.0f);
-                res[j] = MathF.Min(MathF.Max(v, ActMin), ActMax);
+                res[j] = KeepNaN ? MathF.Min(MathF.Max(v, ActMin), ActMax) : Qd8.ClampEpilogue(v, ActMin, ActMax);
             }
         }
     }
@@ -339,9 +468,21 @@ internal static unsafe class FullyConnectedQd8
         public float[] FilterScales = [];
         public float[] InvScales = [];
         public int[] ZeroPoints = [];
+        /// <summary>The output stage keeps NaN outputs (<see cref="KeepsNaN"/>); otherwise they become the lower bound.</summary>
+        public bool KeepNaN;
 
         public void Dispose() => Gemm.Dispose();
     }
+
+    /// <summary>
+    /// Whether XNNPACK's qd8 GEMM for this filter type keeps a NaN output through its clamp: on Linux x86-64 with
+    /// AVX512-VNNI the qc8w GEMM is the assembly kernel (qd8-f32-qc8w-gemm-*-minmax-asm-amd64-avx512vnni.S: vminps max,
+    /// acc then vmaxps min, acc, the accumulator second); the C kernels of the other filter types and x86 tiers clamp
+    /// with _mm*_max_ps(acc, min) first (<see cref="Qd8.ClampEpilogue"/>), and ARM's fmax / fmin keep NaNs.
+    /// </summary>
+    public static bool KeepsNaN(TfLiteType filterType) =>
+        !X86Base.IsSupported || (filterType == TfLiteType.Int8 && Simd512.IsSupported && OperatingSystem.IsLinux()
+            && X86Base.X64.IsSupported && (X86Base.CpuId(7, 0).Ecx >> 11 & 1) != 0);
 
     /// <summary>
     /// Whether the XNNPACK delegate would run this node dynamically quantized: float32 input, a constant int8 / int4 /
@@ -428,7 +569,7 @@ internal static unsafe class FullyConnectedQd8
             var epi = new Qd8Epilogue
             {
                 Result = (float*)output.Data, Ldc = units, InvScales = inv, ZeroPoints = zp, RowSums = rs, FilterScales = fs,
-                Bias = bias != null ? (float*)bias.Data : null, ActMin = actMin, ActMax = actMax,
+                Bias = bias != null ? (float*)bias.Data : null, ActMin = actMin, ActMax = actMax, KeepNaN = d.KeepNaN,
             };
             GemmInt8.Run(rows, units, d.Gemm.QuantizedInput, w.Kp, w, in epi, c.CpuBackendContext);
         }

@@ -1539,15 +1539,103 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       outputs changed (hashes over normal / subnormal / NaN inputs, 518 models, 1 and 4 threads): RESIZE_BILINEAR
       (resize_bilinear, resize_bilinear_align, gpu_noop_transforms) and float-input int8 models (QUANTIZE: q_float_io,
       q_sum_prod, q_broadcast_binary, q_broadcast_long_rows, q_e2e_attention, q_e2e_cnn) only.
-      Not checked against XNNPACK yet: CAST f32 <-> f16 (the delegate takes dynamic float casts: F16C / DAZ on
-      subnormal inputs), DEQUANTIZE (int8 -> f32 single rounding should match; f16 -> f32 static weights only), the
-      STABLEHLO_COMPOSITE SDPA / RMS norm / SwiGLU subgraphs, the MediaPipe custom ops beyond their `mp_*` goldens.
+      (CAST f32 <-> f16, DEQUANTIZE, the odml composites and the MediaPipe custom ops: checked 2026-12-26 c, below.)
+- [x] The remaining delegate ops per x86 tier (2026-12-26 c; Sapphire Rapids, 4 cores @ 2.1 GHz). Harness: the pinned
+      XNNPACK driven like the delegate (FTZ + DAZ, tier emulated by masking the hardware config), the odml composites
+      lowered by the delegate's own Visit*CompositeNode / VisitDotAttentionNode code (compiled from
+      xnnpack_delegate.cc with its check helpers stubbed); inputs normal, subnormal-rich, NaN / inf, at 1 and 4
+      threads on both sides. Mismatching outputs before -> after, per tier avx512 / avx2 / avx / sse:
+      * CAST f32 -> f16 of a dynamic input (xnn_unary_convert): XNNPACK's kernels without F16C (avx / sse41 / sse2:
+        integer and scaled-float tricks) give every NaN 0x7E00 with its sign; F16C / AVX-512 (vcvtps2ph) keep the
+        payload like `(Half)x`. 0/0/3295/3295 of 24576 -> 0 (`CastKernel`, keyed on x86 without AVX2: .NET exposes F16C
+        only with AVX2). Then every one of the 2^32 float32 inputs on every tier: 0. CAST f16 -> f32 (every f16):
+        0 before and after. Subnormal float32 inputs round to ±0 either way.
+      * DEQUANTIZE int8 / uint8 (dynamic, per tensor; every input value, 9 scale / zero point cases incl. scales near
+        FLT_MIN and 1e38): 0 before and after (the double product rounded once equals XNNPACK's float product; a normal
+        scale cannot give a subnormal output). Constant DEQUANTIZE (int8 / f16 weights) is unpacked by the delegate with
+        TFLite's own reference code, which the port runs too.
+      * QUANTIZE f16 -> int8 / uint8 (was the float path on the widened input: round(x / scale)): XNNPACK has an
+        f16 -> qs8 micro-kernel only with F16C (xnn_is_f16_compatible_config): avx512skx (x · f16(1 / scale) like the
+        float kernel) on AVX-512, scalar_imagic elsewhere (x · f16(1 / scale) + 12582912, int32 clamp; -NaN / -inf give
+        -128); no f16 -> quint8 kernel and no f16 kernel without F16C: the reference (x · (1 / scale) + zp in float,
+        NaN -> 0, nearbyint). Every f16 value with 10 scale / zero point cases (incl. 1 / scale beyond f16 range):
+        int8 10729/10729/10638/10638, uint8 10639 on every tier, of 393216 -> 0 of 655360 (`XnnConvert.QuantizeHalf`).
+      * odml composites (the odml_composites / xnn_f32_odml_* golden models' shapes and attributes), outputs other
+        than NaN payloads: rms_norm 0/0/84/84, sdpa 0/0/0/6330, swiglu 447/0/2530/2522 (of 106980 / 30272 / 28480) -> 0:
+        - FP16 composites without F16C (avx / sse tiers): XNNPACK has no f16 kernels there, and its subgraph rewrite
+          (cvt_to_fp32.cc, xnn_subgraph_fallback_from_fp16_to_fp32) runs the f16 ops in fp32 with converts only where
+          an f16 value is needed: swiglu = the fp32 subgraph on the widened inputs, one f16 rounding at the output (so
+          the FP16 silu swiglu is lowered there too, no longer the decomposition);
+          rms_norm keeps x · inv_rms in fp32 (inv_rms rounded to f16 by its convert node). The port ran the
+          decomposition (silu: "no f16 sigmoid", wrongly assumed to fail the delegate) or the f16 kernels.
+        - FP16 approximate GELU on AVX512-FP16 CPUs (Sapphire Rapids): XNNPACK picks
+          xnn_f16_vapproxgelu_ukernel__avx512fp16_rational_6_4_div (native f16 arithmetic, p · vrcpph(q)), not the
+          f32-accumulating avx512f kernel. Ported (`XnnHalfUnary.ApproxGeluFp16`, vectorized: each f16 operation as
+          the f32 / f64 result rounded to f16 with the 1.5 · 2^(e + 13) trick; vrcpph from a 1024-entry significand
+          table read on this CPU). Every f16 input: 40119 -> 0 of 65536. The ai-edge-litert wheel (clang build, AUTO
+          resolver) on this CPU agrees: its FP16 swiglu / rms_norm golden models give the port's output bit for bit
+          (golden inputs and random f16 bit patterns, 1 and 4 threads; NaN payloads aside). The models'
+          `output_xnnpack_0` arrays were recorded on an AVX-512 CPU without FP16, so OdmlCompositeTests compares the
+          tanh GELU bit for bit only there (and not at all on the fp32 fallback tiers: XnnpackTierKernelsTests' "odml"
+          cases cover both).
+        - MQA attention on the sse tier: XNNPACK lowers it to dynamic fully connected layers, which take the nr2
+          (4x2c4) kernel for narrow outputs (xnn_use_nr2); the port packed them as batch matmuls. NaN accumulators of
+          the direct probs · v path became +inf in XNNPACK's sse GEMM clamp (minps(acc, +inf)) and NaN in the port.
+        - Remaining: NaN payloads only (NaN / inf inputs: rms_norm 15441/14443/19135/19163, sdpa 3329/3384/4277/0,
+          swiglu 31/0/0/31): which of several NaNs a reduction, softmax or GEMM keeps (compiler-chosen operand order,
+          see the SUM / MEAN item).
+      * f16 multiply (the swiglu products): both operands NaN -> the first operand's NaN quieted (vmulps), made
+        explicit (the JIT may commute the product): 10 -> 0 of 65536 on avx2; on avx512 XNNPACK's vmulph returns the
+        other NaN in 30 such cases (not reproduced).
+      * MediaPipe ops: MaxPoolingWithArgmax2D (xnn_f32_argmaxpool_ukernel_9p8x__sse2_c4 on every x86 tier): compares
+        and maxps under DAZ, 9 taps per pass (missing ones repeat the first), so a subnormal maximum comes out as ±0
+        and ties between subnormals keep the first: values 130, indices 58 of 2720 (subnormal profile) on every tier ->
+        0 of 3152. Convolution2DTransposeBias ran a scatter with TensorPrimitives.Dot, not XNNPACK's deconvolution:
+        17776/17748/16471/19194 of 51008 -> 0 (now TRANSPOSE_CONV's XNNPACK-order kernel, `XnnF32Deconvolution`; the
+        avx tier keeps 1281 NaN payloads, the GEMM item below). MaxUnpooling2D: 0 before and after.
+      * Dynamically quantized FULLY_CONNECTED with NaN / inf in input rows (one NaN per row, NaN / ±inf at every 13th,
+        NaN at row ends; int8 and int4 filters): the row's min / max (xnn_f32_rminmax: four accumulators, the tail
+        broadcast (avx512f / avx) or in lane 0 (sse), the horizontal reduction in XNNPACK's operand order: which NaN
+        survives), xnn_qd8_asymmetric_quantization_params with math_min_f32 / math_max_f32 (b < a ? b : a: a NaN
+        maximum gives scale NaN and zero point -128), the convert's minps(x · scale, 32767) (NaN -> 127), and the
+        output clamp: the C kernels compute max_ps(acc, min) first (NaN -> min), the amd64 avx512vnni assembly qc8w
+        kernel vminps / vmaxps with the accumulator second (NaN kept). int8: 2050/2149/2189/2191 of 2964 -> 0 (int4:
+        0 of 2640) at 1 and 4 threads. (The previous round's 2611/2599/2064/5400 came from a different harness.)
+      Golden: 35 more "denormals" cases in `xnnpack_f32_tier_golden.c` (143): cast16, q16, f16un (approximate GELU,
+      sigmoid, multiply over every f16), mpargmax, mpdeconv, qd8 with NaN modes and int4 filters, and "odml" (eight
+      composite golden models, lowered by `tools/golden/xnnpack_odml_lowering.cc`, the delegate's functions extracted
+      from xnnpack_delegate.cc). `SubnormalRichOpsMatchThisTiersXnnpack` (1 and 4 threads) passes on all four tiers;
+      reverting each fix fails it: CAST (avx, sse), f16 QUANTIZE (every tier), avx512fp16 approximate GELU (avx512),
+      fp32 fallback (avx, sse), MQA nr2 / NaN clamp (sse), argmax DAZ (every tier), MediaPipe deconvolution (every
+      tier), qd8 row quantization (every tier), qd8 output clamp (avx512, avx2). The f16 multiply's NaN order passes
+      either way there (the JIT happened to keep the order in the test; the harness showed 10 mismatches).
+      Cost (benchmark_model port, base = the previous commit, alternating, 9 rounds, medians of per-run medians, us,
+      T=1 / T=4; noise ±3 %, more at T=4 and for runs of a few us): resnet50 2093 -> 2072 / 1333 -> 1305,
+      efficientnet_b0 2862 -> 2822 / 2116 -> 2113, mobilenet_v3_small 450 -> 458 / 521 -> 531, mobilenet_v2
+      8252 -> 8468 / 2864 -> 2753 (an earlier T=1 run: 8856 -> 8843), MediaPipe deconvolution (same) 4 -> 2 / 4 -> 2,
+      fp16 swiglu (approximate GELU) 2 -> 1 / 2 -> 1, MQA sdpa 12 -> 11 / 12 -> 11, sdpa decode 46 -> 46 / 20 -> 22
+      (an earlier run: 22 -> 21). A first version of the rminmax tail (one broadcast min / max per leftover element)
+      cost efficientnet_b0's qd8 convolutions 30 %; folding the tail first (`TailFold`) removed it. The scalar
+      avx512fp16 GELU emulation cost 5x on its op; vectorized it is faster than the f32-accumulating path was.
 - [ ] AVX tier (no AVX2) FULLY_CONNECTED / CONV_2D / TRANSPOSE_CONV with two or more NaNs in one output's chain: the
       NaN payload differs (XNNPACK's avx kernels keep the accumulator's NaN, the port the product's: 264 of 672 conv,
       60 of 60 FC outputs of the NaN-injected harness cases). Swapping the add operands in Gemm's non-FMA
       MultiplyAddEstimate path (Avx.Add / Sse.Add either order) changed nothing: the JIT picks the order itself.
-- [ ] Dynamically quantized (qd8) FULLY_CONNECTED with NaNs in an input row: the row's quantization parameters
-      differ from XNNPACK's (2611/2599/2064/5400 of 10800 outputs in the NaN variants on avx512 / avx2 / avx / sse).
+      Rechecked 2026-12-26 c with DOTNET_JitDisasm: on that tier Vector<float> is 128-bit and Kernel6 emits
+      `vaddps acc, prod, acc` for rows 0-2 and `vaddps acc, acc, prod` for rows 3-5 (register allocation). No
+      cost-free deterministic form: acc - (-prod) flips the sign of NaN operands, negated packed weights flip NaN
+      weights, and fixing NaN outputs afterwards needs a per-tile NaN test plus a scalar recompute in every GEMM /
+      IGEMM / deconvolution path. Also whether XNNPACK keeps the accumulator's NaN is GCC's register choice in the
+      harness build (upstream builds with clang). Left open.
+- [ ] Open from 2026-12-26 c: ConvQd8 splits a large image's min / max across threads (combined with MathF.Min /
+      Max), so with NaNs in a conv input at 4 threads the row parameters can differ from XNNPACK's single rminmax;
+      the qc2w (int2) GEMM's output clamp order is assumed to be the C kernels'; vrcpph's table was read on Sapphire
+      Rapids (other AVX512-FP16 CPUs not checked); f16 ops other than the odml composites' (HalfOps, XnnHalfUnary
+      elsewhere) are not checked against XNNPACK's per-op f16 kernels or its fp32 fallback (which also applies on
+      AVX2 CPUs to unary f16 ops whose kernel is scalar with element tile 1); the f16 GELU's NaN payloads (2044 of
+      65536 on avx512 / avx2: the reference build's soft-float conversions give 0x7E00); the harness XNNPACK is built
+      with GCC while upstream builds with clang, so NaN-payload choices that depend on the compiler's operand order
+      may differ from the shipped binaries.
 - [x] Float TRANSPOSE_CONV in the default mode at 4 threads (2026-12-26 b): the regression of the XNNPACK-order path
       was the work split (every task took every Tasks-th chunk, so the planar rows a task read came from other cores'
       BuildPlanar shares and the outputs of a band went to four cores) and the transposed path's scalar scatter.
@@ -1993,7 +2081,7 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 4059 passing on each of the AVX-512, AVX2, AVX and SSE tiers (2026-12-26 b); extra goldens
+- `dotnet test` → 4059 passing on each of the AVX-512, AVX2, AVX and SSE tiers (2026-12-26 c); extra goldens
   (`LITERT_EXTRA_GOLDEN_DIR`, Sapphire Rapids set) 2414 / 2414.
 
 ## Performance status (CPU)

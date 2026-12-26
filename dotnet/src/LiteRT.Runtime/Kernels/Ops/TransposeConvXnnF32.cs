@@ -75,6 +75,28 @@ public static unsafe partial class TransposeConvKernel
         }
     }
 
+    /// <summary>
+    /// XNNPACK's f32 deconvolution for other ops the delegate lowers to xnn_define_deconvolution_2d (MediaPipe's
+    /// Convolution2DTransposeBias): no activation, the given top / left padding.
+    /// </summary>
+    internal sealed class XnnF32Deconvolution : IDisposable
+    {
+        private readonly OpData _d = new();
+        private readonly TfLiteTransposeConvParams _p = new();
+
+        public void Run(TfLiteContext c, float* input, float* weights, float* bias, float* output, int batches, int inH, int inW,
+            int inC, int outH, int outW, int outC, int fh, int fw, int strideH, int strideW, int padTop, int padLeft)
+        {
+            _d.Padding = new TfLitePaddingValues { Height = padTop, Width = padLeft };
+            _p.StrideHeight = strideH;
+            _p.StrideWidth = strideW;
+            TransposeConvXnnF32(c, _d, input, weights, bias, output, batches, inH, inW, inC, outH, outW, outC, fh, fw, _p,
+                float.NegativeInfinity, float.PositiveInfinity);
+        }
+
+        public void Dispose() => _d.Dispose();
+    }
+
     private static XnnF32Plan PlanXnnF32(OpData d, float* w, float* bias, int inH, int inW, int inC, int outH, int outW, int outC,
         int fh, int fw, TfLiteTransposeConvParams p)
     {

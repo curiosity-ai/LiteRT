@@ -190,7 +190,7 @@ public static unsafe class FullyConnectedKernel
             if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Float32);
             output.Type = TfLiteType.Float32;
             var int8Filter = PackedInt.IsPacked(filter.Type) ? UnpackedFilter(filter, data) : filter;
-            data.Qd8 = new FullyConnectedQd8.Data();
+            data.Qd8 = new FullyConnectedQd8.Data { KeepNaN = FullyConnectedQd8.KeepsNaN(filter.Type) };
             FullyConnectedQd8.Prepare(int8Filter, data.Qd8);
             return context.ResizeTensor(output, OutputShape(p, input, filter, batchSize));
         }

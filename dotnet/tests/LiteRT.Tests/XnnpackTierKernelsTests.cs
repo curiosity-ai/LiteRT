@@ -3,7 +3,10 @@
 // raddstoreexpminusmax) micro-kernels, and, built through XNNPACK's subgraph API per tier, the float unary operators
 // (LOGISTIC up to |x| = FLT_MAX, GELU, approximate GELU, HARD_SWISH, TANH, EXP, LOG, SIN, COS, RSQRT, SQRT, ELU,
 // LEAKY_RELU), the dynamically quantized int4 FULLY_CONNECTED (per-channel qc4w and blockwise qb4w filters), and
-// subnormal-rich cases of the default mode's XNNPACK-order float ops, which run with XNNPACK's FTZ + DAZ (XnnFpu).
+// subnormal-rich cases of the default mode's XNNPACK-order float ops, which run with XNNPACK's FTZ + DAZ (XnnFpu),
+// including CAST f32 -> f16, f16 QUANTIZE, the f16 swiglu kernels, the MediaPipe argmax pooling and deconvolution,
+// dynamically quantized FULLY_CONNECTED with NaN / inf rows, and the odml composite golden models lowered by the
+// delegate's own code (tools/golden/xnnpack_odml_lowering.cc).
 // Golden: tools/golden/xnnpack_f32_tier_golden.c, linked against the pinned XNNPACK; the inputs are its LCG. The suite
 // runs on every tier (DOTNET_EnableAVX512=0 / AVX2=0 / AVX=0), so each variant is checked on one of them.
 using System.Runtime.Intrinsics.X86;
@@ -330,7 +333,8 @@ public unsafe class XnnpackTierKernelsTests
 
     /// <summary>A tensor of a single-op graph: dims, then float data or int8 data with per-channel scales; constant or
     /// a graph input.</summary>
-    private sealed record OpTensor(int[] Dims, float[]? F = null, sbyte[]? Q = null, float[]? Scale = null, bool Const = false, int[]? I32 = null);
+    private sealed record OpTensor(int[] Dims, float[]? F = null, sbyte[]? Q = null, float[]? Scale = null, bool Const = false, int[]? I32 = null,
+        bool Int4 = false);
 
     /// <summary>Runs one builtin op in the default mode (XNNPACK-order kernels) and returns its float output.</summary>
     private static float[] RunOp(BuiltinOperator op, object? builtinData, OpTensor?[] inputs, int[] outDims, int threads)
@@ -369,7 +373,7 @@ public unsafe class XnnpackTierKernelsTests
                     Type = TfLiteQuantizationType.AffineQuantization,
                     Params = new TfLiteAffineQuantization { Scale = t.Scale!, ZeroPoint = new int[t.Scale!.Length] },
                 };
-                var type = t.Q != null ? TfLiteType.Int8 : t.I32 != null ? TfLiteType.Int32 : TfLiteType.Float32;
+                var type = t.Q != null ? (t.Int4 ? TfLiteType.Int4 : TfLiteType.Int8) : t.I32 != null ? TfLiteType.Int32 : TfLiteType.Float32;
                 sg.SetTensorParametersReadOnly(t0 + i, type, $"c{i}", t.Dims, quant, buf, bytes, null);
             }
             int to = t0 + inputs.Length;
@@ -392,6 +396,188 @@ public unsafe class XnnpackTierKernelsTests
             it.Dispose();
             foreach (var b in buffers) NativeMemory.AlignedFree((void*)b);
         }
+    }
+
+    private static readonly float[] Cast16Specials =
+        [float.PositiveInfinity, float.NegativeInfinity, 65504f, -65504f, 65519.996f, 65520f, -65536f, 0f, -0f, 2.98023224e-8f, 5.96046448e-8f, 8.94069672e-8f];
+
+    /// <summary>The generator's den_run_c cases (2026-12-26 c), or null for the others.</summary>
+    private static float[]? RunDenCaseC(string op, int prof, int[] p, int threads)
+    {
+        switch (op)
+        {
+            case "cast16":
+            {
+                int n = p[0];
+                var x = DenFill(n, prof, 0);
+                for (int i = 5; i < n; i += 13) { float v = Cast16Specials[Next() % 12]; x[i] = v * ((Next() & 1) != 0 ? 1f : 1f + 1f / 2048); }
+                if (p[1] != 0) NanFill(x);
+                var y = RunTyped(BuiltinOperator.Cast, null, [(TfLiteType.Float32, [n], MemoryMarshal.AsBytes(x.AsSpan()).ToArray(), null)],
+                    [(TfLiteType.Float16, [n], null)], threads)[0];
+                return MemoryMarshal.Cast<byte, ushort>(y).ToArray().Select(v => (float)v).ToArray();
+            }
+            case "q16":
+            {
+                float sc = new[] { 0.0123f, 0.5f, 1f / 128, 1e-5f, 100f, 3e-5f }[p[0]];
+                var h = new ushort[65536];
+                for (int i = 0; i < h.Length; i++) h[i] = (ushort)i;
+                bool u8 = p[2] != 0;
+                var y = RunTyped(BuiltinOperator.Quantize, null, [(TfLiteType.Float16, [h.Length], MemoryMarshal.AsBytes(h.AsSpan()).ToArray(), null)],
+                    [(u8 ? TfLiteType.UInt8 : TfLiteType.Int8, [h.Length], (sc, p[1]))], threads)[0];
+                return y.Select(v => u8 ? (float)v : (sbyte)v).ToArray();
+            }
+            case "f16un":
+            {
+                var a = new Half[65536];
+                var b = new Half[65536];
+                for (int i = 0; i < a.Length; i++)
+                {
+                    a[i] = BitConverter.UInt16BitsToHalf((ushort)i);
+                    ushort bb = (ushort)(Next() >> 16);
+                    b[i] = BitConverter.UInt16BitsToHalf((bb & 1) != 0 ? (ushort)(bb | 0x7E00) : bb); // half of them NaN
+                }
+                var o = new Half[a.Length];
+                if (XnnHalfUnary.Fp32Fallback) return null; // not run there: the composites widen to fp32 (checked via "odml")
+                switch (p[0])
+                {
+                    case 0: XnnHalfUnary.Sigmoid(a, o); break;
+                    case 1: XnnHalfUnary.ApproxGelu(a, o); break;
+                    default: XnnHalfUnary.Multiply(a, b, o); break;
+                }
+                return o.Select(v => (float)BitConverter.HalfToUInt16Bits(v)).ToArray();
+            }
+            case "mpargmax":
+            {
+                int h = p[0], w = p[1], ch = p[2], ph = p[3], pw = p[4];
+                bool same = p[5] != 0;
+                int oh = SameOut(h, ph, ph, same), ow = SameOut(w, pw, pw, same), n = oh * ow * ch;
+                var x = DenFill(h * w * ch, prof, 0);
+                for (int i = 4; i < x.Length; i += 5) x[i] = MathF.Round(Uniform(-2f, 2f), MidpointRounding.ToEven);
+                var init = MpParams(same ? 1 : 2, pw, ph, pw, ph, 0);
+                var r = RunTyped(null, null, [(TfLiteType.Float32, [1, h, w, ch], MemoryMarshal.AsBytes(x.AsSpan()).ToArray(), null)],
+                    [(TfLiteType.Float32, [1, oh, ow, ch], null), (TfLiteType.Float32, [1, oh, ow, ch], null)], threads, "MaxPoolingWithArgmax2D", init);
+                var y = new float[2 * n];
+                MemoryMarshal.Cast<byte, float>(r[0]).CopyTo(y);
+                var idx = MemoryMarshal.Cast<byte, uint>(r[1]);
+                for (int i = 0; i < n; i++) y[n + i] = idx[i];
+                return y;
+            }
+            case "mpdeconv":
+            {
+                int h = p[0], w = p[1], ch = p[2], oc = p[3], kh = p[4], kw = p[5], st = p[6];
+                bool same = p[7] != 0;
+                int oh = same ? h * st : (h - 1) * st + kh, ow = same ? w * st : (w - 1) * st + kw;
+                var x = DenFill(h * w * ch, prof, 0); var f = DenFill(oc * kh * kw * ch, prof, 1); var b = DenFill(oc, prof, 2);
+                byte[] B(float[] v) => MemoryMarshal.AsBytes(v.AsSpan()).ToArray();
+                var r = RunTyped(null, null, [(TfLiteType.Float32, [1, h, w, ch], B(x), null), (TfLiteType.Float32, [oc, kh, kw, ch], B(f), (0f, -1)),
+                    (TfLiteType.Float32, [oc], B(b), (0f, -1))], [(TfLiteType.Float32, [1, oh, ow, oc], null)], threads,
+                    "Convolution2DTransposeBias", MpParams(same ? 1 : 2, st, st));
+                return MemoryMarshal.Cast<byte, float>(r[0]).ToArray();
+            }
+            case "odml":
+                return RunOdml(OdmlModels[p[0]], p[1] != 0, threads);
+            default:
+                return null;
+        }
+    }
+
+    private static byte[] MpParams(params int[] v)
+    {
+        var b = new byte[4 * v.Length];
+        for (int i = 0; i < v.Length; i++) BitConverter.TryWriteBytes(b.AsSpan(4 * i), v[i]);
+        return b;
+    }
+
+    /// <summary>A single-node graph with typed tensors: inputs (type, dims, data, quantization (scale, zero point) or a
+    /// (0, -1) marker for a constant float tensor), outputs (type, dims, quantization); a builtin op or a custom op.
+    /// Returns the outputs' bytes.</summary>
+    private static byte[][] RunTyped(BuiltinOperator? op, object? builtinData, (TfLiteType T, int[] Dims, byte[] Data, (float S, int Zp)? Q)[] inputs,
+        (TfLiteType T, int[] Dims, (float S, int Zp)? Q)[] outputs, int threads, string? custom = null, byte[]? init = null)
+    {
+        var it = new Interpreter(new DefaultErrorReporter());
+        var buffers = new List<nint>();
+        try
+        {
+            it.AddSubgraphs(1);
+            var sg = it.PrimarySubgraph;
+            sg.AddTensors(inputs.Length + outputs.Length, out int t0);
+            TfLiteQuantization Quant((float S, int Zp)? q) => q is { } v && v.Zp >= -128 && v.S != 0 ? new TfLiteQuantization
+            {
+                Type = TfLiteQuantizationType.AffineQuantization,
+                Params = new TfLiteAffineQuantization { Scale = [v.S], ZeroPoint = [v.Zp] },
+            } : new TfLiteQuantization();
+            var dynamic = new List<int>();
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                var (t, dims, data, q) = inputs[i];
+                if (q is { Zp: -1, S: 0 })
+                {
+                    byte* buf = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(data.Length, 4), 64);
+                    buffers.Add((nint)buf);
+                    data.CopyTo(new Span<byte>(buf, data.Length));
+                    sg.SetTensorParametersReadOnly(t0 + i, t, $"c{i}", dims, new TfLiteQuantization(), buf, data.Length, null);
+                    continue;
+                }
+                sg.SetTensorParametersReadWrite(t0 + i, t, $"in{i}", dims, Quant(q));
+                dynamic.Add(i);
+            }
+            var outs = Enumerable.Range(t0 + inputs.Length, outputs.Length).ToArray();
+            for (int i = 0; i < outputs.Length; i++) sg.SetTensorParametersReadWrite(outs[i], outputs[i].T, $"out{i}", outputs[i].Dims, Quant(outputs[i].Q));
+            var resolver = new BuiltinOpResolver();
+            var reg = custom != null ? resolver.FindOp(custom, 1)! : resolver.FindOp(op!.Value, op == BuiltinOperator.Quantize ? 1 : 1)!;
+            sg.AddNodeWithParameters(Enumerable.Range(t0, inputs.Length).ToArray(), outs, [], init ?? default(ReadOnlyMemory<byte>), init != null, builtinData, reg);
+            sg.SetInputs(dynamic.Select(i => t0 + i).ToArray());
+            sg.SetOutputs(outs);
+            it.SetNumThreads(threads);
+            it.ApplyOptions(new InterpreterOptions { ExactRequantization = false });
+            Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+            int di = 0;
+            foreach (int i in dynamic) inputs[i].Data.CopyTo(it.InputTensor(di++).AsBytes());
+            Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+            return outs.Select(o => it.Tensor(o).AsBytes().ToArray()).ToArray();
+        }
+        finally
+        {
+            it.Dispose();
+            foreach (var b in buffers) NativeMemory.AlignedFree((void*)b);
+        }
+    }
+
+    /// <summary>The generator's odml_models: golden models with one odml composite (name, kind, inputs).</summary>
+    private static readonly (string Name, int Kind)[] OdmlModels =
+    [
+        ("odml_composites/swiglu_fp16_silu_2x4x96", 1), ("odml_composites/swiglu_fp16_gelu_tanh_4x80", 1),
+        ("odml_composites/swiglu_fp16_silu_two_3x37", 1), ("odml_composites/rms_norm_NativeFP16WithWeight", 0),
+        ("odml_composites/sdpa_CustomOpMQA", 2), ("xnn_f32_odml_sdpa_mha_1x1x8x16_s32", 2),
+        ("xnn_f32_odml_sdpa_default_scale_1x2x4x128_g1_s17", 2), ("odml_composites/swiglu_fp16_gelu_3x70", 1),
+    ];
+
+    /// <summary>The model's composite in the default mode on the generator's inputs (f16: random halves of magnitude
+    /// 2^-5 .. 2^2; f32: uniform [-2, 2], the attention mask 0 or -0.7 · FLT_MAX, with nan a NaN at v[0]).</summary>
+    private static float[] RunOdml((string Name, int Kind) m, bool nan, int threads)
+    {
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(AppContext.BaseDirectory, "golden", m.Name + ".tflite"));
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver(), new DefaultErrorReporter()).SetNumThreads(threads).Build();
+        it.ApplyOptions(new InterpreterOptions { ExactRequantization = false });
+        Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+        for (int i = 0; i < it.Inputs.Count; i++)
+        {
+            var t = it.InputTensor(i);
+            int n = (int)t.NumElements;
+            if (t.Type == TfLiteType.Float16)
+            {
+                var h = t.AsSpan<ushort>();
+                for (int e = 0; e < n; e++) { uint r = Next(); h[e] = (ushort)((r & 0x8000u) | ((10u + (r >> 16) % 7u) << 10) | (Next() & 0x3FFu)); }
+                continue;
+            }
+            var x = new float[n];
+            for (int e = 0; e < n; e++) x[e] = m.Kind == 2 && i == 3 ? (Next() % 10 < 3 ? (float)(-0.7 * float.MaxValue) : 0f) : Uniform(-2f, 2f);
+            if (nan && i == 2) x[0] = BitConverter.UInt32BitsToSingle(0x7FC01234u); // one NaN product per chain it reaches
+            x.CopyTo(t.AsSpan<float>());
+        }
+        Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+        var o = it.OutputTensor(0);
+        return o.Type == TfLiteType.Float16 ? o.AsSpan<ushort>().ToArray().Select(v => (float)v).ToArray() : o.AsSpan<float>().ToArray();
     }
 
     /// <summary>QUANTIZE float -> int8 / uint8 (per tensor) in the default mode; the integers as floats.</summary>
@@ -473,6 +659,7 @@ public unsafe class XnnpackTierKernelsTests
     {
         _s = 31337u + 101u * (uint)ci;
         s_tail = tail;
+        if (RunDenCaseC(op, prof, p, threads) is { } yc) return yc;
         switch (op)
         {
             case "resize":
@@ -621,14 +808,25 @@ public unsafe class XnnpackTierKernelsTests
             case "qd8":
             {
                 int m = p[0], k = p[1], n = p[2];
+                bool w4 = p.Length > 5 && p[5] != 0;
                 var x = DenFill(m * k, prof, 0);
-                var q = new sbyte[n * k];
+                float cnan = BitConverter.UInt32BitsToSingle(0x7FC00000u); // C's NAN (-NAN: the sign bit set)
+                for (int r = 0; r < m; r++)
+                {
+                    int o = r * k;
+                    if (p[4] == 1) { uint a = Next(), bb = Next(); x[o + (int)(a % (uint)k)] = BitConverter.UInt32BitsToSingle(((bb & 1u) << 31) | 0x7FC00000u | (bb >> 16)); }
+                    if (p[4] == 2)
+                        for (int j = 0; j < k; j++)
+                            if (Next() % 13 == 0) { uint t = Next() % 3; x[o + j] = t == 0 ? cnan : t == 1 ? float.PositiveInfinity : float.NegativeInfinity; }
+                    if (p[4] == 3) { x[o] = cnan; if (r % 2 == 1) x[o + k - 1] = BitConverter.UInt32BitsToSingle(0xFFC00000u); }
+                }
+                var q = new sbyte[w4 ? n * k / 2 : n * k];
                 for (int i = 0; i < q.Length; i++) q[i] = (sbyte)(Next() >> 24);
                 var sc = new float[n];
                 for (int i = 0; i < n; i++) sc[i] = Uniform(0.001f, 0.05f) * (prof == 2 ? 1e-30f : 1.0f);
                 var b = p[3] != 0 ? DenFill(n, prof, 2) : null;
                 return RunOp(BuiltinOperator.FullyConnected, new TfLiteFullyConnectedParams { Activation = TfLiteFusedActivation.None },
-                    [new([m, k], x), new([n, k], Q: q, Scale: sc, Const: true), b == null ? null : new([n], b, Const: true)], [m, n], threads);
+                    [new([m, k], x), new([n, k], Q: q, Scale: sc, Const: true, Int4: w4), b == null ? null : new([n], b, Const: true)], [m, n], threads);
             }
             case "bmm":
             {
@@ -674,6 +872,9 @@ public unsafe class XnnpackTierKernelsTests
             int prof = c.GetProperty("prof").GetInt32();
             int[] p = c.GetProperty("p").EnumerateArray().Select(e => e.GetInt32()).ToArray();
             int[]? tail = c.TryGetProperty("tail", out var tl) ? tl.EnumerateArray().Select(e => e.GetInt32()).ToArray() : null;
+            // The f16 kernels run where XNNPACK has f16 micro-kernels (F16C); the avx512fp16 multiply returns its other
+            // operand's NaN where both are NaN (not reproduced: a NaN payload).
+            if (op == "f16un" && (XnnHalfUnary.Fp32Fallback || (p[0] == 2 && tier == "avx512"))) { ci++; continue; }
             var y = RunDenCase(ci, op, prof, p, threads, tail);
             Assert.Equal(c.GetProperty("n").GetInt32(), y.Length);
             string label = $"case {ci} {op} p{prof} [{string.Join(",", p)}]{(tail != null ? $" tail [{string.Join(",", tail)}]" : "")}";
@@ -692,7 +893,7 @@ public unsafe class XnnpackTierKernelsTests
             }
             ci++;
         }
-        Assert.Equal(108, ci);
+        Assert.Equal(143, ci);
         Assert.True(failures.Count == 0, string.Join("\n", failures));
     }
 

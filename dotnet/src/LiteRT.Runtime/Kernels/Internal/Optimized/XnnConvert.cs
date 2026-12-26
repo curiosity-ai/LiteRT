@@ -35,6 +35,56 @@ internal static unsafe class XnnConvert
         else t.Run(0, n);
     }
 
+    /// <summary>
+    /// Float16 x[0, n) (widened to float32, exactly) -> int8 / uint8 like XNNPACK's convert operator from fp16
+    /// (src/operators/unary-elementwise-nc.c get_config / init_op). To qint8 on CPUs with F16C + AVX
+    /// (xnn_is_f16_compatible_config) it runs the f16 -> qs8 micro-kernel (src/f16-qs8-vcvt,
+    /// xnn_init_f16_qs8_cvt_scalar_params: the multiplier is 1 / output scale rounded to float16, at least FLT_MIN):
+    /// avx512skx on AVX-512 CPUs (x · scale, minps(·, 32767), cvtps2dq, packssdw, paddsw zero point, packsswb: the
+    /// float32 kernel's steps), scalar_imagic_u4 elsewhere (x · scale + 12582912, the bits as int32 clamped to those of
+    /// 12582912 + (-128 - zp) and 12582912 + (127 - zp), minus 0x4B400000 - zp: a NaN with the sign bit set, e.g.
+    /// 0 · inf, and -inf give -128). There is no fp16 -> quint8 kernel, and no f16 kernels without F16C: those run
+    /// the reference kernel (src/reference/unary-elementwise.cc, quantize / round_float_to_int: v = x · (1 / scale)
+    /// + zp in float32, NaN -> 0, nearbyint, clamped).
+    /// Port note: .NET exposes F16C only with AVX2 (the tier keyed on here); the ARM kernels (neonv8 /
+    /// neonfp16arith) are not reproduced, ARM runs the scalar form.
+    /// </summary>
+    public static void QuantizeHalf(float* x, byte* y, long n, float outputScale, int zeroPoint, bool unsigned, CpuBackendContext? ctx)
+    {
+        if (unsigned || !(Avx2.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported))
+        {
+            float inv = 1.0f / outputScale, zp = zeroPoint;
+            float qmin = unsigned ? 0 : -128, qmax = unsigned ? 255 : 127;
+            for (long i = 0; i < n; i++)
+            {
+                float v = x[i] * inv + zp;
+                v = float.IsNaN(v) ? 0.0f : MathF.Round(v, MidpointRounding.ToEven);
+                v = v < qmin ? qmin : v;
+                v = v > qmax ? qmax : v;
+                y[i] = (byte)(int)v;
+            }
+            return;
+        }
+        float scale = MathF.Max(1.17549435E-38f, (float)(Half)(1.0f / outputScale));
+        if (Simd512.IsSupported)
+        {
+            var t = new QuantizeTask { X = x, Y = y, Scale = scale, Zp = (short)zeroPoint, Unsigned = false };
+            int threads = (int)Math.Min(ctx?.EffectiveNumThreads ?? 1, n / 32768);
+            if (threads > 1) ctx!.ExecuteRanges(threads, n, ref t);
+            else t.Run(0, n);
+            return;
+        }
+        const float magic = 12582912.0f;
+        int vmin = BitConverter.SingleToInt32Bits(magic + (-128 - zeroPoint));
+        int vmax = BitConverter.SingleToInt32Bits(magic + (127 - zeroPoint));
+        int bias = 0x4B400000 - zeroPoint;
+        for (long i = 0; i < n; i++)
+        {
+            int v = BitConverter.SingleToInt32Bits(x[i] * scale + magic);
+            y[i] = (byte)(Math.Min(Math.Max(v, vmin), vmax) - bias);
+        }
+    }
+
     private struct QuantizeTask : IRangeTask
     {
         public float* X;

@@ -30,9 +30,14 @@
 //   cmake -G Ninja -S $X -B $B -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-ffp-contract=off -DCMAKE_CXX_FLAGS=-ffp-contract=off
 //     -DXNNPACK_BUILD_TESTS=OFF -DXNNPACK_BUILD_BENCHMARKS=OFF -DXNNPACK_ENABLE_KLEIDIAI=OFF -DXNNPACK_LIBRARY_TYPE=static
 //   ninja -C $B XNNPACK
-//   gcc -O2 -ffp-contract=off -I$X -I$X/include -I$X/src -I$B/pthreadpool-source/include xnnpack_f32_tier_golden.c
-//     $B/libXNNPACK.a $B/libxnnpack-microkernels-prod.a $B/cpuinfo/libcpuinfo.a $B/pthreadpool/libpthreadpool.a
-//     -lstdc++ -lm -lpthread -o tiers && ./tiers > xnnpack_f32_tiers.json
+//   gcc -O2 -ffp-contract=off -I$X -I$X/include -I$X/src -I$B/pthreadpool-source/include -c xnnpack_f32_tier_golden.c
+//   (xnnpack_odml_lowering.o and util.o: see xnnpack_odml_lowering.cc)
+//   g++ xnnpack_f32_tier_golden.o xnnpack_odml_lowering.o util.o $B/libXNNPACK.a $B/libxnnpack-microkernels-prod.a
+//     $B/cpuinfo/libcpuinfo.a $B/pthreadpool/libpthreadpool.a -lm -lpthread -o tiers && ./tiers > xnnpack_f32_tiers.json
+//   Since 2026-12-26 c the "denormals" cases also cover CAST f32 <-> f16, QUANTIZE f16 -> int8 / uint8, the f16
+//   swiglu kernels (approximate GELU, sigmoid, multiply over every f16 value), the MediaPipe argmax pooling and
+//   deconvolution, dynamically quantized FULLY_CONNECTED with NaN / inf rows and int4 filters, and "odml": golden
+//   composite models lowered by the delegate's code (run from tests/golden/odml_composites, xnn_f32_odml_*).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,7 +81,7 @@ static void run_subgraph(xnn_subgraph_t sg, int nio, void* const* ptrs) {
   xnn_runtime_t rt = NULL;
   if (xnn_create_runtime_v4(sg, NULL, NULL, NULL, XNN_FLAG_DONT_SPIN_WORKERS, &rt) != xnn_status_success) abort();
   if (xnn_reshape_runtime(rt) != xnn_status_success) abort();
-  struct xnn_external_value ev[4];
+  struct xnn_external_value ev[8];
   for (int i = 0; i < nio; i++) { ev[i].id = (uint32_t)i; ev[i].data = ptrs[i]; }
   if (xnn_setup_runtime_v2(rt, (size_t)nio, ev) != xnn_status_success) abort();
   unsigned csr = _mm_getcsr(); _mm_setcsr(csr | 0x8040);
@@ -283,6 +288,31 @@ static const struct den_case den_cases[] = {
   // n, nan (ties at every 7th, out-of-range values at every 11th input)
   {"quant", 0, {0, 3, 0, 1031, 1}}, {"quant", 1, {1, -128, 0, 299, 0}}, {"quant", 2, {2, 0, 0, 299, 1}},
   {"quant", 0, {3, 128, 1, 517, 1}}, {"quant", 0, {4, 7, 1, 299, 0}},
+  // (2026-12-26 c) cast16: CAST f32 -> f16 of a dynamic input (xnn_unary_convert; recorded as the half's bits): n, nan
+  // (the cast16_specials at every 13th input: infinities, values around 65504 / 65520, halfway cases, signed zeros)
+  {"cast16", 1, {299, 1}}, {"cast16", 2, {1031, 1}}, {"cast16", 1, {517, 0}},
+  // q16: QUANTIZE f16 -> int8 / uint8 of every f16 (input i holds the bits i): scale index, zero point, uint8
+  {"q16", 0, {0, 0, 0}, 1}, {"q16", 0, {1, -3, 0}, 1}, {"q16", 0, {2, 131, 1}, 1}, {"q16", 0, {3, 0, 0}, 1},
+  {"q16", 0, {4, 50, 1}, 1}, {"q16", 0, {5, -100, 0}, 1},
+  // f16un: f16 operators of the odml.swiglu lowering over every f16: 0 sigmoid, 1 approximate GELU, 2 multiply (by a
+  // random half, NaN for odd bits); recorded as the half's bits
+  {"f16un", 0, {1}, 1}, {"f16un", 0, {0}, 1}, {"f16un", 0, {2}, 1},
+  // mpargmax: MediaPipe MaxPoolingWithArgmax2D (xnn_define_argmax_pooling_2d): h, w, c, ph, pw, same (ties at every
+  // 5th input); the values, then the indices
+  {"mpargmax", 1, {8, 8, 5, 2, 2, 0}}, {"mpargmax", 1, {7, 9, 3, 2, 2, 1}}, {"mpargmax", 1, {4, 4, 3, 1, 1, 0}},
+  {"mpargmax", 2, {9, 9, 16, 3, 3, 1}, 1},
+  // mpdeconv: MediaPipe Convolution2DTransposeBias (xnn_define_deconvolution_2d, CalculateTransposeConvPaddings):
+  // h, w, c, oc, kh, kw, stride, same
+  {"mpdeconv", 2, {5, 5, 8, 16, 3, 3, 2, 1}, 1}, {"mpdeconv", 1, {4, 6, 3, 5, 2, 2, 2, 0}}, {"mpdeconv", 2, {6, 5, 4, 3, 3, 3, 3, 0}, 1},
+  {"mpdeconv", 1, {9, 7, 2, 7, 3, 2, 2, 0}, 1},
+  // qd8 with NaN / inf in the rows: m, k, n, bias, nan (1 one NaN per row, 2 NaN / +-inf at every 13th, 3 NaN at the
+  // row start and on odd rows -NaN at the end), int4 filter (qcint4)
+  {"qd8", 2, {3, 64, 20, 1, 1, 0}}, {"qd8", 2, {5, 33, 40, 1, 2, 0}}, {"qd8", 2, {16, 128, 24, 1, 3, 0}, 1}, {"qd8", 2, {2, 1000, 8, 1, 1, 0}},
+  {"qd8", 2, {3, 64, 20, 1, 1, 1}}, {"qd8", 2, {5, 34, 40, 1, 2, 1}}, {"qd8", 2, {2, 1000, 8, 1, 3, 1}},
+  // odml: an odml composite of a golden model (odml_models), lowered by the delegate's own code: model, nan (a NaN
+  // at v[0] of an attention)
+  {"odml", 0, {0, 0}}, {"odml", 0, {1, 0}}, {"odml", 0, {2, 0}}, {"odml", 0, {3, 0}}, {"odml", 0, {4, 0}},
+  {"odml", 0, {5, 1}}, {"odml", 0, {6, 0}}, {"odml", 0, {7, 0}},
 };
 enum { NDEN = sizeof(den_cases) / sizeof(den_cases[0]) };
 
@@ -319,10 +349,44 @@ static void add_tail(xnn_subgraph_t sg) {
 
 static int same_out(int in, int k, int st, int same) { return same ? (in + st - 1) / st : (in - k) / st + 1; }
 
+// (2026-12-26 c) the odml composites of golden models (tests/golden/<name>.tflite): kind (0 rms_norm, 1 swiglu, 2
+// scaled_dot_product_attention), inputs, TfLiteType per tensor (1 float32, 10 float16; inputs then the output), ranks,
+// dimensions, and the node's attributes (the composite's flexbuffer or the custom op's options) as hex.
+struct odml_model { const char* name; int kind, ni, types[5], ranks[5], dims[20]; const char* attrs; };
+static const struct odml_model odml_models[] = {
+  {"odml_composites/swiglu_fp16_silu_2x4x96", 1, 1, {10, 10}, {3, 3}, {2, 4, 96, 2, 4, 48},
+   "61637469766174696F6E000473696C7500676174655F73697A6500021C0C02010215301404042401"},
+  {"odml_composites/swiglu_fp16_gelu_tanh_4x80", 1, 1, {10, 10}, {2, 2}, {4, 80, 4, 40},
+   "61637469766174696F6E000967656C755F74616E680001170101010F14022401"},
+  {"odml_composites/swiglu_fp16_silu_two_3x37", 1, 2, {10, 10, 10}, {2, 2, 2}, {3, 37, 3, 37, 3, 37},
+   "61637469766174696F6E000473696C750001120101010A14022401"},
+  {"odml_composites/rms_norm_NativeFP16WithWeight", 0, 2, {10, 10, 10}, {2, 1, 2}, {3, 40, 40, 3, 40},
+   "657073696C6F6E0001090000000000000700000000000000010000000000000001000000000000008DEDB5A0F7C6B03E0F092701"},
+  {"odml_composites/sdpa_CustomOpMQA", 2, 4, {1, 1, 1, 1, 1}, {4, 4, 4, 4, 4},
+   {1, 1, 32, 4, 1, 64, 1, 4, 1, 64, 1, 4, 1, 1, 1, 64, 1, 1, 32, 4}, "7363616C650001070100000001000000010000000000003F0E052601"},
+  {"xnn_f32_odml_sdpa_mha_1x1x8x16_s32", 2, 4, {1, 1, 1, 1, 1}, {4, 4, 4, 4, 4},
+   {1, 1, 8, 16, 1, 32, 8, 16, 1, 32, 8, 16, 1, 1, 1, 32, 1, 1, 8, 16}, "7363616C650001070100000001000000010000000000803E0E052601"},
+  {"xnn_f32_odml_sdpa_default_scale_1x2x4x128_g1_s17", 2, 4, {1, 1, 1, 1, 1}, {4, 4, 4, 4, 4},
+   {1, 2, 4, 128, 1, 17, 1, 128, 1, 17, 1, 128, 1, 1, 2, 17, 1, 2, 4, 128}, "00000100002401"},
+  {"odml_composites/swiglu_fp16_gelu_3x70", 1, 1, {10, 10}, {2, 2}, {3, 70, 3, 35},
+   "61637469766174696F6E000467656C750001120101010A14022401"},
+};
+int odml_lower(xnn_subgraph_t sg, int kind, int ni, const int* types, const int* ranks, const int* dims, const uint8_t* attrs,
+               size_t attrs_size);
+static int odml_elements(const struct odml_model* m, int t) {
+  int off = 0; for (int i = 0; i < t; i++) off += m->ranks[i];
+  int n = 1; for (int r = 0; r < m->ranks[t]; r++) n *= m->dims[off + r]; return n;
+}
+
 // Output element count of a case.
 static int den_count(const struct den_case* c) {
   const int* p = c->p;
   if (!strcmp(c->op, "fc") || !strcmp(c->op, "qd8")) return p[0] * p[2];
+  if (!strcmp(c->op, "cast16")) return p[0];
+  if (!strcmp(c->op, "q16") || !strcmp(c->op, "f16un")) return 65536;
+  if (!strcmp(c->op, "mpargmax")) return 2 * same_out(p[0], p[3], p[3], p[5]) * same_out(p[1], p[4], p[4], p[5]) * p[2];
+  if (!strcmp(c->op, "mpdeconv")) return (p[7] ? p[0] * p[6] : (p[0] - 1) * p[6] + p[4]) * (p[7] ? p[1] * p[6] : (p[1] - 1) * p[6] + p[5]) * p[3];
+  if (!strcmp(c->op, "odml")) return odml_elements(&odml_models[p[0]], odml_models[p[0]].ni);
   if (!strcmp(c->op, "conv")) return same_out(p[0], p[4], p[5], p[6]) * same_out(p[1], p[4], p[5], p[6]) * p[3];
   if (!strcmp(c->op, "dw")) return same_out(p[0], p[4], p[5], p[6]) * same_out(p[1], p[4], p[5], p[6]) * p[2] * p[3];
   if (!strcmp(c->op, "avgpool")) return same_out(p[0], p[3], p[4], p[5]) * same_out(p[1], p[3], p[4], p[5]) * p[2];
@@ -347,12 +411,118 @@ static int den_count(const struct den_case* c) {
   return p[0] * p[1]; // softmax
 }
 
+static const float cast16_specials[12] = {INFINITY, -INFINITY, 65504.0f, -65504.0f, 65519.996f, 65520.0f, -65536.0f,
+                                           0.0f, -0.0f, 2.98023224e-8f, 5.96046448e-8f, 8.94069672e-8f};
+static uint8_t hexv(char ch) { return (uint8_t)(ch <= '9' ? ch - '0' : (ch | 32) - 'a' + 10); }
+
+// The (2026-12-26 c) cases; 1 when c is one of them (y written).
+static int den_run_c(const struct den_case* c, xnn_subgraph_t sg, float* y) {
+  const int* p = c->p; const int prof = c->prof;
+  if (!strcmp(c->op, "cast16")) {
+    int n = p[0]; float* x = den_fill(n, prof, 0);
+    for (int i = 5; i < n; i += 13) { const float v = cast16_specials[next() % 12]; x[i] = v * ((next() & 1) ? 1.0f : 1.0f + 1.0f / 2048); }
+    if (p[1]) nan_fill(x, n);
+    size_t d[1] = {n}; uint32_t in = IN0(1, d), out; uint16_t* h = calloc((size_t)n + 64, 2);
+    if (xnn_define_tensor_value(sg, xnn_datatype_fp16, 1, d, NULL, 1, XNN_VALUE_FLAG_EXTERNAL_OUTPUT, &out)) abort();
+    if (xnn_define_unary(sg, xnn_unary_convert, NULL, in, out, 0)) abort();
+    void* ptrs[2] = {x, h}; run_subgraph(sg, 2, ptrs);
+    for (int i = 0; i < n; i++) y[i] = (float)h[i];
+    free(x); free(h); return 1;
+  }
+  if (!strcmp(c->op, "q16")) {
+    static const float scales[6] = {0.0123f, 0.5f, 1.0f / 128, 1e-5f, 100.0f, 3e-5f};
+    const int n = 65536; uint16_t* h = calloc((size_t)n + 64, 2); for (int i = 0; i < n; i++) h[i] = (uint16_t)i;
+    size_t d[1] = {n}; uint32_t in, out;
+    if (xnn_define_tensor_value(sg, xnn_datatype_fp16, 1, d, NULL, 0, XNN_VALUE_FLAG_EXTERNAL_INPUT, &in)) abort();
+    if (xnn_define_quantized_tensor_value(sg, p[2] ? xnn_datatype_quint8 : xnn_datatype_qint8, p[1], scales[p[0]], 1, d, NULL, 1,
+                                          XNN_VALUE_FLAG_EXTERNAL_OUTPUT, &out)) abort();
+    if (xnn_define_unary(sg, xnn_unary_convert, NULL, in, out, 0)) abort();
+    uint8_t* q = calloc((size_t)n + 64, 1);
+    void* ptrs[2] = {h, q}; run_subgraph(sg, 2, ptrs);
+    for (int i = 0; i < n; i++) y[i] = p[2] ? (float)q[i] : (float)(int8_t)q[i];
+    free(h); free(q); return 1;
+  }
+  if (!strcmp(c->op, "f16un")) {
+    const int n = 65536; uint16_t* a = calloc((size_t)n + 64, 2); uint16_t* b = calloc((size_t)n + 64, 2); uint16_t* o = calloc((size_t)n + 64, 2);
+    for (int i = 0; i < n; i++) { a[i] = (uint16_t)i; b[i] = (uint16_t)(next() >> 16); if (b[i] & 1) b[i] |= 0x7E00; }  // half NaNs
+    size_t d[1] = {n}; uint32_t ia, ib, out;
+    if (xnn_define_tensor_value(sg, xnn_datatype_fp16, 1, d, NULL, 0, XNN_VALUE_FLAG_EXTERNAL_INPUT, &ia)) abort();
+    if (p[0] == 2) {
+      if (xnn_define_tensor_value(sg, xnn_datatype_fp16, 1, d, NULL, 1, XNN_VALUE_FLAG_EXTERNAL_INPUT, &ib)) abort();
+      if (xnn_define_tensor_value(sg, xnn_datatype_fp16, 1, d, NULL, 2, XNN_VALUE_FLAG_EXTERNAL_OUTPUT, &out)) abort();
+      if (xnn_define_binary(sg, xnn_binary_multiply, NULL, ia, ib, out, 0)) abort();
+      void* ptrs[3] = {a, b, o}; run_subgraph(sg, 3, ptrs);
+    } else {
+      if (xnn_define_tensor_value(sg, xnn_datatype_fp16, 1, d, NULL, 1, XNN_VALUE_FLAG_EXTERNAL_OUTPUT, &out)) abort();
+      if (xnn_define_unary(sg, p[0] ? xnn_unary_approxgelu : xnn_unary_sigmoid, NULL, ia, out, 0)) abort();
+      void* ptrs[2] = {a, o}; run_subgraph(sg, 2, ptrs);
+    }
+    for (int i = 0; i < n; i++) y[i] = (float)o[i];
+    free(a); free(b); free(o); return 1;
+  }
+  if (!strcmp(c->op, "mpargmax")) {
+    int h = p[0], w = p[1], ch = p[2], ph = p[3], pw = p[4], same = p[5];
+    int oh = same_out(h, ph, ph, same), ow = same_out(w, pw, pw, same), n = oh * ow * ch;
+    float* x = den_fill(h * w * ch, prof, 0);
+    for (int i = 4; i < h * w * ch; i += 5) x[i] = rintf(uniform(-2.0f, 2.0f));
+    size_t xd[4] = {1, h, w, ch}, od[4] = {1, oh, ow, ch}; uint32_t in = IN0(4, xd), ov, oi;
+    ov = ext_value(sg, 4, od, 1, XNN_VALUE_FLAG_EXTERNAL_OUTPUT); oi = ext_value(sg, 4, od, 2, XNN_VALUE_FLAG_EXTERNAL_OUTPUT);
+    if (xnn_define_argmax_pooling_2d(sg, 0, 0, 0, 0, ph, pw, in, ov, oi, same ? XNN_FLAG_TENSORFLOW_SAME_PADDING : 0)) abort();
+    uint32_t* idx = calloc((size_t)n + 64, 4);
+    void* ptrs[3] = {x, y, idx}; run_subgraph(sg, 3, ptrs);
+    for (int i = 0; i < n; i++) y[n + i] = (float)idx[i];
+    free(x); free(idx); return 1;
+  }
+  if (!strcmp(c->op, "mpdeconv")) {
+    int h = p[0], w = p[1], ch = p[2], oc = p[3], kh = p[4], kw = p[5], st = p[6], same = p[7];
+    int oh = same ? h * st : (h - 1) * st + kh, ow = same ? w * st : (w - 1) * st + kw;
+    float* x = den_fill(h * w * ch, prof, 0); float* f = den_fill(oc * kh * kw * ch, prof, 1); float* b = den_fill(oc, prof, 2);
+    int pt = 0, pb = 0, pl = 0, pr = 0;
+    if (same) {
+      int th = (h - 1) * st + kh - oh, tw = (w - 1) * st + kw - ow; th = th > 0 ? th : 0; tw = tw > 0 ? tw : 0;
+      pt = th / 2; pb = th - pt; pl = tw / 2; pr = tw - pl;
+    }
+    int ah = same ? 0 : (oh - kh) % st, aw = same ? 0 : (ow - kw) % st;
+    size_t xd[4] = {1, h, w, ch}, fd[4] = {oc, kh, kw, ch}, bd[1] = {oc}, od[4] = {1, oh, ow, oc};
+    uint32_t in = IN0(4, xd), out = OUT(4, od, 1), fid = const_value(sg, 4, fd, f), bid = const_value(sg, 1, bd, b);
+    if (xnn_define_deconvolution_2d(sg, pt, pr, pb, pl, ah, aw, kh, kw, st, st, 1, 1, 1, ch, oc, -INFINITY, INFINITY, in, fid, bid, out, 0)) abort();
+    void* ptrs[2] = {x, y}; run_subgraph(sg, 2, ptrs); free(x); free(f); free(b); return 1;
+  }
+  if (!strcmp(c->op, "odml")) {
+    const struct odml_model* m = &odml_models[p[0]];
+    uint8_t attrs[256]; size_t na = strlen(m->attrs) / 2;
+    for (size_t i = 0; i < na; i++) attrs[i] = (uint8_t)(hexv(m->attrs[2 * i]) << 4 | hexv(m->attrs[2 * i + 1]));
+    if (odml_lower(sg, m->kind, m->ni, m->types, m->ranks, m->dims, attrs, na)) abort();
+    void* ptrs[6]; int nout = odml_elements(m, m->ni);
+    for (int i = 0; i < m->ni; i++) {
+      int n = odml_elements(m, i);
+      if (m->types[i] == 10) {
+        uint16_t* h = calloc((size_t)n + 64, 2);
+        for (int e = 0; e < n; e++) { const uint32_t r = next(); h[e] = (uint16_t)((r & 0x8000u) | ((10u + (r >> 16) % 7u) << 10) | (next() & 0x3FFu)); }
+        ptrs[i] = h;
+      } else {
+        float* x = padded(n);
+        for (int e = 0; e < n; e++) x[e] = m->kind == 2 && i == 3 ? (next() % 10 < 3 ? (float)(-0.7 * 3.4028234663852886e38) : 0.0f) : uniform(-2.0f, 2.0f);
+        if (p[1] && i == 2) x[0] = from_bits(0x7FC01234u);  // one NaN in v: one NaN product in each chain it reaches
+        ptrs[i] = x;
+      }
+    }
+    void* o = calloc((size_t)nout + 64, 4); ptrs[m->ni] = o;
+    run_subgraph(sg, m->ni + 1, ptrs);
+    for (int e = 0; e < nout; e++) y[e] = m->types[m->ni] == 10 ? (float)((uint16_t*)o)[e] : ((float*)o)[e];
+    for (int i = 0; i <= m->ni; i++) free(ptrs[i]);
+    return 1;
+  }
+  return 0;
+}
+
 static void den_run(int ci, float* y) {
   const struct den_case* c = &den_cases[ci];
   const int* p = c->p; const int prof = c->prof;
   s = 31337u + 101u * (uint32_t)ci;
   g_tail = c->tail[0]; g_tailc = c->tail[1]; g_tail_out = XNN_INVALID_VALUE_ID;
-  xnn_subgraph_t sg; if (xnn_create_subgraph(4, 0, &sg)) abort();
+  xnn_subgraph_t sg; if (xnn_create_subgraph(8, 0, &sg)) abort();
+  if (den_run_c(c, sg, y)) return;
   if (!strcmp(c->op, "resize")) {
     // VisitResizeBilinearNode: align_corners -> ALIGN_CORNERS, else no half_pixel_centers -> TENSORFLOW_LEGACY_MODE.
     int h = p[0], w = p[1], ch = p[2], oh = p[3], ow = p[4], mode = p[5];
@@ -508,16 +678,23 @@ static void den_run(int ci, float* y) {
     void* ptrs[2] = {x, y}; run_subgraph(sg, 2, ptrs); free(x); return;
   }
   if (!strcmp(c->op, "qd8")) {
-    int m = p[0], k = p[1], n = p[2];
+    int m = p[0], k = p[1], n = p[2], w4 = p[5];
     float* x = den_fill(m * k, prof, 0);
-    int8_t* q = malloc((size_t)n * k + 64); for (int i = 0; i < n * k; i++) q[i] = (int8_t)(next() >> 24);
+    for (int r = 0; r < m; r++) {
+      float* xr = x + (size_t)r * k;
+      if (p[4] == 1) { const uint32_t a = next(), b = next(); xr[a % (uint32_t)k] = from_bits(((b & 1u) << 31) | 0x7FC00000u | (b >> 16)); }
+      if (p[4] == 2) for (int j = 0; j < k; j++) if (next() % 13 == 0) { const uint32_t t = next() % 3; xr[j] = t == 0 ? NAN : t == 1 ? INFINITY : -INFINITY; }
+      if (p[4] == 3) { xr[0] = NAN; if (r % 2) xr[k - 1] = -NAN; }
+    }
+    const int wbytes = w4 ? n * k / 2 : n * k;
+    int8_t* q = malloc((size_t)wbytes + 64); for (int i = 0; i < wbytes; i++) q[i] = (int8_t)(next() >> 24);
     float* sc = padded(n); for (int i = 0; i < n; i++) sc[i] = uniform(0.001f, 0.05f) * (prof == 2 ? 1e-30f : 1.0f);
     float* b = p[3] ? den_fill(n, prof, 2) : NULL;
     size_t xd[2] = {m, k}, wd[2] = {n, k}, bd[1] = {n}, od[2] = {m, n}; uint32_t dq, wid, bid = XNN_INVALID_VALUE_ID;
     uint32_t in = IN0(2, xd), out = OUT(2, od, 1);
     if (xnn_define_dynamically_quantized_tensor_value(sg, xnn_datatype_qdint8, 2, 1, xd, XNN_INVALID_VALUE_ID, 0, &dq)) abort();
     if (xnn_define_unary(sg, xnn_unary_convert, NULL, in, dq, 0)) abort();
-    if (xnn_define_channelwise_quantized_tensor_value_v2(sg, xnn_datatype_qcint8, 0, sc, 2, 0, wd, q, XNN_INVALID_VALUE_ID, 0, &wid)) abort();
+    if (xnn_define_channelwise_quantized_tensor_value_v2(sg, w4 ? xnn_datatype_qcint4 : xnn_datatype_qcint8, 0, sc, 2, 0, wd, q, XNN_INVALID_VALUE_ID, 0, &wid)) abort();
     if (b) bid = const_value(sg, 1, bd, b);
     if (xnn_define_fully_connected(sg, -INFINITY, INFINITY, dq, wid, bid, out, 0)) abort();
     void* ptrs[2] = {x, y}; run_subgraph(sg, 2, ptrs); free(x); free(q); free(sc); free(b); return;

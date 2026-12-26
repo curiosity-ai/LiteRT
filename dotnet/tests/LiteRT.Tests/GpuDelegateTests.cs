@@ -51,8 +51,8 @@ public class GpuDelegateTests(ITestOutputHelper output)
             var actual = it.OutputTensor(o).AsSpan<float>();
             Assert.Equal(expected.Length, actual.Length);
             for (int k = 0; k < expected.Length; k++)
-                Assert.True(MathF.Abs(expected[k] - actual[k]) <= tol * MathF.Max(1, MathF.Abs(expected[k])),
-                    $"{name} output {o}[{k}]: {actual[k]} vs {expected[k]}");
+                Assert.True(expected[k] == actual[k] || MathF.Abs(expected[k] - actual[k]) <= tol * MathF.Max(1, MathF.Abs(expected[k])),
+                    $"{name} output {o}[{k}]: {actual[k]} vs {expected[k]}"); // == : infinities
         }
         return gpu.DelegatedNodes.Count;
     }
@@ -167,12 +167,13 @@ public class GpuDelegateTests(ITestOutputHelper output)
     }
 
     public static IEnumerable<object[]> FloatGoldens() =>
-        GoldenTests.Cases().Select(c => (string)c[0]).Where(n => !n.Contains('/') && !n.StartsWith("q_") && !n.Contains("hybrid"))
+        GoldenTests.Cases().Select(c => (string)c[0]).Where(n => !n.Contains('/') && !n.StartsWith("q_") && !n.Contains("hybrid") && !n.StartsWith("xnn_qd8_"))
             .Select(n => new object[] { n });
 
     /// <summary>
-    /// Every float golden model: the nodes the GPU delegate accepts must give upstream's outputs. Hybrid models are
-    /// left out: the GPU runs their int8 weights dequantized in float, the CPU quantizes the activations.
+    /// Every float golden model: the nodes the GPU delegate accepts must give upstream's outputs. Hybrid models
+    /// (dynamically quantized xnn_qd8_ goldens too) are left out: the GPU runs their int8 weights dequantized in float,
+    /// the CPU quantizes the activations.
     /// </summary>
     [Fact]
     public void FloatGoldenModelsMatchUpstreamWhereDelegated()

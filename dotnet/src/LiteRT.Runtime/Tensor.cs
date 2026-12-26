@@ -92,6 +92,9 @@ public sealed unsafe class TfLiteTensor
     public TfLiteAllocationType AllocationType;
     public string? Name;
     public bool IsVariable;
+    /// <summary>The output of a DEQUANTIZE / DENSIFY of a constant: written by its first invoke, fixed afterwards. The
+    /// XNNPACK delegate unpacks such tensors once and treats them as static weights (<c>quasi_static_tensors</c>).</summary>
+    internal bool QuasiStatic;
     public TfLiteSparsity? Sparsity;
     /// <summary>Keeps the owner of MmapRo / custom memory alive.</summary>
     public object? AllocationOwner;
@@ -221,4 +224,8 @@ public sealed class TfLiteNode
     public bool MightHaveSideEffect;
     /// <summary>The delegate that owns this node, for delegate kernel nodes (<c>node->delegate</c>).</summary>
     public TfLiteDelegate? Delegate;
+    /// <summary>Default mode: the bounds of the clamp nodes XNNPACK merges into this node's output clamp
+    /// (Subgraph.FuseXnnClamps), and whether this invocation applied them (KernelUtil.XnnActivationRange).</summary>
+    internal bool XnnFusedClamp, XnnFusedApplied;
+    internal float XnnFusedMin, XnnFusedMax;
 }

@@ -286,12 +286,35 @@ public unsafe struct UInt8RequantEpilogue : IInt8Epilogue
     public byte* C;
     public int Ldc;
     public bool Int16Output;
+    /// <summary>reference_ops::FullyConnected (uint8): round(acc · (double)s_in · s_w / s_out) instead of the
+    /// multiplier, half away from zero; null selects <see cref="Stage"/>.</summary>
+    public double* FloatScale;
 
     public readonly bool NeedsRowSums => true;
 
     public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
     {
         ref readonly var st = ref Stage;
+        if (FloatScale != null)
+        {
+            for (int r = 0; r < rows; r++)
+                for (int j = 0; j < cols; j++)
+                {
+                    int n = n0 + j;
+                    int a = unchecked(acc[r * 16 + j] + RowCoef * rowSums[r] + st.EffectiveBias[n]);
+                    int v = (int)Math.Round(a * FloatScale[n], MidpointRounding.AwayFromZero) + st.OutputOffset;
+                    v = Math.Min(Math.Max(v, st.ActMin), st.ActMax);
+                    if (Int16Output) ((short*)C)[(long)(m0 + r) * Ldc + n] = (short)v;
+                    else C[(long)(m0 + r) * Ldc + n] = (byte)v;
+                }
+            return;
+        }
+        if (st.Scale != null)
+        {
+            // XNNPACK's qu8 "minmax-fp32" GEMM / IGEMM epilogue (uint8 output; Requantize.StageFp32).
+            ApplyFp32(rows, cols, acc, m0, n0, rowSums);
+            return;
+        }
         if (Requantize.IsSupported && Avx512BW.VL.IsSupported && st.LeftShift != null)
         {
             var m32 = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(cols));
@@ -325,6 +348,94 @@ public unsafe struct UInt8RequantEpilogue : IInt8Epilogue
                 else C[(long)(m0 + r) * Ldc + n] = (byte)v;
             }
     }
+
+    private readonly void ApplyFp32(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
+    {
+        ref readonly var st = ref Stage;
+        if (Avx512BW.VL.IsSupported)
+        {
+            var m32 = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(cols));
+            var bias = Avx512F.MaskLoad(st.EffectiveBias + n0, m32, Vector512<int>.Zero);
+            var scale = Avx512F.MaskLoad(st.Scale + n0, m32.AsSingle(), Vector512<float>.Zero);
+            var off = Vector512.Create(st.OutputOffset);
+            var lo = Vector512.Create((float)(st.ActMin - st.OutputOffset));
+            var hi = Vector512.Create((float)(st.ActMax - st.OutputOffset));
+            var bm = Avx512F.ConvertToVector128Byte(m32);
+            for (int r = 0; r < rows; r++)
+            {
+                var a = Vector512.Load(acc + r * 16) + Vector512.Create(RowCoef * rowSums[r]);
+                var v = Requantize.StageFp32(a, bias, scale, lo, hi, off);
+                Avx512BW.VL.MaskStore(C + (long)(m0 + r) * Ldc + n0, bm, Avx512F.ConvertToVector128Byte(v));
+            }
+            return;
+        }
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < cols; j++)
+            {
+                int n = n0 + j;
+                int v = unchecked(acc[r * 16 + j] + RowCoef * rowSums[r] + st.EffectiveBias[n]);
+                C[(long)(m0 + r) * Ldc + n] = (byte)Requantize.Fp32Scalar(v, st.Scale[n], st.OutputOffset, st.ActMin, st.ActMax);
+            }
+    }
+}
+
+/// <summary>
+/// int8 output requantized the way ruy's x86 kernels do it (kernel_avx512.cc / kernel_avx2_fma.cc), which upstream's
+/// builtin optimized int8 kernels reach through cpu_backend_gemm: <c>a = acc &lt;&lt; max(shift, 0)</c> (wrapping), then
+/// <c>t = (a · m + 2^30) &gt;&gt; 31</c> in 64 bits, then a rounding right shift by max(−shift, 0), half up, that returns
+/// <c>2^(31 − rs)</c> when t + nudge would pass INT32_MAX; zero point, clamp. reference_ops' MultiplyByQuantizedMultiplier
+/// rounds the second stage half away from zero instead.
+/// </summary>
+public unsafe struct RuyRequantEpilogue : IInt8Epilogue
+{
+    public Int8OutputStage Stage;
+    public sbyte* C;
+    public int Ldc;
+
+    public readonly bool NeedsRowSums => false;
+
+    /// <summary>One value of ruy's fixed-point multiplier.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Multiply(int x, int multiplier, int shift)
+    {
+        int ls = Math.Max(shift, 0), rs = Math.Max(-shift, 0);
+        long t = ((long)unchecked(x << ls) * multiplier + (1L << 30)) >> 31;
+        if (rs > 0)
+        {
+            long nudge = 1L << (rs - 1);
+            t = t > 0x7fffffffL - nudge ? 1L << (31 - rs) : (t + nudge) >> rs;
+        }
+        return unchecked((int)t);
+    }
+
+    public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
+    {
+        ref readonly var st = ref Stage;
+        if (Requantize.IsSupported && Avx512BW.VL.IsSupported && st.LeftShift != null)
+        {
+            var m32 = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(cols));
+            var bm = Avx512F.ConvertToVector128SByte(m32);
+            var bias = Avx512F.MaskLoad(st.EffectiveBias + n0, m32, Vector512<int>.Zero);
+            var q = Requantize.Prepare(Avx512F.MaskLoad(st.Multiplier + n0, m32, Vector512<int>.Zero),
+                Avx512F.MaskLoad(st.LeftShift + n0, m32, Vector512<int>.Zero), Avx512F.MaskLoad(st.RightShift + n0, m32, Vector512<int>.Zero));
+            var off = Vector512.Create(st.OutputOffset);
+            var mn = Vector512.Create(st.ActMin);
+            var mx = Vector512.Create(st.ActMax);
+            for (int r = 0; r < rows; r++)
+            {
+                var v = Requantize.ApplyRuy(Vector512.Load(acc + r * 16) + bias, in q) + off;
+                Avx512BW.VL.MaskStore(C + (long)(m0 + r) * Ldc + n0, bm, Avx512F.ConvertToVector128SByte(Vector512.Min(Vector512.Max(v, mn), mx)));
+            }
+            return;
+        }
+        for (int r = 0; r < rows; r++)
+            for (int j = 0; j < cols; j++)
+            {
+                int n = n0 + j;
+                int v = Multiply(unchecked(acc[r * 16 + j] + st.EffectiveBias[n]), st.Multiplier[n], st.Shift[n]) + st.OutputOffset;
+                C[(long)(m0 + r) * Ldc + n] = (sbyte)Math.Min(Math.Max(v, st.ActMin), st.ActMax);
+            }
+    }
 }
 
 /// <summary>
@@ -345,6 +456,17 @@ public unsafe struct RawInt32Epilogue : IInt8Epilogue
     public readonly bool NeedsRowSums => RowCoef != 0;
     public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums)
     {
+        if (Output == Kind.Int32 && cols == 16)
+        {
+            // Full panel: 16 int32 per row (integer adds, the same values as the loop below).
+            var eb = Vector512.Load(EffectiveBias + n0);
+            for (int r = 0; r < rows; r++)
+            {
+                int rc = rowSums == null ? 0 : unchecked(RowCoef * rowSums[r]);
+                (Vector512.Load(acc + r * 16) + eb + Vector512.Create(rc)).Store((int*)C + (long)(m0 + r) * Ldc + n0);
+            }
+            return;
+        }
         for (int r = 0; r < rows; r++)
         {
             int rc = rowSums == null ? 0 : unchecked(RowCoef * rowSums[r]);
@@ -398,6 +520,12 @@ public static unsafe class GemmInt8
         if (AmxInt8.IsSupported && (ForcedTile is TileKind.Auto or TileKind.Amx) && w.Kp == AmxInt8.PaddedK(w.K))
         {
             RunAmx(in g, in a, in epi, ctx);
+            return;
+        }
+        if ((ForcedTile == TileKind.Auto ? BestTile : ForcedTile) == TileKind.Avx512Vnni)
+        {
+            if (UnfusedRequant) RunVnni(in g, in a, new Unfused<TEpi> { E = epi }, ctx);
+            else RunVnni(in g, in a, in epi, ctx);
             return;
         }
         int rowBlocks = (m + MR - 1) / MR;
@@ -465,7 +593,9 @@ public static unsafe class GemmInt8
         public void Run(long start, long end) => RunAmxBlocks(in G, in A, in E, start * Chunks, end * Chunks);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    // SkipLocalsInit: the 32 KB accumulator buffer is written by TILESTORED before it is read; zeroing it cost ~1 us per
+    // call, i.e. per task (several per thread on every multithreaded AMX convolution).
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
     private static void RunAmxBlocks<TA, TEpi>(in Args g, in TA a, in TEpi epi, long start, long end)
         where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
@@ -530,6 +660,198 @@ public static unsafe class GemmInt8
         }
     }
 
+    /// <summary>Panels per native AVX512-VNNI kernel call (accumulators for 8 rows x VnniPanels panels on the stack).</summary>
+    private const int VnniPanels = 8;
+
+    /// <summary>Native AVX512-VNNI path (<see cref="VnniInt8"/>): blocks of 8 rows x up to VnniPanels panels, one kernel
+    /// call each (the managed / native transition is paid per block, not per 8 x 32 tile).</summary>
+    private static void RunVnni<TA, TEpi>(in Args g, in TA a, in TEpi epi, CpuBackendContext? ctx)
+        where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
+    {
+        int rowBlocks = (g.M + MR - 1) / MR;
+        int chunks = (g.Panels + VnniPanels - 1) / VnniPanels;
+        long blocks = (long)rowBlocks * chunks;
+        int threads = ctx?.EffectiveNumThreads ?? 1;
+        if (threads <= 1 || (long)g.M * g.N * g.Kp < (1 << 18) || blocks == 1)
+        {
+            RunVnniBlocks(in g, in a, in epi, 0, blocks);
+            return;
+        }
+        int tasks = (int)Math.Min(blocks, threads * 4L);
+        if (rowBlocks >= tasks)
+        {
+            var rtask = new VnniRowBlocksTask<TA, TEpi> { G = g, A = a, E = epi, Chunks = chunks };
+            ctx!.ExecuteRanges(tasks, rowBlocks, ref rtask);
+            return;
+        }
+        var task = new VnniBlocksTask<TA, TEpi> { G = g, A = a, E = epi };
+        ctx!.ExecuteRanges(tasks, blocks, ref task);
+    }
+
+    private struct VnniBlocksTask<TA, TEpi> : IRangeTask where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
+    {
+        public Args G;
+        public TA A;
+        public TEpi E;
+        public void Run(long start, long end) => RunVnniBlocks(in G, in A, in E, start, end);
+    }
+
+    private struct VnniRowBlocksTask<TA, TEpi> : IRangeTask where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
+    {
+        public Args G;
+        public TA A;
+        public TEpi E;
+        public int Chunks;
+        public void Run(long start, long end) => RunVnniBlocks(in G, in A, in E, start * Chunks, end * Chunks);
+    }
+
+    // SkipLocalsInit: the kernel writes every accumulator slot it computes before the epilogue reads it.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
+    private static void RunVnniBlocks<TA, TEpi>(in Args g, in TA a, in TEpi epi, long start, long end)
+        where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
+    {
+        if (start >= end) return;
+        if (typeof(TEpi) == typeof(RequantEpilogue))
+        {
+            ref readonly var re = ref Unsafe.As<TEpi, RequantEpilogue>(ref Unsafe.AsRef(in epi));
+            if (re.Stage.Scale != null)
+            {
+                RunVnniRequantBlocks(in g, in a, in re, start, end);
+                return;
+            }
+        }
+        const int Panel = PackedInt8Matrix.Panel;
+        int chunks = (g.Panels + VnniPanels - 1) / VnniPanels;
+        int* acc = stackalloc int[VnniPanels * VnniInt8.SlotInts];
+        int* sums = stackalloc int[MR];
+        byte** rowPtr = stackalloc byte*[MR];
+        bool needSums = epi.NeedsRowSums;
+        int* rs = needSums ? sums : null;
+        byte* scratch = Scratch((long)MR * g.Kp);
+        int lda = a.Lda, curRb = -1, kRows = 0;
+        // Block i = (row block rb, panel chunk ch), stepped without a 64-bit division per block.
+        int rb = (int)(start / chunks), ch = (int)(start % chunks) - 1;
+        for (long i = start; i < end; i++)
+        {
+            if (++ch == chunks) { ch = 0; rb++; }
+            int m0 = rb * MR;
+            int rows = Math.Min(MR, g.M - m0);
+            if (rb != curRb)
+            {
+                byte* ap = a.Rows(m0, rows, scratch);
+                curRb = rb;
+                if (needSums) RowSums(ap, lda, rows, g.Kp, sums);
+                // Rows past the end alias the last row (their accumulators are never read).
+                kRows = VnniInt8.KernelRows(rows);
+                for (int r = 0; r < kRows; r++) rowPtr[r] = ap + (long)Math.Min(r, rows - 1) * lda;
+            }
+            int p0 = ch * VnniPanels, panels = Math.Min(VnniPanels, g.Panels - p0);
+            VnniInt8.Run(kRows, rowPtr, g.W + (long)p0 * g.Kp * Panel, g.Kp, panels, acc);
+            for (int j = 0; j < panels; j++)
+            {
+                int n0 = (p0 + j) * Panel;
+                epi.Apply(rows, Math.Min(Panel, g.N - n0), acc + j * VnniInt8.SlotInts, m0, n0, rs);
+            }
+        }
+    }
+
+    /// <summary>Test hook (current thread, like <see cref="ForcedTile"/>): true keeps the fp32 requantization of the native
+    /// AVX512-VNNI path in managed code (accumulator kernels + <see cref="OutputStage"/>) instead of the fused kernels.</summary>
+    [ThreadStatic] internal static bool UnfusedRequant;
+
+    /// <summary>Wraps an epilogue so that <see cref="RunVnniBlocks"/> does not recognise <see cref="RequantEpilogue"/>.</summary>
+    private struct Unfused<TEpi> : IInt8Epilogue where TEpi : struct, IInt8Epilogue
+    {
+        public TEpi E;
+        public readonly bool NeedsRowSums => E.NeedsRowSums;
+        public readonly void Apply(int rows, int cols, int* acc, int m0, int n0, int* rowSums) => E.Apply(rows, cols, acc, m0, n0, rowSums);
+    }
+
+    /// <summary>
+    /// <see cref="RunVnniBlocks"/> for int8 output with fp32 (XNNPACK) requantization: the native kernels start the
+    /// accumulators at the bias, requantize in registers and store int8 (XNNPACK's qs8-qc8w-gemm avx512vnni epilogue), so
+    /// the int32 accumulators never go through memory; same integers as <see cref="OutputStageFp32"/>. Whole row blocks
+    /// are batched (A rows for up to 64 rows built at once, one kernel call per panel chunk loops over the batch's
+    /// 8-row blocks), so small layers (K, N of a few panels) do not pay a managed / native transition per 8 x 16 tile.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization), SkipLocalsInit]
+    private static void RunVnniRequantBlocks<TA>(in Args g, in TA a, in RequantEpilogue re, long start, long end)
+        where TA : struct, IInt8ASource
+    {
+        const int Panel = PackedInt8Matrix.Panel;
+        ref readonly var st = ref re.Stage;
+        int chunks = (g.Panels + VnniPanels - 1) / VnniPanels;
+        // Row blocks per batch: about 32 KB of A rows (L1-sized for small K), 1..8 blocks.
+        int batchBlocks = Math.Clamp(32768 / (g.Kp * MR), 1, 8);
+        VnniInt8.QArgs q;
+        q.PanelStride = (long)g.Kp * Panel;
+        q.Kp = g.Kp;
+        q.Lo = st.ActMin - st.OutputOffset;
+        q.Hi = st.ActMax - st.OutputOffset;
+        q.Zp = st.OutputOffset;
+        q.Pad = 0;
+        byte* scratch = Scratch((long)batchBlocks * MR * g.Kp);
+        int lda = a.Lda;
+        long ldc = re.Ldc;
+        long i = start;
+        while (i < end)
+        {
+            int rb, ch;
+            if (chunks == 1) { rb = (int)i; ch = 0; }
+            else { rb = (int)(i / chunks); ch = (int)(i - (long)rb * chunks); }
+            int nrb, chEnd;
+            if (ch == 0 && end - i >= chunks)
+            {
+                nrb = (int)Math.Min(batchBlocks, (end - i) / chunks);
+                chEnd = chunks;
+            }
+            else
+            {
+                nrb = 1;
+                chEnd = (int)Math.Min(chunks, ch + (end - i));
+            }
+            int m0 = rb * MR, rows = Math.Min(nrb * MR, g.M - m0);
+            byte* ap = a.Rows(m0, rows, scratch);
+            int full = rows / MR, tail = rows - full * MR;
+            sbyte* c0 = re.C + m0 * ldc;
+            for (int c = ch; c < chEnd; c++)
+            {
+                int p0 = c * VnniPanels, panels = Math.Min(VnniPanels, g.Panels - p0), n0 = p0 * Panel;
+                q.B = g.W + (long)p0 * g.Kp * Panel;
+                q.Panels = panels;
+                q.Bias = st.EffectiveBias + n0;
+                q.Scale = st.Scale + n0;
+                q.LastMask = (1 << Math.Min(Panel, g.N - (p0 + panels - 1) * Panel)) - 1;
+                if (full > 0)
+                {
+                    for (int r = 0; r < MR; r++)
+                    {
+                        q.Rows[r] = (long)(ap + r * lda);
+                        q.Out[r] = (long)(c0 + r * ldc + n0);
+                    }
+                    q.MBlocks = full;
+                    q.RowStride = (long)MR * lda;
+                    q.OutStride = MR * ldc;
+                    VnniInt8.RunRequant(MR, &q);
+                }
+                if (tail > 0)
+                {
+                    // Rows past the end alias the last row and its output row (they store the same bytes again).
+                    int kRows = VnniInt8.KernelRows(tail), t0 = full * MR;
+                    for (int r = 0; r < kRows; r++)
+                    {
+                        int rr = t0 + Math.Min(r, tail - 1);
+                        q.Rows[r] = (long)(ap + rr * lda);
+                        q.Out[r] = (long)(c0 + rr * ldc + n0);
+                    }
+                    q.MBlocks = 1;
+                    VnniInt8.RunRequant(kRows, &q);
+                }
+            }
+            i += (long)nrb * (chEnd - ch);
+        }
+    }
+
     private struct TilesTask<TA, TEpi> : IRangeTask where TA : struct, IInt8ASource where TEpi : struct, IInt8Epilogue
     {
         public Args G;
@@ -561,7 +883,8 @@ public static unsafe class GemmInt8
         if (_scratchCap < bytes)
         {
             if (_scratch != null) NativeMemory.AlignedFree(_scratch);
-            _scratch = (byte*)NativeMemory.AlignedAlloc((nuint)bytes, 64);
+            // 64 spare bytes: A builders may store whole vectors past the last row's end (Im2Col).
+            _scratch = (byte*)NativeMemory.AlignedAlloc((nuint)bytes + 64, 64);
             _scratchCap = bytes;
         }
         return _scratch;
@@ -587,7 +910,10 @@ public static unsafe class GemmInt8
         int* sums = stackalloc int[MR];
         int* rs = epi.NeedsRowSums ? sums : null;
         int p = (int)(start % g.Panels), rb = (int)(start / g.Panels);
-        byte* scratch = Scratch((long)MR * g.Kp);
+        // The AVX-512BW tile reads A as int16: each row block is widened once, after the A rows are built.
+        bool wide = (ForcedTile == TileKind.Auto ? BestTile : ForcedTile) == TileKind.Bw512;
+        byte* scratch = Scratch((long)MR * g.Kp * (wide ? 3 : 1));
+        short* a16 = (short*)(scratch + (long)MR * g.Kp);
         int lda = a.Lda;
         int curRb = -1;
         byte* ap = null;
@@ -604,6 +930,7 @@ public static unsafe class GemmInt8
                 ap = a.Rows(m0, rows, scratch);
                 curRb = rb;
                 if (epi.NeedsRowSums) RowSums(ap, lda, rows, g.Kp, sums);
+                if (wide) WidenRows(ap, lda, rows, g.Kp, a16);
             }
             if (UseVnni && ForcedTile == TileKind.Auto && rows > 4 && p + 1 < g.Panels && i + 1 < end)
             {
@@ -615,7 +942,8 @@ public static unsafe class GemmInt8
                 p++;
                 continue;
             }
-            Tile(rows, g.Kp, ap, lda, bp, acc);
+            if (wide) TileBw512(rows, g.Kp, a16, bp, acc);
+            else Tile(rows, g.Kp, ap, lda, bp, acc);
             epi.Apply(rows, cols, acc, m0, n0, rs);
         }
     }
@@ -724,7 +1052,7 @@ public static unsafe class GemmInt8
     }
 
     /// <summary>Which micro-tile computes the int32 accumulators (all produce identical integers).</summary>
-    internal enum TileKind { Auto, Amx, Vnni512, Vnni256, Avx2, Vector128, Scalar }
+    internal enum TileKind { Auto, Amx, Vnni512, Avx512Vnni, Vnni256, Bw512, Avx2, Vector128, Scalar }
 
     /// <summary>Test hook: forces a tile implementation on the current thread (must be supported by the CPU;
     /// single-threaded runs only, since the GEMM's worker threads do not see it).</summary>
@@ -732,7 +1060,9 @@ public static unsafe class GemmInt8
 
     private static readonly TileKind BestTile =
         AvxVnni.V512.IsSupported ? TileKind.Vnni512
+        : VnniInt8.IsSupported ? TileKind.Avx512Vnni
         : AvxVnni.IsSupported ? TileKind.Vnni256
+        : Simd512.IsSupported ? TileKind.Bw512
         : Avx2.IsSupported ? TileKind.Avx2
         : Sse2.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported ? TileKind.Vector128
         : TileKind.Scalar;
@@ -741,7 +1071,9 @@ public static unsafe class GemmInt8
     {
         TileKind.Amx => AmxInt8.IsSupported,
         TileKind.Vnni512 => AvxVnni.V512.IsSupported,
+        TileKind.Avx512Vnni => VnniInt8.IsSupported,
         TileKind.Vnni256 => AvxVnni.IsSupported,
+        TileKind.Bw512 => Simd512.IsSupported,
         TileKind.Avx2 => Avx2.IsSupported,
         TileKind.Vector128 => Sse2.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported,
         _ => true,
@@ -793,6 +1125,107 @@ public static unsafe class GemmInt8
             if (r0 + 3 < rows) { c30.Store(o0 + 48); c31.Store(o0 + 56); }
         }
     }
+
+    /// <summary>A rows [rows, kp] (u8) as zero-extended int16 rows of kp elements (vpmovzxbw).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void WidenRows(byte* a, int lda, int rows, int kp, short* dst)
+    {
+        for (int r = 0; r < rows; r++)
+        {
+            byte* s = a + (long)r * lda;
+            short* d = dst + (long)r * kp;
+            int k = 0;
+            for (; k <= kp - 32; k += 32) Avx512BW.ConvertToVector512Int16(Vector256.Load(s + k)).Store(d + k);
+            for (; k < kp; k++) d[k] = s[k];
+        }
+    }
+
+    /// <summary>
+    /// AVX-512BW tile for CPUs with AVX-512 but no VNNI class in .NET (Skylake-X / Cascade Lake: AvxVnni.V512 also
+    /// needs AVX-VNNI). Like <see cref="TileAvx2"/> it multiplies int16 values with vpmaddwd, so it is exact: the
+    /// weights of a 64-byte k-group are sign-extended into two registers (columns 0-7 and 8-15, lanes (column,
+    /// k-pair)), the row's four activations (pre-widened by <see cref="WidenRows"/>) are broadcast as one 64-bit
+    /// value, and the k-pair lanes are folded at the end. vpmaddubsw would need half the multiplies but saturates
+    /// (255 · -128 · 2 does not fit int16). Port note: XNNPACK uses the same scheme in its avx512skx qs8 GEMMs.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void TileBw512(int rows, int kp, short* a, sbyte* b, int* acc)
+    {
+        int kg = kp >> 2;
+        int last = rows - 1;
+        // Rows past the end alias the last row (results discarded by the epilogue).
+        short* a0 = a, a1 = a + (long)Math.Min(1, last) * kp, a2 = a + (long)Math.Min(2, last) * kp, a3 = a + (long)Math.Min(3, last) * kp;
+        if (rows == 1)
+        {
+            Vector512<int> l0 = default, h0 = default;
+            for (int q = 0; q < kg; q++, b += 64)
+            {
+                var wl = Avx512BW.ConvertToVector512Int16(Vector256.Load(b));
+                var wh = Avx512BW.ConvertToVector512Int16(Vector256.Load(b + 32));
+                var x = Vector512.Create(Unsafe.ReadUnaligned<long>(a0 + 4 * q)).AsInt16();
+                l0 += Avx512BW.MultiplyAddAdjacent(x, wl); h0 += Avx512BW.MultiplyAddAdjacent(x, wh);
+            }
+            FoldPairs512(l0, h0).Store(acc);
+            return;
+        }
+        if (rows <= 4)
+        {
+            Vector512<int> l0 = default, h0 = default, l1 = default, h1 = default, l2 = default, h2 = default, l3 = default, h3 = default;
+            for (int q = 0; q < kg; q++, b += 64)
+            {
+                var wl = Avx512BW.ConvertToVector512Int16(Vector256.Load(b));
+                var wh = Avx512BW.ConvertToVector512Int16(Vector256.Load(b + 32));
+                int o = 4 * q;
+                var x = Vector512.Create(Unsafe.ReadUnaligned<long>(a0 + o)).AsInt16();
+                l0 += Avx512BW.MultiplyAddAdjacent(x, wl); h0 += Avx512BW.MultiplyAddAdjacent(x, wh);
+                x = Vector512.Create(Unsafe.ReadUnaligned<long>(a1 + o)).AsInt16();
+                l1 += Avx512BW.MultiplyAddAdjacent(x, wl); h1 += Avx512BW.MultiplyAddAdjacent(x, wh);
+                x = Vector512.Create(Unsafe.ReadUnaligned<long>(a2 + o)).AsInt16();
+                l2 += Avx512BW.MultiplyAddAdjacent(x, wl); h2 += Avx512BW.MultiplyAddAdjacent(x, wh);
+                x = Vector512.Create(Unsafe.ReadUnaligned<long>(a3 + o)).AsInt16();
+                l3 += Avx512BW.MultiplyAddAdjacent(x, wl); h3 += Avx512BW.MultiplyAddAdjacent(x, wh);
+            }
+            FoldPairs512(l0, h0).Store(acc); FoldPairs512(l1, h1).Store(acc + 16);
+            FoldPairs512(l2, h2).Store(acc + 32); FoldPairs512(l3, h3).Store(acc + 48);
+            return;
+        }
+        short* a4 = a + 4L * kp, a5 = a + (long)Math.Min(5, last) * kp, a6 = a + (long)Math.Min(6, last) * kp, a7 = a + (long)Math.Min(7, last) * kp;
+        Vector512<int> c0 = default, d0 = default, c1 = default, d1 = default, c2 = default, d2 = default, c3 = default, d3 = default;
+        Vector512<int> c4 = default, d4 = default, c5 = default, d5 = default, c6 = default, d6 = default, c7 = default, d7 = default;
+        for (int q = 0; q < kg; q++, b += 64)
+        {
+            var wl = Avx512BW.ConvertToVector512Int16(Vector256.Load(b));
+            var wh = Avx512BW.ConvertToVector512Int16(Vector256.Load(b + 32));
+            int o = 4 * q;
+            var x = Vector512.Create(Unsafe.ReadUnaligned<long>(a0 + o)).AsInt16();
+            c0 += Avx512BW.MultiplyAddAdjacent(x, wl); d0 += Avx512BW.MultiplyAddAdjacent(x, wh);
+            x = Vector512.Create(Unsafe.ReadUnaligned<long>(a1 + o)).AsInt16();
+            c1 += Avx512BW.MultiplyAddAdjacent(x, wl); d1 += Avx512BW.MultiplyAddAdjacent(x, wh);
+            x = Vector512.Create(Unsafe.ReadUnaligned<long>(a2 + o)).AsInt16();
+            c2 += Avx512BW.MultiplyAddAdjacent(x, wl); d2 += Avx512BW.MultiplyAddAdjacent(x, wh);
+            x = Vector512.Create(Unsafe.ReadUnaligned<long>(a3 + o)).AsInt16();
+            c3 += Avx512BW.MultiplyAddAdjacent(x, wl); d3 += Avx512BW.MultiplyAddAdjacent(x, wh);
+            x = Vector512.Create(Unsafe.ReadUnaligned<long>(a4 + o)).AsInt16();
+            c4 += Avx512BW.MultiplyAddAdjacent(x, wl); d4 += Avx512BW.MultiplyAddAdjacent(x, wh);
+            x = Vector512.Create(Unsafe.ReadUnaligned<long>(a5 + o)).AsInt16();
+            c5 += Avx512BW.MultiplyAddAdjacent(x, wl); d5 += Avx512BW.MultiplyAddAdjacent(x, wh);
+            x = Vector512.Create(Unsafe.ReadUnaligned<long>(a6 + o)).AsInt16();
+            c6 += Avx512BW.MultiplyAddAdjacent(x, wl); d6 += Avx512BW.MultiplyAddAdjacent(x, wh);
+            x = Vector512.Create(Unsafe.ReadUnaligned<long>(a7 + o)).AsInt16();
+            c7 += Avx512BW.MultiplyAddAdjacent(x, wl); d7 += Avx512BW.MultiplyAddAdjacent(x, wh);
+        }
+        FoldPairs512(c0, d0).Store(acc); FoldPairs512(c1, d1).Store(acc + 16);
+        FoldPairs512(c2, d2).Store(acc + 32); FoldPairs512(c3, d3).Store(acc + 48);
+        FoldPairs512(c4, d4).Store(acc + 64); FoldPairs512(c5, d5).Store(acc + 80);
+        FoldPairs512(c6, d6).Store(acc + 96); FoldPairs512(c7, d7).Store(acc + 112);
+    }
+
+    /// <summary>Lanes (column, k-pair) of columns 0-7 (<paramref name="lo"/>) and 8-15 (<paramref name="hi"/>) to 16
+    /// column sums.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<int> FoldPairs512(Vector512<int> lo, Vector512<int> hi) =>
+        Avx512F.PermuteVar16x32x2(lo, Vector512.Create(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30), hi)
+        + Avx512F.PermuteVar16x32x2(lo, Vector512.Create(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31), hi);
 
     /// <summary>
     /// AVX2 tile without VNNI: each 16-byte quarter of a k-group (4 columns x 4 k) is sign-extended to int16 and
@@ -1078,7 +1511,7 @@ public static unsafe class GemmInt8
             sbyte* s = src + (long)r * ldSrc;
             byte* d = dst + (long)r * kp;
             int i = 0;
-            if (Vector512.IsHardwareAccelerated)
+            if (Simd512.IsSupported)
             {
                 var bias = Vector512.Create(xor);
                 for (; i <= k - 64; i += 64) (Vector512.Load((byte*)s + i) ^ bias).Store(d + i);

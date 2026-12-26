@@ -12,10 +12,18 @@ public static unsafe class FullyConnectedKernel
     private sealed class OpData : IDisposable
     {
         public readonly PackedMatrix Packed = new();
+        /// <summary>Exact mode, float: scratch of <see cref="EigenGemm"/>.</summary>
+        public readonly EigenGemm.Workspace EigenScratch = new();
         public bool PackedIsConstant;
+        /// <summary>The runtime weights are quasi-static (<see cref="TfLiteTensor.QuasiStatic"/>) and packed.</summary>
+        public bool QuasiPacked;
         public nint PackedSource;
         public QuantGemmData? Quant;
         public HybridGemmData? Hybrid;
+        /// <summary>XNNPACK's dynamically quantized path (FullyConnectedQd8), the default for hybrid nodes.</summary>
+        public FullyConnectedQd8.Data? Qd8;
+        /// <summary>XNNPACK's blockwise int4 path (FullyConnectedQb4w), the default for blockwise int4 filters.</summary>
+        public FullyConnectedQb4w.Data? Qb4w;
         public bool Int16, Int16Acc32;
         public int ActMin, ActMax;
         public FullyConnected4Bit.Data? Op4Bit;
@@ -31,8 +39,11 @@ public static unsafe class FullyConnectedKernel
         public void Dispose()
         {
             Packed.Dispose();
+            EigenScratch.Dispose();
             Quant?.Dispose();
             Hybrid?.Dispose();
+            Qd8?.Dispose();
+            Qb4w?.Dispose();
             Op4Bit?.Dispose();
             Blockwise?.Dispose();
             Sparse?.Dispose();
@@ -63,6 +74,18 @@ public static unsafe class FullyConnectedKernel
         var output = GetOutput(context, node, 0);
 
         long inputSize = input.NumElements;
+        if (FullyConnectedQb4w.Applies(context, p, input, filter, bias, output, out int qbBlockSize, out var qbScale))
+        {
+            data.Op4Bit?.Dispose();
+            data.Op4Bit = null;
+            data.Blockwise?.Dispose();
+            data.Blockwise = null;
+            data.Qb4w ??= new FullyConnectedQb4w.Data();
+            FullyConnectedQb4w.Prepare(filter, qbBlockSize, qbScale!, data.Qb4w, FullyConnectedQb4w.Selected);
+            return context.ResizeTensor(output, OutputShape(p, input, filter, (int)(inputSize / filter.Dims[1])));
+        }
+        data.Qb4w?.Dispose();
+        data.Qb4w = null;
         data.Op4Bit = null;
         data.Blockwise = null;
         data.Sparse?.Dispose();
@@ -160,6 +183,17 @@ public static unsafe class FullyConnectedKernel
             SparseFullyConnected.Prepare(context, p, input, filter, bias, output, numUnits, data.Sparse);
             return context.ResizeTensor(output, OutputShape(p, input, filter, batchSize));
         }
+        data.Qd8?.Dispose();
+        data.Qd8 = null;
+        if (isHybrid && FullyConnectedQd8.Applies(context, input, filter))
+        {
+            if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Float32);
+            output.Type = TfLiteType.Float32;
+            var int8Filter = PackedInt.IsPacked(filter.Type) ? UnpackedFilter(filter, data) : filter;
+            data.Qd8 = new FullyConnectedQd8.Data { KeepNaN = FullyConnectedQd8.KeepsNaN(filter.Type) };
+            FullyConnectedQd8.Prepare(int8Filter, data.Qd8);
+            return context.ResizeTensor(output, OutputShape(p, input, filter, batchSize));
+        }
         bool use4Bit = isHybrid && FullyConnected4Bit.Applies(input, filter, batchSize, numUnits);
         if (filter.Quantization.Type == TfLiteQuantizationType.BlockwiseQuantization)
         {
@@ -217,9 +251,10 @@ public static unsafe class FullyConnectedKernel
         if (input.Type != TfLiteType.Float32 || hybrid) { }
         else if (IsConstantTensor(filter))
         {
-            if (!data.PackedIsConstant || data.PackedSource != (nint)filter.Data)
+            var xnn = context.CpuBackendContext.ExactRequantization ? XnnGemmKind.None : XnnGemmKind.FullyConnected;
+            if (!data.PackedIsConstant || data.PackedSource != (nint)filter.Data || data.Packed.Xnn != xnn)
             {
-                data.Packed.PackRowMajorNK((float*)filter.Data, numUnits, filter.Dims[1], filter.Dims[1]);
+                data.Packed.PackRowMajorNK((float*)filter.Data, numUnits, filter.Dims[1], filter.Dims[1], xnn);
                 data.PackedIsConstant = true;
                 data.PackedSource = (nint)filter.Data;
             }
@@ -227,6 +262,7 @@ public static unsafe class FullyConnectedKernel
         else
         {
             data.PackedIsConstant = false;
+            data.QuasiPacked = false;
             data.Packed.EnsureCapacity(numUnits, filter.Dims[1]);
         }
 
@@ -327,6 +363,11 @@ public static unsafe class FullyConnectedKernel
         var bias = node.Inputs.Length == 3 ? GetOptionalInputTensor(context, node, 2) : null;
         var output = GetOutput(context, node, 0);
         if (output.NumElements == 0) return TfLiteStatus.Ok;
+        if (data.Qb4w != null)
+        {
+            FullyConnectedQb4w.Eval(context, p, input, bias, output, data.Qb4w, node);
+            return TfLiteStatus.Ok;
+        }
         if (data.Blockwise != null)
         {
             BlockwiseFullyConnected.Eval(context, p, input, filter, bias, output, data.Blockwise);
@@ -365,6 +406,11 @@ public static unsafe class FullyConnectedKernel
             for (int i = 0; i < o.Length; i++) o[i] = bias != null ? ((float*)bias.Data)[i % units] : 0f;
             return TfLiteStatus.Ok;
         }
+        if (data.Qd8 != null)
+        {
+            FullyConnectedQd8.Eval(context, p, input, bias, output, data.Qd8, node);
+            return TfLiteStatus.Ok;
+        }
         if (data.Hybrid != null && filter.Type != TfLiteType.Float32 && input.Type == TfLiteType.Float32)
         {
             HybridFullyConnected.Eval(context, p, input, filter, bias, output, data.Hybrid);
@@ -383,29 +429,40 @@ public static unsafe class FullyConnectedKernel
         int k = filter.Dims[1];
         int n = filter.Dims[0];
         int m = (int)(input.NumElements / k);
-        CalculateActivationRange(p.Activation, out float min, out float max);
-        if (!data.PackedIsConstant && m <= 4 && (long)n * k < (1L << 20))
+        float min, max;
+        if (context.CpuBackendContext.ExactRequantization) CalculateActivationRange(p.Activation, out min, out max);
+        else XnnActivationRange(node, p.Activation, out min, out max);
+        if (context.CpuBackendContext.ExactRequantization)
         {
-            // Port note: runtime weights with a few input rows (e.g. weights from a DEQUANTIZE of fp16 constants)
-            // are multiplied directly instead of being repacked for the GEMM on every invoke.
-            float* w = (float*)filter.Data, x = (float*)input.Data, o = (float*)output.Data;
+            // optimized_ops::FullyConnected: cpu_backend_gemm, which x86 builds run on Eigen, then BiasAndClamp (or the
+            // clamp alone).
+            float* o = (float*)output.Data;
             float* bp = bias != null ? (float*)bias.Data : null;
-            for (int i = 0; i < m; i++)
+            EigenGemm.Run((float*)filter.Data, (float*)input.Data, o, n, k, m, data.EigenScratch, IsConstantTensor(filter), context.CpuBackendContext,
+                bp, min, max);
+            long total = (long)m * n;
+            if (bp == null)
             {
-                var xr = new ReadOnlySpan<float>(x + (long)i * k, k);
-                for (int j = 0; j < n; j++)
-                {
-                    float v = System.Numerics.Tensors.TensorPrimitives.Dot(new ReadOnlySpan<float>(w + (long)j * k, k), xr);
-                    if (bp != null) v += bp[j];
-                    o[(long)i * n + j] = ActivationFunctionWithMinMax(v, min, max);
-                }
+                for (long i = 0; i < total; i++) o[i] = MathF.Max(MathF.Min(o[i], max), min);
             }
             return TfLiteStatus.Ok;
         }
         if (!data.PackedIsConstant)
-            data.Packed.PackRowMajorNK((float*)filter.Data, n, k, k);
+        {
+            // Runtime weights run XNNPACK's dynamic FULLY_CONNECTED, which packs them on every run, except the outputs
+            // of a DEQUANTIZE / DENSIFY of constants, which the delegate unpacks once and packs as static weights.
+            if (!filter.QuasiStatic || !data.QuasiPacked || data.PackedSource != (nint)filter.Data)
+            {
+                data.Packed.PackRowMajorNK((float*)filter.Data, n, k, k, XnnGemmKind.FullyConnected);
+                data.QuasiPacked = filter.QuasiStatic;
+                data.PackedSource = (nint)filter.Data;
+            }
+        }
+        // Port note: outside exact mode the FMA chains start at the bias like XNNPACK's f32 GEMM (upstream's default CPU
+        // path); exact mode adds the bias after the chain like the builtin kernels.
         Gemm.Run(m, n, k, (float*)input.Data, k, data.Packed, (float*)output.Data, n,
-            bias != null ? (float*)bias.Data : null, min, max, context.CpuBackendContext);
+            bias != null ? (float*)bias.Data : null, min, max, context.CpuBackendContext,
+            biasFirst: !context.CpuBackendContext.ExactRequantization);
         return TfLiteStatus.Ok;
     }
 }

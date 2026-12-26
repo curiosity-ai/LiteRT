@@ -237,6 +237,8 @@ public sealed unsafe class InterpreterBuilder
     private void ParseNodes(Schema.Tflite.SubGraph sg, Subgraph subgraph)
     {
         var ops = sg.Operators;
+        var squareOf = new Dictionary<int, int>();
+        var squaredDiffs = SquaredDifferenceSources(sg, subgraph);
         for (int i = 0; i < ops.Length; i++)
         {
             var op = ops[i];
@@ -269,9 +271,70 @@ public sealed unsafe class InterpreterBuilder
                     _errorReporter.Report($"Found builtin operator {reg.BuiltinCode} with custom options.");
                 builtinData = BuiltinOptionsParser.Parse(reg.BuiltinCode, op);
             }
-            subgraph.AddNodeWithParameters(op.Inputs.ToArray(), op.Outputs.ToArray(), op.Intermediates.ToArray(),
+            int[] inputs = op.Inputs.ToArray(), outputs = op.Outputs.ToArray();
+            inputs = LinkSquaredReduceInput(subgraph, reg.BuiltinCode, builtinData, inputs, outputs, squareOf);
+            if (reg.BuiltinCode is BuiltinOperator.Mean or BuiltinOperator.Sum && inputs.Length == 2 && inputs[0] >= 0
+                && squaredDiffs.TryGetValue(inputs[0], out var sd))
+                inputs = [inputs[0], inputs[1], sd.X, sd.Mu];
+            subgraph.AddNodeWithParameters(inputs, outputs, op.Intermediates.ToArray(),
                 initData, hasInit, builtinData, reg);
         }
+    }
+
+    /// <summary>
+    /// Port note: upstream's default CPU path (XNNPACK) rewrites mul(x, x) to sqr(x) and reduce_mean / reduce_sum of it
+    /// to reduce_mean_squared / reduce_sum_squared(x) (subgraph.c), which sums fma(x, x, acc). To reproduce that the
+    /// port gives a float MEAN / SUM whose input is the output of MUL(x, x) (no fused activation) x as a third input,
+    /// so the planner keeps x alive; the reduce kernel uses it outside exact mode.
+    /// </summary>
+    /// <summary>
+    /// XNNPACK's optimize_common_subgraphs_reduce_sqrdiff_to_square: reduce_mean / reduce_sum(squared_difference(x, mu))
+    /// becomes reduce_*_squared(sub(x, mu)) when the graph already computes sub(x, mu) and the squared difference has no
+    /// other consumer. Maps each such SQUARED_DIFFERENCE output to its (x, mu).
+    /// Port note: the SUB may run after the reduction (the converter emits it there); the port's reduction recomputes
+    /// x − mu itself (the same rounded difference), so it gets x and mu as its third and fourth inputs.
+    /// </summary>
+    private Dictionary<int, (int X, int Mu)> SquaredDifferenceSources(Schema.Tflite.SubGraph sg, Subgraph subgraph)
+    {
+        var result = new Dictionary<int, (int, int)>();
+        var ops = sg.Operators;
+        var subs = new Dictionary<(int, int), (int Position, int Output)>();
+        var consumers = new Dictionary<int, int>();
+        for (int i = 0; i < ops.Length; i++)
+        {
+            var op = ops[i];
+            foreach (int t in op.Inputs.ToArray()) if (t >= 0) consumers[t] = consumers.GetValueOrDefault(t) + 1;
+            var reg = (int)op.OpcodeIndex < _opIndexToRegistration.Count ? _opIndexToRegistration[(int)op.OpcodeIndex] : null;
+            if (reg?.BuiltinCode != BuiltinOperator.Sub || op.Inputs.Length != 2 || op.Outputs.Length != 1) continue;
+            if (BuiltinOptionsParser.Parse(BuiltinOperator.Sub, op) is not TfLiteSubParams { Activation: TfLiteFusedActivation.None }) continue;
+            int a = op.Inputs[0], b = op.Inputs[1], o = op.Outputs[0];
+            if (a < 0 || b < 0 || subgraph.Tensor(o).Type != TfLiteType.Float32) continue;
+            subs.TryAdd((a, b), (i, o));
+        }
+        var graphOutputs = new HashSet<int>(sg.Outputs.ToArray());
+        for (int i = 0; i < ops.Length; i++)
+        {
+            var op = ops[i];
+            var reg = (int)op.OpcodeIndex < _opIndexToRegistration.Count ? _opIndexToRegistration[(int)op.OpcodeIndex] : null;
+            if (reg?.BuiltinCode != BuiltinOperator.SquaredDifference || op.Inputs.Length != 2 || op.Outputs.Length != 1) continue;
+            int o = op.Outputs[0];
+            if (subgraph.Tensor(o).Type != TfLiteType.Float32 || consumers.GetValueOrDefault(o) != 1 || graphOutputs.Contains(o)) continue;
+            if (subs.ContainsKey((op.Inputs[0], op.Inputs[1]))) result[o] = (op.Inputs[0], op.Inputs[1]);
+        }
+        return result;
+    }
+
+    private static int[] LinkSquaredReduceInput(Subgraph subgraph, BuiltinOperator code, object? builtinData, int[] inputs,
+        int[] outputs, Dictionary<int, int> squareOf)
+    {
+        if (code == BuiltinOperator.Mul && inputs.Length == 2 && inputs[0] == inputs[1] && inputs[0] >= 0 && outputs.Length == 1
+            && builtinData is TfLiteMulParams { Activation: TfLiteFusedActivation.None }
+            && subgraph.Tensor(inputs[0]).Type == TfLiteType.Float32)
+            squareOf[outputs[0]] = inputs[0];
+        else if (code is BuiltinOperator.Mean or BuiltinOperator.Sum && inputs.Length == 2 && inputs[0] >= 0
+            && squareOf.TryGetValue(inputs[0], out int x) && subgraph.Tensor(inputs[0]).Type == TfLiteType.Float32)
+            return [inputs[0], inputs[1], x];
+        return inputs;
     }
 
     /// <summary>Port of <c>InterpreterBuilder::operator()</c>.</summary>
@@ -298,24 +361,16 @@ public sealed unsafe class InterpreterBuilder
         var interpreter = new Interpreter(_errorReporter);
         try
         {
+            int numAddSpecializations = 0;
+            if (_specializations != null)
+                foreach (var spec in _specializations)
+                    if (spec.SignatureKey.Length > 0) numAddSpecializations++;
             interpreter.SetNumThreads(_numThreads);
-            interpreter.AddSubgraphs(subgraphs.Length);
-            for (int si = 0; si < subgraphs.Length; si++)
-            {
-                var sg = subgraphs[si];
-                var modified = interpreter.Subgraph(si);
-                modified.Name = sg.Name ?? "";
-                modified.AddTensors(sg.Tensors.Length, out _);
-                ParseTensors(sg, modified);
-                modified.SetInputs(sg.Inputs.ToArray());
-                modified.SetOutputs(sg.Outputs.ToArray());
-                ParseNodes(sg, modified);
-                var variables = new List<int>();
-                for (int ti = 0; ti < modified.Tensors.Count; ti++)
-                    if (modified.Tensor(ti).IsVariable) variables.Add(ti);
-                modified.SetVariables(variables);
-            }
-            interpreter.SetSignatureDefs(ParseSignatureDefs(model));
+            interpreter.AddSubgraphs(subgraphs.Length + numAddSpecializations);
+            for (int si = 0; si < subgraphs.Length; si++) BuildSubgraph(subgraphs[si], interpreter.Subgraph(si));
+            var signatureDefs = ParseSignatureDefs(model);
+            if (_specializations != null) ApplySubgraphSpecializations(interpreter, signatureDefs, subgraphs.Length, _specializations);
+            interpreter.SetSignatureDefs(signatureDefs);
             interpreter.Model = _model;
             // InterpreterBuilder::ApplyDelegates (user delegates added with AddDelegate, in order).
             foreach (var d in _delegates)
@@ -334,6 +389,220 @@ public sealed unsafe class InterpreterBuilder
             throw;
         }
         return interpreter;
+    }
+
+    /// <summary>Port of <c>BuildSubgraph</c>: parses the flatbuffer subgraph into <paramref name="modified"/> (tensors,
+    /// inputs / outputs, nodes, variables, name).</summary>
+    private void BuildSubgraph(Schema.Tflite.SubGraph sg, Subgraph modified)
+    {
+        modified.Name = sg.Name ?? "";
+        modified.AddTensors(sg.Tensors.Length, out _);
+        ParseTensors(sg, modified);
+        modified.SetInputs(sg.Inputs.ToArray());
+        modified.SetOutputs(sg.Outputs.ToArray());
+        ParseNodes(sg, modified);
+        var variables = new List<int>();
+        for (int ti = 0; ti < modified.Tensors.Count; ti++)
+            if (modified.Tensor(ti).IsVariable) variables.Add(ti);
+        modified.SetVariables(variables);
+    }
+
+    /// <summary>
+    /// Port of <c>InterpreterBuilder::SubgraphSpecialization</c>: an instance of a flatbuffer subgraph with other shapes.
+    /// Add mode (a <see cref="SignatureKey"/>): a new subgraph parsed from the source, exposed as a new SignatureDef with
+    /// the names of <see cref="SourceSignatureKey"/> (or of the source subgraph's signature, else placeholder names).
+    /// Replace mode (no key): the source subgraph itself.
+    /// </summary>
+    public sealed class SubgraphSpecialization
+    {
+        /// <summary>Index of the flatbuffer subgraph to specialize.</summary>
+        public int SourceSubgraphIndex;
+        /// <summary>Add mode: key of the new SignatureDef. Empty selects Replace mode.</summary>
+        public string SignatureKey = "";
+        /// <summary>Add mode: SignatureDef whose input / output names the new SignatureDef mirrors. Optional.</summary>
+        public string SourceSignatureKey = "";
+        /// <summary>(position in the subgraph's inputs, new dims). Inputs that are not listed keep their shape.</summary>
+        public List<(int Position, int[] Dims)> InputDims = [];
+        /// <summary>(tensor index, new dims) for other tensors, set without running Prepare. A constant may only be
+        /// listed together with an entry in <see cref="ConstantOverrides"/> (or with its own dims).</summary>
+        public List<(int TensorIndex, int[] Dims)> TensorDims = [];
+        /// <summary>(tensor index, new contents) for dense constants; copied into memory owned by the subgraph.</summary>
+        public List<(int TensorIndex, byte[] Bytes)> ConstantOverrides = [];
+    }
+
+    private List<SubgraphSpecialization>? _specializations;
+
+    /// <summary>Port of <c>SetSubgraphSpecializations</c>: the specializations to apply when the interpreter is built
+    /// (replaces earlier ones; an empty list clears them).</summary>
+    public InterpreterBuilder SetSubgraphSpecializations(IEnumerable<SubgraphSpecialization> specializations)
+    {
+        var list = specializations.ToList();
+        _specializations = list.Count == 0 ? null : list;
+        return this;
+    }
+
+    private TfLiteException SpecializationError(string message)
+    {
+        _errorReporter.Report(message);
+        return new TfLiteException(message);
+    }
+
+    /// <summary>Port of <c>ApplySubgraphSpecializations</c>.</summary>
+    private void ApplySubgraphSpecializations(Interpreter interpreter, List<SignatureDef> signatureDefs, int numModelSubgraphs,
+        List<SubgraphSpecialization> specializations)
+    {
+        var subgraphs = _model.Model.Subgraphs;
+        int nextSubgraphIndex = numModelSubgraphs;
+
+        // Keys must not collide with each other or with the model's own signatures.
+        for (int i = 0; i < specializations.Count; i++)
+        {
+            string key = specializations[i].SignatureKey;
+            if (key.Length == 0) continue;
+            foreach (var existing in signatureDefs)
+                if (existing.SignatureKey == key)
+                    throw SpecializationError($"Subgraph specialization key '{key}' collides with an existing signature.");
+            for (int j = 0; j < i; j++)
+                if (specializations[j].SignatureKey == key)
+                    throw SpecializationError($"Subgraph specialization key '{key}' is used more than once.");
+        }
+
+        foreach (var spec in specializations)
+        {
+            int sourceIndex = spec.SourceSubgraphIndex;
+            if (sourceIndex < 0 || sourceIndex >= numModelSubgraphs)
+                throw SpecializationError($"Subgraph specialization source index {sourceIndex} is out of range [0, {numModelSubgraphs}).");
+            bool isAdd = spec.SignatureKey.Length > 0;
+            Subgraph target;
+            int targetIndex = sourceIndex;
+            if (isAdd)
+            {
+                targetIndex = nextSubgraphIndex++;
+                target = interpreter.Subgraph(targetIndex);
+                BuildSubgraph(subgraphs[sourceIndex], target);
+            }
+            else
+            {
+                target = interpreter.Subgraph(sourceIndex);
+            }
+            int numTensors = target.Tensors.Count;
+
+            // Constant contents first: an entry may also change the tensor's dims (taken from TensorDims), which
+            // resizing a read-only tensor cannot do.
+            foreach (var (tensorIndex, bytes) in spec.ConstantOverrides)
+            {
+                if (tensorIndex < 0 || tensorIndex >= numTensors)
+                    throw SpecializationError($"Subgraph specialization tensor index {tensorIndex} is out of range for subgraph {sourceIndex}.");
+                var tensor = target.Tensor(tensorIndex);
+                // A constant stored in an external buffer has no data yet and is not read-only at this point; it is only
+                // known by its external buffer id.
+                bool isExternalConstant = target.ExternalTensorBufferIds.ContainsKey(tensorIndex);
+                if ((tensor.AllocationType != TfLiteAllocationType.MmapRo && !isExternalConstant) || tensor.IsVariable
+                    || tensor.Sparsity != null || tensor.Type is TfLiteType.String or TfLiteType.Resource or TfLiteType.Variant)
+                    throw SpecializationError($"Subgraph specialization cannot override tensor {tensorIndex} of subgraph {sourceIndex}: not a dense constant.");
+                int[] dims = (int[])tensor.Dims.Clone();
+                foreach (var (dimsIndex, newDims) in spec.TensorDims)
+                    if (dimsIndex == tensorIndex) dims = (int[])newDims.Clone();
+                // The copy is owned by the subgraph (the tensor's allocation owner keeps it alive); 16 bytes of padding
+                // like SetTensorParametersReadOnly's aligned copies.
+                const int ExtraAllocationBytes = 16;
+                var buffer = GC.AllocateArray<byte>(bytes.Length + ExtraAllocationBytes, pinned: true);
+                bytes.CopyTo(buffer, 0);
+                try
+                {
+                    fixed (byte* data = buffer)
+                        target.SetTensorParametersReadOnly(tensorIndex, tensor.Type, tensor.Name, dims, tensor.Quantization, data,
+                            bytes.Length, buffer);
+                }
+                catch (TfLiteException)
+                {
+                    throw SpecializationError($"Subgraph specialization failed to override constant tensor {tensorIndex} of subgraph {sourceIndex}.");
+                }
+                // SetTensorParametersReadOnly keeps the previous size when the type and dims are unchanged in upstream;
+                // the contents' size is the tensor's size.
+                tensor.Bytes = bytes.Length;
+                // The tensor no longer aliases the model buffer: its contents must not be loaded from the external
+                // buffer later.
+                target.ExternalTensorBufferIds.Remove(tensorIndex);
+            }
+
+            foreach (var (tensorIndex, dims) in spec.TensorDims)
+            {
+                if (tensorIndex < 0 || tensorIndex >= numTensors)
+                    throw SpecializationError($"Subgraph specialization tensor index {tensorIndex} is out of range for subgraph {sourceIndex}.");
+                var tensor = target.Tensor(tensorIndex);
+                // A constant whose contents were not overridden above, including one that is still to be loaded from an
+                // external buffer of a fixed size.
+                if (tensor.AllocationType == TfLiteAllocationType.MmapRo || target.ExternalTensorBufferIds.ContainsKey(tensorIndex))
+                {
+                    if (!tensor.Dims.AsSpan().SequenceEqual(dims))
+                        throw SpecializationError($"Subgraph specialization cannot reshape constant tensor {tensorIndex} of subgraph {sourceIndex} without new contents.");
+                    continue;
+                }
+                // ResizeInputTensor only records the new dims of this one tensor; it does not propagate them.
+                if (target.ResizeInputTensor(tensorIndex, dims) != TfLiteStatus.Ok)
+                    throw SpecializationError($"Subgraph specialization failed to resize tensor {tensorIndex} of subgraph {sourceIndex}.");
+            }
+
+            var inputTensors = target.Inputs;
+            foreach (var (inputPosition, dims) in spec.InputDims)
+            {
+                if (inputPosition < 0 || inputPosition >= inputTensors.Count)
+                    throw SpecializationError($"Subgraph specialization input position {inputPosition} is out of range for subgraph {sourceIndex} with {inputTensors.Count} inputs.");
+                if (target.ResizeInputTensor(inputTensors[inputPosition], dims) != TfLiteStatus.Ok)
+                    throw SpecializationError($"Subgraph specialization failed to resize input {inputPosition} of subgraph {sourceIndex}.");
+            }
+
+            if (!isAdd) continue;
+
+            // Mirror the source signature's aliases. Tensor indices are identical in the clone because it was parsed
+            // from the same flatbuffer subgraph.
+            var newDef = new SignatureDef { SignatureKey = spec.SignatureKey, SubgraphIndex = targetIndex };
+            SignatureDef? sourceDef = null;
+            foreach (var existing in signatureDefs)
+            {
+                if (spec.SourceSignatureKey.Length > 0)
+                {
+                    if (existing.SignatureKey == spec.SourceSignatureKey)
+                    {
+                        sourceDef = existing;
+                        break;
+                    }
+                }
+                else if (existing.SubgraphIndex == sourceIndex)
+                {
+                    sourceDef = existing;
+                    break;
+                }
+            }
+            if (spec.SourceSignatureKey.Length > 0 && sourceDef == null)
+                throw SpecializationError($"Subgraph specialization source signature '{spec.SourceSignatureKey}' not found.");
+            if (sourceDef != null)
+            {
+                if (sourceDef.SubgraphIndex != sourceIndex)
+                    throw SpecializationError($"Subgraph specialization source signature '{sourceDef.SignatureKey}' does not refer to subgraph {sourceIndex}.");
+                newDef.Inputs = [.. sourceDef.Inputs];
+                newDef.Outputs = [.. sourceDef.Outputs];
+            }
+            else
+            {
+                // No SignatureDef to mirror: name the aliases like Interpreter::CreatePlaceholderSignatureDef does (the
+                // tensor's name, else input<i> / output<i>); optional (-1) entries have no tensor.
+                static void AddAliases(Subgraph target, IReadOnlyList<int> indices, string prefix, List<(string, int)> aliases)
+                {
+                    for (int i = 0; i < indices.Count; i++)
+                    {
+                        int tensorIndex = indices[i];
+                        if (tensorIndex < 0 || tensorIndex >= target.Tensors.Count) continue;
+                        string? name = target.Tensor(tensorIndex).Name;
+                        aliases.Add((string.IsNullOrEmpty(name) ? prefix + i : name, tensorIndex));
+                    }
+                }
+                AddAliases(target, target.Inputs, "input", newDef.Inputs);
+                AddAliases(target, target.Outputs, "output", newDef.Outputs);
+            }
+            signatureDefs.Add(newDef);
+        }
     }
 
     private static List<SignatureDef> ParseSignatureDefs(Model model)

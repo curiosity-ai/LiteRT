@@ -60,7 +60,144 @@ internal sealed unsafe class NativeScratch : IDisposable
 // ------------------------------------------------------------------- QUANTIZE / DEQUANTIZE
 public static unsafe class QuantizeKernel
 {
-    private sealed class OpData { public int Multiplier, Shift; }
+    private sealed class OpData
+    {
+        public int Multiplier, Shift;
+        /// <summary>Default mode, int8 -> int8 / uint8 -> uint8 the XNNPACK delegate takes: qs8 / qu8 vcvt parameters.</summary>
+        public bool Xnn;
+        public int XnnMultiplier, XnnShift, XnnBias;
+        /// <summary>Float input, per-tensor int8 / uint8 output, default mode: XNNPACK's convert (<see cref="XnnConvert"/>).</summary>
+        public bool XnnF32;
+        /// <summary>Float16 input (widened by HalfDispatch), per-tensor int8 / uint8 output, default mode: XNNPACK's
+        /// f16 -> qs8 / qu8 convert (<see cref="XnnConvert.QuantizeHalf"/>).</summary>
+        public bool XnnF16;
+        /// <summary>Default mode, other int8 / uint8 -> int8 / uint8 requantizations: optimized_ops::Requantize, whose
+        /// NEON loop (NEON_2_SSE on x86) does the first size / 16 · 16 values.</summary>
+        public bool Neon;
+    }
+
+    /// <summary>
+    /// The XNNPACK delegate's conditions for a requantizing QUANTIZE (VisitUnaryNode): int8 -> int8 or uint8 -> uint8,
+    /// per-tensor quantization on both sides (CheckTensorFloatOrQUInt8Type), and input_scale / output_scale (in float)
+    /// within [2^-8, 2^7]; it becomes xnn_unary_convert, the qs8 / qu8 vcvt micro-kernel.
+    /// </summary>
+    internal static bool XnnTakesRequantize(TfLiteTensor input, TfLiteTensor output)
+    {
+        if (input.Type != output.Type || input.Type is not (TfLiteType.Int8 or TfLiteType.UInt8)) return false;
+        if (input.Quantization.Affine is not { Scale.Length: 1, QuantizedDimension: 0 } ia ||
+            output.Quantization.Affine is not { Scale.Length: 1, QuantizedDimension: 0 } oa) return false;
+        if (input.Type == TfLiteType.UInt8 && (ia.ZeroPoint.Length != 1 || oa.ZeroPoint.Length != 1)) return false;
+        float ratio = input.Params.Scale / output.Params.Scale;
+        return ratio >= 1.0f / 256.0f && ratio <= 128.0f;
+    }
+
+    /// <summary>
+    /// xnn_init_qs8_cvt_scalar_params / xnn_init_qu8_cvt_scalar_params: a 16-bit multiplier with up to 7 bits of
+    /// pre-shift for s_in / s_out; the micro-kernels compute <c>asr(bias + x · (multiplier &lt;&lt; shift), 15)</c>
+    /// with <c>bias = (zp_out &lt;&lt; 15) − (multiplier &lt;&lt; shift) · zp_in + 0x4000</c>, clamped to the type.
+    /// </summary>
+    internal static void XnnCvtParams(float ratio, int inputZeroPoint, int outputZeroPoint, out int multiplier16, out int shift,
+        out int bias)
+    {
+        uint bits = BitConverter.SingleToUInt32Bits(ratio);
+        int exponent = (int)(bits >> 23) - 127;
+        shift = Math.Min(Math.Max(exponent + 1, 0), 7);
+        int m = (int)MathF.Round(BitConverter.UInt32BitsToSingle(bits + ((uint)(15 - shift) << 23)), MidpointRounding.ToEven);
+        if (m == 32768)
+        {
+            if (shift < 7) { m = 16384; shift++; }
+            else m = 32767;
+        }
+        multiplier16 = m;
+        bias = unchecked((int)((uint)outputZeroPoint << 15) - (m << shift) * inputZeroPoint + 0x4000);
+    }
+
+    /// <summary>
+    /// The qs8 / qu8 vcvt micro-kernel: out = clamp(asr(bias + x · (multiplier &lt;&lt; shift), 15)). The SIMD loops are
+    /// the AVX2 kernel's int16 form, the same integers: ((zp_in − x) &lt;&lt; shift) times −multiplier with vpmulhrsw
+    /// ((p + 2^14) &gt;&gt; 15; |zp_in − x| · 2^shift &lt; 2^15), plus zp_out (saturating), narrowed with saturation.
+    /// </summary>
+    internal static void XnnRequantize(CpuBackendContext ctx, TfLiteTensor input, TfLiteTensor output, long count, int multiplier16,
+        int shift, int bias)
+    {
+        var task = new XnnRequantizeTask
+        {
+            X = input.Data, Y = output.Data, Signed = input.Type == TfLiteType.Int8, Multiplier16 = multiplier16, Shift = shift,
+            Bias = bias, ZpIn = (short)input.Params.ZeroPoint, ZpOut = (short)output.Params.ZeroPoint,
+        };
+        // Chunks of 64 elements, at least 16 KiB per task.
+        long chunks = (count + 63) / 64;
+        int tasks = (int)Math.Min(ctx.EffectiveNumThreads, Math.Max(1, count / 16384));
+        if (tasks <= 1) XnnRequantizeRange(in task, 0, count);
+        else
+        {
+            task.Count = count;
+            ctx.ExecuteRanges(tasks, chunks, ref task);
+        }
+    }
+
+    private struct XnnRequantizeTask : IRangeTask
+    {
+        public byte* X, Y;
+        public bool Signed;
+        public int Multiplier16, Shift, Bias;
+        public short ZpIn, ZpOut;
+        public long Count;
+        public void Run(long start, long end) => XnnRequantizeRange(in this, start * 64, Math.Min(end * 64, Count));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void XnnRequantizeRange(in XnnRequantizeTask t, long start, long end)
+    {
+        bool signed = t.Signed;
+        int lo = signed ? -128 : 0, hi = signed ? 127 : 255;
+        int multiplier16 = t.Multiplier16, shift = t.Shift, bias = t.Bias;
+        int multiplier = multiplier16 << shift;
+        byte* x = t.X + start, y = t.Y + start;
+        long count = end - start;
+        short zpIn = t.ZpIn, zpOut = t.ZpOut;
+        long i = 0;
+        var vsh = Vector128.CreateScalar((long)shift).AsInt16();
+        if (Avx512BW.IsSupported)
+        {
+            var vzi = Vector512.Create(zpIn);
+            var vm = Vector512.Create((short)-multiplier16);
+            var vzo = Vector512.Create(zpOut);
+            var vlo = Vector512.Create((short)lo);
+            var vhi = Vector512.Create((short)hi);
+            for (; i + 32 <= count; i += 32)
+            {
+                var v = signed ? Avx512BW.ConvertToVector512Int16(Vector256.Load((sbyte*)x + i))
+                    : Avx512BW.ConvertToVector512Int16(Vector256.Load(x + i));
+                v = Avx512BW.ShiftLeftLogical(vzi - v, vsh);
+                v = Avx512BW.AddSaturate(Avx512BW.MultiplyHighRoundScale(v, vm), vzo);
+                v = Vector512.Min(Vector512.Max(v, vlo), vhi);
+                if (signed) Avx512BW.ConvertToVector256SByte(v).Store((sbyte*)y + i);
+                else Avx512BW.ConvertToVector256Byte(v).Store(y + i);
+            }
+        }
+        else if (Avx2.IsSupported)
+        {
+            var vzi = Vector256.Create(zpIn);
+            var vm = Vector256.Create((short)-multiplier16);
+            var vzo = Vector256.Create(zpOut);
+            for (; i + 16 <= count; i += 16)
+            {
+                var v = signed ? Avx2.ConvertToVector256Int16(Vector128.Load((sbyte*)x + i)) : Avx2.ConvertToVector256Int16(Vector128.Load(x + i));
+                v = Avx2.ShiftLeftLogical(vzi - v, vsh);
+                v = Avx2.AddSaturate(Avx2.MultiplyHighRoundScale(v, vm), vzo);
+                if (signed) Sse2.PackSignedSaturate(v.GetLower(), v.GetUpper()).Store((sbyte*)y + i);
+                else Sse2.PackUnsignedSaturate(v.GetLower(), v.GetUpper()).Store(y + i);
+            }
+        }
+        for (; i < count; i++)
+        {
+            int v = (bias + (signed ? ((sbyte*)x)[i] : x[i]) * multiplier) >> 15;
+            v = Math.Min(Math.Max(v, lo), hi);
+            if (signed) ((sbyte*)y)[i] = (sbyte)v;
+            else y[i] = (byte)v;
+        }
+    }
 
     public static TfLiteRegistration Register() => new()
     {
@@ -80,6 +217,13 @@ public static unsafe class QuantizeKernel
                 Ensure(output.Type is TfLiteType.UInt8 or TfLiteType.Int8 or TfLiteType.Int16 or TfLiteType.Int4 or TfLiteType.UInt4);
                 if (PackedInt.IsPacked(output.Type))
                     EnsureMsg(output.Quantization.Affine!.Scale.Length == 1, $"Per-channel QUANTIZE to {output.Type.GetName()} is not supported.");
+                // Port note: upstream's default CPU path delegates a float QUANTIZE to a per-tensor int8 / uint8 output to
+                // XNNPACK (xnn_unary_convert); outside exact mode the port runs XNNPACK's conversion (XnnConvert).
+                // A Float16 input (widened by HalfDispatch) runs XNNPACK's f16 -> qs8 / qu8 convert instead.
+                bool xnn = !c.CpuBackendContext.ExactRequantization && output.Type is TfLiteType.Int8 or TfLiteType.UInt8
+                    && output.Quantization.Affine!.Scale.Length == 1 && NumDimensions(input) <= 6;
+                data.XnnF32 = xnn && !HalfDispatch.PreparingWidenedHalf;
+                data.XnnF16 = xnn && HalfDispatch.PreparingWidenedHalf;
             }
             else
             {
@@ -87,6 +231,12 @@ public static unsafe class QuantizeKernel
                 Ensure(output.Type is TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16);
                 double effective = (double)input.Params.Scale / output.Params.Scale;
                 QuantizeMultiplier(effective, out data.Multiplier, out data.Shift);
+                data.Xnn = !c.CpuBackendContext.ExactRequantization && XnnTakesRequantize(input, output);
+                if (data.Xnn)
+                    XnnCvtParams(input.Params.Scale / output.Params.Scale, input.Params.ZeroPoint, output.Params.ZeroPoint,
+                        out data.XnnMultiplier, out data.XnnShift, out data.XnnBias);
+                data.Neon = !c.CpuBackendContext.ExactRequantization && !data.Xnn &&
+                            input.Type is TfLiteType.Int8 or TfLiteType.UInt8 && output.Type is TfLiteType.Int8 or TfLiteType.UInt8;
             }
             return c.ResizeTensor(output, CopyDims(input));
         },
@@ -130,6 +280,18 @@ public static unsafe class QuantizeKernel
                 }
                 return TfLiteStatus.Ok;
             }
+            if (data.XnnF16 && input.Type == TfLiteType.Float32)
+            {
+                XnnConvert.QuantizeHalf((float*)input.Data, output.Data, count, output.Params.Scale, zp, output.Type == TfLiteType.UInt8,
+                    c.CpuBackendContext);
+                return TfLiteStatus.Ok;
+            }
+            if (data.XnnF32 && input.Type == TfLiteType.Float32)
+            {
+                XnnConvert.Quantize((float*)input.Data, output.Data, count, output.Params.Scale, zp, output.Type == TfLiteType.UInt8,
+                    c.CpuBackendContext);
+                return TfLiteStatus.Ok;
+            }
             if (input.Type == TfLiteType.Float32)
             {
                 // reference_ops::AffineQuantize: round(val / (float)scale) + zp, clamped.
@@ -148,16 +310,78 @@ public static unsafe class QuantizeKernel
                 }
                 return TfLiteStatus.Ok;
             }
-            // reference_ops::Requantize
-            int inZp = input.Params.ZeroPoint;
-            for (long i = 0; i < count; i++)
+            if (data.Xnn)
             {
-                int v = MultiplyByQuantizedMultiplier(Load(input, i) - inZp, data.Multiplier, data.Shift) + zp;
+                XnnRequantize(c.CpuBackendContext, input, output, count, data.XnnMultiplier, data.XnnShift, data.XnnBias);
+                return TfLiteStatus.Ok;
+            }
+            // reference_ops::Requantize (optimized_ops::Requantize: its NEON loop first, MultiplyByQuantizedMultiplier4Rows'
+            // vqrdmulh and rounding shift, both half up).
+            int inZp = input.Params.ZeroPoint;
+            long neonEnd = data.Neon ? count / 16 * 16 : 0;
+            long vecDone = RequantizeVec(input, output, count, data.Neon, inZp, data.Multiplier, data.Shift, zp, min, max);
+            for (long i = vecDone; i < count; i++)
+            {
+                int v = (i < neonEnd
+                    ? QuantMean.MultiplyByQuantizedMultiplierNeon(Load(input, i) - inZp, data.Multiplier, data.Shift)
+                    : MultiplyByQuantizedMultiplier(Load(input, i) - inZp, data.Multiplier, data.Shift)) + zp;
                 Store(output, i, Math.Min(Math.Max(v, min), max));
             }
             return TfLiteStatus.Ok;
         },
     };
+
+    /// <summary>
+    /// The scalar requantization loop above (reference_ops::Requantize's MultiplyByQuantizedMultiplier, or with
+    /// <paramref name="neon"/> optimized_ops::Requantize's NEON loop: vqrdmulh, then a rounding shift half up) for the
+    /// leading multiple of 16 elements, 16 lanes at a time; returns how many were done (0 without AVX-512).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static long RequantizeVec(TfLiteTensor input, TfLiteTensor output, long count, bool neon, int inZp, int multiplier,
+        int shift, int zp, int min, int max)
+    {
+        if (!Requantize.IsSupported || !Avx512BW.IsSupported) return 0;
+        TfLiteType it = input.Type, ot = output.Type;
+        if (it is not (TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16) || ot is not (TfLiteType.Int8 or TfLiteType.UInt8 or TfLiteType.Int16))
+            return 0;
+        int ls = Math.Max(shift, 0), rs = Math.Max(-shift, 0);
+        var vm = Vector512.Create(multiplier);
+        var vls = Vector512.Create(ls);
+        var vrs = Vector512.Create(rs);
+        var vInZp = Vector512.Create(inZp);
+        var vzp = Vector512.Create(zp);
+        var vmin = Vector512.Create(min);
+        var vmax = Vector512.Create(max);
+        var one = Vector512<int>.One;
+        var vrs1 = Vector512.Create(Math.Max(rs - 1, 0)).AsUInt32();
+        long n = count / 16 * 16;
+        for (long i = 0; i < n; i += 16)
+        {
+            Vector512<int> x = it switch
+            {
+                TfLiteType.Int8 => Avx512F.ConvertToVector512Int32(Vector128.Load((sbyte*)input.Data + i)),
+                TfLiteType.UInt8 => Avx512F.ConvertToVector512Int32(Vector128.Load(input.Data + i)),
+                _ => Avx512F.ConvertToVector512Int32(Vector256.Load((short*)input.Data + i)),
+            } - vInZp;
+            Vector512<int> v;
+            if (neon)
+            {
+                // vqrdmulh of (x << ls) is SaturatingRoundingDoublingHighMul (no saturation: multiplier > 0, i.e. the
+                // right-shift-free Apply); vrshl by −rs: floor((h + 2^(rs−1)) / 2^rs) = (h >> rs) + bit rs − 1 of h.
+                var h = Requantize.Apply(x, vm, vls, Vector512<int>.Zero);
+                v = rs == 0 ? h : Avx512F.ShiftRightArithmeticVariable(h, vrs.AsUInt32()) + (Avx512F.ShiftRightArithmeticVariable(h, vrs1) & one);
+            }
+            else v = Requantize.Apply(x, vm, vls, vrs);
+            v = Vector512.Min(Vector512.Max(v + vzp, vmin), vmax);
+            switch (ot)
+            {
+                case TfLiteType.Int8: Avx512F.ConvertToVector128SByte(v).Store((sbyte*)output.Data + i); break;
+                case TfLiteType.UInt8: Avx512F.ConvertToVector128Byte(v).Store(output.Data + i); break;
+                default: Avx512F.ConvertToVector256Int16(v).Store((short*)output.Data + i); break;
+            }
+        }
+        return n;
+    }
 
     /// <summary>
     /// Vectorized reference_ops::AffineQuantize to int8 for the leading multiple of 16 elements; returns how
@@ -296,7 +520,8 @@ public static unsafe class DequantizeKernel
             }
             output.Type = TfLiteType.Float32;
             // A constant input is dequantized once into a persistent output.
-            if (IsConstantTensor(input)) output.AllocationType = TfLiteAllocationType.ArenaRwPersistent;
+            output.QuasiStatic = IsConstantTensor(input);
+            if (output.QuasiStatic) output.AllocationType = TfLiteAllocationType.ArenaRwPersistent;
             d.FloatDequantizedWeightsInitialized = false;
             return c.ResizeTensor(output, CopyDims(input));
         },
@@ -508,7 +733,7 @@ internal static unsafe partial class QuantArith
             // Port note: upstream's builtin int8 ADD/MUL are single-threaded; elementwise work is split
             // across the CPU backend's threads here (results are per element, so identical).
             int flatThreads = ctx?.EffectiveNumThreads ?? 1;
-            if (flatThreads > 1 && total >= 1 << 15)
+            if (flatThreads > 1 && total >= 1 << 13)
             {
                 var task = new FlatTask { K = MakeInt8Arith(op, p), P = p, N = total, A = (sbyte*)in1.Data, B = (sbyte*)in2.Data, O = (sbyte*)output.Data };
                 ctx!.ExecuteRanges(flatThreads, (total + 15) / 16, ref task);
@@ -1089,10 +1314,183 @@ internal static unsafe partial class QuantArith
             EvalInt8Broadcast(op, p, in1, in2, output, ctx);
             return;
         }
+        if (output.Type == TfLiteType.UInt8 && in1.Type == TfLiteType.UInt8 && in2.Type == TfLiteType.UInt8 &&
+            ((op == Op.Mul && p.Fp32) || (op is Op.Add or Op.Sub && p.XnnAdd)))
+        {
+            EvalUInt8Xnn(op, p, in1, in2, output, ctx);
+            return;
+        }
         if (output.Type == TfLiteType.Int16 && in1.Type == TfLiteType.Int16 && in2.Type == TfLiteType.Int16 &&
             op is Op.Add or Op.Sub or Op.Mul && Requantize.IsSupported256 && !ForceGeneric16 && EvalInt16Rows(op, p, in1, in2, output))
             return;
         EvalGeneric(op, p, in1, in2, output);
+    }
+
+    /// <summary>
+    /// uint8 ADD / SUB (<see cref="QuantArithParams.XnnAdd"/>: XNNPACK's qu8-vadd / vaddc, the qs8 scheme on zero-extended
+    /// values) and MUL (<see cref="QuantArithParams.Fp32"/>: qu8-vmul / vmulc minmax-fp32). Same-shape operands and a
+    /// broadcast scalar run 16 / 8 lanes at a time; other broadcasts go element by element.
+    /// </summary>
+    private static void EvalUInt8Xnn(Op op, QuantArithParams p, TfLiteTensor in1, TfLiteTensor in2, TfLiteTensor output,
+        CpuBackendContext? ctx)
+    {
+        long total = output.NumElements;
+        if (total == 0) return;
+        long n1 = in1.NumElements, n2 = in2.NumElements;
+        if ((n1 == total || n1 == 1) && (n2 == total || n2 == 1))
+        {
+            var task = new UInt8FlatTask { P = p, Mul = op == Op.Mul, A = in1.Data, B = in2.Data, O = output.Data, N = total, ScalarA = n1 != total, ScalarB = n2 != total };
+            int threads = ctx?.EffectiveNumThreads ?? 1;
+            if (threads > 1 && total >= 1 << 13) ctx!.ExecuteRanges(threads, (total + 15) / 16, ref task);
+            else task.Run(0, (total + 15) / 16);
+            return;
+        }
+        // Broadcast: coalesce dimensions (as EvalInt8Broadcast), then run the innermost dimension as rows, each operand
+        // a contiguous run or one value repeated along it.
+        int rank = output.Dims.Length;
+        Span<long> dims = stackalloc long[Math.Max(rank, 1)];
+        Span<long> s1 = stackalloc long[Math.Max(rank, 1)];
+        Span<long> s2 = stackalloc long[Math.Max(rank, 1)];
+        Span<long> t1 = stackalloc long[Math.Max(rank, 1)];
+        Span<long> t2 = stackalloc long[Math.Max(rank, 1)];
+        Strides(in1.Dims, output.Dims, t1);
+        Strides(in2.Dims, output.Dims, t2);
+        int nd = 0;
+        for (int k = rank - 1; k >= 0; k--)
+        {
+            long d = output.Dims[k];
+            if (d == 1) continue;
+            if (nd > 0 && t1[k] == s1[nd - 1] * dims[nd - 1] && t2[k] == s2[nd - 1] * dims[nd - 1])
+            {
+                dims[nd - 1] *= d;
+                continue;
+            }
+            dims[nd] = d; s1[nd] = t1[k]; s2[nd] = t2[k];
+            nd++;
+        }
+        if (nd == 0) { dims[0] = 1; s1[0] = 1; s2[0] = 1; nd = 1; }
+        if (nd > BcastRank)
+        {
+            var body = new UInt8XnnBody { A = in1.Data, B = in2.Data, O = output.Data, P = p, Mul = op == Op.Mul };
+            BroadcastIter.ForEach2(output.Dims, in1.Dims, in2.Dims, ref body);
+            return;
+        }
+        var rowsTask = new UInt8RowsTask { P = p, Mul = op == Op.Mul, A = in1.Data, B = in2.Data, O = output.Data, Nd = nd };
+        for (int k = 0; k < nd; k++) { rowsTask.Dims[k] = dims[k]; rowsTask.S1[k] = s1[k]; rowsTask.S2[k] = s2[k]; }
+        long outer = total / dims[0];
+        int rowThreads = ctx?.EffectiveNumThreads ?? 1;
+        if (rowThreads > 1 && total >= 1 << 15 && outer > 1) ctx!.ExecuteRanges((int)Math.Min(rowThreads, outer), outer, ref rowsTask);
+        else rowsTask.Run(0, outer);
+    }
+
+    private struct UInt8RowsTask : IRangeTask
+    {
+        public QuantArithParams P;
+        public bool Mul;
+        public byte* A, B, O;
+        public int Nd;
+        public BcastLongs Dims, S1, S2;
+
+        public readonly void Run(long r0, long r1)
+        {
+            int nd = Nd;
+            long inner = Dims[0], a1 = S1[0], a2 = S2[0];
+            Span<long> idx = stackalloc long[nd];
+            idx.Clear();
+            long o1 = 0, o2 = 0, rem = r0;
+            for (int k = 1; k < nd; k++)
+            {
+                idx[k] = rem % Dims[k];
+                rem /= Dims[k];
+                o1 += idx[k] * S1[k];
+                o2 += idx[k] * S2[k];
+            }
+            for (long r = r0; r < r1; r++)
+            {
+                UInt8XnnFlat(P, Mul, A + o1, a1 == 0, B + o2, a2 == 0, O + r * inner, inner);
+                for (int k = 1; k < nd; k++)
+                {
+                    o1 += S1[k]; o2 += S2[k];
+                    if (++idx[k] < Dims[k]) break;
+                    o1 -= S1[k] * Dims[k]; o2 -= S2[k] * Dims[k];
+                    idx[k] = 0;
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte UInt8XnnScalar(QuantArithParams p, bool mul, int x, int y) => mul
+        ? (byte)Requantize.Fp32Scalar((p.Input1Offset + x) * (p.Input2Offset + y), p.Fp32Scale, p.OutputOffset, p.ActMin, p.ActMax)
+        : (byte)XnnAddScalar(p, x, y);
+
+    private struct UInt8XnnBody : IBroadcastBody2
+    {
+        public byte* A, B, O;
+        public QuantArithParams P;
+        public bool Mul;
+        public readonly void Invoke(long i, long i1, long i2) => O[i] = UInt8XnnScalar(P, Mul, A[i1], B[i2]);
+    }
+
+    private struct UInt8FlatTask : IRangeTask
+    {
+        public QuantArithParams P;
+        public bool Mul, ScalarA, ScalarB;
+        public byte* A, B, O;
+        public long N;
+        public void Run(long start, long end)
+        {
+            long s0 = start * 16, e0 = Math.Min(end * 16, N);
+            UInt8XnnFlat(P, Mul, ScalarA ? A : A + s0, ScalarA, ScalarB ? B : B + s0, ScalarB, O + s0, e0 - s0);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void UInt8XnnFlat(QuantArithParams p, bool mul, byte* a, bool scalarA, byte* b, bool scalarB, byte* o, long n)
+    {
+        long i = 0;
+        if (Avx512F.IsSupported)
+        {
+            var bias = Vector512.Create(p.XBias); var ma = Vector512.Create(p.XMulA); var mb = Vector512.Create(p.XMulB);
+            var sh = Vector512.Create((uint)p.XShift); var zp = Vector512.Create(p.OutputOffset);
+            var mn = Vector512.Create(p.ActMin); var mx = Vector512.Create(p.ActMax);
+            var off1 = Vector512.Create(p.Input1Offset); var off2 = Vector512.Create(p.Input2Offset);
+            var scale = Vector512.Create(p.Fp32Scale);
+            var lo = Vector512.Create((float)(p.ActMin - p.OutputOffset)); var hi = Vector512.Create((float)(p.ActMax - p.OutputOffset));
+            var xs = Vector512.Create((int)a[0]); var ys = Vector512.Create((int)b[0]);
+            for (; i <= n - 16; i += 16)
+            {
+                var x = scalarA ? xs : Avx512F.ConvertToVector512Int32(Vector128.Load(a + i));
+                var y = scalarB ? ys : Avx512F.ConvertToVector512Int32(Vector128.Load(b + i));
+                Vector512<int> v = mul
+                    ? Requantize.StageFp32((x + off1) * (y + off2), Vector512<int>.Zero, scale, lo, hi, zp)
+                    : Vector512.Min(Vector512.Max(Avx512F.ShiftRightArithmeticVariable(bias + x * ma + y * mb, sh) + zp, mn), mx);
+                Avx512F.ConvertToVector128Byte(v).Store(o + i);
+            }
+        }
+        else if (Avx2.IsSupported)
+        {
+            var bias = Vector256.Create(p.XBias); var ma = Vector256.Create(p.XMulA); var mb = Vector256.Create(p.XMulB);
+            var sh = Vector256.Create((uint)p.XShift); var zp = Vector256.Create(p.OutputOffset);
+            var mn = Vector256.Create(p.ActMin); var mx = Vector256.Create(p.ActMax);
+            var off1 = Vector256.Create(p.Input1Offset); var off2 = Vector256.Create(p.Input2Offset);
+            var scale = Vector256.Create(p.Fp32Scale);
+            var lo = Vector256.Create((float)(p.ActMin - p.OutputOffset)); var hi = Vector256.Create((float)(p.ActMax - p.OutputOffset));
+            var xs = Vector256.Create((int)a[0]); var ys = Vector256.Create((int)b[0]);
+            for (; i <= n - 8; i += 8)
+            {
+                var x = scalarA ? xs : Avx2.ConvertToVector256Int32(a + i);
+                var y = scalarB ? ys : Avx2.ConvertToVector256Int32(b + i);
+                Vector256<int> v = mul
+                    ? Requantize.StageFp32((x + off1) * (y + off2), Vector256<int>.Zero, scale, lo, hi, zp)
+                    : Vector256.Min(Vector256.Max(Avx2.ShiftRightArithmeticVariable(bias + x * ma + y * mb, sh) + zp, mn), mx);
+                var w = Avx2.PackSignedSaturate(v, v);
+                var u = Avx2.PackUnsignedSaturate(w, w);
+                *(int*)(o + i) = u.AsInt32().GetElement(0);
+                *(int*)(o + i + 4) = u.AsInt32().GetElement(4);
+            }
+        }
+        for (; i < n; i++) o[i] = UInt8XnnScalar(p, mul, scalarA ? a[0] : a[i], scalarB ? b[0] : b[i]);
     }
 
     /// <summary>Tests: keep int16 ADD / SUB / MUL on the generic (reference) loop.</summary>
@@ -1315,6 +1713,10 @@ internal sealed unsafe class QuantGemmData : IDisposable
     /// <summary>uint8 operands: weights packed as w − 128, raw uint8 A rows, row-sum correction.</summary>
     public bool UInt8;
     public int RowCoef;
+    /// <summary>uint8 FULLY_CONNECTED in exact mode: reference_ops::FullyConnected's double-scale rounding.</summary>
+    public bool ReferenceUInt8;
+    /// <summary>int8 output requantized like ruy (<see cref="RuyRequantEpilogue"/>).</summary>
+    public bool Ruy;
 
     /// <summary>Packs uint8 weights as (w − 128) int8.</summary>
     public void PackUInt8(byte* w, int n, int k, int ldw)
@@ -1440,13 +1842,9 @@ internal static unsafe class QuantFullyConnected
             QuantizeMultiplier(real, out int m, out int e);
             Array.Fill(mult, m);
             Array.Fill(shift, e);
-            // FullyConnectedInt8 (kReference) also rescales with a double scale (uint8 uses the multiplier).
-            data.FloatScale = null;
-            if (!u8)
-            {
-                data.FloatScale = new double[units];
-                Array.Fill(data.FloatScale, (double)input.Params.Scale * (double)filter.Params.Scale / (double)output.Params.Scale);
-            }
+            // reference_ops::FullyConnected (int8, and uint8 -> uint8 / int16) also rescales with a double scale.
+            data.FloatScale = new double[units];
+            Array.Fill(data.FloatScale, (double)input.Params.Scale * (double)filter.Params.Scale / (double)output.Params.Scale);
         }
         CalculateActivationRangeQuantized(p.Activation, output, out data.ActMin, out data.ActMax);
         data.UInt8 = u8;
@@ -1456,8 +1854,12 @@ internal static unsafe class QuantFullyConnected
             PackFilter(filter, data);
         }
         data.SetupOutputStage(input, filter, bias, output, units, mult, shift);
-        // Port note: the default fp32 requantization replaces the reference kernels' double-precision scaling.
-        data.SetFastScale(!u8 && !c.CpuBackendContext.ExactRequantization, input, filter, output, 0, units);
+        // Port note: the default fp32 requantization replaces the reference kernels' double-precision scaling
+        // (int8: XNNPACK's qs8 / qc8w FULLY_CONNECTED; uint8 -> uint8: its qu8 one; uint8 -> int16 is not delegated).
+        bool fast = !c.CpuBackendContext.ExactRequantization && (!u8 || output.Type == TfLiteType.UInt8);
+        data.ReferenceUInt8 = u8 && c.CpuBackendContext.ExactRequantization;
+        data.SetFastScale(fast, input, filter, output, 0, units);
+        if (fast) XnnActivationRangeQuantized(p.Activation, output, ref data.ActMin, ref data.ActMax);
     }
 
     private static void PackFilter(TfLiteTensor filter, QuantGemmData data)
@@ -1482,13 +1884,16 @@ internal static unsafe class QuantFullyConnected
         {
             // fully_connected.cc EvalQuantized<uint8>: reference_ops::FullyConnected (uint8 or int16 output).
             fixed (int* eb = data.EffectiveBias) fixed (int* m = data.Multiplier) fixed (int* s = data.Shift)
-            fixed (int* ls = data.LeftShift) fixed (int* rs = data.RightShift)
+            fixed (int* ls = data.LeftShift) fixed (int* rs = data.RightShift) fixed (double* fs = data.FloatScale)
             {
                 var src = new FlipA { Src = (sbyte*)input.Data, LdSrc = k, K = k, Kp = kp, Xor = 0 };
                 var epi = new UInt8RequantEpilogue
                 {
                     Stage = data.Stage(eb, m, s, ls, rs), RowCoef = data.RowCoef, C = output.Data, Ldc = units,
                     Int16Output = output.Type == TfLiteType.Int16,
+                    // Exact mode: the reference kernel's double scale (default mode: XNNPACK's fp32 stage, or the
+                    // multiplier for int16 output, which the delegate does not take).
+                    FloatScale = data.ReferenceUInt8 ? fs : null,
                 };
                 GemmInt8.Run(batches, units, in src, data.Packed, in epi, c.CpuBackendContext);
             }
@@ -1525,8 +1930,11 @@ internal static unsafe class QuantConv
         public void Dispose() { foreach (var g in Groups) g.Dispose(); }
     }
 
+    /// <param name="ruy">Default mode, int4 filters (not delegated): upstream's builtin optimized kernel,
+    /// optimized_integer_ops::ConvPerChannel, requantizes in ruy (cpu_backend_gemm on x86); grouped convolutions run
+    /// reference_integer_ops::ConvPerChannel there.</param>
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
-        TfLiteConvParams p, int groups, Data data, bool fastRequantization)
+        TfLiteConvParams p, int groups, Data data, bool fastRequantization, bool ruy = false)
     {
         bool u8 = input.Type == TfLiteType.UInt8;
         EnsureMsg((input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8) || (u8 && filter.Type == TfLiteType.UInt8),
@@ -1561,7 +1969,10 @@ internal static unsafe class QuantConv
             gd.SetupOutputStage(input, filter, gb, output, cg, mult[(g * cg)..((g + 1) * cg)], shift[(g * cg)..((g + 1) * cg)]);
             gd.ActMin = actMin;
             gd.ActMax = actMax;
-            gd.SetFastScale(fastRequantization && !u8, input, filter, output, g * cg, cg);
+            // Default mode: XNNPACK's qs8 / qc8w and qu8 "minmax-fp32" convolutions.
+            gd.SetFastScale(fastRequantization, input, filter, output, g * cg, cg);
+            if (fastRequantization) XnnActivationRangeQuantized(p.Activation, output, ref gd.ActMin, ref gd.ActMax);
+            gd.Ruy = ruy && !fastRequantization && groups == 1 && !u8;
         }
     }
 
@@ -1593,10 +2004,12 @@ internal static unsafe class QuantConv
                 {
                     var stage = gd.Stage(eb, m, s, ls, rs);
                     var u8epi = new UInt8RequantEpilogue { Stage = stage, RowCoef = gd.RowCoef, C = (byte*)outB, Ldc = outC };
+                    var ruyEpi = new RuyRequantEpilogue { Stage = stage, C = outB, Ldc = outC };
                     if (pointwise)
                     {
                         var src = new FlipA { Src = inB, LdSrc = inC, K = inC, Kp = kp, Xor = xor };
                         if (u8) GemmInt8.Run(rows, cg, in src, gd.Packed, in u8epi, ctx);
+                        else if (gd.Ruy) GemmInt8.Run(rows, cg, in src, gd.Packed, in ruyEpi, ctx);
                         else GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
                     }
                     else
@@ -1608,6 +2021,7 @@ internal static unsafe class QuantConv
                             PadH = pad.Height, PadW = pad.Width, OutW = outW, Kg = kg, Kp = kp, PadValue = padValue, Xor = xor,
                         };
                         if (u8) GemmInt8.Run(rows, cg, in src, gd.Packed, in u8epi, ctx);
+                        else if (gd.Ruy) GemmInt8.Run(rows, cg, in src, gd.Packed, in ruyEpi, ctx);
                         else GemmInt8.Run(rows, cg, in src, gd.Packed, stage, outB, outC, ctx);
                     }
                 }
@@ -1642,22 +2056,51 @@ internal static unsafe class QuantConv
     {
         sbyte* inB = a.In;
         int inH = a.InH, inW = a.InW, inC = a.InC, fc = a.Fc, fh = a.Fh, fw = a.Fw, kp = a.Kp, kg = a.Kg;
-        for (int r = 0; r < count; r++)
+        int n = fw * fc;
+        bool contiguousTaps = a.Dw == 1 && fc == inC && n <= 64 && Avx512BW.IsSupported;
+        var m = Vector512.LessThan(ByteIota, Vector512.Create((byte)Math.Min(n, 64)));
+        var m16 = m.GetLower().GetLower();
+        var xor = Vector512.Create(a.Xor);
+        // A whole 16-byte store per filter row when the taps fit: later rows overwrite the spill, and the last one's lands
+        // in the zero padding (rewritten below), the next output row or the GEMM scratch's spare bytes.
+        bool short16 = n <= 16 && Avx512BW.VL.IsSupported;
+        byte* inEnd = (byte*)inB + (long)inH * inW * inC;
+        long rowStride = (long)a.Dh * inW * inC;
+        var xor16 = Vector128.Create(a.Xor);
+        int oy = m0 / a.OutW, ox = m0 % a.OutW;
+        for (int r = 0; r < count; r++, ox++)
         {
-            int oy = (m0 + r) / a.OutW, ox = (m0 + r) % a.OutW;
+            if (ox == a.OutW) { ox = 0; oy++; }
             byte* dst = col + (long)r * kp;
             int iy0 = oy * a.Sh - a.PadH, ix0 = ox * a.Sw - a.PadW;
-            bool rowContiguous = a.Dw == 1 && fc == inC && ix0 >= 0 && ix0 + fw <= inW && fw * fc <= 64 && Avx512BW.IsSupported;
+            bool rowContiguous = contiguousTaps && ix0 >= 0 && ix0 + fw <= inW;
+            if (rowContiguous && short16 && iy0 >= 0 && iy0 + (fh - 1) * a.Dh < inH)
+            {
+                // Interior pixel with short tap rows: fh plain 16-byte copies.
+                byte* s0 = (byte*)(inB + ((long)iy0 * inW + ix0) * inC);
+                if (s0 + (fh - 1) * rowStride + 16 <= inEnd)
+                {
+                    for (int ky = 0; ky < fh; ky++) (Vector128.Load(s0 + ky * rowStride) ^ xor16).Store(dst + ky * n);
+                    for (int kk = kg; kk < kp; kk++) dst[kk] = 0;
+                    continue;
+                }
+            }
             for (int ky = 0; ky < fh; ky++)
             {
                 int iy = iy0 + ky * a.Dh;
                 if (rowContiguous && (uint)iy < (uint)inH)
                 {
                     // The fw taps of this row are fw·C contiguous input bytes: one masked copy.
-                    int n = fw * fc;
                     byte* s = (byte*)(inB + ((long)iy * inW + ix0) * inC);
-                    var m = Vector512.LessThan(ByteIota, Vector512.Create((byte)n));
-                    var v = Avx512BW.MaskLoad(s, m, Vector512<byte>.Zero) ^ Vector512.Create(a.Xor);
+                    if (short16)
+                    {
+                        // A plain 16-byte load while it stays inside the image (masked loads stall here); bytes past
+                        // the taps are spill, overwritten as above.
+                        var v16 = s + 16 <= inEnd ? Vector128.Load(s) : Avx512BW.VL.MaskLoad(s, m16, Vector128<byte>.Zero);
+                        (v16 ^ xor.GetLower().GetLower()).Store(dst + ky * n);
+                        continue;
+                    }
+                    var v = Avx512BW.MaskLoad(s, m, Vector512<byte>.Zero) ^ xor;
                     Avx512BW.MaskStore(dst + ky * n, m, v);
                     continue;
                 }
@@ -1709,12 +2152,19 @@ internal static unsafe partial class QuantDepthwise
         /// <summary>uint8 operands (per-tensor): filter values enter as w + FilterOffset.</summary>
         public bool UInt8;
         public int FilterOffset;
-        /// <summary>fp32 requantization scales padded to <see cref="OutCp"/> (int8 only), null in exact mode.</summary>
+        /// <summary>fp32 requantization scales padded to <see cref="OutCp"/>, null in exact mode.</summary>
         public float[]? ScaleP;
+        /// <summary>
+        /// int8 channels [0, NeonChannels) requantized like optimized_ops::Quantize's NEON loop as upstream's x86 builds run
+        /// it (NEON_2_SSE: vqrdmulh, then a rounding right shift, both half up; <see cref="QuantMean.MultiplyByQuantizedMultiplierNeon"/>),
+        /// the rest with MultiplyByQuantizedMultiplier. Set for the builtin optimized kernel's arithmetic (default mode,
+        /// int4 / int2 filters, which the XNNPACK delegate does not take); 0 for the reference kernel's.
+        /// </summary>
+        public int NeonChannels;
     }
 
     public static void Prepare(TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output,
-        TfLiteDepthwiseConvParams p, Data data, bool fastRequantization)
+        TfLiteDepthwiseConvParams p, Data data, bool fastRequantization, bool builtinOptimized = false)
     {
         bool u8 = input.Type == TfLiteType.UInt8;
         EnsureMsg((input.Type == TfLiteType.Int8 && filter.Type == TfLiteType.Int8) || (u8 && filter.Type == TfLiteType.UInt8),
@@ -1736,14 +2186,22 @@ internal static unsafe partial class QuantDepthwise
         data.MultP = new int[outCp]; data.LsP = new int[outCp]; data.RsP = new int[outCp]; data.BiasP = new int[outCp];
         data.Multiplier.CopyTo(data.MultP, 0); data.LeftShift.CopyTo(data.LsP, 0); data.RightShift.CopyTo(data.RsP, 0);
         data.ScaleP = null;
-        if (fastRequantization && !u8)
+        if (fastRequantization)
         {
+            // XNNPACK's qs8 / qc8w and qu8 "minmax-fp32" depthwise convolutions.
             data.ScaleP = new float[outCp];
             Requantize.Fp32Scales(input, filter, output, 0, data.ScaleP.AsSpan(0, outC));
+            XnnActivationRangeQuantized(p.Activation, output, ref data.ActMin, ref data.ActMax);
         }
+        // optimized_integer_ops::DepthwiseConvPerChannel -> optimized_ops::Quantize: NEON blocks of 8 channels.
+        data.NeonChannels = builtinOptimized && !fastRequantization && !u8 ? outC / 8 * 8 : 0;
         if (p.DepthMultiplier <= 1 && input.Dims[3] == outC && PairedSupported && IsConstantTensor(filter)) PreparePaired(filter, data);
         else data.Paired = null;
-        if (u8) data.Filter32 = null; // the int8 RowsVec path does not apply
+        if (u8 || data.NeonChannels > 0)
+        {
+            data.Filter32 = null; // the int8 RowsVec path does not apply
+            data.FilterSource = 0;
+        }
         else if (IsConstantTensor(filter) && data.FilterSource != (nint)filter.Data)
         {
             int taps = filter.Dims[1] * filter.Dims[2];
@@ -1762,6 +2220,8 @@ internal static unsafe partial class QuantDepthwise
         int inputOffset, int filterOffset, int outputOffset, Data data)
     {
         int mult = data.Multiplier[0], shift = data.Shift[0];
+        // Default mode: XNNPACK's qu8 fp32 requantization (same integer sums).
+        float[]? fp32 = data.ScaleP;
         if (!ForceReference && outC <= 4096)
         {
             // Same integer sums per output channel, accumulated tap by tap over a row of outC int32 values
@@ -1795,6 +2255,11 @@ internal static unsafe partial class QuantDepthwise
                         {
                             int v = acc[oc];
                             if (bs != null) v += bs[oc];
+                            if (fp32 != null)
+                            {
+                                o[oc] = (byte)Requantize.Fp32Scalar(v, fp32[oc], outputOffset, data.ActMin, data.ActMax);
+                                continue;
+                            }
                             v = MultiplyByQuantizedMultiplier(v, mult, shift) + outputOffset;
                             o[oc] = (byte)Math.Min(Math.Max(v, data.ActMin), data.ActMax);
                         }
@@ -1820,8 +2285,12 @@ internal static unsafe partial class QuantDepthwise
                                     acc += (fv + filterOffset) * (iv + inputOffset);
                                 }
                             if (bs != null) acc += bs[oc];
-                            acc = MultiplyByQuantizedMultiplier(acc, mult, shift) + outputOffset;
-                            acc = Math.Min(Math.Max(acc, data.ActMin), data.ActMax);
+                            if (fp32 != null) acc = Requantize.Fp32Scalar(acc, fp32[oc], outputOffset, data.ActMin, data.ActMax);
+                            else
+                            {
+                                acc = MultiplyByQuantizedMultiplier(acc, mult, shift) + outputOffset;
+                                acc = Math.Min(Math.Max(acc, data.ActMin), data.ActMax);
+                            }
                             outp[(((long)b * outH + oy) * outW + ox) * outC + oc] = (byte)acc;
                         }
     }
@@ -1996,7 +2465,7 @@ internal static unsafe partial class QuantDepthwise
 
     private struct GenericDwTask : IRangeTask
     {
-        public int actMax, actMin, dh, dm, dw, fh, fw, inC, inH, inW, inputOffset, outC, outH, outW, outputOffset, sh, sw;
+        public int actMax, actMin, dh, dm, dw, fh, fw, inC, inH, inW, inputOffset, outC, outH, outW, outputOffset, sh, sw, neonChannels;
         public int* bs, pls, pm, prs;
         public float* scale;
         public sbyte* flt, inp, outp;
@@ -2030,6 +2499,7 @@ internal static unsafe partial class QuantDepthwise
             var pm = this.pm;
             var prs = this.prs;
             var scale = this.scale;
+            int neonChannels = this.neonChannels;
             var flt = this.flt;
             var inp = this.inp;
             var outp = this.outp;
@@ -2083,6 +2553,17 @@ internal static unsafe partial class QuantDepthwise
                     }
                     sbyte* dst = outp + (((long)b * outH + oy) * outW + ox) * outC;
                     int oc0 = 0;
+                    if (neonChannels > 0)
+                    {
+                        for (int oc = 0; oc < outC; oc++)
+                        {
+                            int v = acc[oc] + (bs != null ? bs[oc] : 0);
+                            v = (oc < neonChannels ? QuantMean.MultiplyByQuantizedMultiplierNeon(v, mult[oc], shift[oc])
+                                : MultiplyByQuantizedMultiplier(v, mult[oc], shift[oc])) + outputOffset;
+                            dst[oc] = (sbyte)Math.Min(Math.Max(v, actMin), actMax);
+                        }
+                        continue;
+                    }
                     if (scale != null)
                     {
                         for (int oc = 0; oc < outC; oc++)
@@ -2182,7 +2663,7 @@ internal static unsafe partial class QuantDepthwise
         long work = (long)totalRows * outW * outC * fh * fw;
         fixed (float* scaleF = data.ScaleP)
         {
-        var task = new GenericDwTask { scale = scaleF, actMax = actMax, actMin = actMin, bs = bs, dh = dh, dm = dm, dw = dw, fh = fh, flt = flt, fw = fw, inC = inC, inH = inH, inW = inW, inp = inp, inputOffset = inputOffset, mult = mult, outC = outC, outH = outH, outW = outW, outp = outp, outputOffset = outputOffset, pad = pad, pls = pls, pm = pm, prs = prs, sh = sh, shift = shift, sw = sw };
+        var task = new GenericDwTask { scale = scaleF, neonChannels = data.NeonChannels, actMax = actMax, actMin = actMin, bs = bs, dh = dh, dm = dm, dw = dw, fh = fh, flt = flt, fw = fw, inC = inC, inH = inH, inW = inW, inp = inp, inputOffset = inputOffset, mult = mult, outC = outC, outH = outH, outW = outW, outp = outp, outputOffset = outputOffset, pad = pad, pls = pls, pm = pm, prs = prs, sh = sh, shift = shift, sw = sw };
         if (threads <= 1 || work < 1 << 15 || totalRows < 2) { task.Run(0, totalRows); return; }
         int tasks = Math.Min(threads * 2, totalRows);
         ctx.ExecuteRanges(tasks, totalRows, ref task);
@@ -2441,6 +2922,42 @@ internal static unsafe class QuantActivations
         }
     }
 
+    /// <summary>
+    /// XNNPACK's table for an int8 / uint8 unary op without a quantized micro-kernel (init_lut_op_with_config: the
+    /// reference kernel unary_ukernel_quantized run on all 256 values): x = ((float)q − zp_in) · s_in, y = f(x),
+    /// out = round_float_to_int(y · (1 / s_out) + zp_out) (nearbyint, NaN → 0, saturated).
+    /// </summary>
+    public static byte[] PopulateXnnLut(TfLiteTensor input, TfLiteTensor output, Func<float, float> f)
+    {
+        bool i8 = input.Type == TfLiteType.Int8;
+        float inScale = input.Params.Scale, inZp = input.Params.ZeroPoint;
+        float invOutScale = 1f / output.Params.Scale, outZp = output.Params.ZeroPoint;
+        int minval = i8 ? sbyte.MinValue : byte.MinValue, maxval = i8 ? sbyte.MaxValue : byte.MaxValue;
+        var lut = new byte[256];
+        for (int q = minval; q <= maxval; q++)
+        {
+            float x = ((float)q - inZp) * inScale;
+            float v = f(x) * invOutScale;
+            v += outZp;
+            v = float.IsNaN(v) ? 0f : MathF.Round(v, MidpointRounding.ToEven);
+            int r = (int)MathF.Min(MathF.Max(v, minval), maxval);
+            lut[(byte)q] = i8 ? (byte)(sbyte)r : (byte)r;
+        }
+        return lut;
+    }
+
+    /// <summary>XNNPACK's reference SigmoidOp&lt;float&gt;: exp in double, e / (1 + e), saturated beyond ±100.</summary>
+    public static float XnnSigmoid(float x)
+    {
+        if (x > 100) return 1f;
+        if (x < -100) return 0f;
+        double e = Math.Exp(x);
+        return (float)(e / (1 + e));
+    }
+
+    /// <summary>XNNPACK's reference ELUOp (alpha 1, the delegate's): x &lt; 0 ? alpha · expm1f(x) : x.</summary>
+    public static float XnnElu(float x) => x < 0 ? 1.0f * MathUtil.CrtExpm1(x) : x;
+
     /// <summary>Port of LUTPopulate&lt;int8_t/uint8_t&gt; (tflite/kernels/internal/common.h).</summary>
     public static byte[] PopulateLut(TfLiteTensor input, TfLiteTensor output, Func<float, float> transform)
     {
@@ -2491,6 +3008,7 @@ internal static unsafe class QuantActivations
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void ApplyLut(byte* t, byte* src, byte* dst, long n)
     {
         long i = 0;
@@ -2508,7 +3026,86 @@ internal static unsafe class QuantActivations
                 Vector512.ConditionalSelect(mask, up, lo).Store(dst + i);
             }
         }
+        else if (Avx512BW.IsSupported && n >= 64) i = LutShuffle512(t, src, dst, n);
+        else if (Avx2.IsSupported && n >= 32) i = LutShuffle256(t, src, dst, n);
         for (; i < n; i++) dst[i] = t[src[i]];
+    }
+
+    // Port of XNNPACK's x8-lut avx512skx / avx2 vpshufb kernels (xnn_x8_lut_ukernel__avx512skx_vpshufb_u64), for CPUs
+    // without VBMI: sixteen 16-entry pshufb tables T'k, where pshufb returns 0 for a negative index. Index x − 16k
+    // (wrapping subtraction for k <= 8, saturating after) is in [0, 16) for the x's own block and negative or, for the
+    // blocks below, positive with the same low nibble; T'0 = T0, T'k = T(k−1) ^ Tk (k = 1..7), T'k = T(k−1) ^ Tk ^ T'(k−8)
+    // (k = 8..15) make the XOR of all lookups telescope to T(x >> 4)[x & 15]. Exact table lookups.
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long LutShuffle512(byte* t, byte* src, byte* dst, long n)
+    {
+        var tb = stackalloc Vector512<sbyte>[16];
+        Vector512<sbyte> prev = default;
+        for (int k = 0; k < 16; k++)
+        {
+            var tk = Avx512F.BroadcastVector128ToVector512((int*)(t + 16 * k)).AsSByte();
+            tb[k] = k == 0 ? tk : k < 8 ? prev ^ tk : prev ^ tk ^ tb[k - 8];
+            prev = tk;
+        }
+        var v0 = tb[0]; var v1 = tb[1]; var v2 = tb[2]; var v3 = tb[3]; var v4 = tb[4]; var v5 = tb[5]; var v6 = tb[6]; var v7 = tb[7];
+        var v8 = tb[8]; var v9 = tb[9]; var vA = tb[10]; var vB = tb[11]; var vC = tb[12]; var vD = tb[13]; var vE = tb[14]; var vF = tb[15];
+        var off = Vector512.Create((sbyte)16);
+        long i = 0;
+        for (; i <= n - 64; i += 64)
+        {
+            var x = Vector512.Load((sbyte*)src + i);
+            var y = Avx512BW.Shuffle(v0, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v1, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v2, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v3, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v4, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v5, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v6, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v7, x);
+            x = Avx512BW.Subtract(x, off); y ^= Avx512BW.Shuffle(v8, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(v9, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vA, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vB, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vC, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vD, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vE, x);
+            x = Avx512BW.SubtractSaturate(x, off); y ^= Avx512BW.Shuffle(vF, x);
+            y.Store((sbyte*)dst + i);
+        }
+        return i;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static long LutShuffle256(byte* t, byte* src, byte* dst, long n)
+    {
+        var tb = stackalloc Vector256<sbyte>[16];
+        Vector256<sbyte> prev = default;
+        for (int k = 0; k < 16; k++)
+        {
+            var tk = Avx2.BroadcastVector128ToVector256((sbyte*)t + 16 * k);
+            tb[k] = k == 0 ? tk : k < 8 ? prev ^ tk : prev ^ tk ^ tb[k - 8];
+            prev = tk;
+        }
+        var off = Vector256.Create((sbyte)16);
+        long i = 0;
+        for (; i <= n - 32; i += 32)
+        {
+            var x = Vector256.Load((sbyte*)src + i);
+            var y = Avx2.Shuffle(tb[0], x);
+            for (int k = 1; k < 9; k++)
+            {
+                x = Avx2.Subtract(x, off);
+                y ^= Avx2.Shuffle(tb[k], x);
+            }
+            for (int k = 9; k < 16; k++)
+            {
+                x = Avx2.SubtractSaturate(x, off);
+                y ^= Avx2.Shuffle(tb[k], x);
+            }
+            y.Store((sbyte*)dst + i);
+        }
+        return i;
     }
 
     /// <summary>
@@ -2533,6 +3130,137 @@ internal static unsafe class QuantMean
     }
 
     [ThreadStatic] private static int[]? _tempSum;
+
+    /// <summary>
+    /// XNNPACK's qs8 / qu8 MEAN / SUM output stage (src/operators/reduce-nd.c with the qs8 / qu8 rsum configs,
+    /// xnn_init_qs8_reduce_scalar_params / xnn_update_qs8_reduce_scalar_params, and the reference int32 -> qs8 / qu8
+    /// convert of src/reference/unary-elementwise.cc): the sum of the raw values times
+    /// scale = (s_in / s_out) · (1 / N) plus y_zp = zp_out − (N · zp_in) · scale, rounded half to even
+    /// (nearbyint) and clamped. Port note: the XNNPACK delegate takes int8 / uint8 MEAN and SUM (VisitReduceNode),
+    /// so this is the default-mode stage; exact mode keeps reference_ops::QuantizedMeanOrSum.
+    /// </summary>
+    public readonly struct XnnStage
+    {
+        public readonly float Scale, ZeroPoint;
+
+        public XnnStage(TfLiteTensor input, TfLiteTensor output, long n, bool computeSum)
+        {
+            float s = input.Params.Scale / output.Params.Scale;
+            Scale = s * (computeSum ? 1.0f : 1.0f / n);
+            ZeroPoint = output.Params.ZeroPoint - (int)n * (float)input.Params.ZeroPoint * Scale;
+        }
+    }
+
+    /// <summary>
+    /// The builtin kGenericOptimized MEAN of a keep_dims 4-D int8 / uint8 input over axes {1, 2} (reduce.cc EvalMean ->
+    /// optimized_integer_ops::Mean / optimized_ops::Mean, scalar loop): raw sums, MultiplyByQuantizedMultiplier with
+    /// QuantizeMultiplier(s_in / (H·W · s_out)), plus bias = zp_out − (int)(zp_in · s_in / s_out ± 0.5f), all in float.
+    /// Returns false for other shapes (they take reference_ops::QuantizedMeanOrSum).
+    /// </summary>
+    /// <remarks>
+    /// Port note: upstream's x86 builds (SSE4.1) compile the NEON path through NEON_2_SSE: 16 channels at a time from
+    /// each task's first channel go through MultiplyByQuantizedMultiplier4Rows (vqrdmulh, then vrshl: both round half
+    /// up), the rest through the scalar MultiplyByQuantizedMultiplier (half away from zero). The depth split across
+    /// min(depth / 8, threads) tasks decides which channels take which, so it is reproduced too.
+    /// </remarks>
+    public static bool TryMean4D(TfLiteTensor input, TfLiteTensor output, List<int> axes, bool keepDims, int threads)
+    {
+        if (!keepDims || input.Dims.Length != 4 || axes.Count != 2 || !(axes.Contains(1) && axes.Contains(2))) return false;
+        if (!(input.Type is TfLiteType.Int8 or TfLiteType.UInt8) || output.Type != input.Type) return false;
+        int batches = input.Dims[0], h = input.Dims[1], w = input.Dims[2], depth = input.Dims[3];
+        float numElementsInAxis = w * h;
+        float temp = input.Params.ZeroPoint * input.Params.Scale / output.Params.Scale;
+        temp = temp > 0 ? temp + 0.5f : temp - 0.5f;
+        int bias = output.Params.ZeroPoint - (int)temp;
+        float realScale = input.Params.Scale / (numElementsInAxis * output.Params.Scale);
+        QuantizeMultiplier(realScale, out int multiplier, out int shift);
+        var (kMin, kMax) = QuantRange.Of(output.Type);
+        bool i8 = input.Type == TfLiteType.Int8;
+        int taskCount = Math.Max(depth / 8, 1);
+        taskCount = Math.Min(taskCount, Math.Max(threads, 1));
+        int depthStart = 0;
+        for (int t = 0; t < taskCount; t++)
+        {
+            int depthEnd = depthStart + (depth - depthStart) / (taskCount - t);
+            for (int b = 0; b < batches; b++)
+                for (int d = depthStart; d < depthEnd; d++)
+                {
+                    int acc = 0;
+                    long baseIdx = (long)b * h * w * depth + d;
+                    for (long i = 0; i < (long)h * w; i++)
+                        acc += i8 ? ((sbyte*)input.Data)[baseIdx + i * depth] : input.Data[baseIdx + i * depth];
+                    // NEON blocks of 16 from the task's first channel.
+                    bool neon = d - depthStart < (depthEnd - depthStart) / 16 * 16;
+                    acc = (neon ? MultiplyByQuantizedMultiplierNeon(acc, multiplier, shift) : MultiplyByQuantizedMultiplier(acc, multiplier, shift)) + bias;
+                    acc = Math.Min(Math.Max(acc, kMin), kMax);
+                    if (i8) ((sbyte*)output.Data)[(long)b * depth + d] = (sbyte)acc;
+                    else output.Data[(long)b * depth + d] = (byte)acc;
+                }
+            depthStart = depthEnd;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// One lane of upstream's NEON requantization as x86 builds run it through NEON_2_SSE (MultiplyByQuantizedMultiplier4Rows
+    /// and optimized_ops::Quantize, double rounding): vrshl(vqrdmulh(x &lt;&lt; ls, m), rs), both rounding half up.
+    /// </summary>
+    internal static int MultiplyByQuantizedMultiplierNeon(int x, int multiplier, int shift)
+    {
+        int ls = Math.Max(shift, 0), rs = -Math.Min(shift, 0);
+        long v = (long)unchecked(x << ls) * multiplier;
+        // vqrdmulh: (2 · a · b + 2^31) >> 32, saturating (only for a = b = int.MinValue).
+        long hi = (2 * v + (1L << 31)) >> 32;
+        int r = (int)Math.Min(hi, int.MaxValue);
+        if (rs == 0) return r;
+        // vrshl by a negative shift: rounding (half up) arithmetic shift right.
+        return (int)(((long)r + (1L << (rs - 1))) >> rs);
+    }
+
+    /// <summary>
+    /// The builtin kGenericOptimized SUM stage (reduce.cc EvalSum -> optimized_ops::QuantizedMeanOrSum with
+    /// compute_sum): <c>TfLiteRound(sum · scale + bias) + zp_out</c>, scale = s_in / s_out and
+    /// bias = −zp_in · scale · N in float, rounded half away from zero (uint8; see the port note in Eval).
+    /// </summary>
+    private static void OptimizedSumRequantize(int* ts, TfLiteTensor input, TfLiteTensor output, long o0, long o1, long n, int kMin, int kMax)
+    {
+        float scale = input.Params.Scale / output.Params.Scale;
+        float bias = -input.Params.ZeroPoint * scale * n;
+        int zp = output.Params.ZeroPoint;
+        for (long o = o0; o < o1; o++)
+        {
+            int v = (int)MathF.Round(ts[o] * scale + bias, MidpointRounding.AwayFromZero) + zp;
+            QuantizeKernel.Store(output, o, Math.Min(Math.Max(v, kMin), kMax));
+        }
+    }
+
+    /// <summary>Applies <see cref="XnnStage"/> to the int32 sums [o0, o1): int8 or uint8 output.</summary>
+    private static void XnnRequantize(int* ts, TfLiteTensor output, long o0, long o1, in XnnStage st, int kMin, int kMax)
+    {
+        float scale = st.Scale, zp = st.ZeroPoint, lo = kMin, hi = kMax;
+        long o = o0;
+        if (Simd512.IsSupported)
+        {
+            var vs = Vector512.Create(scale);
+            var vz = Vector512.Create(zp);
+            var vlo = Vector512.Create(lo);
+            var vhi = Vector512.Create(hi);
+            for (; o <= o1 - 16; o += 16)
+            {
+                // Separate multiply and add (the reference kernel is not contracted); vcvtps2dq rounds half to even.
+                var v = Vector512.ConvertToSingle(Vector512.Load(ts + o)) * vs + vz;
+                var q = Avx512F.ConvertToVector512Int32(Avx512F.Min(Avx512F.Max(v, vlo), vhi));
+                if (output.Type == TfLiteType.Int8) Avx512F.ConvertToVector128SByte(q).Store((sbyte*)output.Data + o);
+                else Avx512F.ConvertToVector128Byte(q).Store((byte*)output.Data + o);
+            }
+        }
+        for (; o < o1; o++)
+        {
+            float v = MathF.Round((float)ts[o] * scale + zp, MidpointRounding.ToEven);
+            v = MathF.Min(MathF.Max(v, lo), hi);
+            QuantizeKernel.Store(output, o, (int)v);
+        }
+    }
 
     /// <summary>
     /// Sum pass when the reduced axes form one contiguous block: the input is [outer, R, inner] and the
@@ -2578,6 +3306,12 @@ internal static unsafe class QuantMean
                     dst[0] = sum;
                     continue;
                 }
+                if (Avx512F.IsSupported && inner >= 16 && inner <= int.MaxValue && !DisableColumnSums)
+                {
+                    // Columns summed in registers (64 per pass over the rows) instead of a load / add / store per row.
+                    SumColumns(src, r, inner, (int)inner, dst, add: false);
+                    continue;
+                }
                 for (long j = 0; j < r; j++)
                 {
                     sbyte* row = src + j * inner;
@@ -2592,12 +3326,190 @@ internal static unsafe class QuantMean
         return true;
     }
 
-    /// <summary>Port of reference_ops::QuantizedMeanOrSum (compute_sum=false).</summary>
+    /// <summary>reference_ops::QuantizedMeanOrSum's multiplier for a mean over <paramref name="n"/> elements (unchanged
+    /// for a sum).</summary>
+    private static (int Mult, int Shift) MeanScale(int outputMultiplier, int outputShift, long n, bool computeSum)
+    {
+        if (computeSum) return (outputMultiplier, outputShift);
+        int shift = 63 - System.Numerics.BitOperations.LeadingZeroCount((ulong)n);
+        shift = Math.Min(shift, 32);
+        shift = Math.Min(shift, 31 + outputShift);
+        return ((int)(((long)outputMultiplier << shift) / n), outputShift - shift);
+    }
+
+    /// <summary>Requantizes int32 sums [o0, o1) into int8 outputs (the stage of <see cref="Eval"/>).</summary>
+    private static void RequantizeInt8(int* ts, sbyte* dst, long o0, long o1, int mult, int sh, int inZp, long n, int outZp, int kMin, int kMax)
+    {
+        long o = o0;
+        if (Requantize.IsSupported)
+        {
+            var q = Requantize.Prepare(Vector512.Create(mult), Vector512.Create(sh > 0 ? sh : 0), Vector512.Create(sh > 0 ? 0 : -sh));
+            var zpN = Vector512.Create(unchecked((int)(inZp * n)));
+            var vzp = Vector512.Create(outZp);
+            var vmin = Vector512.Create(kMin);
+            var vmax = Vector512.Create(kMax);
+            for (; o <= o1 - 16; o += 16)
+            {
+                var v = Requantize.Apply(Vector512.Load(ts + o) - zpN, in q) + vzp;
+                Requantize.StoreInt8(dst + o, Vector512.Min(Vector512.Max(v, vmin), vmax));
+            }
+        }
+        for (; o < o1; o++)
+        {
+            int shifted = unchecked((int)(ts[o] - inZp * n));
+            int v = MultiplyByQuantizedMultiplier(shifted, mult, sh) + outZp;
+            dst[o] = (sbyte)Math.Min(Math.Max(v, kMin), kMax);
+        }
+    }
+
+    /// <summary>
+    /// acc[c] (= or +=) Σ_j x[j·ld + c] for columns c &lt; n over rows [0, rows), with int32 accumulators in registers
+    /// (64 columns per pass over the rows); integer sums, so any order gives the same result.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SumColumns(sbyte* x, long rows, long ld, int n, int* acc, bool add)
+    {
+        int c = 0;
+        if (Avx512F.IsSupported)
+        {
+            for (; c <= n - 64; c += 64)
+            {
+                Vector512<int> a0 = default, a1 = default, a2 = default, a3 = default;
+                sbyte* p = x + c;
+                for (long j = 0; j < rows; j++, p += ld)
+                {
+                    a0 += Avx512F.ConvertToVector512Int32(Vector128.Load(p));
+                    a1 += Avx512F.ConvertToVector512Int32(Vector128.Load(p + 16));
+                    a2 += Avx512F.ConvertToVector512Int32(Vector128.Load(p + 32));
+                    a3 += Avx512F.ConvertToVector512Int32(Vector128.Load(p + 48));
+                }
+                if (add) { a0 += Vector512.Load(acc + c); a1 += Vector512.Load(acc + c + 16); a2 += Vector512.Load(acc + c + 32); a3 += Vector512.Load(acc + c + 48); }
+                a0.Store(acc + c); a1.Store(acc + c + 16); a2.Store(acc + c + 32); a3.Store(acc + c + 48);
+            }
+            for (; c <= n - 16; c += 16)
+            {
+                Vector512<int> a0 = default, a1 = default;
+                sbyte* p = x + c;
+                long j = 0;
+                for (; j + 1 < rows; j += 2, p += 2 * ld)
+                {
+                    a0 += Avx512F.ConvertToVector512Int32(Vector128.Load(p));
+                    a1 += Avx512F.ConvertToVector512Int32(Vector128.Load(p + ld));
+                }
+                if (j < rows) a0 += Avx512F.ConvertToVector512Int32(Vector128.Load(p));
+                a0 += a1;
+                if (add) a0 += Vector512.Load(acc + c);
+                a0.Store(acc + c);
+            }
+        }
+        for (; c < n; c++)
+        {
+            int sum = 0;
+            sbyte* p = x + c;
+            for (long j = 0; j < rows; j++, p += ld) sum += *p;
+            acc[c] = add ? acc[c] + sum : sum;
+        }
+    }
+
+    private struct RowsTask : IRangeTask
+    {
+        public sbyte* X;
+        public long Rows, Inner;
+        /// <summary>Per-task partial sums [Tasks, Inner].</summary>
+        public int* Partial;
+        public int Tasks;
+        public readonly void Run(long start, long end)
+        {
+            for (long t = start; t < end; t++)
+            {
+                long r0 = Rows * t / Tasks, r1 = Rows * (t + 1) / Tasks;
+                SumColumns(X + r0 * Inner, r1 - r0, Inner, (int)Inner, Partial + t * Inner, add: false);
+            }
+        }
+    }
+
+    [ThreadStatic] private static int[]? _partialSums;
+
+    /// <summary>A/B measurements: run int8 and float MEAN / SUM single-threaded.</summary>
+    internal static bool DisableParallel;
+
+    /// <summary>Tests: the single-threaded int8 sum over contiguous axes adds row by row (no register-blocked columns).</summary>
+    [ThreadStatic] internal static bool DisableColumnSums;
+
+    /// <summary>
+    /// int8 MEAN / SUM of [R, inner] over R (e.g. a global average pool of an NHWC image) across the backend's threads:
+    /// each task sums a contiguous range of rows (the rows the row-split kernel before it wrote on that core) into
+    /// partial sums that the caller adds and requantizes. Port note: upstream's kernel is single-threaded; the int32
+    /// sums (wrapping addition, any order) and the per-output requantization are the same, so the outputs are too.
+    /// Only from 64K elements: at T=4 the smaller squeeze-excite means of q_efficientnet_b0 (192x192 input; 17-35K
+    /// elements) went 2 -> 5 us, its 48x48x32 and 24x24x144 ones (74-83K) 12 -> 4 us.
+    /// </summary>
+    private static bool TryEvalRowsParallel(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier,
+        int outputShift, bool computeSum, bool xnnpack, CpuBackendContext ctx)
+    {
+        int threads = ctx.EffectiveNumThreads;
+        // AVX-512 only (SumColumns' vector path; its scalar column loop is slower than the serial kernel).
+        if (threads <= 1 || !Avx512F.IsSupported || input.Type != TfLiteType.Int8 || output.Type != TfLiteType.Int8 || axes.Count == 0)
+            return false;
+        int rank = input.Dims.Length;
+        // The reduced axes must be one contiguous block ending before the last axis, with only size-1 axes before
+        // them: the input is then [R, inner] and the output [inner].
+        int lo = rank, hi = -1;
+        foreach (int a0 in axes)
+        {
+            int a = a0 < 0 ? a0 + rank : a0;
+            lo = Math.Min(lo, a);
+            hi = Math.Max(hi, a);
+        }
+        if (hi >= rank - 1 || lo < 0 || axes.Count != hi - lo + 1) return false;
+        long r = 1, inner = 1;
+        for (int d = 0; d < lo; d++) if (input.Dims[d] != 1) return false;
+        for (int d = lo; d <= hi; d++)
+        {
+            bool reduced = false;
+            foreach (int a0 in axes) if ((a0 < 0 ? a0 + rank : a0) == d) reduced = true;
+            if (!reduced) return false;
+            r *= input.Dims[d];
+        }
+        for (int d = hi + 1; d < rank; d++) inner *= input.Dims[d];
+        if (r == 0 || r * inner < 1 << 16 || inner > 1 << 20) return false;
+        var (mult, sh) = MeanScale(outputMultiplier, outputShift, r, computeSum);
+        var (kMin, kMax) = QuantRange.Of(output.Type);
+        var task = new RowsTask { X = (sbyte*)input.Data, Rows = r, Inner = inner };
+        int tasks = (int)Math.Min(threads, r);
+        if (tasks < 2) return false;
+        long need = tasks * inner;
+        if (_partialSums == null || _partialSums.Length < need) _partialSums = new int[need];
+        fixed (int* part = _partialSums)
+        {
+            task.Partial = part;
+            task.Tasks = tasks;
+            ctx.ExecuteRanges(tasks, tasks, ref task);
+            for (int t = 1; t < tasks; t++)
+            {
+                int* src = part + t * inner;
+                long c = 0;
+                if (Avx512F.IsSupported)
+                    for (; c <= inner - 16; c += 16) (Vector512.Load(part + c) + Vector512.Load(src + c)).Store(part + c);
+                for (; c < inner; c++) part[c] += src[c];
+            }
+            if (xnnpack) XnnRequantize(part, output, 0, inner, new XnnStage(input, output, r, computeSum), kMin, kMax);
+            else if (computeSum && input.Type == TfLiteType.UInt8) OptimizedSumRequantize(part, input, output, 0, inner, r, kMin, kMax);
+            else RequantizeInt8(part, (sbyte*)output.Data, 0, inner, mult, sh, input.Params.ZeroPoint, r, output.Params.ZeroPoint, kMin, kMax);
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Port of reference_ops::QuantizedMeanOrSum (compute_sum=false); with <paramref name="xnnpack"/> (int8 / uint8,
+    /// the default mode) the sums go through XNNPACK's stage (<see cref="XnnStage"/>) instead.
+    /// </summary>
     public static void Eval(TfLiteTensor input, TfLiteTensor output, List<int> axes, int outputMultiplier, int outputShift,
-        bool computeSum = false)
+        bool computeSum = false, CpuBackendContext? ctx = null, bool xnnpack = false)
     {
         var (kMin, kMax) = QuantRange.Of(output.Type);
         long numOutputs = output.NumElements;
+        if (ctx != null && !DisableParallel && TryEvalRowsParallel(input, output, axes, outputMultiplier, outputShift, computeSum, xnnpack, ctx)) return;
         if (_tempSum == null || _tempSum.Length < Math.Max(numOutputs, 1)) _tempSum = new int[Math.Max(numOutputs, 1)];
         var tempSum = _tempSum;
         Array.Clear(tempSum, 0, (int)Math.Max(numOutputs, 1));
@@ -2636,6 +3548,16 @@ internal static unsafe class QuantMean
         long numElementsInAxis = 1;
         foreach (int a in axes) numElementsInAxis *= input.Dims[a];
         if (numElementsInAxis == 0) return;
+        // Port note: upstream's (wheel) int8 / int16 SUM matches the reference stage, its uint8 SUM the optimized one.
+        if (xnnpack || (computeSum && input.Type == TfLiteType.UInt8))
+        {
+            fixed (int* ts = tempSum)
+            {
+                if (xnnpack) XnnRequantize(ts, output, 0, numOutputs, new XnnStage(input, output, numElementsInAxis, computeSum), kMin, kMax);
+                else OptimizedSumRequantize(ts, input, output, 0, numOutputs, numElementsInAxis, kMin, kMax);
+            }
+            return;
+        }
         int mult = outputMultiplier, sh = outputShift;
         if (!computeSum)
         {

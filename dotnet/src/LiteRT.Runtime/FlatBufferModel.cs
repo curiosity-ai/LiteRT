@@ -7,8 +7,9 @@ using LiteRT.Schema.Tflite;
 namespace LiteRT.Runtime;
 
 /// <summary>
-/// An immutable .tflite model held in unmanaged memory (either memory-mapped from a file or a
-/// 64-byte aligned copy), so constant tensors can point directly at their buffers.
+/// A .tflite model held in unmanaged memory (either memory-mapped copy-on-write from a file or a 64-byte aligned copy),
+/// so constant tensors can point directly at their buffers. Only the magic number replacement of the LiteRT
+/// CompiledModel writes to it.
 /// </summary>
 public sealed unsafe class FlatBufferModel : IDisposable
 {
@@ -37,12 +38,51 @@ public sealed unsafe class FlatBufferModel : IDisposable
         var info = new FileInfo(path);
         if (!info.Exists) throw new FileNotFoundException("Model file not found.", path);
         var mmf = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-        var view = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        var view = CreateCopyOnWriteView(mmf, 0, 0);
         byte* p = null;
         view.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
         p += view.PointerOffset;
         return new FlatBufferModel(p, info.Length, mmf, view, false);
     }
+
+    // Port note: the file is mapped copy-on-write (pages are shared with the page cache until written to), like
+    // LiteRT's model loading: the magic number replacement of the LiteRT CompiledModel writes the new shapes into the
+    // model's flatbuffer in place (litert/runtime/magic_number_utils.cc). The file itself is never written.
+    private static MemoryMappedViewAccessor CreateCopyOnWriteView(MemoryMappedFile mmf, long offset, long length)
+    {
+        try
+        {
+            return mmf.CreateViewAccessor(offset, length, MemoryMappedFileAccess.CopyOnWrite);
+        }
+        catch
+        {
+            mmf.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// A model stored at <paramref name="offset"/> in a larger file (port of
+    /// <c>BuildFromAllocation(MMAPAllocation(path, offset, length))</c>, which LiteRT-LM uses for the sections of a
+    /// .litertlm file): the range is memory-mapped, and buffer offsets in the model are relative to its start.
+    /// </summary>
+    public static FlatBufferModel BuildFromFile(string path, long offset, long length)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists) throw new FileNotFoundException("Model file not found.", path);
+        if (offset < 0 || length < 0 || offset > info.Length || length > info.Length - offset)
+            throw new ArgumentOutOfRangeException(nameof(offset), $"The range [{offset}, {offset + length}) is outside the {info.Length}-byte file.");
+        var mmf = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+        var view = CreateCopyOnWriteView(mmf, offset, length);
+        byte* p = null;
+        view.SafeMemoryMappedViewHandle.AcquirePointer(ref p);
+        p += view.PointerOffset;
+        return new FlatBufferModel(p, length, mmf, view, false);
+    }
+
+    /// <summary><see cref="BuildFromFile(string, long, long)"/> followed by the model verifier.</summary>
+    public static FlatBufferModel VerifyAndBuildFromFile(string path, long offset, long length) =>
+        VerifyOrDispose(BuildFromFile(path, offset, length));
 
     /// <summary>Port of <c>FlatBufferModel::BuildFromBuffer</c>; copies into aligned native memory.</summary>
     public static FlatBufferModel BuildFromBuffer(ReadOnlySpan<byte> buffer)
@@ -50,6 +90,25 @@ public sealed unsafe class FlatBufferModel : IDisposable
         byte* p = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(buffer.Length, 1), 64);
         buffer.CopyTo(new Span<byte>(p, buffer.Length));
         return new FlatBufferModel(p, buffer.Length, null, null, true);
+    }
+
+    /// <summary>
+    /// Port of <c>FlatBufferModel::BuildFromBuffer(const char* caller_owned_buffer, size_t buffer_size)</c> without a
+    /// copy: the model reads <paramref name="data"/> in place, so the caller keeps the memory alive (and unchanged)
+    /// until the model is disposed.
+    /// </summary>
+    public static FlatBufferModel BuildFromBuffer(byte* data, long length)
+    {
+        if (data == null) throw new ArgumentNullException(nameof(data));
+        return new FlatBufferModel(data, length, null, null, false);
+    }
+
+    /// <summary><see cref="BuildFromBuffer(byte*, long)"/> followed by the model verifier (port of
+    /// <c>FlatBufferModel::VerifyAndBuildFromBuffer</c> on caller-owned memory).</summary>
+    public static FlatBufferModel VerifyAndBuildFromBuffer(byte* data, long length)
+    {
+        if (length < 8) throw new InvalidDataException("The model is not a valid Flatbuffer buffer (too small).");
+        return VerifyOrDispose(BuildFromBuffer(data, length));
     }
 
     /// <summary>Port of <c>FlatBufferModel::VerifyAndBuildFromFile</c>: rejects malformed files.</summary>

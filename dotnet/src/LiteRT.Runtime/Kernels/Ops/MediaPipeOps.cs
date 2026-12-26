@@ -2,12 +2,16 @@
 // (raw TfLitePoolParams / TfLiteTransposeConvParams custom options). Upstream has no builtin kernel for them: its
 // default CPU path runs them through the XNNPACK delegate (tflite/delegates/xnnpack/xnnpack_delegate.cc
 // VisitMediaPipeDeconvolutionNode / VisitMediaPipeMaxPoolingNode / VisitMediaPipeUnpoolingNode), and the GPU delegate
-// parses them (tflite/delegates/gpu/common/model_builder.cc). These kernels reproduce XNNPACK's semantics and checks.
+// parses them (tflite/delegates/gpu/common/model_builder.cc). These kernels reproduce XNNPACK's semantics and checks,
+// and its arithmetic: the deconvolution is TRANSPOSE_CONV's XNNPACK-order kernel (TransposeConvXnnF32.cs) for a static
+// filter and bias, the argmax pooling compares under DAZ like xnn_f32_argmaxpool_ukernel_9p8x__sse2_c4
+// (src/f32-argmaxpool/f32-argmaxpool-9p8x-sse2-c4.c).
 // Port note: the port has no XNNPACK delegate, so BuiltinOpResolver registers these kernels (AddPerceptionOps replaces
 // "MaxUnpooling2D" with the perception kernel, which takes flattened int32 indices instead).
 using System.Buffers.Binary;
 using System.Numerics.Tensors;
 using LiteRT.Runtime.Kernels.Internal;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
@@ -66,16 +70,19 @@ public static unsafe class MediaPipeTransposeConvKernel
 {
     public const string CustomName = "Convolution2DTransposeBias";
 
-    private sealed class OpData
+    private sealed class OpData : IDisposable
     {
         public TfLiteTransposeConvParams Params = new();
         public int PadTop, PadLeft;
+        public TransposeConvKernel.XnnF32Deconvolution? Xnn;
+        public void Dispose() => Xnn?.Dispose();
     }
 
     public static TfLiteRegistration Register() => new()
     {
         CustomName = CustomName,
         Init = (c, n, buffer) => new OpData { Params = MediaPipeOps.TransposeConvParams(buffer) },
+        Free = (c, d) => (d as OpData)?.Dispose(),
         Prepare = (c, n) =>
         {
             var d = (OpData)n.UserData!;
@@ -127,6 +134,15 @@ public static unsafe class MediaPipeTransposeConvKernel
             var filter = GetInput(c, n, 1);
             var bias = GetInput(c, n, 2);
             var output = GetOutput(c, n, 0);
+            if (IsConstantOrPersistentTensor(filter) && IsConstantOrPersistentTensor(bias))
+            {
+                // The delegate defines xnn_define_deconvolution_2d (static filter and bias): XNNPACK's f32 deconvolution.
+                d.Xnn ??= new TransposeConvKernel.XnnF32Deconvolution();
+                d.Xnn.Run(c, (float*)input.Data, (float*)filter.Data, (float*)bias.Data, (float*)output.Data, input.Dims[0], input.Dims[1],
+                    input.Dims[2], input.Dims[3], output.Dims[1], output.Dims[2], filter.Dims[0], filter.Dims[1], filter.Dims[2],
+                    d.Params.StrideHeight, d.Params.StrideWidth, d.PadTop, d.PadLeft);
+                return TfLiteStatus.Ok;
+            }
             Deconvolve((float*)input.Data, (float*)filter.Data, (float*)bias.Data, (float*)output.Data, input.Dims[0], input.Dims[1],
                 input.Dims[2], input.Dims[3], output.Dims[1], output.Dims[2], filter.Dims[0], filter.Dims[1], filter.Dims[2],
                 d.Params.StrideHeight, d.Params.StrideWidth, d.PadTop, d.PadLeft);
@@ -221,6 +237,9 @@ public static unsafe class MediaPipeMaxPoolingKernel
                         long dst = (((long)b * outH + oy) * outW + ox) * ch;
                         for (int cc = 0; cc < ch; cc++)
                         {
+                            // xnn_f32_argmaxpool_ukernel_9p8x__sse2_c4 under DAZ: the first tap, then per tap
+                            // m = cmpgt(v, max) and max = maxps(v, max), both reading subnormals as zeros of their sign
+                            // (so a subnormal maximum comes out as ±0).
                             float best = float.NegativeInfinity;
                             int bestK = -1;
                             for (int kx = 0; kx < pw; kx++)
@@ -232,10 +251,15 @@ public static unsafe class MediaPipeMaxPoolingKernel
                                     int iy = oy * ph - padTop + ky;
                                     if ((uint)iy >= (uint)inH) continue;
                                     float v = x[(((long)b * inH + iy) * inW + ix) * ch + cc];
-                                    if (bestK < 0 || v > best) { best = v; bestK = kx * ph + ky; }
+                                    if (bestK < 0) { best = v; bestK = kx * ph + ky; continue; }
+                                    float dv = XnnDenormals.Daz(v), db = XnnDenormals.Daz(best);
+                                    if (dv > db) { best = dv; bestK = kx * ph + ky; }
+                                    else best = db;
                                 }
                             }
-                            o[dst + cc] = best;
+                            // The kernel always compares 9 taps per pass (missing ones repeat the first, padded ones a
+                            // valid pixel), so every maximum goes through maxps at least once.
+                            o[dst + cc] = XnnDenormals.Daz(best);
                             idx[dst + cc] = bestK;
                         }
                     }

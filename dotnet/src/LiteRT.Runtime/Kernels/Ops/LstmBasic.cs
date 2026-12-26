@@ -1,5 +1,5 @@
 // Port of the BASIC kernel of tflite/kernels/lstm.cc (namespace basic) with optimized_ops::LstmCell
-// (float) and optimized_ops::LstmCell<4> (uint8 external / int16 internal), from
+// (float; its FullyConnected is cpu_backend_gemm → Eigen, its activations Eigen expressions) and optimized_ops::LstmCell<4> (uint8 external / int16 internal), from
 // tflite/kernels/internal/optimized/optimized_ops.h.
 using LiteRT.Runtime.Kernels.Internal;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -10,6 +10,14 @@ internal static unsafe class LstmBasic
 {
     private const int InputData = 0, PrevActivation = 1, InputWeights = 2, InputBiases = 3, PrevState = 4;
     private const int OutputActivation = 0, OutputState = 1, ConcatTemp = 2, ActivationTemp = 3;
+
+    /// <summary>SliceVectorizedTraversal's packet range of one column at <paramref name="dst"/> (first_aligned&lt;16&gt;).</summary>
+    private static (int, int) PacketRange(float* dst, int size)
+    {
+        nuint addr = (nuint)dst;
+        int start = addr % sizeof(float) != 0 ? size : Math.Min((int)((4 - (addr / sizeof(float) & 3)) & 3), size);
+        return (start, start + ((size - start) & ~3));
+    }
 
     public static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n)
     {
@@ -48,7 +56,7 @@ internal static unsafe class LstmBasic
         return TfLiteStatus.Ok;
     }
 
-    public static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n)
+    public static TfLiteStatus Eval(TfLiteContext c, TfLiteNode n, Internal.Optimized.EigenGemm.Workspace scratch)
     {
         var input = GetInput(c, n, InputData);
         var prevActivation = GetInput(c, n, PrevActivation);
@@ -74,23 +82,35 @@ internal static unsafe class LstmBasic
                 Buffer.MemoryCopy(pa + b * outputDepth, cat + b * totalDepth + inputDepth, outputDepth * 4, outputDepth * 4);
             }
             int fcOut = 4 * outputDepth;
+            // FullyConnected (cpu_backend_gemm → Eigen on x86), then BiasAndClamp to [lowest, max].
+            Internal.Optimized.EigenGemm.Run(w, cat, at, fcOut, totalDepth, batches, scratch, IsConstantTensor(weights), c.CpuBackendContext);
             for (int b = 0; b < batches; b++)
                 for (int o = 0; o < fcOut; o++)
-                {
-                    float sum = 0;
-                    float* wr = w + (long)o * totalDepth, xr = cat + (long)b * totalDepth;
-                    for (int k = 0; k < totalDepth; k++) sum += wr[k] * xr[k];
-                    at[b * fcOut + o] = sum + bi[o];
-                }
-            static float Logistic(float v) => 1f / (1f + MathF.Exp(-v));
+                    at[b * fcOut + o] = ActivationFunctionWithMinMax(at[b * fcOut + o] + bi[o], float.MinValue, float.MaxValue);
+            // output_state_map = σ(input_gate) · tanh(new_input) + σ(forget_gate) · prev_state;
+            // output_activ_map = σ(output_gate) · tanh(output_state): Eigen's slice-vectorized assignments (the gate
+            // blocks have no linear access), so per batch column the values from the destination's first 16-byte
+            // boundary to the last whole packet take the logistic packetOp and the others the scalar operator.
             for (int b = 0; b < batches; b++)
+            {
+                float* g = at + b * fcOut;
+                float* st = os + b * outputDepth, ac = oa + b * outputDepth;
+                (int s0, int s1) = PacketRange(st, outputDepth);
                 for (int i = 0; i < outputDepth; i++)
                 {
-                    float* g = at + b * fcOut;
-                    float state = Logistic(g[i]) * MathF.Tanh(g[outputDepth + i]) + Logistic(g[2 * outputDepth + i]) * ps[b * outputDepth + i];
-                    os[b * outputDepth + i] = state;
-                    oa[b * outputDepth + i] = Logistic(g[3 * outputDepth + i]) * MathF.Tanh(state);
+                    bool packet = i >= s0 && i < s1;
+                    float ig = packet ? EigenMath.LogisticPacket(g[i]) : EigenMath.LogisticScalar(g[i]);
+                    float fg = packet ? EigenMath.LogisticPacket(g[2 * outputDepth + i]) : EigenMath.LogisticScalar(g[2 * outputDepth + i]);
+                    st[i] = ig * EigenMath.PTanh(g[outputDepth + i]) + fg * ps[b * outputDepth + i];
                 }
+                (int a0, int a1) = PacketRange(ac, outputDepth);
+                for (int i = 0; i < outputDepth; i++)
+                {
+                    bool packet = i >= a0 && i < a1;
+                    float og = packet ? EigenMath.LogisticPacket(g[3 * outputDepth + i]) : EigenMath.LogisticScalar(g[3 * outputDepth + i]);
+                    ac[i] = og * EigenMath.PTanh(st[i]);
+                }
+            }
         }
         else if (input.Type == TfLiteType.UInt8 && prevActivation.Type == TfLiteType.UInt8 && weights.Type == TfLiteType.UInt8 &&
                  bias.Type == TfLiteType.Int32 && prevState.Type == TfLiteType.Int16 && stateOut.Type == TfLiteType.Int16 &&

@@ -14,7 +14,7 @@ public unsafe class OptimizedVsReferenceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void HybridQuantizeRowMatchesScalarFormula(bool asymmetric)
+    public void HybridQuantizeRowPortableMatchesScalarFormula(bool asymmetric)
     {
         var rng = new Random(42);
         for (int iter = 0; iter < 300; iter++)
@@ -29,7 +29,7 @@ public unsafe class OptimizedVsReferenceTests
             fixed (float* vp = v)
             fixed (byte* gp = got)
             {
-                HybridUtil.QuantizeRow(vp, n, gp, n + 4, asymmetric, out float sf, out int off);
+                HybridUtil.QuantizeRowPortable(vp, n, gp, n + 4, asymmetric, out float sf, out int off);
                 float inv = asymmetric ? 1.0f / sf : 0;
                 float mn = v.Min(), mx = v.Max();
                 if (!asymmetric)
@@ -54,6 +54,66 @@ public unsafe class OptimizedVsReferenceTests
         var t = new TfLiteTensor { Type = type, Dims = dims, Bytes = n * elemSize };
         t.Data = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(t.Bytes, 1), 64);
         return t;
+    }
+
+    /// <summary>
+    /// Exact-mode float DEPTHWISE_CONV_2D (multiplier 1) == optimized_ops::DepthwiseConv's per-output order, bit for
+    /// bit: the bias, then each in-image tap (filter_y, then filter_x) as acc + input · filter, then the clamp. Image
+    /// edges with taps outside the row, groups of four outputs and the overlapping channel tail.
+    /// </summary>
+    [Theory]
+    [InlineData(5, 7, 176, 1, 1, 1)]
+    [InlineData(3, 7, 176, 1, 1, 4)]
+    [InlineData(5, 14, 88, 1, 1, 1)]
+    [InlineData(3, 14, 88, 1, 1, 1)]
+    [InlineData(5, 14, 22, 2, 1, 1)]
+    [InlineData(7, 9, 44, 2, 1, 4)]
+    [InlineData(3, 10, 16, 1, 2, 1)]
+    [InlineData(7, 6, 32, 1, 1, 1)]
+    [InlineData(3, 5, 11, 1, 1, 1)]
+    public void ExactFloatDepthwiseMatchesUpstreamOrder(int k, int hw, int c, int stride, int dilation, int threads)
+    {
+        var rng = new Random(k * 100 + hw * 7 + c);
+        var input = NewTensor(TfLiteType.Float32, [1, hw, hw + 1, c], 4);
+        var filter = NewTensor(TfLiteType.Float32, [1, k, k, c], 4);
+        var bias = NewTensor(TfLiteType.Float32, [c], 4);
+        float* x = (float*)input.Data, f = (float*)filter.Data, b = (float*)bias.Data;
+        for (int i = 0; i < hw * (hw + 1) * c; i++) x[i] = (float)(rng.NextDouble() * 4 - 2);
+        for (int i = 0; i < k * k * c; i++) f[i] = (float)(rng.NextDouble() - 0.5);
+        for (int i = 0; i < c; i++) b[i] = (float)(rng.NextDouble() - 0.5);
+        var p = new TfLiteDepthwiseConvParams
+        {
+            Padding = TfLitePadding.Same, StrideHeight = stride, StrideWidth = stride, DepthMultiplier = 1,
+            Activation = TfLiteFusedActivation.Relu6, DilationHeightFactor = dilation, DilationWidthFactor = dilation,
+        };
+        int inH = hw, inW = hw + 1;
+        var pad = PaddingUtil.ComputePaddingHeightWidth(stride, stride, dilation, dilation, inH, inW, k, k, TfLitePadding.Same,
+            out int outH, out int outW);
+        var output = NewTensor(TfLiteType.Float32, [1, outH, outW, c], 4);
+        using (var ctx = new CpuBackendContext { MaxNumThreads = threads, ExactRequantization = true })
+            DepthwiseConvKernel.DepthwiseConvFloat(input, filter, bias, output, p, pad, 1, 0f, 6f, ctx);
+        float* o = (float*)output.Data;
+        for (int oy = 0; oy < outH; oy++)
+            for (int ox = 0; ox < outW; ox++)
+                for (int ch = 0; ch < c; ch++)
+                {
+                    float acc = b[ch];
+                    for (int ky = 0; ky < k; ky++)
+                    {
+                        int iy = oy * stride - pad.Height + dilation * ky;
+                        if ((uint)iy >= (uint)inH) continue;
+                        for (int kx = 0; kx < k; kx++)
+                        {
+                            int ix = ox * stride - pad.Width + dilation * kx;
+                            if ((uint)ix >= (uint)inW) continue;
+                            acc += x[((long)iy * inW + ix) * c + ch] * f[(ky * k + kx) * c + ch];
+                        }
+                    }
+                    float want = MathF.Max(0f, MathF.Min(6f, acc));
+                    float got = o[((long)oy * outW + ox) * c + ch];
+                    Assert.True(BitConverter.SingleToInt32Bits(want) == BitConverter.SingleToInt32Bits(got), $"({oy}, {ox}, {ch}): {want} vs {got}");
+                }
+        foreach (var t in new[] { input, filter, bias, output }) NativeMemory.AlignedFree(t.Data);
     }
 
     /// <summary>Grouped hybrid CONV_2D with one channel per group on the depthwise kernel == reference loop, bit for bit.</summary>
@@ -113,10 +173,11 @@ public unsafe class OptimizedVsReferenceTests
     [InlineData(3, 3, 22, 1, 2)]
     [InlineData(7, 7, 11, 1, 1)]
     [InlineData(1, 4, 17, 1, 1)]
-    public void HybridDepthwiseVectorMatchesReference(int fh, int fw, int c, int stride, int dilation)
+    [InlineData(5, 5, 37, 2, 1, 12, 12)]
+    [InlineData(7, 7, 37, 1, 1, 6, 6)]
+    public void HybridDepthwiseVectorMatchesReference(int fh, int fw, int c, int stride, int dilation, int h = 37, int w = 23)
     {
         var rng = new Random(fh * 1000 + c);
-        int h = 37, w = 23;
         var input = NewTensor(TfLiteType.Float32, [1, h, w, c], 4);
         var filter = NewTensor(TfLiteType.Int8, [1, fh, fw, c], 1);
         var bias = NewTensor(TfLiteType.Float32, [c], 4);
@@ -152,8 +213,8 @@ public unsafe class OptimizedVsReferenceTests
         finally { HybridDepthwise.ForceReference = false; }
         var a = new ReadOnlySpan<float>(outVec.Data, outH * outW * c);
         var b = new ReadOnlySpan<float>(outRef.Data, outH * outW * c);
-        // Integer sums are identical; the float epilogue may differ by rounding order only.
-        for (int i = 0; i < a.Length; i++) Assert.True(MathF.Abs(a[i] - b[i]) <= 1e-5f * MathF.Max(1, MathF.Abs(b[i])), $"{i}: {a[i]} vs {b[i]}");
+        // Integer sums are identical and both epilogues use upstream's per-channel float order (ChannelScaleFirstEnd).
+        for (int i = 0; i < a.Length; i++) Assert.True(BitConverter.SingleToInt32Bits(a[i]) == BitConverter.SingleToInt32Bits(b[i]), $"{i}: {a[i]} vs {b[i]}");
         foreach (var t in new[] { input, filter, bias, outVec, outRef }) NativeMemory.AlignedFree(t.Data);
     }
 
@@ -168,50 +229,83 @@ public unsafe class OptimizedVsReferenceTests
     [InlineData(3, 3, 7, 3, 3, 1)]
     [InlineData(3, 3, 256, 1, 1, 4)] // few rows, many channels: tasks split the channel blocks
     [InlineData(3, 3, 100, 2, 1, 4)]
-    public void Int8DepthwisePairedMatchesReference(int fh, int fw, int c, int stride, int dilation, int threads)
+    // 32-channel row building (+ a 16-channel remainder), split channel blocks, uint8, extreme inputs.
+    [InlineData(3, 3, 96, 1, 1, 1)]
+    [InlineData(3, 3, 80, 1, 1, 4)]
+    [InlineData(5, 5, 240, 1, 1, 4)]
+    [InlineData(3, 3, 48, 2, 2, 1)]
+    [InlineData(5, 5, 64, 1, 2, 2)]
+    [InlineData(3, 3, 48, 1, 1, 1, true)]
+    [InlineData(5, 5, 37, 2, 1, 2, true)]
+    [InlineData(3, 3, 64, 2, 1, 1, false, true)]
+    [InlineData(3, 3, 64, 1, 1, 1, true, true)]
+    public void Int8DepthwisePairedMatchesReference(int fh, int fw, int c, int stride, int dilation, int threads, bool u8 = false,
+        bool extremes = false)
     {
         if (!QuantDepthwise.PairedSupported) return;
-        var rng = new Random(fh * 1000 + c * 7 + stride);
-        // Exact (fixed-point) and fp32 requantization: the paired kernel must match the scalar path in both modes.
+        var rng = new Random(fh * 1000 + c * 7 + stride + (u8 ? 1 : 0) + (extremes ? 2 : 0));
+        var qt = u8 ? TfLiteType.UInt8 : TfLiteType.Int8;
+        // Exact (fixed-point) and fp32 requantization: the paired kernel must match the scalar path in both modes, with
+        // the native vpdpwssd row kernel (where available) and the managed accumulation loops.
+        foreach (bool managedRows in new[] { false, true })
         foreach (bool fast in new[] { false, true })
         foreach (var padding in new[] { TfLitePadding.Same, TfLitePadding.Valid })
         {
+            QuantDepthwise.DisableNativeRows = managedRows;
             int h = 17 + stride, w = 21, batches = 2;
-            var input = NewTensor(TfLiteType.Int8, [batches, h, w, c], 1);
-            var filter = NewTensor(TfLiteType.Int8, [1, fh, fw, c], 1);
+            var input = NewTensor(qt, [batches, h, w, c], 1);
+            var filter = NewTensor(qt, [1, fh, fw, c], 1);
             var bias = NewTensor(TfLiteType.Int32, [c], 4);
             filter.AllocationType = TfLiteAllocationType.MmapRo;
             var scales = new float[c];
             for (int i = 0; i < c; i++) scales[i] = (float)(0.001 + rng.NextDouble() * 0.05);
-            filter.Quantization = new TfLiteQuantization
+            if (u8)
             {
-                Type = TfLiteQuantizationType.AffineQuantization,
-                Params = new TfLiteAffineQuantization { Scale = scales, ZeroPoint = new int[c], QuantizedDimension = 3 },
-            };
-            input.Params = new TfLiteQuantizationParams { Scale = 0.05f, ZeroPoint = rng.Next(-128, 128) };
+                // uint8: per-tensor filter quantization with a zero point.
+                int fzp = rng.Next(0, 256);
+                filter.Params = new TfLiteQuantizationParams { Scale = 0.01f, ZeroPoint = fzp };
+                filter.Quantization = new TfLiteQuantization
+                {
+                    Type = TfLiteQuantizationType.AffineQuantization,
+                    Params = new TfLiteAffineQuantization { Scale = [0.01f], ZeroPoint = [fzp] },
+                };
+            }
+            else
+                filter.Quantization = new TfLiteQuantization
+                {
+                    Type = TfLiteQuantizationType.AffineQuantization,
+                    Params = new TfLiteAffineQuantization { Scale = scales, ZeroPoint = new int[c], QuantizedDimension = 3 },
+                };
+            int izp = extremes ? (u8 ? 255 : 127) : u8 ? rng.Next(0, 256) : rng.Next(-128, 128);
+            input.Params = new TfLiteQuantizationParams { Scale = 0.05f, ZeroPoint = izp };
             input.Quantization = new TfLiteQuantization
             {
                 Type = TfLiteQuantizationType.AffineQuantization,
                 Params = new TfLiteAffineQuantization { Scale = [0.05f], ZeroPoint = [input.Params.ZeroPoint] },
             };
             rng.NextBytes(new Span<byte>(input.Data, (int)input.Bytes));
-            for (int i = 0; i < fh * fw * c; i++) ((sbyte*)filter.Data)[i] = (sbyte)rng.Next(-127, 128);
+            if (extremes)
+                for (long i = 0; i < input.Bytes; i++) input.Data[i] = (byte)((rng.Next(2) == 0 ? 0x80 : 0x7F) ^ (u8 ? 0x80 : 0));
+            for (int i = 0; i < fh * fw * c; i++)
+                ((sbyte*)filter.Data)[i] = extremes ? (sbyte)(rng.Next(2) == 0 ? -127 : 127) : (sbyte)rng.Next(-127, 128);
             for (int i = 0; i < c; i++) ((int*)bias.Data)[i] = rng.Next(-20000, 20000);
             var p = new TfLiteDepthwiseConvParams
             {
                 Padding = padding, StrideHeight = stride, StrideWidth = stride, DepthMultiplier = 1,
-                Activation = TfLiteFusedActivation.Relu6, DilationHeightFactor = dilation, DilationWidthFactor = dilation,
+                Activation = u8 || extremes ? TfLiteFusedActivation.None : TfLiteFusedActivation.Relu6, DilationHeightFactor = dilation, DilationWidthFactor = dilation,
             };
             var pad = PaddingUtil.ComputePaddingHeightWidth(stride, stride, dilation, dilation, h, w, fh, fw, padding,
                 out int outH, out int outW);
             TfLiteTensor NewOut()
             {
-                var o = NewTensor(TfLiteType.Int8, [batches, outH, outW, c], 1);
-                o.Params = new TfLiteQuantizationParams { Scale = 0.02f, ZeroPoint = -5 };
+                var o = NewTensor(qt, [batches, outH, outW, c], 1);
+                int ozp = u8 ? 120 : -5;
+                float os = extremes ? 40f : u8 ? 2f : 0.02f;
+                o.Params = new TfLiteQuantizationParams { Scale = os, ZeroPoint = ozp };
                 o.Quantization = new TfLiteQuantization
                 {
                     Type = TfLiteQuantizationType.AffineQuantization,
-                    Params = new TfLiteAffineQuantization { Scale = [0.02f], ZeroPoint = [-5] },
+                    Params = new TfLiteAffineQuantization { Scale = [os], ZeroPoint = [ozp] },
                 };
                 return o;
             }
@@ -223,6 +317,7 @@ public unsafe class OptimizedVsReferenceTests
             Assert.NotNull(dv.Paired);
             QuantDepthwise.Eval(input, filter, bias, outVec, p, pad, 1, dv, ctx);
             QuantDepthwise.Eval(input, filter, bias, outVec, p, pad, 1, dv, ctx); // ring reuse across invokes
+            QuantDepthwise.DisableNativeRows = false;
             var dr = new QuantDepthwise.Data();
             QuantDepthwise.Prepare(input, filter, bias, outRef, p, dr, fast);
             dr.Paired = null;
@@ -232,6 +327,63 @@ public unsafe class OptimizedVsReferenceTests
             var b = new ReadOnlySpan<sbyte>(outRef.Data, (int)outRef.Bytes);
             Assert.True(a.SequenceEqual(b), $"{padding} fast={fast}: first mismatch at {a.ToArray().Zip(b.ToArray()).TakeWhile(x => x.First == x.Second).Count()}");
             foreach (var t in new[] { input, filter, bias, outVec, outRef }) NativeMemory.AlignedFree(t.Data);
+        }
+    }
+
+    /// <summary>int8 CONV_2D im2col rows (built inside the GEMM, (x + 128) bytes, zero point padding, zeros up to Kp)
+    /// against a scalar im2col: short tap rows (one 16-byte store per filter row), up to 64 contiguous bytes (masked
+    /// copy), the per-tap path (dilation, channel groups, image borders), uint8 (no flip).</summary>
+    [Theory]
+    [InlineData(3, 3, 3, 2, 1, 1, false)]   // first MobileNet layer: 9-byte tap rows
+    [InlineData(3, 3, 5, 1, 1, 1, false)]   // 15 bytes
+    [InlineData(3, 3, 16, 1, 1, 1, false)]  // 48 bytes, masked copy
+    [InlineData(5, 5, 13, 2, 1, 1, false)]  // 65 bytes: per-tap path
+    [InlineData(3, 3, 4, 1, 2, 1, false)]   // dilation
+    [InlineData(3, 3, 6, 1, 1, 2, false)]   // two channel groups of 3
+    [InlineData(2, 2, 7, 2, 1, 1, true)]
+    public unsafe void Int8Im2ColMatchesScalar(int fh, int fw, int c, int stride, int dilation, int groups, bool u8)
+    {
+        var rng = new Random(fh * 100 + c * 3 + stride + dilation * 7 + groups);
+        int h = 13, w = 17, fc = c / groups;
+        var input = new sbyte[h * w * c];
+        for (int i = 0; i < input.Length; i++) input[i] = (sbyte)rng.Next(-128, 128);
+        int padH = (fh - 1) * dilation / 2, padW = (fw - 1) * dilation / 2;
+        int outH = (h + 2 * padH - (fh - 1) * dilation - 1) / stride + 1, outW = (w + 2 * padW - (fw - 1) * dilation - 1) / stride + 1;
+        int kg = fh * fw * fc, kp = (kg + 3) & ~3;
+        byte xor = u8 ? (byte)0 : (byte)0x80, padValue = (byte)rng.Next(256);
+        for (int g = 0; g < groups; g++)
+        {
+            var buf = new byte[8 * kp + 64];
+            fixed (sbyte* inp = input) fixed (byte* col = buf)
+            {
+                var a = new QuantConv.Im2ColA
+                {
+                    In = inp, InH = h, InW = w, InC = c, CStart = g * fc, Fc = fc, Fh = fh, Fw = fw, Sh = stride, Sw = stride,
+                    Dh = dilation, Dw = dilation, PadH = padH, PadW = padW, OutW = outW, Kg = kg, Kp = kp, PadValue = padValue, Xor = xor,
+                };
+                int total = outH * outW;
+                for (int m0 = 0; m0 < total; m0 += 1 + rng.Next(8))
+                {
+                    int rows = Math.Min(1 + rng.Next(8), total - m0);
+                    rng.NextBytes(buf); // stale bytes must all be overwritten
+                    byte* got = a.Rows(m0, rows, col);
+                    for (int r = 0; r < rows; r++)
+                    {
+                        int oy = (m0 + r) / outW, ox = (m0 + r) % outW;
+                        for (int k = 0; k < kp; k++)
+                        {
+                            byte want = 0;
+                            if (k < kg)
+                            {
+                                int ky = k / (fw * fc), kx = k / fc % fw, ch = k % fc;
+                                int iy = oy * stride - padH + ky * dilation, ix = ox * stride - padW + kx * dilation;
+                                want = (uint)iy < (uint)h && (uint)ix < (uint)w ? (byte)((byte)input[(iy * w + ix) * c + g * fc + ch] ^ xor) : padValue;
+                            }
+                            Assert.True(got[r * kp + k] == want, $"g={g} m0={m0} row {r} k={k}: {got[r * kp + k]} vs {want}");
+                        }
+                    }
+                }
+            }
         }
     }
 

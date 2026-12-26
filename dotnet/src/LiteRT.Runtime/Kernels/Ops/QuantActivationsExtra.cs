@@ -169,6 +169,39 @@ internal static unsafe class QuantActivationsExtra
         return d;
     }
 
+    /// <summary>
+    /// XNNPACK's qs8 / qu8 leaky ReLU as a 256-entry table, or null where the XNNPACK delegate does not take the node
+    /// (tflite/delegates/xnnpack/xnnpack_delegate.cc LEAKY_RELU checks: a normal non-zero alpha, input / output scale
+    /// ratio in [2^-8, 128], ratio · alpha in [-127.99609375, 128] with magnitude at least 2^-8). Port of
+    /// xnn_init_qs8_lrelu_scalar_params (multipliers lrintf(256 · s_in / s_out) and lrintf(256 · s_in / s_out · alpha))
+    /// and the qs8 / qu8-vlrelu kernels (scalar-select and the x86 vpmulhrsw kernels compute the same value):
+    /// y = clamp(((x − zp_in) · (x &gt; zp_in ? m_pos : m_neg) + 128) &gt;&gt; 8) + zp_out).
+    /// </summary>
+    public static byte[]? XnnLeakyReluLut(TfLiteTensor input, TfLiteTensor output, float alpha)
+    {
+        if (!(input.Type is TfLiteType.Int8 or TfLiteType.UInt8) || output.Type != input.Type) return null;
+        if (!float.IsNormal(alpha)) return null;
+        float inScale = input.Params.Scale, outScale = output.Params.Scale;
+        if (!float.IsNormal(inScale) || !float.IsNormal(outScale)) return null;
+        float positiveScale = inScale / outScale;
+        if (positiveScale < 1.0f / 256.0f || positiveScale > 128.0f) return null;
+        float negativeScale = positiveScale * alpha;
+        if (negativeScale < -127.99609375f || negativeScale > 128.0f || MathF.Abs(negativeScale) < 1.0f / 256.0f) return null;
+        int pos = (int)MathF.Round(256.0f * positiveScale, MidpointRounding.ToEven);
+        int neg = (int)MathF.Round(256.0f * negativeScale, MidpointRounding.ToEven);
+        int inZp = input.Params.ZeroPoint, outZp = output.Params.ZeroPoint;
+        var (tmin, tmax) = TypeRange(input.Type);
+        var lut = new byte[256];
+        for (int b = 0; b < 256; b++)
+        {
+            int x = input.Type == TfLiteType.Int8 ? (sbyte)(byte)b : b;
+            int acc = x - inZp;
+            int v = ((acc * (acc > 0 ? pos : neg) + 128) >> 8) + outZp;
+            lut[b] = (byte)Math.Min(tmax, Math.Max(tmin, v));
+        }
+        return lut;
+    }
+
     /// <summary>reference_ops::QuantizeLeakyRelu.</summary>
     public static void LeakyRelu(LeakyReluData d, TfLiteTensor input, TfLiteTensor output)
     {

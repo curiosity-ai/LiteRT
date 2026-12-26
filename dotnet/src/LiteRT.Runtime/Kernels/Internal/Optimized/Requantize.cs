@@ -119,6 +119,22 @@ public static class Requantize
         return Avx512F.PermuteVar16x32x2(te.AsInt32(), Vector512.Create(0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30), to.AsInt32());
     }
 
+    /// <summary>
+    /// ruy's x86 fixed-point multiplier (<see cref="RuyRequantEpilogue"/>) for 16 lanes, constants from
+    /// <see cref="Prepare"/>: t = (p + 2^30) &gt;&gt; 31, then (t + 2^(e−1)) &gt;&gt; e for e &gt; 0, both rounding half up, are
+    /// one shift (p + 2^30 + 2^(30+e)) &gt;&gt; (31 + e); ruy's overflow value 2^(31−e) (when t + 2^(e−1) &gt; INT32_MAX) is
+    /// what that shift gives there too, since t &lt; 2^31 for multipliers below 2^31.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector512<int> ApplyRuy(Vector512<int> x, in Params q)
+    {
+        if (q.AnyLeftShift) x = Avx512F.ShiftLeftLogicalVariable(x, q.LeftShift.AsUInt32());
+        var te = Avx512F.ShiftRightArithmeticVariable(Avx512F.Multiply(x, q.Mult) + q.NudgeEven, q.ShiftEven);
+        var to = Avx512F.ShiftRightArithmeticVariable(
+            Avx512F.Multiply(Avx512F.ShiftRightLogical(x.AsInt64(), 32).AsInt32(), q.MultOdd) + q.NudgeOdd, q.ShiftOdd);
+        return Avx512F.PermuteVar16x32x2(te.AsInt32(), Vector512.Create(0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30), to.AsInt32());
+    }
+
     /// <summary>Requantizes 16 int32 accumulators: clamp(MBQM(acc + bias) + offset).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector512<int> Stage(Vector512<int> acc, Vector512<int> bias, in Params q,

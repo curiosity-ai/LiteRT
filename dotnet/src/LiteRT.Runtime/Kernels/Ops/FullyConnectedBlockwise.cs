@@ -722,7 +722,7 @@ internal static unsafe class BlockwiseFullyConnected
                     // QuantizeRowsSymmetric / PortableAsymmetricQuantizeFloats (port note: NaN inputs, which
                     // upstream maps to 0 in the symmetric path, are not special-cased).
                     byte* dst = (byte*)(q + (long)b * depth);
-                    HybridUtil.QuantizeRow(x + (long)b * depth, depth, dst, depth, p.AsymmetricQuantizeInputs, out rs[b], out rz[b]);
+                    HybridUtil.QuantizeRowPortable(x + (long)b * depth, depth, dst, depth, p.AsymmetricQuantizeInputs, out rs[b], out rz[b]);
                     for (int i = 0; i < depth; i++) dst[i] = (byte)(dst[i] - 128);
                 }
                 k.Input = q;

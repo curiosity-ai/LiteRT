@@ -3,7 +3,8 @@
 
 Usage: add_xnnpack_outputs.py <golden_dir> [name_filter]
 
-For every quantized case (name prefix "q_"; integer or float outputs), runs the model with the
+For every quantized case (name prefix "q_") and dynamic-range case (PATTERNS below; XNNPACK runs their fully
+connected layers dynamically quantized, which the port reproduces by default), runs the model with the
 default delegates enabled and stores the outputs as output_xnnpack_<i> in its .npz (existing arrays are
 kept unchanged). The C# port's default fp32 requantization uses XNNPACK's arithmetic, so its golden test
 compares against these too.
@@ -30,10 +31,13 @@ def run(model_path, inputs, invokes):
     return [interp.get_tensor(d["index"]) for d in interp.get_output_details()]
 
 
+PATTERNS = ["q_*.npz", "hybrid_*.npz", "fc_int4_*.npz", "sparse_fc_hybrid.npz", "lstm_hybrid_*.npz"]
+
+
 def main():
     out_dir = sys.argv[1]
     filt = sys.argv[2] if len(sys.argv) > 2 else ""
-    for npz_path in sorted(glob.glob(os.path.join(out_dir, "q_*.npz"))):
+    for npz_path in sorted(p for pattern in PATTERNS for p in glob.glob(os.path.join(out_dir, pattern))):
         name = os.path.basename(npz_path)[:-4]
         if filt not in name:
             continue

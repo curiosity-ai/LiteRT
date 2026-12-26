@@ -95,10 +95,41 @@ public sealed class Interpreter : IDisposable
     /// <summary>Port of <c>Interpreter::ModifyGraphWithDelegate</c>: applies the delegate to every subgraph.</summary>
     public TfLiteStatus ModifyGraphWithDelegate(TfLiteDelegate @delegate)
     {
-        var status = TfLiteStatus.Ok;
-        foreach (var sg in _subgraphs)
+        var all = new int[_subgraphs.Count];
+        for (int i = 0; i < all.Length; i++) all[i] = i;
+        return ModifyGraphWithDelegate(@delegate, all);
+    }
+
+    /// <summary>
+    /// Port of <c>Interpreter::ModifyGraphWithDelegate(delegate, active_subgraph_indices)</c>
+    /// (ModifyGraphWithDelegateImpl): applies the delegate only to the given subgraphs. The whole list is validated
+    /// before any subgraph is modified; duplicates are ignored and subgraphs are visited in model order. Callee subgraphs
+    /// are not added.
+    /// </summary>
+    /// <remarks>Port note: upstream also skips validation subgraphs and subgraphs marked delegation-skippable, which the
+    /// port does not have.</remarks>
+    public TfLiteStatus ModifyGraphWithDelegate(TfLiteDelegate @delegate, IReadOnlyList<int> activeSubgraphIndices)
+    {
+        if (activeSubgraphIndices.Count == 0)
         {
-            status = sg.ModifyGraphWithDelegate(@delegate);
+            _errorReporter.Report("Active subgraph indices must not be empty.");
+            return TfLiteStatus.ApplicationError;
+        }
+        var active = new bool[_subgraphs.Count];
+        foreach (int index in activeSubgraphIndices)
+        {
+            if (index < 0 || index >= _subgraphs.Count)
+            {
+                _errorReporter.Report($"Active subgraph index {index} is out of range.");
+                return TfLiteStatus.ApplicationError;
+            }
+            active[index] = true;
+        }
+        var status = TfLiteStatus.Ok;
+        for (int i = 0; i < _subgraphs.Count; i++)
+        {
+            if (!active[i]) continue;
+            status = _subgraphs[i].ModifyGraphWithDelegate(@delegate);
             if (status != TfLiteStatus.Ok) break;
         }
         // Delegate-specific errors can be recovered from by restoring the interpreter to its original state.
@@ -198,7 +229,14 @@ public sealed class Interpreter : IDisposable
     }
 }
 
-/// <summary>Port of <c>SignatureRunner</c>.</summary>
+/// <summary>
+/// Port of <c>SignatureRunner</c>. <see cref="InputNames"/> / <see cref="OutputNames"/> are upstream's
+/// <c>input_names()</c> / <c>output_names()</c> (the keys of the SignatureDef's std::map, so sorted by name);
+/// <see cref="SubgraphInputNames"/> / <see cref="SubgraphOutputNames"/> are <c>subgraph_input_names()</c> /
+/// <c>subgraph_output_names()</c>, in the order of the subgraph's inputs and outputs, which is the order of the
+/// index-based accessors (<see cref="InputTensor(int)"/>, <see cref="InputCount"/>, ...), as LiteRtCompiledModelT
+/// uses them.
+/// </summary>
 public sealed class SignatureRunner
 {
     private readonly SignatureDef _def;
@@ -212,10 +250,39 @@ public sealed class SignatureRunner
 
     public string SignatureKey => _def.SignatureKey;
     public Subgraph Subgraph => _subgraph;
-    public IReadOnlyList<string> InputNames => _def.Inputs.Select(i => i.Name).ToList();
-    public IReadOnlyList<string> OutputNames => _def.Outputs.Select(i => i.Name).ToList();
-    public int InputCount => _def.Inputs.Count;
-    public int OutputCount => _def.Outputs.Count;
+    public IReadOnlyList<string> InputNames => _inputNames ??= SortedNames(_def.Inputs);
+    public IReadOnlyList<string> OutputNames => _outputNames ??= SortedNames(_def.Outputs);
+    private string[]? _inputNames, _outputNames;
+
+    /// <summary>Port of <c>subgraph_input_names()</c>: the signature name of each subgraph input, in subgraph order.
+    /// Port note: upstream leaves a null name for a subgraph input the SignatureDef does not list; the port uses the
+    /// tensor's name (or "") like LiteRT's model loader (model_load.cc UnpackSignatures).</summary>
+    public IReadOnlyList<string> SubgraphInputNames => _subgraphInputNames ??= SubgraphNames(_def.Inputs, _subgraph.Inputs);
+    /// <summary>Port of <c>subgraph_output_names()</c>.</summary>
+    public IReadOnlyList<string> SubgraphOutputNames => _subgraphOutputNames ??= SubgraphNames(_def.Outputs, _subgraph.Outputs);
+    private string[]? _subgraphInputNames, _subgraphOutputNames;
+
+    /// <summary>The number of subgraph inputs (<c>subgraph_input_names().size()</c>).</summary>
+    public int InputCount => _subgraph.Inputs.Count;
+    public int OutputCount => _subgraph.Outputs.Count;
+
+    private static string[] SortedNames(List<(string Name, int TensorIndex)> entries)
+    {
+        var names = entries.Select(e => e.Name).Distinct().ToArray();
+        Array.Sort(names, StringComparer.Ordinal);
+        return names;
+    }
+
+    private string[] SubgraphNames(List<(string Name, int TensorIndex)> entries, IReadOnlyList<int> tensors)
+    {
+        var names = new string[tensors.Count];
+        for (int i = 0; i < names.Length; i++)
+        {
+            int k = entries.FindIndex(e => e.TensorIndex == tensors[i]);
+            names[i] = k >= 0 ? entries[k].Name : _subgraph.Tensor(tensors[i]).Name ?? "";
+        }
+        return names;
+    }
 
     public TfLiteTensor? InputTensor(string name) =>
         _def.Inputs.FindIndex(i => i.Name == name) is int k and >= 0 ? _subgraph.Tensor(_def.Inputs[k].TensorIndex) : null;
@@ -223,10 +290,11 @@ public sealed class SignatureRunner
     public TfLiteTensor? OutputTensor(string name) =>
         _def.Outputs.FindIndex(i => i.Name == name) is int k and >= 0 ? _subgraph.Tensor(_def.Outputs[k].TensorIndex) : null;
 
-    public TfLiteTensor InputTensor(int i) => _subgraph.Tensor(_def.Inputs[i].TensorIndex);
-    public int InputTensorIndex(int i) => _def.Inputs[i].TensorIndex;
-    public int OutputTensorIndex(int i) => _def.Outputs[i].TensorIndex;
-    public TfLiteTensor OutputTensor(int i) => _subgraph.Tensor(_def.Outputs[i].TensorIndex);
+    /// <summary>The tensor of the subgraph's <paramref name="i"/>-th input (<c>input_tensor(subgraph_input_names()[i])</c>).</summary>
+    public TfLiteTensor InputTensor(int i) => _subgraph.Tensor(_subgraph.Inputs[i]);
+    public int InputTensorIndex(int i) => _subgraph.Inputs[i];
+    public int OutputTensorIndex(int i) => _subgraph.Outputs[i];
+    public TfLiteTensor OutputTensor(int i) => _subgraph.Tensor(_subgraph.Outputs[i]);
 
     public TfLiteStatus ResizeInputTensor(string name, ReadOnlySpan<int> dims)
     {

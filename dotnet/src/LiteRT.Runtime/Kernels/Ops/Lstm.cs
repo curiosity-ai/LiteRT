@@ -2,6 +2,7 @@
 // tflite/kernels/lstm_eval.cc / lstm_shared.h.
 using System.Numerics.Tensors;
 using System.Runtime.Intrinsics.X86;
+using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
 
@@ -27,26 +28,48 @@ internal static unsafe class LstmEvalFloat
     public sealed class Weights : IDisposable
     {
         public readonly PackedMatrix Packed = new();
+        /// <summary>Exact mode: scratch of <see cref="EigenGemm"/>.</summary>
+        public readonly EigenGemm.Workspace EigenScratch = new();
         public nint Source;
         public float* Raw; // diagonal (1-D) weights are used unpacked
+        public bool Constant;
 
         public void Update(TfLiteTensor? t)
         {
             if (t == null) { Raw = null; return; }
             Raw = (float*)t.Data;
+            Constant = IsConstantTensor(t);
             if (t.Dims.Length != 2) return;
             if (Source == (nint)t.Data && IsConstantTensor(t)) return;
             Packed.PackRowMajorNK((float*)t.Data, t.Dims[0], t.Dims[1], t.Dims[1]);
             Source = (nint)t.Data;
         }
 
-        public void Dispose() => Packed.Dispose();
+        public void Dispose()
+        {
+            Packed.Dispose();
+            EigenScratch.Dispose();
+        }
     }
 
-    /// <summary>lstm_eval.cc MatrixBatchVectorMultiplyAccumulate: output = W·vector + result.</summary>
+    /// <summary>
+    /// lstm_eval.cc MatrixBatchVectorMultiplyAccumulate: output = W·vector + result. Exact mode evaluates
+    /// optimized_ops::FullyConnected as upstream's x86 builds do (cpu_backend_gemm → Eigen: <see cref="EigenGemm"/>;
+    /// one batch: the bias is <paramref name="result"/>, BiasAndClamp; more: the clamped product, then += result).
+    /// </summary>
     public static void MatrixBatchVectorMultiplyAccumulate(Weights w, float* vector, float* result, float* output,
         int mRows, int mCols, int nBatch, CpuBackendContext ctx)
     {
+        if (ctx.ExactRequantization)
+        {
+            EigenGemm.Run(w.Raw, vector, output, mRows, mCols, nBatch, w.EigenScratch, w.Constant, ctx);
+            int total = mRows * nBatch;
+            if (nBatch == 1)
+                for (int i = 0; i < total; i++) output[i] = MathF.Max(MathF.Min(output[i] + result[i], float.MaxValue), float.MinValue);
+            else
+                for (int i = 0; i < total; i++) output[i] = MathF.Max(MathF.Min(output[i], float.MaxValue), float.MinValue) + result[i];
+            return;
+        }
         if (nBatch == 1)
         {
             Gemm.Run(1, mRows, mCols, vector, mCols, w.Packed, output, mRows, result, float.MinValue, float.MaxValue, ctx);
@@ -92,7 +115,11 @@ internal static unsafe class LstmEvalFloat
         }
     }
 
-    /// <summary>tensor_utils::ApplyActivationToVector (float).</summary>
+    /// <summary>
+    /// tensor_utils::ApplyActivationToVector (float). Tanh and sigmoid are Eigen's (ApplyTanhToVector /
+    /// ApplySigmoidToVector map the vectors and assign <c>.tanh()</c> / <c>.logistic()</c>), as upstream's x86 builds
+    /// compile them.
+    /// </summary>
     public static void ApplyActivationToVector(float* vector, int vSize, TfLiteFusedActivation activation, float* result)
     {
         var src = new ReadOnlySpan<float>(vector, vSize);
@@ -103,13 +130,11 @@ internal static unsafe class LstmEvalFloat
             case TfLiteFusedActivation.Relu: TensorPrimitives.Max(src, 0f, dst); return;
             case TfLiteFusedActivation.ReluN1To1: TensorPrimitives.Clamp(src, -1f, 1f, dst); return;
             case TfLiteFusedActivation.Relu6: TensorPrimitives.Clamp(src, 0f, 6f, dst); return;
-            case TfLiteFusedActivation.Tanh: TensorPrimitives.Tanh(src, dst); return;
+            case TfLiteFusedActivation.Tanh: EigenMath.TanhAssign(vector, result, vSize); return;
             case TfLiteFusedActivation.SignBit:
                 for (int i = 0; i < vSize; i++) result[i] = float.IsNegative(vector[i]) ? 1f : 0f;
                 return;
-            case TfLiteFusedActivation.Sigmoid:
-                Elementwise.Unary<float, LogisticOp>(src, dst);
-                return;
+            case TfLiteFusedActivation.Sigmoid: EigenMath.LogisticAssign(vector, result, vSize); return;
         }
     }
 
@@ -321,7 +346,12 @@ public static unsafe class UnidirectionalSequenceLstmKernel
         public LstmInteger.Params? IntegerParams;
         public LstmInteger8x8_8.Params? Integer8Params;
         public readonly LstmEvalFloat.Cell Cell = new();
-        public void Dispose() => Cell.Dispose();
+        public readonly EigenGemm.Workspace BasicScratch = new();
+        public void Dispose()
+        {
+            Cell.Dispose();
+            BasicScratch.Dispose();
+        }
     }
 
     public static TfLiteRegistration Register() => new()
@@ -476,7 +506,7 @@ public static unsafe class UnidirectionalSequenceLstmKernel
     {
         var d = (OpData)n.UserData!;
         var p = (TfLiteUnidirectionalSequenceLSTMParams)n.BuiltinData!;
-        if (p.BasicKernel) return LstmBasic.Eval(c, n);
+        if (p.BasicKernel) return LstmBasic.Eval(c, n, d.BasicScratch);
         if (d.Hybrid) return EvalHybrid(c, n, d, p);
         if (d.Integer) return EvalInteger(c, n, d, p);
         var w = d.Cell;
@@ -840,7 +870,10 @@ internal static unsafe class LstmEvalHybrid
         public bool UseCifg, Asymmetric;
         // Scratch (sized in Prepare/first Eval).
         public byte[] QInput = [], QState = [], QScratch = [], QAux = [];
-        public float[] InputSf = [], StateSf = [], ScratchSf = [], AuxSf = [], Recovered = [], Gates = [];
+        public float[] InputSf = [], StateSf = [], ScratchSf = [], AuxSf = [], Recovered = [];
+        /// <summary>The gate scratch buffer, 64-byte aligned and laid out like upstream's scratch_buffer tensor (the
+        /// alignment of each gate decides which values Eigen's logistic assignment computes as packets).</summary>
+        public readonly NativeScratch GateScratch = new();
         public int[] InputZp = [], StateZp = [], ScratchZp = [], AuxZp = [];
     }
 
@@ -936,17 +969,19 @@ internal static unsafe class LstmEvalHybrid
         LstmEvalFloat.ApplyActivationToVector(gate, total, act, gate);
     }
 
+    /// <summary>LstmStepHybrid; <paramref name="ig"/> .. <paramref name="og"/> are the gate scratch rows of this step.</summary>
     public static void Step(Cell c, float* input, float* auxInput, int nAux, TfLiteFusedActivation activation, float cellClip,
         float projClip, int nBatch, int nCell, int nInput, int nOutput, int outputLeadingDim, float* outputState, float* cellState,
-        float* output)
+        float* output, float* ig, float* fg, float* cg, float* og)
     {
         int nb = nBatch * nCell;
         EnsureScratch(c, nBatch, nCell, nInput, nOutput, nAux);
         fixed (byte* qIn = c.QInput, qSt = c.QState, qSc = c.QScratch, qAux = c.QAux)
-        fixed (float* inSf = c.InputSf, stSf = c.StateSf, scSf = c.ScratchSf, auxSf = c.AuxSf, g = c.Gates)
+        fixed (float* inSf = c.InputSf, stSf = c.StateSf, scSf = c.ScratchSf, auxSf = c.AuxSf)
         fixed (int* inZp = c.InputZp, stZp = c.StateZp, scZp = c.ScratchZp, auxZp = c.AuxZp)
         {
-            float* ig = g, fg = g + nb, cg = g + 2 * nb, og = g + 3 * nb, s0 = g + 4 * nb;
+            // CalculateLstmOutputHybrid's scratch0 is the cell gate scratch.
+            float* s0 = cg;
             bool inZero = LstmEvalFloat.IsZeroVector(input, nBatch * nInput);
             bool auxZero = auxInput == null || LstmEvalFloat.IsZeroVector(auxInput, nBatch * nAux);
             bool stZero = LstmEvalFloat.IsZeroVector(outputState, nBatch * nOutput);
@@ -1005,7 +1040,6 @@ internal static unsafe class LstmEvalHybrid
             c.InputZp = new int[nBatch]; c.StateZp = new int[nBatch]; c.ScratchZp = new int[nBatch];
         }
         if (c.Recovered.Length < nCell) c.Recovered = new float[nCell];
-        if (c.Gates.Length < 5 * nBatch * nCell) c.Gates = new float[5 * nBatch * nCell];
     }
 
     /// <summary>EvalHybrid: the same time / batch loops as EvalFloat (forward or reversed time, output offset).</summary>
@@ -1026,13 +1060,20 @@ internal static unsafe class LstmEvalHybrid
         float* inp = (float*)input.Data, outp = (float*)outputT.Data;
         float* aux = auxInput != null ? (float*)auxInput.Data : null;
         float* os = (float*)outputStateT.Data, cs = (float*)cellStateT.Data;
+        // EvalHybrid's scratch pointers: [input,] cell, forget, output gate, n_cell * n_batch each.
+        long nb = (long)nCell * nBatch;
+        float* sb = (float*)c.GateScratch.Ensure(4 * nb * sizeof(float));
+        float* ig = null, cg, fg, og;
+        if (c.UseCifg) { cg = sb; fg = sb + nb; og = sb + 2 * nb; }
+        else { ig = sb; cg = sb + nb; fg = sb + 2 * nb; og = sb + 3 * nb; }
         if (timeMajor)
         {
             for (int t = 0; t < maxTime; t++)
             {
                 int tr = forwardSequence ? t : maxTime - t - 1;
                 Step(c, inp + (long)tr * nBatch * nInput, aux != null ? aux + (long)tr * nBatch * nAux : null, nAux, activation, cellClip,
-                    projClip, nBatch, nCell, nInput, nOutput, outLead, os, cs, outp + (long)tr * nBatch * outLead + outputOffset);
+                    projClip, nBatch, nCell, nInput, nOutput, outLead, os, cs, outp + (long)tr * nBatch * outLead + outputOffset,
+                    ig, fg, cg, og);
             }
         }
         else
@@ -1042,8 +1083,10 @@ internal static unsafe class LstmEvalHybrid
                 {
                     int tr = forwardSequence ? t : maxTime - t - 1;
                     long off = (long)b * maxTime + tr;
+                    long g = (long)b * nCell;
                     Step(c, inp + off * nInput, aux != null ? aux + off * nAux : null, nAux, activation, cellClip, projClip, 1, nCell,
-                        nInput, nOutput, outLead, os + (long)b * nOutput, cs + (long)b * nCell, outp + off * outLead + outputOffset);
+                        nInput, nOutput, outLead, os + (long)b * nOutput, cs + (long)b * nCell, outp + off * outLead + outputOffset,
+                        ig != null ? ig + g : null, fg + g, cg + g, og + g);
                 }
         }
     }

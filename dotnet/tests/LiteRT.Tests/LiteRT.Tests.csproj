@@ -17,5 +17,11 @@
   <ItemGroup>
     <None Include="../golden/**" LinkBase="golden" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../testdata/**" LinkBase="testdata" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Upstream test models (litert/test/testdata): magic numbers, shape specializations, signatures, compiled model. -->
+    <None Include="../../../litert/test/testdata/model_magic_test.tflite;../../../litert/test/testdata/magic_number_composite.tflite;../../../litert/test/testdata/simple_add_dynamic_shape.tflite;../../../litert/test/testdata/simple_add_dynamic_shape_signature.tflite;../../../litert/test/testdata/reverse_signature_model.tflite;../../../litert/test/testdata/one_mul.tflite;../../../litert/test/testdata/simple_model.tflite;../../../litert/test/testdata/dynamic_add_model.tflite"
+          LinkBase="testdata/upstream" CopyToOutputDirectory="PreserveNewest" />
+    <!-- interpreter_builder_specialization_test.cc's models (tflite/testdata). -->
+    <None Include="../../../tflite/testdata/multi_signatures.bin;../../../tflite/testdata/no_signatures.bin;../../../tflite/testdata/no_signatures_no_tensor_names.bin"
+          LinkBase="testdata/upstream" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

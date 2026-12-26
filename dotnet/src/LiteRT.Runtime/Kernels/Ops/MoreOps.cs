@@ -3,6 +3,7 @@
 // dynamic_update_slice,embedding_lookup,add_n,broadcast_args,local_response_norm,atan2,
 // matrix_diag,matrix_set_diag,reverse_sequence,segment_sum,unsorted_segment,bucketize}.cc.
 using System.Numerics;
+using System.Runtime.Intrinsics;
 using LiteRT.Runtime.Kernels.Internal;
 using LiteRT.Runtime.Kernels.Internal.Optimized;
 using static LiteRT.Runtime.Kernels.KernelUtil;
@@ -36,6 +37,8 @@ public static unsafe partial class TransposeConvKernel
     {
         public TfLitePaddingValues Padding;
         public int[]? Mult, Shift;
+        /// <summary>Default mode: XNNPACK's qs8-qc8w deconvolution fp32 requantization scales (null: exact mode).</summary>
+        public float[]? Fp32Scales;
         public int ActMin, ActMax;
         public int[] Scratch = [];
         // optimized_ops::TransposeConvV2: HWOI weights packed as an [fh*fw*oc, ic] GEMM operand, col2im scratch.
@@ -45,8 +48,24 @@ public static unsafe partial class TransposeConvKernel
         // int8 path: HWOI int8 weights for GemmInt8, effective bias ((input_offset − 128) · Σ_ic w), int32 col.
         public Internal.Optimized.PackedInt8Matrix? PackedI8;
         public ScratchBuffer EffBias, ColI32;
+        // Hybrid (float input, int8 filter): per-channel filter scales, quantized input images, int32 accumulators.
+        public float[]? HybridScales;
+        /// <summary>Default mode, delegated node: XNNPACK's qd8-f32-qc8w deconvolution; else transpose_conv.cc EvalHybrid.</summary>
+        public bool XnnHybrid;
+        public ScratchBuffer HybridInput, HybridAcc;
+        /// <summary>The integer paths' subconvolutions (TransposeConvSubConv.cs).</summary>
+        public SubConvPlan? SubConv;
+        public ScratchBuffer SubConvInput;
+        /// <summary>Default mode, delegated float node: XNNPACK's f32 deconvolution (TransposeConvXnnF32.cs).</summary>
+        public bool XnnFloat;
+        public XnnF32Plan? XnnF32;
         public void Dispose()
         {
+            XnnF32?.Dispose();
+            SubConv?.Dispose();
+            SubConvInput.Free();
+            HybridInput.Free();
+            HybridAcc.Free();
             PackedI8?.Dispose();
             EffBias.Free();
             ColI32.Free();
@@ -76,7 +95,8 @@ public static unsafe partial class TransposeConvKernel
             EnsureEq(NumDimensions(weights), 4);
             Ensure(outShape.Type is TfLiteType.Int32);
             bool int8 = input.Type == TfLiteType.Int8 && weights.Type == TfLiteType.Int8;
-            EnsureMsg(int8 || (input.Type == TfLiteType.Float32 && weights.Type == TfLiteType.Float32),
+            bool hybrid = input.Type == TfLiteType.Float32 && weights.Type == TfLiteType.Int8;
+            EnsureMsg(int8 || hybrid || (input.Type == TfLiteType.Float32 && weights.Type == TfLiteType.Float32),
                 $"TRANSPOSE_CONV: {input.Type.GetName()} x {weights.Type.GetName()} is not supported yet by the C# port.");
             EnsureEq(input.Dims[3], weights.Dims[3]);
             var biasT = hasBias ? GetInput(c, n, 3) : null;
@@ -92,8 +112,40 @@ public static unsafe partial class TransposeConvKernel
                 var pp = (TfLiteTransposeConvParams)n.BuiltinData!;
                 PopulateConvolutionQuantizationParams(input, weights, biasT, output, pp.Activation, out _, out _,
                     out d.ActMin, out d.ActMax, d.Mult, d.Shift, oc);
+                // The XNNPACK delegate runs int8 TRANSPOSE_CONV (VisitTransposeConvNode: static output shape, qcint8
+                // filter on dimension 0) as xnn_deconvolution2d_nhwc_qs8_qc8w: exact int32 sums requantized in fp32
+                // with s_in · s_w[c] / s_out (compute_scale_params, which rejects scales >= 256).
+                d.Fp32Scales = null;
+                if (!c.CpuBackendContext.ExactRequantization && XnnTakes(pp, outShape, weights, biasT) &&
+                    weights.Quantization.Affine is { } wa && (wa.Scale.Length == 1 || wa.QuantizedDimension == 0) &&
+                    Array.TrueForAll(wa.ZeroPoint, z => z == 0))
+                {
+                    var fs = new float[oc];
+                    Internal.Optimized.Requantize.Fp32Scales(input, weights, output, 0, fs);
+                    if (Array.TrueForAll(fs, v => v < 256.0f)) d.Fp32Scales = fs;
+                }
             }
-            else output.Type = TfLiteType.Float32;
+            else if (hybrid)
+            {
+                // transpose_conv.cc Prepare (hybrid): per-tensor scales are expanded to one per output channel.
+                output.Type = TfLiteType.Float32;
+                if (biasT != null) EnsureTypesEq(biasT.Type, TfLiteType.Float32);
+                var d = (OpData)n.UserData!;
+                int oc = weights.Dims[0];
+                var wa = weights.Quantization.Affine;
+                EnsureMsg(wa != null && (wa.Scale.Length == 1 || wa.Scale.Length == oc), "TRANSPOSE_CONV: hybrid filters need per-tensor or per-channel scales.");
+                d.HybridScales = wa!.Scale.Length == oc ? (float[])wa.Scale.Clone() : Enumerable.Repeat(wa.Scale[0], oc).ToArray();
+                // The XNNPACK delegate runs it dynamically quantized (VisitTransposeConvNode: a qdint8 value per batch image,
+                // a qcint8 filter, then xnn_define_deconvolution_2d), which the default mode reproduces.
+                d.XnnHybrid = !c.CpuBackendContext.ExactRequantization && XnnTakes((TfLiteTransposeConvParams)n.BuiltinData!, outShape, weights, biasT) &&
+                    Array.TrueForAll(wa.ZeroPoint, z => z == 0) && wa.Scale.Length > 0 && Array.TrueForAll(wa.Scale, v => v > 0 && float.IsNormal(v));
+            }
+            else
+            {
+                output.Type = TfLiteType.Float32;
+                ((OpData)n.UserData!).XnnFloat = !c.CpuBackendContext.ExactRequantization
+                    && XnnTakes((TfLiteTransposeConvParams)n.BuiltinData!, outShape, weights, biasT);
+            }
             return DynamicShape.Prepare(c, output, IsConstantOrPersistentTensor(outShape), () => OutShape(outShape));
         },
         Invoke = (c, n) =>
@@ -119,18 +171,27 @@ public static unsafe partial class TransposeConvKernel
                 EvalInt8(c, data, input, weights, bias, output, p);
                 return TfLiteStatus.Ok;
             }
+            if (weights.Type == TfLiteType.Int8)
+            {
+                EvalHybrid(c, data, input, weights, bias, output, p, n);
+                return TfLiteStatus.Ok;
+            }
             int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2];
             float* o = (float*)output.Data;
-            TransposeConvV2(c, data, (float*)input.Data, (float*)weights.Data, IsConstantTensor(weights), o, batches, inH, inW, inC,
-                outH, outW, outC, fh, fw, p);
-            CalculateActivationRange(p.Activation, out float min, out float max);
-            long total = output.NumElements;
-            float* bd = bias != null ? (float*)bias.Data : null;
-            for (long i = 0; i < total; i++)
+            if (data.XnnFloat)
             {
-                float v = o[i] + (bd != null ? bd[i % outC] : 0f);
-                o[i] = ActivationFunctionWithMinMax(v, min, max);
+                XnnActivationRange(n, p.Activation, out float xmin, out float xmax);
+                TransposeConvXnnF32(c, data, (float*)input.Data, (float*)weights.Data, bias != null ? (float*)bias.Data : null, o,
+                    batches, inH, inW, inC, outH, outW, outC, fh, fw, p, xmin, xmax);
+                return TfLiteStatus.Ok;
             }
+            CalculateActivationRange(p.Activation, out float min, out float max);
+            var epi = new ScatterArgs
+            {
+                Kind = ScatterEpilogue.Float, FBias = bias != null ? (float*)bias.Data : null, Min = min, Max = max,
+            };
+            TransposeConvV2(c, data, (float*)input.Data, (float*)weights.Data, IsConstantTensor(weights), o, batches, inH, inW, inC,
+                outH, outW, outC, fh, fw, p, epi);
             return TfLiteStatus.Ok;
         },
     };
@@ -144,7 +205,8 @@ public static unsafe partial class TransposeConvKernel
     /// </summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private static void TransposeConvV2(TfLiteContext c, OpData d, float* input, float* weights, bool constWeights, float* output,
-        int batches, int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, TfLiteTransposeConvParams p)
+        int batches, int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, TfLiteTransposeConvParams p,
+        ScatterArgs epi)
     {
         int taps = fh * fw;
         int n = taps * outC;
@@ -161,31 +223,148 @@ public static unsafe partial class TransposeConvKernel
         }
         long rows = (long)inH * inW;
         float* col = d.Col.Get<float>(rows * n);
-        new Span<float>(output, checked((int)((long)batches * outH * outW * outC))).Clear();
+        SetGeometry(ref epi, d, col, inH, inW, outH, outW, outC, fh, fw, p);
         for (int b = 0; b < batches; b++)
         {
             Internal.Optimized.Gemm.Run((int)rows, n, inC, input + (long)b * rows * inC, inC, d.Packed, col, n, null,
                 float.NegativeInfinity, float.PositiveInfinity, c.CpuBackendContext);
-            float* ob = output + (long)b * outH * outW * outC;
+            epi.Acc = output + (long)b * outH * outW * outC;
+            RunScatter(c.CpuBackendContext, ref epi);
+        }
+    }
+
+    private static void SetGeometry(ref ScatterArgs a, OpData d, void* col, int inH, int inW, int outH, int outW, int outC, int fh, int fw,
+        TfLiteTransposeConvParams p)
+    {
+        a.Col = col;
+        a.InH = inH; a.InW = inW; a.OutH = outH; a.OutW = outW; a.OutC = outC; a.Fh = fh; a.Fw = fw;
+        a.Sh = p.StrideHeight; a.Sw = p.StrideWidth; a.PadH = d.Padding.Height; a.PadW = d.Padding.Width;
+    }
+
+    /// <summary>
+    /// The XNNPACK delegate's conditions for TRANSPOSE_CONV (VisitTransposeConvNode): static output shape and filter, a
+    /// static bias if any, a fused activation it can express as an output range, and CalculateTransposeConvPaddings
+    /// (VALID: the kernel fits the output; SAME: strides no larger than the kernel).
+    /// </summary>
+    private static bool XnnTakes(TfLiteTransposeConvParams p, TfLiteTensor outShape, TfLiteTensor weights, TfLiteTensor? bias)
+    {
+        if (!IsConstantTensor(outShape) || !IsConstantTensor(weights) || (bias != null && !IsConstantTensor(bias))) return false;
+        if (p.Activation is not (TfLiteFusedActivation.None or TfLiteFusedActivation.Relu or TfLiteFusedActivation.ReluN1To1
+            or TfLiteFusedActivation.Relu6)) return false;
+        int[] os = OutShape(outShape);
+        if (os.Length != 4 || weights.Dims.Length != 4) return false;
+        int kh = weights.Dims[1], kw = weights.Dims[2];
+        return p.Padding == TfLitePadding.Valid ? kh <= os[1] && kw <= os[2] : kh >= p.StrideHeight && kw >= p.StrideWidth;
+    }
+
+    /// <summary>
+    /// Hybrid TRANSPOSE_CONV (float input, int8 filter). Default mode, delegated nodes: XNNPACK's qd8-f32-qc8w
+    /// deconvolution: each batch image quantized like xnn_compute_f32_qx8_convert (Qd8.QuantizeImage), exact int32 sums
+    /// Σ (q − zp)·w (missing taps read XNNPACK's zero-point buffer: they add nothing), then
+    /// fma(float(Σ) · inv_scale, filter_scale[c], bias[c]) clamped to the activation range. Otherwise transpose_conv.cc
+    /// EvalHybrid: tensor_utils::AsymmetricQuantizeFloats per batch image (NeonAsymmetricQuantizeFloats on x86:
+    /// <see cref="HybridUtil.QuantizeRow(float*, int, byte*, int, bool, out float, out int)"/>) and reference_ops::HybridTransposeConv, which adds every tap
+    /// as float((q − offset)·w) · scale[c] · scaling_factor in its loop order before the bias and the clamp.
+    /// </summary>
+    private static void EvalHybrid(TfLiteContext c, OpData d, TfLiteTensor input, TfLiteTensor weights, TfLiteTensor? bias,
+        TfLiteTensor output, TfLiteTransposeConvParams p, TfLiteNode node)
+    {
+        int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
+        int outC = weights.Dims[0], fh = weights.Dims[1], fw = weights.Dims[2];
+        int outH = output.Dims[1], outW = output.Dims[2];
+        int imageSize = inH * inW * inC;
+        long outImage = (long)outH * outW * outC;
+        float* x = (float*)input.Data;
+        sbyte* w = (sbyte*)weights.Data;
+        float* o = (float*)output.Data;
+        float* bd = bias != null ? (float*)bias.Data : null;
+        float[] scales = d.HybridScales!;
+        float min, max;
+        if (d.XnnHybrid) XnnActivationRange(node, p.Activation, out min, out max);
+        else CalculateActivationRange(p.Activation, out min, out max);
+        byte* q = d.HybridInput.Get<byte>(Math.Max(imageSize, 1));
+        if (d.XnnHybrid)
+        {
+            using var ftz = Internal.Optimized.XnnFpu.Enter(); // XNNPACK's operators run with FTZ + DAZ
+            int* acc = d.HybridAcc.Get<int>(Math.Max(outImage, 1));
+            fixed (float* sc = scales)
+            for (int b = 0; b < batches; b++)
+            {
+                Qd8.QuantizeImage(x + (long)b * imageSize, imageSize, q, c.CpuBackendContext, out int zp, out float inv);
+                int i0 = 0;
+                for (; i0 + 32 <= imageSize; i0 += 32) (Vector256.Load(q + i0) ^ Vector256.Create((byte)0x80)).Store(q + i0); // q + 128 -> q
+                for (; i0 < imageSize; i0++) q[i0] ^= 0x80;
+                var epi = new ScatterArgs
+                {
+                    Kind = ScatterEpilogue.Qd8, Acc = acc, Out = o + b * outImage, Inv = inv, Scales = sc, FBias = bd, Min = min, Max = max,
+                };
+                if (ForceReference)
+                    TransposeConvInt8Gemm(c, d, (sbyte*)q, w, IsConstantTensor(weights), 1, inH, inW, inC, outH, outW, outC, fh, fw, -zp, p, epi, 0);
+                else
+                    TransposeConvInt8SubConv(c, d, (sbyte*)q, w, IsConstantTensor(weights), 1, inH, inW, inC, outH, outW, outC, fh, fw, -zp, p,
+                        in epi, 0);
+            }
+            return;
+        }
+        new Span<float>(o, checked((int)(batches * outImage))).Clear();
+        for (int b = 0; b < batches; b++)
+        {
+            HybridUtil.QuantizeRow(x + (long)b * imageSize, imageSize, q, imageSize, asymmetric: true, out float sf, out int offset);
+            float* ob = o + b * outImage;
             for (int iy = 0; iy < inH; iy++)
                 for (int ix = 0; ix < inW; ix++)
-                {
-                    int oy0 = iy * p.StrideHeight - d.Padding.Height;
-                    int ox0 = ix * p.StrideWidth - d.Padding.Width;
-                    float* cr = col + ((long)iy * inW + ix) * n;
-                    for (int y = 0; y < fh; y++)
+                    for (int ic = 0; ic < inC; ic++)
                     {
-                        int oy = oy0 + y;
-                        if ((uint)oy >= (uint)outH) continue;
-                        for (int x = 0; x < fw; x++)
-                        {
-                            int ox = ox0 + x;
-                            if ((uint)ox >= (uint)outW) continue;
-                            var dst = new Span<float>(ob + ((long)oy * outW + ox) * outC, outC);
-                            System.Numerics.Tensors.TensorPrimitives.Add(dst, new ReadOnlySpan<float>(cr + (y * fw + x) * outC, outC), dst);
-                        }
+                        int ox0 = ix * p.StrideWidth - d.Padding.Width, oy0 = iy * p.StrideHeight - d.Padding.Height;
+                        int iv = (sbyte)(q[((long)iy * inW + ix) * inC + ic] ^ 0x80) - offset;
+                        for (int ky = 0; ky < fh; ky++)
+                            for (int kx = 0; kx < fw; kx++)
+                            {
+                                int oy = oy0 + ky, ox = ox0 + kx;
+                                if ((uint)ox >= (uint)outW || (uint)oy >= (uint)outH) continue;
+                                float* dst = ob + ((long)oy * outW + ox) * outC;
+                                for (int oc = 0; oc < outC; oc++)
+                                {
+                                    int a = iv * w[(((long)oc * fh + ky) * fw + kx) * inC + ic];
+                                    dst[oc] += a * scales[oc] * sf;
+                                }
+                            }
                     }
+        }
+        long total = batches * outImage;
+        for (long i = 0; i < total; i++)
+        {
+            float v = o[i];
+            if (bd != null) v += bd[i % outC];
+            o[i] = ActivationFunctionWithMinMax(v, min, max);
+        }
+    }
+
+    /// <summary>out[p, c] = clamp(fma(float(acc[p, c]) · inv, scale[c], bias[c] or 0)), the qd8-f32-qc8w epilogue (mul + add without AVX2, Qd8.Epilogue).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static void Qd8Epilogue(int* acc, float* o, int pixels, int outC, float inv, float* scale, float* bias, float min, float max)
+    {
+        var vinv = Vector512.Create(inv);
+        var vmin = Vector512.Create(min);
+        var vmax = Vector512.Create(max);
+        bool v512 = Simd512.IsSupported;
+        for (int px = 0; px < pixels; px++)
+        {
+            int* a = acc + (long)px * outC;
+            float* d = o + (long)px * outC;
+            int ch = 0;
+            if (v512)
+                for (; ch + 16 <= outC; ch += 16)
+                {
+                    var v = Vector512.FusedMultiplyAdd(Vector512.ConvertToSingle(Vector512.Load(a + ch)) * vinv, Vector512.Load(scale + ch),
+                        bias != null ? Vector512.Load(bias + ch) : Vector512<float>.Zero);
+                    Vector512.Min(Vector512.Max(v, vmin), vmax).Store(d + ch);
                 }
+            for (; ch < outC; ch++)
+            {
+                float v = Qd8.Epilogue((float)a[ch] * inv, scale[ch], bias != null ? bias[ch] : 0f);
+                d[ch] = MathF.Min(MathF.Max(v, min), max);
+            }
         }
     }
 
@@ -194,12 +373,14 @@ public static unsafe partial class TransposeConvKernel
     [ThreadStatic] internal static bool ForceReference;
 
     /// <summary>
-    /// int8 TransposeConvV2 (optimized_integer_ops): per-pixel tap sums Σ_ic (x + input_offset)·w from
+    /// The input-pixel GEMM path (int8 with AMX at one thread, and the hybrid XNNPACK-style kernel under
+    /// ForceReference; see TransposeConvSubConv.cs for the default): int8 TransposeConvV2 (optimized_integer_ops): per-pixel tap sums Σ_ic (x + input_offset)·w from
     /// <see cref="Internal.Optimized.GemmInt8"/> (exact int32), scatter-added (integer addition: any order gives
     /// the reference int32 accumulator bit for bit).
     /// </summary>
-    private static void TransposeConvInt8Gemm(TfLiteContext c, OpData d, sbyte* x, sbyte* w, bool constWeights, int* acc, int batches,
-        int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, int inOff, TfLiteTransposeConvParams p)
+    private static void TransposeConvInt8Gemm(TfLiteContext c, OpData d, sbyte* x, sbyte* w, bool constWeights, int batches,
+        int inH, int inW, int inC, int outH, int outW, int outC, int fh, int fw, int inOff, TfLiteTransposeConvParams p,
+        ScatterArgs epi, long outImageBytes)
     {
         int taps = fh * fw, n = taps * outC;
         d.PackedI8 ??= new Internal.Optimized.PackedInt8Matrix();
@@ -216,33 +397,18 @@ public static unsafe partial class TransposeConvKernel
         for (int j = 0; j < n; j++) eb[j] = unchecked((inOff - 128) * d.PackedI8.RowSums[j]);
         long rows = (long)inH * inW;
         int* col = d.ColI32.Get<int>(rows * n);
+        SetGeometry(ref epi, d, col, inH, inW, outH, outW, outC, fh, fw, p);
+        byte* out0 = (byte*)epi.Out;
         for (int b = 0; b < batches; b++)
         {
             var a = new Internal.Optimized.FlipA { Src = x + b * rows * inC, LdSrc = inC, K = inC, Kp = d.PackedI8.Kp, Xor = 0x80 };
-            var epi = new Internal.Optimized.RawInt32Epilogue
+            var gemmEpi = new Internal.Optimized.RawInt32Epilogue
             {
                 Output = Internal.Optimized.RawInt32Epilogue.Kind.Int32, EffectiveBias = eb, RowCoef = 0, C = col, Ldc = n,
             };
-            Internal.Optimized.GemmInt8.Run(checked((int)rows), n, in a, d.PackedI8, in epi, c.CpuBackendContext);
-            int* ob = acc + (long)b * outH * outW * outC;
-            for (int iy = 0; iy < inH; iy++)
-                for (int ix = 0; ix < inW; ix++)
-                {
-                    int oy0 = iy * p.StrideHeight - d.Padding.Height, ox0 = ix * p.StrideWidth - d.Padding.Width;
-                    int* cr = col + ((long)iy * inW + ix) * n;
-                    for (int ky = 0; ky < fh; ky++)
-                    {
-                        int oy = oy0 + ky;
-                        if ((uint)oy >= (uint)outH) continue;
-                        for (int kx = 0; kx < fw; kx++)
-                        {
-                            int ox = ox0 + kx;
-                            if ((uint)ox >= (uint)outW) continue;
-                            var dst = new Span<int>(ob + ((long)oy * outW + ox) * outC, outC);
-                            System.Numerics.Tensors.TensorPrimitives.Add(dst, new ReadOnlySpan<int>(cr + (ky * fw + kx) * outC, outC), dst);
-                        }
-                    }
-                }
+            Internal.Optimized.GemmInt8.Run(checked((int)rows), n, in a, d.PackedI8, in gemmEpi, c.CpuBackendContext);
+            epi.Out = out0 + b * outImageBytes;
+            RunScatter(c.CpuBackendContext, ref epi);
         }
     }
 
@@ -253,49 +419,70 @@ public static unsafe partial class TransposeConvKernel
         int outC = weights.Dims[0], fh = weights.Dims[1], fw = weights.Dims[2];
         int outH = output.Dims[1], outW = output.Dims[2];
         long total = output.NumElements;
-        if (d.Scratch.Length < total) d.Scratch = new int[total];
-        var scratch = d.Scratch.AsSpan(0, (int)total);
-        scratch.Clear();
+        long outImage = (long)outH * outW * outC;
         int inOff = -input.Params.ZeroPoint, outOff = output.Params.ZeroPoint;
         sbyte* x = (sbyte*)input.Data;
         sbyte* w = (sbyte*)weights.Data;
-        if (!ForceReference)
+        // optimized_ops::Quantize: upstream's x86 builds run its NEON path (NEON_2_SSE) for the first outC / 8 · 8
+        // channels, the scalar MultiplyByQuantizedMultiplier for the rest.
+        fixed (int* mult = d.Mult, shift = d.Shift)
+        fixed (float* fs = d.Fp32Scales)
         {
-            fixed (int* sp = scratch) TransposeConvInt8Gemm(c, d, x, w, IsConstantTensor(weights), sp, batches, inH, inW, inC, outH, outW, outC, fh, fw, inOff, p);
-        }
-        else
-        for (int b = 0; b < batches; b++)
-            for (int iy = 0; iy < inH; iy++)
-                for (int ix = 0; ix < inW; ix++)
-                    for (int ic = 0; ic < inC; ic++)
-                    {
-                        int oy0 = iy * p.StrideHeight - d.Padding.Height, ox0 = ix * p.StrideWidth - d.Padding.Width;
-                        int iv = x[(((long)b * inH + iy) * inW + ix) * inC + ic] + inOff;
-                        for (int ky = 0; ky < fh; ky++)
+            var epi = new ScatterArgs
+            {
+                Kind = d.Fp32Scales != null ? ScatterEpilogue.Int8Fp32 : ScatterEpilogue.Int8Fixed,
+                Out = output.Data, IBias = bias != null ? (int*)bias.Data : null, OutOff = outOff, ActMin = d.ActMin, ActMax = d.ActMax,
+                Scales = fs, Mult = mult, Shift = shift, NeonChannels = outC / 8 * 8,
+            };
+            // Port note: with AMX at one thread the input-pixel GEMM (K = input channels, N = taps x output channels: wide
+            // AMX tiles) plus the scatter is faster for int8 than the subconvolutions (N = output channels per phase):
+            // [1,32,32,64] -> 32, 3x3 stride 2: 185 vs 202 us; elsewhere the subconvolutions win (no AMX: 229 -> 222 us
+            // at T=1, 70 -> 60 at T=4; AMX T=4: 65 -> 60).
+            if (!ForceReference && Internal.Optimized.AmxInt8.IsSupported && c.CpuBackendContext.EffectiveNumThreads == 1)
+            {
+                epi.Acc = d.HybridAcc.Get<int>(Math.Max(outImage, 1));
+                TransposeConvInt8Gemm(c, d, x, w, IsConstantTensor(weights), batches, inH, inW, inC, outH, outW, outC, fh, fw, inOff, p,
+                    epi, outImage);
+                return;
+            }
+            if (!ForceReference)
+            {
+                TransposeConvInt8SubConv(c, d, x, w, IsConstantTensor(weights), batches, inH, inW, inC, outH, outW, outC, fh, fw, inOff, p,
+                    in epi, outImage);
+                return;
+            }
+            // reference_integer_ops::TransposeConv (int8, per-channel): int32 scatter, then requantize.
+            if (d.Scratch.Length < total) d.Scratch = new int[total];
+            var scratch = d.Scratch.AsSpan(0, (int)total);
+            scratch.Clear();
+            for (int b = 0; b < batches; b++)
+                for (int iy = 0; iy < inH; iy++)
+                    for (int ix = 0; ix < inW; ix++)
+                        for (int ic = 0; ic < inC; ic++)
                         {
-                            int oy = oy0 + ky;
-                            if ((uint)oy >= (uint)outH) continue;
-                            for (int kx = 0; kx < fw; kx++)
+                            int oy0 = iy * p.StrideHeight - d.Padding.Height, ox0 = ix * p.StrideWidth - d.Padding.Width;
+                            int iv = x[(((long)b * inH + iy) * inW + ix) * inC + ic] + inOff;
+                            for (int ky = 0; ky < fh; ky++)
                             {
-                                int ox = ox0 + kx;
-                                if ((uint)ox >= (uint)outW) continue;
-                                long ob = (((long)b * outH + oy) * outW + ox) * outC;
-                                for (int oc = 0; oc < outC; oc++)
-                                    scratch[(int)(ob + oc)] += iv * w[(((long)oc * fh + ky) * fw + kx) * inC + ic];
+                                int oy = oy0 + ky;
+                                if ((uint)oy >= (uint)outH) continue;
+                                for (int kx = 0; kx < fw; kx++)
+                                {
+                                    int ox = ox0 + kx;
+                                    if ((uint)ox >= (uint)outW) continue;
+                                    long ob = (((long)b * outH + oy) * outW + ox) * outC;
+                                    for (int oc = 0; oc < outC; oc++)
+                                        scratch[(int)(ob + oc)] += iv * w[(((long)oc * fh + ky) * fw + kx) * inC + ic];
+                                }
                             }
                         }
-                    }
-        int* bs = bias != null ? (int*)bias.Data : null;
-        sbyte* o = (sbyte*)output.Data;
-        for (long i = 0; i < total; i++)
-        {
-            int oc = (int)(i % outC);
-            int acc = scratch[(int)i];
-            if (bs != null) acc += bs[oc];
-            acc = Internal.QuantizationUtil.MultiplyByQuantizedMultiplier(acc, d.Mult![oc], d.Shift![oc]) + outOff;
-            acc = Math.Max(acc, d.ActMin);
-            acc = Math.Min(acc, d.ActMax);
-            o[i] = (sbyte)acc;
+            epi.OutC = outC;
+            epi.ScalarOnly = true;
+            fixed (int* sp = scratch)
+            {
+                epi.Acc = sp;
+                EpilogueRows(in epi, 0, checked((int)(total / outC)));
+            }
         }
     }
 }

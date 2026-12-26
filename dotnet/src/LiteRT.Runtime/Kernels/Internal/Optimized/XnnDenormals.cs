@@ -60,9 +60,11 @@ internal static unsafe class XnnDenormals
 /// Sets MXCSR FTZ + DAZ for the duration of a default-mode kernel, like pthreadpool's
 /// PTHREADPOOL_FLAG_DISABLE_DENORMALS: <c>using var ftz = XnnFpu.Enter();</c> (nested scopes are no-ops), and
 /// <see cref="CpuBackendContext"/>'s pool sets them on its workers for the tasks of such a scope.
-/// Port note: .NET exposes no MXCSR access, so two tiny machine-code functions (stmxcsr / ldmxcsr, see NativeCode)
-/// do it; where they cannot be mapped (not Linux x64) <see cref="Available"/> is false and the kernels run with the
-/// default IEEE behaviour (subnormals kept), except where they emulate FTZ / DAZ themselves (XnnUnary, XnnC4).
+/// Port note: .NET exposes no MXCSR / FPCR access, so two tiny machine-code functions (stmxcsr / ldmxcsr on x64;
+/// mrs / msr FPCR on arm64, setting FZ (bit 24) and FZ16 (bit 19) like pthreadpool's disable_fpu_denormals) do it
+/// (see NativeCode); where they cannot be mapped (not Linux x64 / arm64) <see cref="Available"/> is false and the
+/// kernels run with the default IEEE behaviour (subnormals kept), except where they emulate FTZ / DAZ themselves
+/// (XnnUnary, XnnC4). AArch64's FZ flushes subnormal inputs and results (results tiny before rounding).
 /// </summary>
 internal static unsafe class XnnFpu
 {
@@ -77,12 +79,25 @@ internal static unsafe class XnnFpu
         0x90, 0x90, 0x90, 0x90, 0x90,
         0x89, 0x7C, 0x24, 0xFC, 0x0F, 0xAE, 0x54, 0x24, 0xFC, 0xC3,
     ];
+    // uint Enter(): mrs x0, fpcr; orr w1, w0, #0x1000000; orr w1, w1, #0x80000; msr fpcr, x1; ret
+    // void Set(uint fpcr): msr fpcr, x0; ret   (FPCR bits 63:32 and 31:27 are RES0)
+    private static ReadOnlySpan<byte> CodeArm64 =>
+    [
+        0x00, 0x44, 0x3B, 0xD5, 0x01, 0x00, 0x08, 0x32, 0x21, 0x00, 0x0D, 0x32, 0x01, 0x44, 0x1B, 0xD5, 0xC0, 0x03, 0x5F, 0xD6,
+        0x1F, 0x20, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5, 0x1F, 0x20, 0x03, 0xD5, // nop x3
+        0x00, 0x44, 0x1B, 0xD5, 0xC0, 0x03, 0x5F, 0xD6,
+    ];
     private const int SetOffset = 32;
 
-    private static readonly byte* s_code = OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64
-        ? NativeCode.MapExecutable(Code) : null;
+    /// <summary>The control bits <see cref="Enter"/> sets: MXCSR FTZ | DAZ, or FPCR FZ | FZ16.</summary>
+    private static readonly uint s_bits = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x01080000u : 0x8040u;
 
-    /// <summary>Whether FTZ / DAZ can be set on this machine (Linux x64).</summary>
+    private static readonly byte* s_code = !OperatingSystem.IsLinux() ? null
+        : RuntimeInformation.ProcessArchitecture == Architecture.X64 ? NativeCode.MapExecutable(Code)
+        : RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? NativeCode.MapExecutable(CodeArm64, Architecture.Arm64)
+        : null;
+
+    /// <summary>Whether FTZ / DAZ (AArch64: FZ) can be set on this machine (Linux x64 / arm64).</summary>
     public static bool Available => s_code != null;
 
     [ThreadStatic] private static bool t_active;
@@ -99,7 +114,7 @@ internal static unsafe class XnnFpu
     {
         uint old = ((delegate* unmanaged[SuppressGCTransition]<uint>)s_code)();
         t_active = true;
-        return old | 0x80000000u; // bit 31 of MXCSR is reserved (zero): marks an active scope
+        return old | 0x80000000u; // bit 31 of MXCSR / FPCR is reserved (zero): marks an active scope
     }
 
     /// <summary>Restores the MXCSR <see cref="EnterCore"/> returned.</summary>
@@ -120,7 +135,7 @@ internal static unsafe class XnnFpu
     {
         if (s_code == null) return;
         uint csr = WorkerEnter();
-        WorkerExit(csr & ~0x8040u);
+        WorkerExit(csr & ~s_bits);
     }
 
     public readonly ref struct Scope

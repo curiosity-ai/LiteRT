@@ -2166,8 +2166,13 @@ choices) had never run. They now run under qemu-user on the x86 host.
   `Arm64Gaps`): upstream's aarch64 wheel is built with KleidiAI, and xnn_subgraph_optimize_packed_lhs turns qb4w FCs
   into qp8_f32_qb4w (kai_lhs_quant_pack_qai8dxp_f32, kai_matmul_clamp_f32_qai8dxp{1x4,4x4}_qsi4c32p4x4_*_neon_dotprod,
   1500 lines of asm; KleidiAI 0ec849c4 sources fetched to scratch, not ported). The other 8 qb4w goldens happen to
-  match with the x86 sse arithmetic. f16 kernels (neonfp16arith; no golden exercises them on Arm64); no FTZ / DAZ for
-  the kernels that rely on MXCSR on x86 (`XnnFpu` is x64-only).
+  match with the x86 sse arithmetic. f16 kernels (neonfp16arith; no golden exercises them on Arm64).
+- [x] FTZ on Linux arm64 (2026-12-26 e): `XnnFpu` maps a second thunk there (mrs / msr FPCR, FZ | FZ16, as
+  pthreadpool's disable_fpu_denormals), with `__clear_cache` from libgcc_s after mapping (`NativeCode.MapExecutable`
+  takes the code's architecture; null elsewhere, then the emulation stays). The default mode's XNNPACK scopes and the
+  pool workers of a scope now run with FZ on Arm64 like upstream (`FlushToZeroReachesPoolWorkersOnlyInsideAScope`
+  runs there and passes under qemu). Not checked on real hardware: AArch64 FZ flushes results that are tiny before
+  rounding (x86 FTZ: after), which only the emulated paths (XnnUnary's Ftz) model the x86 way.
 - [ ] Upstream's builtin kernels differ between its aarch64 and x86 builds (33 of 229 integer golden outputs: ruy's
   aarch64 requantization in CONV_2D (int4 filters), int8 LSTM (NEON vs NEON_2_SSE), uint8 -> int16 FULLY_CONNECTED,
   int4 data ops; 308 of 636 float outputs: Eigen / ruy with FMA). Exact mode reproduces the x86 build on every

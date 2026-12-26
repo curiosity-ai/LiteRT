@@ -2194,6 +2194,18 @@ the ~1% gains below; targeted A/B runs (`abbm.sh`, BenchmarkModel, 9-15 rounds) 
 5% on all 23 models at T=1 (closest: mobilenet_v2 1.03, transformer 1.01, h_densenet121 0.98) and on 21 at T=4
 (mobilenet_v2_int8 1.12 and h_mobilenet_v3_small 1.13 by min, 1.06 / 1.04 in the "before" column of the same
 rounds). Against the builtin kernels the port is 2-50x faster on all 23 models at both thread counts.
+Recheck of the two T=4 outliers (2026-12-26 d, same host type, 20 interleaved rounds of XNNPACK and the port,
+`full23.sh`; port / XNNPACK): mobilenet_v2_int8 min-of-min 1034 / 1052 us = 0.98, median of medians 1458 / 1462 =
+1.00 (per-round min ratios 0.86-1.20): the 1.12 above was noise. h_mobilenet_v3_small min-of-min 350 / 321 = 1.09
+(per-round median 1.13), median of medians 472 / 746 = 0.63: the gap is real at the minimum, while the port's typical
+invoke is faster.
+- [ ] h_mobilenet_v3_small at T=4: the port does not scale on this model. In the same rounds (`abbm.sh`, 10 rounds,
+      min): T=1 257 us, T=2 332, T=3 343, T=4 359 (XNNPACK T=4 321 in the rounds above, T=1 399 in the table). Per node in order (`nodet` INORDER,
+      min): T=1 sums to 251 us, T=4 to 333; every node is slower at T=4, the serial ones too (HARD_SWISH 0.7 -> 3.0 us,
+      MEAN, MUL: their inputs were written by the other cores), and the threaded depthwise / hybrid 1x1 convs gain
+      nothing (node 9 18.5 -> 26.8 us). Lowering XnnUnary's parallel threshold to 2-8K values made it 3-15% slower.
+      Lead: per-op parallel thresholds by work (the depthwise one is 32K multiply-adds) tuned on the 23 models, so that
+      maps of 6x6 / 3x3 stay on one core.
 Exact mode was not re-timed (its outputs are unchanged, below).
 Invoke allocates nothing once warm on all 23 models at T=1 and T=4 (BenchmarkModel, before and after), and every
 arena is the same size as b46c4a3's (MiB): mobilenet_v2 6.32, mobilenet_v2_int8 1.58, transformer 1.38,

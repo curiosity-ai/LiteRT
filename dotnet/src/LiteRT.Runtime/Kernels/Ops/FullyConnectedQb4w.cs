@@ -266,7 +266,7 @@ internal static unsafe class FullyConnectedQb4w
             for (long r = start; r < end; r++)
             {
                 byte* row = Dst + r * K;
-                Qd8.QuantizeRow(X + r * K, K, row, K, out Zp[r], out Inv[r]);
+                Qd8.QuantizeRowFast(X + r * K, K, row, K, out Zp[r], out Inv[r]);
                 // q + 128 -> q (signed); 8 · Σ q per block for the Avx512Vnni kernel. K is a multiple of 32.
                 int blocks = K / BlockSize;
                 for (int b = 0; b < blocks; b++)

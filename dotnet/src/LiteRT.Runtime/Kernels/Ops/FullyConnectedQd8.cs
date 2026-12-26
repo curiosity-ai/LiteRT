@@ -80,6 +80,71 @@ internal static unsafe class Qd8
     }
 
     /// <summary>
+    /// <see cref="QuantizeRow"/> for the per-row quantization of qd8 GEMM inputs, with a faster min / max: one pass in
+    /// any order plus a NaN check, the exact-order <see cref="MinMax"/> only for rows that hold a NaN. Same bytes and
+    /// parameters: without NaNs, every order gives the same maximum and minimum, except that the result may be a
+    /// different member of a class that compares equal (±0, and under DAZ the subnormals), and
+    /// <see cref="QuantizationParams"/> maps every member of such a class to the same scale and zero point (rmin =
+    /// min(0, ·) is +0 for all of them; rmax − rmin, rmax · scale and the zero-point errors read rmax as zero).
+    /// Port note: XNNPACK's rminmax reduction order only shows in which NaN survives.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void QuantizeRowFast(float* x, int n, byte* dst, int kp, out int zeroPoint, out float invScale)
+    {
+        if (!Simd512.IsSupported || n < 16)
+        {
+            QuantizeRow(x, n, dst, kp, out zeroPoint, out invScale);
+            return;
+        }
+        var v = Vector512.Load(x);
+        var a = v;
+        var b = v;
+        var nan = Avx512F.CompareUnordered(v, v);
+        int i = 16;
+        for (; i + 16 <= n; i += 16)
+        {
+            v = Vector512.Load(x + i);
+            a = Avx512F.Min(a, v);
+            b = Avx512F.Max(b, v);
+            nan |= Avx512F.CompareUnordered(v, v);
+        }
+        if (i < n)
+        {
+            // The last 16 elements again (min / max do not mind repeats).
+            v = Vector512.Load(x + n - 16);
+            a = Avx512F.Min(a, v);
+            b = Avx512F.Max(b, v);
+            nan |= Avx512F.CompareUnordered(v, v);
+        }
+        if (nan != Vector512<float>.Zero)
+        {
+            QuantizeRow(x, n, dst, kp, out zeroPoint, out invScale);
+            return;
+        }
+        var a8 = Avx.Min(a.GetLower(), a.GetUpper());
+        var b8 = Avx.Max(b.GetLower(), b.GetUpper());
+        var a4 = Sse.Min(a8.GetLower(), a8.GetUpper());
+        var b4 = Sse.Max(b8.GetLower(), b8.GetUpper());
+        a4 = Sse.Min(a4, Sse.MoveHighToLow(a4, a4));
+        b4 = Sse.Max(b4, Sse.MoveHighToLow(b4, b4));
+        float mn = Sse.MinScalar(a4, Sse3.MoveHighAndDuplicate(a4)).ToScalar();
+        float mx = Sse.MaxScalar(b4, Sse3.MoveHighAndDuplicate(b4)).ToScalar();
+        QuantizationParams(mn, mx, out float scale, out zeroPoint, out invScale);
+        // QuantizeWith's per-element operations; the last 16 elements are rewritten with the same bytes.
+        var vs = Vector512.Create(scale);
+        var vlo = Vector512.Create((float)(-128 - zeroPoint));
+        var vhi = Vector512.Create((float)(127 - zeroPoint));
+        var vz = Vector512.Create(zeroPoint + 128);
+        for (i = 0; i + 16 <= n; i += 16)
+            Avx512F.ConvertToVector128Byte(Avx512F.ConvertToVector512Int32(Avx512F.Max(Avx512F.Min(Vector512.Load(x + i) * vs, vhi), vlo)) + vz)
+                .Store(dst + i);
+        if (i < n)
+            Avx512F.ConvertToVector128Byte(Avx512F.ConvertToVector512Int32(Avx512F.Max(Avx512F.Min(Vector512.Load(x + n - 16) * vs, vhi), vlo)) + vz)
+                .Store(dst + n - 16);
+        if (kp > n) new Span<byte>(dst + n, kp - n).Clear();
+    }
+
+    /// <summary>
     /// Whether XNNPACK's qd8-f32-qc*w epilogue is fused here: its avx512 / avxvnni / avx2 and NEON micro-kernels
     /// compute <c>fma(acc · inv_scale, filter_scale, bias)</c>, but the sse2 / sse41 kernels that x86 CPUs without AVX2
     /// get (src/configs/gemm-config.c) multiply and add separately (<c>_mm_mul_ps</c>, <c>_mm_add_ps</c>).
@@ -532,7 +597,7 @@ internal static unsafe class FullyConnectedQd8
         public readonly void Run(long start, long end)
         {
             for (long r = start; r < end; r++)
-                Qd8.QuantizeRow(X + r * K, K, Dst + r * Kp, Kp, out Zp[r], out Inv[r]);
+                Qd8.QuantizeRowFast(X + r * K, K, Dst + r * Kp, Kp, out Zp[r], out Inv[r]);
         }
     }
 

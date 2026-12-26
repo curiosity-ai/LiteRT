@@ -84,9 +84,18 @@ internal static unsafe class ConvQd8
         public nint Source;
         public byte* Image;
         public long ImageCapacity;
+        /// <summary>One input channel and one output channel per group (a depthwise convolution): int32 weights
+        /// [fh·fw][DwCp], zero beyond the channel count, and DwCp zero row sums for the epilogue.</summary>
+        public int* DwWeights;
+        public int* DwZeroSums;
+        public int DwCp;
 
         public void Dispose()
         {
+            if (DwWeights != null) NativeMemory.AlignedFree(DwWeights);
+            if (DwZeroSums != null) NativeMemory.AlignedFree(DwZeroSums);
+            DwWeights = DwZeroSums = null;
+            DwCp = 0;
             Fc?.Dispose();
             foreach (var p in Packed) p.Dispose();
             Packed = [];
@@ -145,6 +154,22 @@ internal static unsafe class ConvQd8
             d.FilterScales = new float[oc];
             if (a.Scale.Length == oc) a.Scale.AsSpan().CopyTo(d.FilterScales);
             else Array.Fill(d.FilterScales, a.Scale[0]);
+            if (IsDepthwise(filter, groups))
+            {
+                // Port note: XNNPACK runs this as a grouped igemm (one column per group); the integer sums are exact,
+                // so a channel-vectorized depthwise loop gives the same accumulators (and the same epilogue).
+                int taps = filter.Dims[1] * filter.Dims[2], cp = (oc + 15) & ~15;
+                d.DwCp = cp;
+                d.DwWeights = (int*)NativeMemory.AlignedAlloc((nuint)((long)taps * cp * 4), 64);
+                d.DwZeroSums = (int*)NativeMemory.AlignedAlloc((nuint)(cp * 4), 64);
+                new Span<int>(d.DwWeights, taps * cp).Clear();
+                new Span<int>(d.DwZeroSums, cp).Clear();
+                sbyte* w = (sbyte*)filter.Data;
+                for (int c = 0; c < oc; c++)
+                    for (int t = 0; t < taps; t++) d.DwWeights[(long)t * cp + c] = w[(long)c * taps + t];
+                d.Source = (nint)filter.Data;
+                return;
+            }
             int cg = oc / groups;
             d.Packed = new PackedInt8Matrix[groups];
             for (int g = 0; g < groups; g++)
@@ -155,6 +180,9 @@ internal static unsafe class ConvQd8
         }
         d.Source = (nint)filter.Data;
     }
+
+    /// <summary>One input and one output channel per group: <see cref="EvalDepthwise"/>.</summary>
+    private static bool IsDepthwise(TfLiteTensor filter, int groups) => groups > 1 && filter.Dims[3] == 1 && filter.Dims[0] == groups;
 
     public static void Eval(TfLiteContext c, TfLiteConvParams p, TfLitePaddingValues pad, TfLiteTensor input, TfLiteTensor filter,
         TfLiteTensor bias, TfLiteTensor output, Data d, TfLiteNode? node = null)
@@ -168,18 +196,42 @@ internal static unsafe class ConvQd8
         int batches = input.Dims[0], inH = input.Dims[1], inW = input.Dims[2], inC = input.Dims[3];
         int fh = filter.Dims[1], fw = filter.Dims[2], fc = filter.Dims[3];
         int outH = output.Dims[1], outW = output.Dims[2], outC = output.Dims[3];
-        int groups = d.Packed.Length, cg = outC / groups;
+        int groups = d.Packed.Length, cg = groups == 0 ? 0 : outC / groups;
         int kg = fh * fw * fc;
         int rows = outH * outW;
         int imageSize = inH * inW * inC;
         if (imageSize > d.ImageCapacity)
         {
             if (d.Image != null) NativeMemory.AlignedFree(d.Image);
-            d.Image = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(imageSize, 64), 64);
+            // 64 spare bytes: the depthwise loop reads whole 16-channel blocks past the last channel.
+            d.Image = (byte*)NativeMemory.AlignedAlloc((nuint)(imageSize + 64), 64);
             d.ImageCapacity = imageSize;
         }
         XnnActivationRange(node, p.Activation, out float actMin, out float actMax);
         var ctx = c.CpuBackendContext;
+        if (d.DwWeights != null)
+        {
+            fixed (float* fs = d.FilterScales)
+                for (int b = 0; b < batches; b++)
+                {
+                    Qd8.QuantizeImage((float*)input.Data + (long)b * imageSize, imageSize, d.Image, ctx, out int zp, out float inv);
+                    var task = new DepthwiseTask
+                    {
+                        Image = d.Image, W = d.DwWeights, Cp = d.DwCp, Offset = zp + 128, InH = inH, InW = inW, C = inC,
+                        Fh = fh, Fw = fw, Sh = p.StrideHeight, Sw = p.StrideWidth, Dh = p.DilationHeightFactor,
+                        Dw = p.DilationWidthFactor, PadH = pad.Height, PadW = pad.Width, OutW = outW,
+                        Epi = new Qd8ImageEpilogue
+                        {
+                            Result = (float*)output.Data + (long)b * rows * outC, Ldc = outC, InvScale = inv, Offset = zp + 128,
+                            RowSums = d.DwZeroSums, FilterScales = fs, Bias = (float*)bias.Data, ActMin = actMin, ActMax = actMax,
+                        },
+                    };
+                    int tasks = Math.Min(ctx.EffectiveNumThreads, outH);
+                    if ((long)rows * outC * fh * fw < 1 << 15) tasks = 1;
+                    ctx.ExecuteRanges(tasks, outH, ref task);
+                }
+            return;
+        }
         fixed (float* fs = d.FilterScales)
         {
             for (int b = 0; b < batches; b++)
@@ -203,6 +255,100 @@ internal static unsafe class ConvQd8
                             PadH = pad.Height, PadW = pad.Width, OutW = outW, Kg = kg, Kp = w.Kp, PadValue = (byte)(zp + 128), Xor = 0,
                         };
                         GemmInt8.Run(rows, cg, in src, w, in epi, ctx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Σ_taps (q − zp)·w per output pixel and channel over in-image taps (XNNPACK's padding taps read the zero point
+    /// and add nothing), 16 channels at a time, then <see cref="Qd8ImageEpilogue"/> with zero row sums: the same dot
+    /// products and the same output stage as the grouped GEMM.
+    /// </summary>
+    private struct DepthwiseTask : IRangeTask
+    {
+        public byte* Image;
+        public int* W;
+        public int Cp, Offset, InH, InW, C, Fh, Fw, Sh, Sw, Dh, Dw, PadH, PadW, OutW;
+        public Qd8ImageEpilogue Epi;
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        public readonly void Run(long start, long end)
+        {
+            int* acc = stackalloc int[16];
+            int cp = Cp, c = C, inW = InW, inH = InH, off = Offset;
+            for (int oy = (int)start; oy < end; oy++)
+            {
+                int iy0 = oy * Sh - PadH;
+                for (int ox = 0; ox < OutW; ox++)
+                {
+                    int ix0 = ox * Sw - PadW;
+                    for (int c0 = 0; c0 < c; c0 += 16)
+                    {
+                        if (Simd512.IsSupported)
+                        {
+                            var a = Vector512<int>.Zero;
+                            var vo = Vector512.Create(off);
+                            for (int ky = 0; ky < Fh; ky++)
+                            {
+                                int iy = iy0 + ky * Dh;
+                                if ((uint)iy >= (uint)inH) continue;
+                                byte* row = Image + (long)iy * inW * c + c0;
+                                int* wr = W + (long)ky * Fw * cp + c0;
+                                for (int kx = 0; kx < Fw; kx++)
+                                {
+                                    int ix = ix0 + kx * Dw;
+                                    if ((uint)ix >= (uint)inW) continue;
+                                    var u = Avx512F.ConvertToVector512Int32(Vector128.Load(row + (long)ix * c)) - vo;
+                                    a += u * Vector512.Load(wr + kx * cp);
+                                }
+                            }
+                            a.Store(acc);
+                        }
+                        else if (Avx2.IsSupported)
+                        {
+                            var a0 = Vector256<int>.Zero;
+                            var a1 = Vector256<int>.Zero;
+                            var vo = Vector256.Create(off);
+                            for (int ky = 0; ky < Fh; ky++)
+                            {
+                                int iy = iy0 + ky * Dh;
+                                if ((uint)iy >= (uint)inH) continue;
+                                byte* row = Image + (long)iy * inW * c + c0;
+                                int* wr = W + (long)ky * Fw * cp + c0;
+                                for (int kx = 0; kx < Fw; kx++)
+                                {
+                                    int ix = ix0 + kx * Dw;
+                                    if ((uint)ix >= (uint)inW) continue;
+                                    byte* px = row + (long)ix * c;
+                                    a0 += (Avx2.ConvertToVector256Int32(px) - vo) * Vector256.Load(wr + kx * cp);
+                                    a1 += (Avx2.ConvertToVector256Int32(px + 8) - vo) * Vector256.Load(wr + kx * cp + 8);
+                                }
+                            }
+                            a0.Store(acc);
+                            a1.Store(acc + 8);
+                        }
+                        else
+                        {
+                            for (int j = 0; j < 16; j++) acc[j] = 0;
+                            for (int ky = 0; ky < Fh; ky++)
+                            {
+                                int iy = iy0 + ky * Dh;
+                                if ((uint)iy >= (uint)inH) continue;
+                                byte* row = Image + (long)iy * inW * c + c0;
+                                int* wr = W + (long)ky * Fw * cp + c0;
+                                for (int kx = 0; kx < Fw; kx++)
+                                {
+                                    int ix = ix0 + kx * Dw;
+                                    if ((uint)ix >= (uint)inW) continue;
+                                    byte* px = row + (long)ix * c;
+                                    int* wk = wr + kx * cp;
+                                    for (int j = 0; j < 16; j++) acc[j] += (px[j] - off) * wk[j];
+                                }
+                            }
+                        }
+                        Epi.Apply(1, Math.Min(16, c - c0), acc, oy * OutW + ox, c0, null);
                     }
                 }
             }

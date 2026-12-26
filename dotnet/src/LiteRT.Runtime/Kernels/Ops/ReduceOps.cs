@@ -208,6 +208,20 @@ public static unsafe class ReduceKernel
         public bool ManyRows;
         public readonly void Run(long start, long end)
         {
+            if (!Exact && Simd512.IsSupported && Type is ReduceType.Sum or ReduceType.Mean)
+            {
+                // XNNPACK's rsum row by row without the per-row call (rows of a layer norm are short).
+                float* inp = In, outp = Out;
+                int red = Red;
+                float scale = Type == ReduceType.Mean ? 1.0f / red : 1.0f;
+                bool mean = Type == ReduceType.Mean;
+                for (long o = start; o < end; o++)
+                {
+                    float sum = RsumAvx512Core(inp + o * red, red);
+                    outp[o] = mean ? sum * scale : sum;
+                }
+                return;
+            }
             for (long o = start; o < end; o++)
             {
                 var row = new ReadOnlySpan<float>(In + o * Red, Red);
@@ -311,6 +325,43 @@ public static unsafe class ReduceKernel
         return (v[0] + v[2]) + (v[1] + v[3]);
     }
 
+    /// <summary>The 16-lane tree of the avx512f rsum / rsum2 kernels: lanes l + 8 into l, l + 4 into l, 2 into 0 and 3 into
+    /// 1, then 0 + 1 (the stack-array version's additions, in registers).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float Tree512(Vector512<float> v)
+    {
+        var v8 = Avx.Add(v.GetLower(), v.GetUpper());
+        var v4 = Sse.Add(v8.GetLower(), v8.GetUpper());
+        var v2 = Sse.Add(v4, Sse.MoveHighToLow(v4, v4));
+        return Sse.AddScalar(v2, Sse.Shuffle(v2, v2, 0x55)).ToScalar();
+    }
+
+    /// <summary>The AVX-512 body of <see cref="XnnRsumAvx512"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float RsumAvx512Core(float* x, int n)
+    {
+        int i = 0;
+        Vector512<float> acc0 = Vector512<float>.Zero, acc1 = Vector512<float>.Zero;
+        for (; i + 32 <= n; i += 32)
+        {
+            acc0 += Vector512.Load(x + i);
+            acc1 += Vector512.Load(x + i + 16);
+        }
+        if (n - i >= 16)
+        {
+            acc0 += Vector512.Load(x + i);
+            i += 16;
+        }
+        var acc = acc0 + acc1;
+        if (i < n)
+        {
+            // The tail added to lanes 0..n − i − 1 only (the others keep their value, also -0).
+            var mask = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(n - i)).AsSingle();
+            acc = Vector512.ConditionalSelect(mask, acc + Avx512F.MaskLoad(x + i, mask, Vector512<float>.Zero), acc);
+        }
+        return Tree512(acc);
+    }
+
     /// <summary>
     /// avx512f_u32_acc2: two 16-lane accumulators over blocks of 32, one more block of 16 into the first, the two added,
     /// the tail (fewer than 16) added to lanes 0..n − 1, then the tree 8 + 8, 4 + 4, 2 + 2, 1 + 1.
@@ -320,23 +371,10 @@ public static unsafe class ReduceKernel
     {
         ref float x = ref MemoryMarshal.GetReference(row);
         int n = row.Length, i = 0;
-        Span<float> v = stackalloc float[16];
         if (Simd512.IsSupported)
-        {
-            Vector512<float> acc0 = Vector512<float>.Zero, acc1 = Vector512<float>.Zero;
-            for (; i + 32 <= n; i += 32)
-            {
-                acc0 += Vector512.LoadUnsafe(ref x, (nuint)i);
-                acc1 += Vector512.LoadUnsafe(ref x, (nuint)(i + 16));
-            }
-            if (n - i >= 16)
-            {
-                acc0 += Vector512.LoadUnsafe(ref x, (nuint)i);
-                i += 16;
-            }
-            (acc0 + acc1).CopyTo(v);
-        }
-        else
+            fixed (float* px = row)
+                return RsumAvx512Core(px, n);
+        Span<float> v = stackalloc float[16];
         {
             Span<float> a = stackalloc float[32];
             a.Clear();
@@ -559,7 +597,17 @@ public static unsafe class ReduceKernel
             if (n - i >= 16) { var t = Vector512.LoadUnsafe(ref x, (nuint)i); a0 = Vector512.FusedMultiplyAdd(t, t, a0); i += 16; }
             if (n - i >= 16) { var t = Vector512.LoadUnsafe(ref x, (nuint)i); a1 = Vector512.FusedMultiplyAdd(t, t, a1); i += 16; }
             if (n - i >= 16) { var t = Vector512.LoadUnsafe(ref x, (nuint)i); a2 = Vector512.FusedMultiplyAdd(t, t, a2); i += 16; }
-            ((a0 + a2) + (a1 + a3)).CopyTo(v);
+            var acc = (a0 + a2) + (a1 + a3);
+            if (i < n)
+            {
+                var mask = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(n - i));
+                fixed (float* px = row)
+                {
+                    var t = Avx512F.MaskLoad(px + i, mask.AsSingle(), Vector512<float>.Zero);
+                    acc = Vector512.ConditionalSelect(mask.AsSingle(), Vector512.FusedMultiplyAdd(t, t, acc), acc);
+                }
+            }
+            return Tree512(acc);
         }
         else
         {

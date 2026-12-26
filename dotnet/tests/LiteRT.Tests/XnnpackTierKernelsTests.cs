@@ -106,6 +106,14 @@ public unsafe class XnnpackTierKernelsTests
             var y = new float[n];
             fixed (float* px = x, py = y) XnnUnary.SoftmaxRow(px, py, n);
             Assert.Equal(Bits(c.GetProperty(tier)), Bits(y));
+            if (XnnFpu.Available)
+            {
+                // Under MXCSR FTZ + DAZ (the operator's scope) without the emulation.
+                var yh = new float[n];
+                using (XnnFpu.Enter())
+                    fixed (float* px = x, py = yh) XnnUnary.SoftmaxRow(px, py, n, hw: true);
+                Assert.Equal(Bits(c.GetProperty(tier)), Bits(yh));
+            }
             rows++;
         }
         Assert.Equal(32, rows);
@@ -156,6 +164,17 @@ public unsafe class XnnpackTierKernelsTests
     [InlineData("elu")]
     [InlineData("leaky_relu")]
     public void UnaryOperatorMatchesThisTiersXnnpack(string op)
+    {
+        // With MXCSR FTZ + DAZ set around the kernels (Linux x64), and with the software emulation of FTZ / DAZ.
+        foreach (bool software in new[] { false, true })
+        {
+            XnnUnary.SoftwareFtz = software;
+            try { UnaryOperatorMatches(op); }
+            finally { XnnUnary.SoftwareFtz = false; }
+        }
+    }
+
+    private static void UnaryOperatorMatches(string op)
     {
         if (!Sse2.IsSupported) return; // x86 recordings
         var g = Golden.GetProperty("unary");

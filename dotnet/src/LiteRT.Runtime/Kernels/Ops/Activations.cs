@@ -619,7 +619,7 @@ public static class ActivationsKernel
     {
         public float beta;
         public int depth;
-        public bool xnn;
+        public bool xnn, hw;
         public float* ip, op;
         public void Run(long start__, long end__) => Body((int)start__, (int)end__);
 
@@ -633,7 +633,8 @@ public static class ActivationsKernel
             var op = this.op;
             if (xnn)
             {
-                for (int b = start; b < end; b++) XnnUnary.SoftmaxRow(ip + (long)b * depth, op + (long)b * depth, depth);
+                bool hw = this.hw;
+                for (int b = start; b < end; b++) XnnUnary.SoftmaxRow(ip + (long)b * depth, op + (long)b * depth, depth, hw);
                 return;
             }
             // Eigen (SoftmaxImpl) over the rows of this task as one contiguous block: (x - max) * beta, then exp
@@ -689,7 +690,9 @@ public static class ActivationsKernel
             float* ip = pi, op = po;
             const int minBatchPerThread = 8;
             int threads = Math.Min(Math.Max(outer / minBatchPerThread, 1), ctx.EffectiveNumThreads);
-            var task = new SoftmaxRowsTask { beta = beta, depth = depth, ip = ip, op = op, xnn = xnn };
+            // XNNPACK's softmax runs under FTZ + DAZ: set them (also on the pool's workers) where MXCSR can be set.
+            using var ftz = xnn && XnnFpu.Available ? XnnFpu.Enter() : default;
+            var task = new SoftmaxRowsTask { beta = beta, depth = depth, ip = ip, op = op, xnn = xnn, hw = xnn && XnnFpu.Available };
             if (!xnn)
             {
                 // Port note: the builtin kernel's rounding depends on its thread split (Eigen's aligned packets run

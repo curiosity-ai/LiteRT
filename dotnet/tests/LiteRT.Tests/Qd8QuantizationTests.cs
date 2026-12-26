@@ -62,6 +62,59 @@ public unsafe class Qd8QuantizationTests
     }
 
     /// <summary>
+    /// QuantizeRowFast (one-pass min / max in any order, the exact-order reduction only for rows with a NaN) gives the
+    /// bytes, zero point and inverse scale of QuantizeRow, with and without FTZ + DAZ, on rows of ±0, subnormals,
+    /// infinities, NaNs and ordinary values (lengths around the 16-lane blocks).
+    /// </summary>
+    [Fact]
+    public void FastRowQuantizerMatchesExactOrder()
+    {
+        var rng = new Random(7);
+        float[] specials = [0f, -0f, float.Epsilon, -float.Epsilon, 1e-39f, -1e-39f, 1.17549435e-38f, float.PositiveInfinity,
+            float.NegativeInfinity, float.NaN, BitConverter.Int32BitsToSingle(unchecked((int)0xFFC00001)), 1f, -1f, 3e38f];
+        int checkedRows = 0;
+        foreach (bool scope in new[] { false, true })
+            for (int trial = 0; trial < 3000; trial++)
+            {
+                int n = 1 + rng.Next(trial % 4 == 0 ? 200 : 48);
+                var x = new float[n];
+                int mode = trial % 6;
+                for (int i = 0; i < n; i++)
+                {
+                    x[i] = mode switch
+                    {
+                        0 => (float)(rng.NextDouble() * 2 - 1),
+                        1 => rng.Next(4) == 0 ? specials[rng.Next(specials.Length)] : (float)(rng.NextDouble() * 2 - 1),
+                        2 => specials[rng.Next(7)],                                   // zeros and subnormals only
+                        3 => rng.Next(2) == 0 ? specials[rng.Next(7)] : -(float)rng.NextDouble(),
+                        4 => rng.Next(2) == 0 ? specials[rng.Next(7)] : (float)rng.NextDouble(),
+                        _ => specials[rng.Next(specials.Length)],
+                    };
+                }
+                int kp = (n + 63) & ~63;
+                var a = new byte[kp];
+                var b = new byte[kp];
+                Array.Fill(a, (byte)0xAA);
+                Array.Fill(b, (byte)0x55);
+                int za, zb;
+                float ia, ib;
+                fixed (float* px = x)
+                fixed (byte* pa = a)
+                fixed (byte* pb = b)
+                using (scope ? LiteRT.Runtime.Kernels.Internal.Optimized.XnnFpu.Enter() : default)
+                {
+                    Qd8.QuantizeRow(px, n, pa, kp, out za, out ia);
+                    Qd8.QuantizeRowFast(px, n, pb, kp, out zb, out ib);
+                }
+                Assert.True(a.AsSpan().SequenceEqual(b), $"trial {trial} n {n} scope {scope}: bytes differ");
+                Assert.Equal(za, zb);
+                Assert.Equal(BitConverter.SingleToInt32Bits(ia), BitConverter.SingleToInt32Bits(ib));
+                checkedRows++;
+            }
+        Assert.Equal(6000, checkedRows);
+    }
+
+    /// <summary>
     /// The dynamically quantized FULLY_CONNECTED (with bias) against a scalar model of XNNPACK's qd8-f32-qc8w operator:
     /// <c>(float(Σ (q − zp)·w) · inv_scale) · filter_scale + bias</c>, fused (fma) where XNNPACK's kernel is (avx512 /
     /// avx2 / NEON), a separate multiply and add where it is not (the sse2 / sse41 kernels of x86 without AVX2). Checked

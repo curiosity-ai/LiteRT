@@ -269,6 +269,10 @@ internal interface IXnnUnaryKernel
     static virtual bool FlushInput => true;
     /// <summary>False where the output cannot be subnormal once the input is flushed (log, rsqrt, sqrt).</summary>
     static virtual bool FlushOutput => true;
+    /// <summary>True if <see cref="Avx512Ftz"/> is XNNPACK's avx512f instruction sequence as such, for use while MXCSR
+    /// FTZ + DAZ are set (<see cref="XnnFpu"/>), without the emulation of FTZ / DAZ that <see cref="Avx512"/> carries.</summary>
+    static virtual bool HasAvx512Ftz => false;
+    static virtual Vector512<float> Avx512Ftz(Vector512<float> x, Vector512<float> p) => throw new NotSupportedException();
 }
 
 public static unsafe class XnnUnary
@@ -282,6 +286,14 @@ public static unsafe class XnnUnary
     private const int ParallelThreshold = 1 << 14;
 
     private enum Tier { None, Avx512, Fma3, Avx, Sse2, Neon }
+
+    /// <summary>Test hook: run the FTZ / DAZ emulation even where MXCSR can be set.</summary>
+    internal static bool SoftwareFtz;
+
+    // Where MXCSR can be set (XnnFpu.Available), the kernels run under FTZ + DAZ like XNNPACK's operators: the output
+    // flush around them (K512 / K256 / K128) is then skipped (the hardware flushes arithmetic results, and lanes passed
+    // through bitwise ops come from the flushed input), and kernels with an Avx512Ftz variant run XNNPACK's
+    // instructions as such; elsewhere they emulate FTZ / DAZ. Same results either way.
 
     private static Tier Select<TK>() where TK : IXnnUnaryKernel
     {
@@ -303,7 +315,8 @@ public static unsafe class XnnUnary
         public float* X, Y;
         public float P;
         public Tier T;
-        public readonly void Run(long s, long e) => Range<TK>(T, X + s, Y + s, (int)(e - s), P);
+        public bool Hw;
+        public readonly void Run(long s, long e) => Range<TK>(T, X + s, Y + s, (int)(e - s), P, Hw);
     }
 
     /// <summary>Runs the kernel over x into y (in place allowed); false when no XNNPACK tier applies here.</summary>
@@ -312,28 +325,42 @@ public static unsafe class XnnUnary
         var tier = Select<TK>();
         if (tier == Tier.None) return false;
         int n = Math.Min(x.Length, y.Length);
+        bool hw = XnnFpu.Available && tier != Tier.Neon && !SoftwareFtz;
+        using var ftz = hw ? XnnFpu.Enter() : default; // the pool sets FTZ + DAZ on its workers too
         fixed (float* px = x)
         fixed (float* py = y)
         {
             if (ctx != null && n >= ParallelThreshold && ctx.EffectiveNumThreads > 1)
             {
                 int tasks = Math.Min(ctx.EffectiveNumThreads, n / (ParallelThreshold / 4));
-                var task = new Task<TK> { X = px, Y = py, P = p, T = tier };
+                var task = new Task<TK> { X = px, Y = py, P = p, T = tier, Hw = hw };
                 ctx.ExecuteRanges(tasks, n, ref task);
             }
-            else Range<TK>(tier, px, py, n, p);
+            else Range<TK>(tier, px, py, n, p, hw);
         }
         return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void Range<TK>(Tier tier, float* x, float* y, int n, float p) where TK : IXnnUnaryKernel
+    private static void Range<TK>(Tier tier, float* x, float* y, int n, float p, bool hw) where TK : IXnnUnaryKernel
     {
         int i = 0;
         // The tail runs the same vector code on a zero-padded copy (XNNPACK's masked tail load / store).
         float* buf = stackalloc float[16];
         switch (tier)
         {
+            case Tier.Avx512 when hw:
+            {
+                var vp = Vector512.Create(p);
+                for (; i <= n - 16; i += 16) K512Hw<TK>(Vector512.Load(x + i), vp).Store(y + i);
+                if (i < n)
+                {
+                    Tail(x + i, buf, n - i, 16);
+                    K512Hw<TK>(Vector512.Load(buf), vp).Store(buf);
+                    new Span<float>(buf, n - i).CopyTo(new Span<float>(y + i, n - i));
+                }
+                break;
+            }
             case Tier.Avx512:
             {
                 var vp = Vector512.Create(p);
@@ -350,12 +377,12 @@ public static unsafe class XnnUnary
             case Tier.Avx:
             {
                 var vp = Vector256.Create(p);
-                bool fma = tier == Tier.Fma3, f = TK.FlushDenormals;
-                for (; i <= n - 8; i += 8) K256<TK>(Vector256.Load(x + i), vp, fma, f).Store(y + i);
+                bool fma = tier == Tier.Fma3, f = TK.FlushDenormals, fo = f && !hw;
+                for (; i <= n - 8; i += 8) K256<TK>(Vector256.Load(x + i), vp, fma, f, fo).Store(y + i);
                 if (i < n)
                 {
                     Tail(x + i, buf, n - i, 8);
-                    K256<TK>(Vector256.Load(buf), vp, fma, f).Store(buf);
+                    K256<TK>(Vector256.Load(buf), vp, fma, f, fo).Store(buf);
                     new Span<float>(buf, n - i).CopyTo(new Span<float>(y + i, n - i));
                 }
                 break;
@@ -364,17 +391,26 @@ public static unsafe class XnnUnary
             case Tier.Neon:
             {
                 var vp = Vector128.Create(p);
-                bool neon = tier == Tier.Neon, f = TK.FlushDenormals;
-                for (; i <= n - 4; i += 4) K128<TK>(Vector128.Load(x + i), vp, neon, f).Store(y + i);
+                bool neon = tier == Tier.Neon, f = TK.FlushDenormals, fo = f && !hw;
+                for (; i <= n - 4; i += 4) K128<TK>(Vector128.Load(x + i), vp, neon, f, fo).Store(y + i);
                 if (i < n)
                 {
                     Tail(x + i, buf, n - i, 4);
-                    K128<TK>(Vector128.Load(buf), vp, neon, f).Store(buf);
+                    K128<TK>(Vector128.Load(buf), vp, neon, f, fo).Store(buf);
                     new Span<float>(buf, n - i).CopyTo(new Span<float>(y + i, n - i));
                 }
                 break;
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<float> K512Hw<TK>(Vector512<float> x, Vector512<float> p) where TK : IXnnUnaryKernel
+    {
+        if (TK.HasAvx512Ftz) return TK.Avx512Ftz(x, p);
+        // The input flush stays: kernels pass some lanes through bitwise ops (no DAZ) where XNNPACK multiplies.
+        if (TK.FlushDenormals && TK.FlushInput) x = Ftz(x);
+        return TK.Avx512(x, p);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -386,19 +422,19 @@ public static unsafe class XnnUnary
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<float> K256<TK>(Vector256<float> x, Vector256<float> p, bool fma, bool flush) where TK : IXnnUnaryKernel
+    private static Vector256<float> K256<TK>(Vector256<float> x, Vector256<float> p, bool fma, bool flush, bool flushOut) where TK : IXnnUnaryKernel
     {
         if (flush && TK.FlushInput) x = Ftz(x);
         var y = fma ? TK.Fma3(x, p) : TK.Avx(x, p);
-        return flush && TK.FlushOutput ? Ftz(y) : y;
+        return flushOut && TK.FlushOutput ? Ftz(y) : y;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<float> K128<TK>(Vector128<float> x, Vector128<float> p, bool neon, bool flush) where TK : IXnnUnaryKernel
+    private static Vector128<float> K128<TK>(Vector128<float> x, Vector128<float> p, bool neon, bool flush, bool flushOut) where TK : IXnnUnaryKernel
     {
         if (flush && TK.FlushInput) x = Ftz(x);
         var y = neon ? TK.Neon(x, p) : TK.Sse2(x, p);
-        return flush && TK.FlushOutput ? Ftz(y) : y;
+        return flushOut && TK.FlushOutput ? Ftz(y) : y;
     }
 
     private const float FltMin = 1.17549435e-38f; // 2^-126
@@ -450,13 +486,18 @@ public static unsafe class XnnUnary
     private readonly struct TanhK : IXnnUnaryKernel
     {
         public static bool FlushInput => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => Core<XS512, Vector512<float>>(x);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => Core<XS256Fma, Vector256<float>>(x);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
         public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) => Core<XSNeon, Vector128<float>>(x);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -483,17 +524,26 @@ public static unsafe class XnnUnary
     private readonly struct GeluK : IXnnUnaryKernel
     {
         public static bool FlushInput => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => Core<XS512, Vector512<float>>(x);
+        public static bool HasAvx512Ftz => true;
+        /// <summary>Under MXCSR FTZ + DAZ the hardware flushes x · 0.5 itself (no HalfFtz).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector512<float> Avx512Ftz(Vector512<float> x, Vector512<float> p) => Core<XS512, Vector512<float>>(x, hw: true);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => Core<XS256Fma, Vector256<float>>(x);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
         public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) => Core<XSNeon, Vector128<float>>(x);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static TV Core<TS, TV>(TV vxOrig) where TS : IXnnSimd<TV> where TV : struct
+        private static TV Core<TS, TV>(TV vxOrig, bool hw = false) where TS : IXnnSimd<TV> where TV : struct
         {
             var vmaxAbs = TS.C(TS.NativeFma ? 5.1638283730e+00f : 5.1158981323e+00f);
             var vx = TS.Min(vmaxAbs, vxOrig);
@@ -511,7 +561,7 @@ public static unsafe class XnnUnary
             vq = TS.Fmadd(vx2, vq, TS.C(2.5060352683e-01f));
             vq = TS.Fmadd(vx2, vq, TS.C(1.0f));
             var verf = TS.Div(vp, vq);
-            return TS.Mul(HalfFtz<TS, TV>(vxOrig), TS.Add(verf, TS.C(1.0f)));
+            return TS.Mul(hw ? TS.Mul(vxOrig, TS.C(0.5f)) : HalfFtz<TS, TV>(vxOrig), TS.Add(verf, TS.C(1.0f)));
         }
     }
 
@@ -537,13 +587,18 @@ public static unsafe class XnnUnary
     private readonly struct ApproxGeluK : IXnnUnaryKernel
     {
         public static bool FlushInput => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => Core<XS512, Vector512<float>>(x);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => Core<XS256Fma, Vector256<float>>(x);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
         public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) => Core<XSNeon, Vector128<float>>(x);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -573,13 +628,18 @@ public static unsafe class XnnUnary
     private readonly struct ExpK : IXnnUnaryKernel
     {
         public static bool FlushInput => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => Core<XS512, Vector512<float>>(x);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => Core<XS256Fma, Vector256<float>>(x);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
         public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) => Core<XSNeon, Vector128<float>>(x);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -606,10 +666,13 @@ public static unsafe class XnnUnary
     private readonly struct LogK : IXnnUnaryKernel
     {
         public static bool FlushOutput => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => Core<XS512, Vector512<float>>(x);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => Core<XS256Fma, Vector256<float>>(x);
         // Without AVX2 XNNPACK runs the sse2 kernel (there is no avx log kernel).
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
         // Lanes differ from fma3 only for non-positive, denormal or infinite inputs (vgetexpps vs the integer trick).
 
@@ -656,26 +719,36 @@ public static unsafe class XnnUnary
     private readonly struct SinK : IXnnUnaryKernel
     {
         // Needs the input flush: DAZ turns -subnormal into -0, which the 2 pi reduction maps to +0.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => SinCos<XS512, Vector512<float>>(x, false);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => SinCos<XS256Fma, Vector256<float>>(x, false);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => SinCos<XS256, Vector256<float>>(x, false);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => SinCos<XS128, Vector128<float>>(x, false);
         public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) => SinCos<XSNeon, Vector128<float>>(x, false);
     }
 
     private readonly struct CosK : IXnnUnaryKernel
     {
         public static bool FlushInput => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => SinCos<XS512, Vector512<float>>(x, true);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => SinCos<XS256Fma, Vector256<float>>(x, true);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => SinCos<XS256, Vector256<float>>(x, true);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => SinCos<XS128, Vector128<float>>(x, true);
         public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) => SinCos<XSNeon, Vector128<float>>(x, true);
     }
 
@@ -683,13 +756,21 @@ public static unsafe class XnnUnary
     private readonly struct HardSwishK : IXnnUnaryKernel
     {
         public static bool FlushInput => false;
+        // y = x · clamp(x / 6 + 1/2, 0, 1) is tiny only for |x| < 2^-125 (the factor is >= ~2^-49 unless 0, and 1/2
+        // for tiny x), the lanes HalfTinyToZero already zeroes with the sign of x (that of y): no output flush.
+        public static bool FlushOutput => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => Core<XS512, Vector512<float>>(x);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => Core<XS256Fma, Vector256<float>>(x);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
         public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Neon(Vector128<float> x, Vector128<float> p) => Core<XSNeon, Vector128<float>>(x);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -721,12 +802,16 @@ public static unsafe class XnnUnary
     private readonly struct RsqrtK : IXnnUnaryKernel
     {
         public static bool FlushOutput => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => Core<XS512, Vector512<float>>(x);
         // XNNPACK has no fma3 rsqrt kernel: the AVX one (no FMA in it) runs on AVX2 machines too.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -737,11 +822,15 @@ public static unsafe class XnnUnary
     private readonly struct SqrtK : IXnnUnaryKernel
     {
         public static bool FlushOutput => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> p) => Core<XS512, Vector512<float>>(x);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> p) => Core<XS256, Vector256<float>>(x);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> p) => Core<XS128, Vector128<float>>(x);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -757,24 +846,52 @@ public static unsafe class XnnUnary
     }
 
     // ---- sigmoid ----
-    private static readonly float[] Exp2KOver32 =
-    [
-        F(0x3f800000), F(0x3f82cd87), F(0x3f85aac3), F(0x3f88980f), F(0x3f8b95c2), F(0x3f8ea43a), F(0x3f91c3d3), F(0x3f94f4f0),
-        F(0x3f9837f0), F(0x3f9b8d3a), F(0x3f9ef532), F(0x3fa27043), F(0x3fa5fed7), F(0x3fa9a15b), F(0x3fad583f), F(0x3fb123f6),
-        F(0x3fb504f3), F(0x3fb8fbaf), F(0x3fbd08a4), F(0x3fc12c4d), F(0x3fc5672a), F(0x3fc9b9be), F(0x3fce248c), F(0x3fd2a81e),
-        F(0x3fd744fd), F(0x3fdbfbb8), F(0x3fe0ccdf), F(0x3fe5b907), F(0x3feac0c7), F(0x3fefe4ba), F(0x3ff5257d), F(0x3ffa83b3),
-    ];
-    private static readonly Vector512<float> SigTableLo = Vector512.Create(Exp2KOver32.AsSpan(0, 16));
-    private static readonly Vector512<float> SigTableHi = Vector512.Create(Exp2KOver32.AsSpan(16, 16));
+    // 2^(k/32), k = 0..31 (XNNPACK's xnn_table_exp2_k_over_32), as vector constants (the JIT folds them; a static readonly field costs a class-init check per use in
+    // the AggressiveOptimization loops).
+    private static Vector512<float> SigTableLo
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Vector512.Create(0x3f800000u, 0x3f82cd87u, 0x3f85aac3u, 0x3f88980fu, 0x3f8b95c2u, 0x3f8ea43au, 0x3f91c3d3u, 0x3f94f4f0u,
+            0x3f9837f0u, 0x3f9b8d3au, 0x3f9ef532u, 0x3fa27043u, 0x3fa5fed7u, 0x3fa9a15bu, 0x3fad583fu, 0x3fb123f6u).AsSingle();
+    }
+    private static Vector512<float> SigTableHi
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Vector512.Create(0x3fb504f3u, 0x3fb8fbafu, 0x3fbd08a4u, 0x3fc12c4du, 0x3fc5672au, 0x3fc9b9beu, 0x3fce248cu, 0x3fd2a81eu,
+            0x3fd744fdu, 0x3fdbfbb8u, 0x3fe0ccdfu, 0x3fe5b907u, 0x3feac0c7u, 0x3fefe4bau, 0x3ff5257du, 0x3ffa83b3u).AsSingle();
+    }
 
     private static float F(uint bits) => BitConverter.UInt32BitsToSingle(bits);
 
     private readonly struct SigmoidK : IXnnUnaryKernel
     {
         public static bool FlushInput => false;
+        public static bool HasAvx512Ftz => true;
+
+        /// <summary>xnn_f32_vsigmoid_ukernel__avx512f_rr2_lut32_p2_perm2_scalef_div as XNNPACK runs it (under FTZ + DAZ).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector512<float> Avx512Ftz(Vector512<float> vx, Vector512<float> unused)
+        {
+            var vone = Vector512.Create(1.0f);
+            var vmagic = Vector512.Create(F(0x48c00000)); // 0x1.800000p18f
+            var vz = (vx.AsInt32() | Vector512.Create(unchecked((int)0x80000000))).AsSingle();
+            var vn = Avx512F.FusedMultiplyAdd(vz, Vector512.Create(F(0x3fb8aa3b)), vmagic);
+            var vl = Avx512F.PermuteVar16x32x2(SigTableLo, vn.AsInt32(), SigTableHi);
+            vn = Avx512F.Subtract(vn, vmagic);
+            var vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0xbf317218)), vz);
+            vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0x3102e308)), vt);
+            var vp = Avx512F.FusedMultiplyAdd(vt, Vector512.Create(F(0x3f000000)), Vector512.Create(F(0x3f80007b)));
+            vt = Avx512F.Multiply(vt, vl);
+            vp = Avx512F.FusedMultiplyAdd(vt, vp, vl);
+            var ve = Avx512F.Scale(vp, vn);
+            var vf = Avx512F.Divide(ve, Avx512F.Add(ve, vone));
+            var positive = Vector512.Equals(vx.AsInt32() & Vector512.Create(unchecked((int)0x80000000)), Vector512<int>.Zero).AsSingle();
+            return Vector512.ConditionalSelect(positive, Avx512F.Subtract(vone, vf), vf);
+        }
 
         /// <summary>avx512f_rr2_lut32_p2_perm2_scalef_div: e = exp(-|x|) from a 32-entry 2^(k/32) table (vpermt2ps),
         /// a degree-2 polynomial and vscalefps; f = e / (e + 1), 1 - f for x &gt;= 0.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> vx, Vector512<float> unused)
         {
             var vone = Vector512.Create(1.0f);
@@ -787,10 +904,10 @@ public static unsafe class XnnUnary
             // Below z = -2^23 the reduction no longer works (n is no longer a multiple of 1/32 and t is not small):
             // XNNPACK's polynomial then overflows for |x| from ~4.3e26 on in a pattern that depends on the bits of x,
             // and the kernel returns NaN there (inf / inf), 0 / 1 elsewhere. Those lanes run the unclamped arithmetic
-            // (rare: such inputs never occur in practice); with n <= -2^23 the scalef result is 0 or inf, never
-            // subnormal, so FTZ does not matter there.
-            if (Vector512.LessThanAny(vz, Vector512.Create(-8388608.0f))) return Avx512Huge(vx, vz, vtiny);
-            vz = Avx512F.Max(Vector512.Create(-87.5f), vz);
+            // (such inputs never occur in practice); with n <= -2^23 the scalef result is 0 or inf, never subnormal, so
+            // FTZ does not matter there. (Blended rather than branched: a call in the loop spilled every register.)
+            var vhuge = Vector512.LessThan(vz, Vector512.Create(-8388608.0f));
+            vz = Vector512.ConditionalSelect(vhuge, vz, Avx512F.Max(Vector512.Create(-87.5f), vz));
             var vn = Avx512F.FusedMultiplyAdd(vz, Vector512.Create(F(0x3fb8aa3b)), vmagic);
             var vl = Avx512F.PermuteVar16x32x2(SigTableLo, vn.AsInt32(), SigTableHi);
             vn = Avx512F.Subtract(vn, vmagic);
@@ -801,39 +918,14 @@ public static unsafe class XnnUnary
             vp = Avx512F.FusedMultiplyAdd(vt, vp, vl);
             var ve = Avx512F.Scale(vp, vn);
             var vd = Avx512F.Add(ve, vone);
-            var vf = Vector512.ConditionalSelect(vtiny, Vector512<float>.Zero, Avx512F.Divide(ve, vd));
+            var vf = Vector512.ConditionalSelect(vtiny & ~vhuge, Vector512<float>.Zero, Avx512F.Divide(ve, vd));
             // _mm512_testn_epi32_mask(x, sign): sign bit clear -> 1 - f.
             var positive = Vector512.Equals(vx.AsInt32() & Vector512.Create(unchecked((int)0x80000000)), Vector512<int>.Zero).AsSingle();
             return Vector512.ConditionalSelect(positive, Avx512F.Subtract(vone, vf), vf);
         }
 
-        /// <summary><see cref="Avx512"/> for a vector with a lane below z = -2^23: those lanes run XNNPACK's arithmetic
-        /// on the unclamped z, the others (clamped as in <see cref="Avx512"/>) are unchanged.</summary>
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private static Vector512<float> Avx512Huge(Vector512<float> vx, Vector512<float> vz, Vector512<float> vtiny)
-        {
-            var vone = Vector512.Create(1.0f);
-            var vmagic = Vector512.Create(F(0x48c00000));
-            var vhuge = Vector512.LessThan(vz, Vector512.Create(-8388608.0f));
-            // Lanes in [-2^23, -87.5) take the clamp (f = 0), as in Avx512; the huge lanes keep their z.
-            vz = Vector512.ConditionalSelect(vhuge, vz, Avx512F.Max(Vector512.Create(-87.5f), vz));
-            var vn = Avx512F.FusedMultiplyAdd(vz, Vector512.Create(F(0x3fb8aa3b)), vmagic);
-            var vl = Avx512F.PermuteVar16x32x2(SigTableLo, vn.AsInt32(), SigTableHi);
-            vn = Avx512F.Subtract(vn, vmagic);
-            var vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0xbf317218)), vz);
-            vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0x3102e308)), vt);
-            var vp = Avx512F.FusedMultiplyAdd(vt, Vector512.Create(F(0x3f000000)), Vector512.Create(F(0x3f80007b)));
-            vt = Avx512F.Multiply(vt, vl);
-            vp = Avx512F.FusedMultiplyAdd(vt, vp, vl);
-            var ve = Avx512F.Scale(vp, vn);
-            var vd = Avx512F.Add(ve, vone);
-            var vf = Avx512F.Divide(ve, vd);
-            vf = Vector512.ConditionalSelect(vtiny & ~vhuge, Vector512<float>.Zero, vf);
-            var positive = Vector512.Equals(vx.AsInt32() & Vector512.Create(unchecked((int)0x80000000)), Vector512<int>.Zero).AsSingle();
-            return Vector512.ConditionalSelect(positive, Avx512F.Subtract(vone, vf), vf);
-        }
-
         /// <summary>avx2_rr1_p5_div: e = 2^n p5(t), zero below the denormal cutoff, blend on the sign of x.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> vx, Vector256<float> unused)
         {
             var vone = Vector256.Create(1.0f);
@@ -863,6 +955,7 @@ public static unsafe class XnnUnary
 
         /// <summary>avx_rr2_p5_div (AVX without AVX2): the avx2 kernel's algorithm with a two-constant ln 2 reduction,
         /// separate multiplies and adds, and the 2^n shift done on 128-bit halves.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> vx, Vector256<float> unused)
         {
             var vone = Vector256.Create(1.0f);
@@ -893,6 +986,7 @@ public static unsafe class XnnUnary
         /// <summary>sse41_rr2_lut64_p2_div (x86 without AVX; sse2_rr2_lut64_p2_div without SSE4.1, the same but for the
         /// blend): e = 2^(n/64) from the 64-entry exp2minus table and a degree-2 polynomial, f = e / (e + 1), 1 - f for
         /// x &gt;= 0.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> vx, Vector128<float> unused)
         {
             var vone = Vector128.Create(1.0f);
@@ -949,6 +1043,7 @@ public static unsafe class XnnUnary
         private static Vector128<float> Beta128(Vector128<float> x) => x | (~Vector128.Equals(x, x) & Vector128.Create(0x00400000).AsSingle());
 
         /// <summary>avx512f_rr1_p6: expm1 via 2^n and a degree-6 polynomial, x for x &gt;= 0 (and NaN).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> vx, Vector512<float> valpha)
         {
             var vmagic = Vector512.Create(F(0x4b40007f));
@@ -972,6 +1067,7 @@ public static unsafe class XnnUnary
 
         /// <summary>avx2_rr1_lut4_p4_perm: 2^(n/4) from a 4-entry table (vpermilps), degree-4 polynomial, blend on
         /// the sign of x.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> vx, Vector256<float> valpha)
         {
             var vtable = Vector256.Create(F(0x3f800000), F(0x3f7837f0), F(0x3f7504f3), F(0x3f7744fd),
@@ -998,6 +1094,7 @@ public static unsafe class XnnUnary
 
         /// <summary>avx_rr2_lut4_p4_perm (AVX without AVX2): 2^(n/4) from a 4-entry table (vpermilps) times 2^n built on
         /// 128-bit halves, a two-constant ln 2 reduction and separate multiplies and adds.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> vx, Vector256<float> valpha)
         {
             var vtable = Vector256.Create(F(0x3f800000), F(0x3f9837f0), F(0x3fb504f3), F(0x3fd744fd),
@@ -1026,6 +1123,7 @@ public static unsafe class XnnUnary
 
         /// <summary>sse2_rr2_lut16_p3 (x86 without AVX): 2^(n/16) from xnn_table_exp2minus_k_over_16 plus the exponent
         /// bits, a degree-3 polynomial, the result where the sign bit of x is set.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> vx, Vector128<float> valpha)
         {
             var vz = Sse.Max(Vector128.Create(F(0xc18aa123)), vx); // prescale 1
@@ -1061,18 +1159,23 @@ public static unsafe class XnnUnary
     {
         // avx512f: masked multiply where x < 0. avx / sse: blend on the sign bit, which only differs for -0 and
         // negative NaNs, where x * slope gives the same bits.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector512<float> Avx512(Vector512<float> x, Vector512<float> s) =>
             Vector512.ConditionalSelect(Vector512.LessThan(Ftz(x), Vector512<float>.Zero), Ftz(Avx512F.Multiply(x, s)), x);
         // The blend variants multiply every lane with the sign bit set, so DAZ turns negative subnormals into -0 * s;
         // the compare variants (avx512f, neon) see them as zero and pass them through.
         public static bool FlushDenormals => false;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Fma3(Vector256<float> x, Vector256<float> s) => System.Runtime.Intrinsics.X86.Avx.BlendVariable(x, Ftz(System.Runtime.Intrinsics.X86.Avx.Multiply(Ftz(x), s)), x);
         public static bool HasAvx => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector256<float> Avx(Vector256<float> x, Vector256<float> s) => System.Runtime.Intrinsics.X86.Avx.BlendVariable(x, Ftz(System.Runtime.Intrinsics.X86.Avx.Multiply(Ftz(x), s)), x);
         public static bool HasSse2 => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Sse2(Vector128<float> x, Vector128<float> s) =>
             Vector128.ConditionalSelect(Vector128.ShiftRightArithmetic(x.AsInt32(), 31).AsSingle(), Ftz(Sse.Multiply(Ftz(x), s)), x);
         public static bool HasNeon => true;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static Vector128<float> Neon(Vector128<float> x, Vector128<float> s) =>
             Vector128.ConditionalSelect(Vector128.LessThan(Ftz(x), Vector128<float>.Zero), Ftz(AdvSimd.Multiply(x, s)), x);
     }
@@ -1085,10 +1188,19 @@ public static unsafe class XnnUnary
     public static bool SoftmaxSupported => Avx512F.IsSupported || (Fma.IsSupported && Avx2.IsSupported) || (Sse2.IsSupported && !Avx2.IsSupported);
 
     /// <summary>One softmax row (beta = 1) as XNNPACK's f32 softmax operator computes it.</summary>
+    public static void SoftmaxRow(float* x, float* y, int n) => SoftmaxRow(x, y, n, false);
+
+    /// <summary><see cref="SoftmaxRow(float*, float*, int)"/>; <paramref name="hw"/>: MXCSR FTZ + DAZ are set on this
+    /// thread (<see cref="XnnFpu"/>), so the AVX-512 path runs XNNPACK's instructions without the FTZ / DAZ emulation.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static void SoftmaxRow(float* x, float* y, int n)
+    internal static void SoftmaxRow(float* x, float* y, int n, bool hw)
     {
         if (n <= 0) return;
+        if (hw && Avx512F.IsSupported)
+        {
+            SoftmaxRow512Hw(x, y, n);
+            return;
+        }
         // Port note: XNNPACK runs with DAZ, emulated by flushing subnormal inputs; the max pass detects whether the row
         // has any, so rows without them (all real ones) skip the per-element flush.
         float max = RowMax(x, n, out bool subnormalInputs);
@@ -1115,6 +1227,90 @@ public static unsafe class XnnUnary
             for (; k <= n - 4; k += 4) Ftz(Sse.Multiply(Vector128.Load(y + k), vs)).Store(y + k);
         }
         for (; k < n; k++) y[k] = Ftz(y[k] * scale);
+    }
+
+    /// <summary>
+    /// The AVX-512 softmax row under MXCSR FTZ + DAZ: rmax by vmaxps (DAZ: the max may be a subnormal or ±0 where the
+    /// emulation returns the flushed value; x − max reads both as zero), exp(x − max) without the emulated flushes and
+    /// the cutoff clamp (lanes below the cutoff are zeroed either way), y · (1 / sum).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SoftmaxRow512Hw(float* x, float* y, int n)
+    {
+        int i = 0;
+        float max = float.NegativeInfinity;
+        if (n >= 16)
+        {
+            var vm = Vector512.Create(float.NegativeInfinity);
+            for (; i <= n - 16; i += 16) vm = Avx512F.Max(vm, Vector512.Load(x + i));
+            var m256 = Avx.Max(vm.GetLower(), vm.GetUpper());
+            var m128 = Sse.Max(m256.GetLower(), m256.GetUpper());
+            for (int k = 0; k < 4; k++) max = Math.Max(max, Ftz(m128.GetElement(k)));
+        }
+        for (; i < n; i++) max = Math.Max(max, Ftz(x[i]));
+        var vmax = Vector512.Create(max);
+        var vacc0 = Vector512<float>.Zero;
+        var vacc1 = Vector512<float>.Zero;
+        i = 0;
+        for (; i <= n - 64; i += 64)
+        {
+            var vf0 = ExpMinusMax512Hw(Vector512.Load(x + i), vmax);
+            var vf1 = ExpMinusMax512Hw(Vector512.Load(x + i + 16), vmax);
+            var vf2 = ExpMinusMax512Hw(Vector512.Load(x + i + 32), vmax);
+            var vf3 = ExpMinusMax512Hw(Vector512.Load(x + i + 48), vmax);
+            vf0.Store(y + i);
+            vf1.Store(y + i + 16);
+            vf2.Store(y + i + 32);
+            vf3.Store(y + i + 48);
+            vacc0 = Avx512F.Add(vacc0, vf0);
+            vacc1 = Avx512F.Add(vacc1, vf1);
+            vacc0 = Avx512F.Add(vacc0, vf2);
+            vacc1 = Avx512F.Add(vacc1, vf3);
+        }
+        var vacc = Avx512F.Add(vacc0, vacc1);
+        for (; i <= n - 16; i += 16)
+        {
+            var vf = ExpMinusMax512Hw(Vector512.Load(x + i), vmax);
+            vf.Store(y + i);
+            vacc = Avx512F.Add(vacc, vf);
+        }
+        if (i < n)
+        {
+            int rem = n - i;
+            float* buf = stackalloc float[16];
+            Tail(x + i, buf, rem, 16);
+            var vf = ExpMinusMax512Hw(Vector512.Load(buf), vmax);
+            vf.Store(buf);
+            new Span<float>(buf, rem).CopyTo(new Span<float>(y + i, rem));
+            var mask = Vector512.LessThan(Vector512.Create(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), Vector512.Create(rem)).AsSingle();
+            vacc = Vector512.ConditionalSelect(mask, Avx512F.Add(vacc, vf), vacc);
+        }
+        float sum = Reduce256(Avx.Add(vacc.GetLower(), vacc.GetUpper()));
+        float scale = 1.0f / sum;
+        var vs = Vector512.Create(scale);
+        int k2 = 0;
+        for (; k2 <= n - 16; k2 += 16) Avx512F.Multiply(Vector512.Load(y + k2), vs).Store(y + k2);
+        for (; k2 < n; k2++) y[k2] = Ftz(y[k2] * scale);
+    }
+
+    /// <summary><see cref="ExpMinusMax512{TF}"/> under MXCSR FTZ + DAZ (no emulated flushes, no clamp).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<float> ExpMinusMax512Hw(Vector512<float> vi, Vector512<float> vmax)
+    {
+        var vmagic = Vector512.Create(F(0x4b40007f));
+        var vx = Avx512F.Subtract(vi, vmax);
+        var vn = Avx512F.FusedMultiplyAdd(vx, Vector512.Create(F(0x3fb8aa3b)), vmagic);
+        var vs = Avx512F.ShiftLeftLogical(vn.AsInt32(), 23).AsSingle();
+        vn = Avx512F.Subtract(vn, vmagic);
+        var vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0xbf317200)), vx);
+        vt = Avx512F.FusedMultiplyAdd(vn, Vector512.Create(F(0xb5bfbe8e)), vt);
+        var vp = Avx512F.FusedMultiplyAdd(Vector512.Create(F(0x3c07cfce)), vt, Vector512.Create(F(0x3d2b9d0d)));
+        vp = Avx512F.FusedMultiplyAdd(vp, vt, Vector512.Create(F(0x3e2aad40)));
+        vp = Avx512F.FusedMultiplyAdd(vp, vt, Vector512.Create(F(0x3efffee3)));
+        vp = Avx512F.FusedMultiplyAdd(vp, vt, Vector512.Create(F(0x3f7ffffb)));
+        vt = Avx512F.Multiply(vt, vs);
+        var vf = Avx512F.FusedMultiplyAdd(vt, vp, vs);
+        return Vector512.ConditionalSelect(Vector512.LessThan(vx, Vector512.Create(F(0xc2aeac4f))), Vector512<float>.Zero, vf);
     }
 
     /// <summary>rmax with the inputs flushed (DAZ) only when the row has subnormals (reported in

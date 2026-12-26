@@ -1,5 +1,5 @@
 // Randomized check of the dynamically quantized CONV_2D in XNNPACK's arithmetic (ConvQd8): the im2col + int8 GEMM
-// path (and the fully connected rewrite of 1x1 convolutions) equals a direct scalar loop of XNNPACK's formula.
+// path (the fully connected rewrite of 1x1 convolutions, the depthwise loop for one channel per group) equals a direct scalar loop of XNNPACK's formula.
 using System.Runtime.InteropServices;
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
@@ -81,7 +81,7 @@ public unsafe class ConvQd8Tests
         var rng = new Random(91 + threads);
         using var cpu = new CpuBackendContext { MaxNumThreads = threads };
         using var sg = new Subgraph(new DefaultErrorReporter(), [], cpu, 0);
-        for (int iter = 0; iter < 30; iter++)
+        for (int iter = 0; iter < 45; iter++)
         {
             int batches = 1 + rng.Next(2), h = 3 + rng.Next(10), w = 3 + rng.Next(10);
             int groups = rng.Next(4) == 0 ? 2 : 1;
@@ -89,11 +89,23 @@ public unsafe class ConvQd8Tests
             int oc = groups * (1 + rng.Next(20));
             bool pointwise = rng.Next(3) == 0;
             int fh = pointwise ? 1 : 1 + rng.Next(5), fw = pointwise ? 1 : 1 + rng.Next(5);
+            if (iter >= 30)
+            {
+                // One input and one output channel per group (ConvNeXt's 7x7 depthwise as CONV_2D): the
+                // channel-vectorized depthwise path, channel tails, and (large ones) split across threads.
+                c = oc = groups = 1 + rng.Next(iter % 2 == 0 ? 20 : 100);
+                fc = 1;
+                pointwise = false;
+                fh = 1 + rng.Next(7);
+                fw = 1 + rng.Next(7);
+                h = 6 + rng.Next(14);
+                w = 6 + rng.Next(14);
+            }
             var p = new TfLiteConvParams
             {
                 Padding = rng.Next(2) == 0 ? TfLitePadding.Same : TfLitePadding.Valid,
                 StrideHeight = pointwise && rng.Next(2) == 0 ? 1 : 1 + rng.Next(2), StrideWidth = 1 + rng.Next(2),
-                DilationHeightFactor = 1 + rng.Next(2), DilationWidthFactor = 1,
+                DilationHeightFactor = 1 + rng.Next(2), DilationWidthFactor = iter >= 30 ? 1 + rng.Next(2) : 1,
                 Activation = (TfLiteFusedActivation)rng.Next(4),
             };
             if (pointwise && rng.Next(2) == 0) p.StrideWidth = p.StrideHeight = 1;

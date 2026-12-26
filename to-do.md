@@ -2419,6 +2419,26 @@ of the four tiers, extra goldens (`LITERT_EXTRA_GOLDEN_DIR`, Sapphire Rapids set
 - [ ] Open: in-model depthwise is still ~1.02-1.06x XNNPACK's on mobilenet_v2's large layers (nodes 4 / 7: cold
   4.8 MB / 1.8 MB inputs streaming from L3); the grouped qd8 conv with more than one channel per group still runs
   one GEMM per group (none of the 23 models has such a layer).
+- [x] Float mobilenet_v2 at T=4 (2026-12-26 f): the 1.14-1.18x of the last 23-model tables is the minimum's noise,
+  not a regression. 20 interleaved rounds (XNNPACK, b46c4a3, HEAD; one process each, 50+ invokes, >= 1 s): per-round
+  median ratio 1.000 (b46c4a3 1.014); per-round ratio of the minima median 1.07 (quartiles 1.03 / 1.11; b46c4a3 1.09);
+  min of all minima 0.97 (b46c4a3 1.11). XNNPACK's minima scatter more (1764-2223 us, 10-20% below its median; the
+  port's 5-9%), so a 5-7-round min-of-mins swings by +-10%. HEAD's per-node in-order minima are 5% below b46c4a3's.
+  Per-op profile (XNNPACK's per-operator events vs the port's in-order nodes, T=4, two runs): CONV_2D min 1.10x /
+  avg 0.95x, DEPTHWISE_CONV_2D min 1.26-1.32x / avg 1.25-1.32x (100-150 us), the rest small. Depthwise in the model
+  runs at ~2x its isolated time at T=4 only (node 7 56x56x144: 28.8 us repeated, 41 after its producer conv, 66-76
+  after nodes 0-6; T=1: no difference). Checked causes: the partitions do line up (a scratch trace of the pool:
+  each participant ran 88-98% of its own share of the conv's 16 tasks and 98-99% of the depthwise's 8, the rows
+  match), so it is not threads reading other cores' rows; writing into output lines that another core holds dirty
+  is (filling node 7's output from the caller before the node: 28.8 -> 68 us, 41 -> 84 us after its conv). That
+  ownership transfer (the arena region of node 7's output was last written by node 3 and read by nodes 1 / 2 / 4)
+  is the same in XNNPACK's plan (see above). Tried: prefetching the next pixel block's output lines (prefetcht0) in
+  Interior4K3S1 / Interior4K3S2: nodes 0-7 chained 72-80 -> 57-62 us, but the whole model's in-order depthwise sum
+  unchanged (416 / 470 / 424 vs 424 / 447 / 423 us) and the isolated node 3 us slower: dropped.
+  23-model rerun at e353fce (same Sapphire Rapids host type, 5 interleaved rounds, XNNPACK and port, min-of-mins /
+  median-of-medians): every model at or below XNNPACK by median at T=4 (0.13-1.01; mobilenet_v2 1.22 / 1.01 with
+  XNNPACK's minimum 1664 against its median 2226, mobilenet_v2_int8 1.03 / 1.01, transformer 1.05 / 0.94) and at
+  T=1 (0.06-0.99; f_mobilenet_v3_small 1.01 / 1.14 is the one median above, 314 vs 318 us by min).
 
 Recent int8 work: requantization folded into one 64-bit rounding shift (`Requantize.Params`), masked partial-panel
 epilogue, 8x32 VNNI tile, A rows (flip / im2col) built inside the GEMM tiles, paired-tap int8 depthwise

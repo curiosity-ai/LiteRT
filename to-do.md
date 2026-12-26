@@ -2086,51 +2086,52 @@ paths disagree by 2.5 on the top logit).
 
 ## Performance status (CPU)
 
-Re-measured 2026-12-26 after the XNNPACK bit-matching default-mode changes (FTZ / DAZ scopes, XNNPACK-order pooling,
-reductions, transpose conv, resize, clamp merging, qd8; up to 30cc103) and the fixes below. Host: 4-core Intel Xeon
-@ 2.1 GHz (Sapphire Rapids: AVX-512 VNNI / BF16 / FP16, AMX-INT8, AVX-VNNI; 48 KiB L1d and 2 MiB L2 per core;
-`lscpu`). 7 interleaved rounds (XNNPACK, port, port before the fixes, one after another per model; builtin in 3
-rounds of an earlier pass on the same host), min of the per-run minimum latencies in us; every run warms up for at
-least 0.5 s (the port also >= 100 invokes) and times at least 1 s / 50 invokes. XNNPACK = ai-edge-litert 2.5.0
-`OpResolverType.AUTO`, builtin = `BUILTIN_WITHOUT_DEFAULT_DELEGATES`, port = default mode (`tools/LiteRT.BenchmarkModel`).
-"before" = port/XNNPACK of 30cc103 in the same rounds. Scripts: `full23.sh` / `summ23.py` (scratch).
+Re-measured 2026-12-26 (b) after the stem / GEMM edge / depthwise / reduction / softmax changes below. Host: 4-core
+Intel Xeon @ 2.1 GHz (Sapphire Rapids: AVX-512 VNNI / BF16 / FP16, AMX-INT8, AVX-VNNI; 48 KiB L1d and 2 MiB L2 per
+core, 260 MiB L3; `lscpu`). 7 interleaved rounds (XNNPACK, port before this round, port, one after another per model;
+builtin columns from the earlier pass of 2026-12-26 on the same host type), min of the per-run minimum latencies in
+us; every run warms up for at least 0.5 s (the port also >= 100 invokes) and times at least 1 s / 50 invokes.
+XNNPACK = ai-edge-litert 2.5.0 `OpResolverType.AUTO`, builtin = `BUILTIN_WITHOUT_DEFAULT_DELEGATES`, port = default
+mode (`tools/LiteRT.BenchmarkModel`). "before" = port/XNNPACK of e87d18d in the same rounds. Scripts: `full23.sh` /
+`summ23.py` (scratch).
 
 | Model | XNNPACK T=1 | port T=1 | port/XNN | before | builtin T=1 | port/builtin | XNNPACK T=4 | port T=4 | port/XNN | before | builtin T=4 | port/builtin |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| mobilenet_v2 | 7299 | 7669 | 1.05 | 1.03 | 29780 | 0.26 | 2207 | 2311 | 1.05 | 1.02 | 21100 | 0.11 |
-| mobilenet_v2_int8 | 3670 | 2746 | 0.75 | 0.75 | 17442 | 0.16 | 1284 | 1226 | 0.95 | 1.00 | 17848 | 0.07 |
-| transformer | 9156 | 9281 | 1.01 | 1.05 | 45378 | 0.20 | 3045 | 2922 | 0.96 | 1.02 | 44848 | 0.07 |
-| transformer_int8 | 12347 | 5019 | 0.41 | 0.40 | 25485 | 0.20 | 13150 | 4688 | 0.36 | 0.35 | 21403 | 0.22 |
-| q_mobilenet_v1_u8 | 11939 | 3439 | 0.29 | 0.28 | 15640 | 0.22 | 3206 | 1374 | 0.43 | 0.42 | 12255 | 0.11 |
-| f_convnext_tiny | 30000 | 18396 | 0.61 | 0.62 | 53568 | 0.34 | 9531 | 5780 | 0.61 | 0.58 | 52574 | 0.11 |
-| f_densenet121 | 8037 | 7110 | 0.88 | 0.89 | 21387 | 0.33 | 3055 | 3282 | 1.07 | 1.04 | 15311 | 0.21 |
-| f_efficientnet_b0 | 2909 | 2591 | 0.89 | 1.03 | 10187 | 0.25 | 1683 | 1413 | 0.84 | 0.91 | 8996 | 0.16 |
-| f_mobilenet_v3_small | 393 | 399 | 1.02 | 1.01 | 1135 | 0.35 | 391 | 340 | 0.87 | 0.92 | 1284 | 0.26 |
-| f_nasnet_mobile | 36695 | 25461 | 0.69 | 0.69 | 61637 | 0.41 | 14977 | 10275 | 0.69 | 0.69 | 50423 | 0.20 |
-| f_resnet50 | 19399 | 15607 | 0.80 | 0.79 | 36534 | 0.43 | 5193 | 3753 | 0.72 | 0.72 | 19731 | 0.19 |
-| h_convnext_tiny | 44204 | 3207 | 0.07 | 0.82 | 36354 | 0.09 | 13098 | 1924 | 0.15 | 2.65 | 36765 | 0.05 |
-| h_densenet121 | 1492 | 1466 | 0.98 | 0.97 | 7324 | 0.20 | 1862 | 1538 | 0.83 | 0.83 | 6120 | 0.25 |
-| h_efficientnet_b0 | 2482 | 2036 | 0.82 | 0.99 | 6518 | 0.31 | 2199 | 1710 | 0.78 | 0.88 | 15317 | 0.11 |
-| h_mobilenet_v3_small | 396 | 339 | 0.86 | 0.94 | 835 | 0.41 | 414 | 410 | 0.99 | 1.08 | 10481 | 0.04 |
-| h_nasnet_mobile | 25992 | 20980 | 0.81 | 0.91 | 42567 | 0.49 | 15157 | 12036 | 0.79 | 0.86 | 146630 | 0.08 |
-| h_resnet50 | 2103 | 1743 | 0.83 | 0.82 | 13326 | 0.13 | 1249 | 1100 | 0.88 | 0.89 | 6135 | 0.18 |
-| q_convnext_tiny | 47678 | 2579 | 0.05 | 0.05 | 33003 | 0.08 | 17847 | 1782 | 0.10 | 0.10 | 24685 | 0.07 |
-| q_densenet121 | 1256 | 1138 | 0.91 | 0.88 | 6867 | 0.17 | 1396 | 912 | 0.65 | 0.65 | 5385 | 0.17 |
-| q_efficientnet_b0 | 1234 | 1017 | 0.82 | 0.84 | 9968 | 0.10 | 910 | 737 | 0.81 | 0.77 | 28678 | 0.03 |
-| q_mobilenet_v3_small | 997 | 251 | 0.25 | 0.25 | 1597 | 0.16 | 1301 | 240 | 0.18 | 0.18 | 13223 | 0.02 |
-| q_nasnet_mobile | 88370 | 11660 | 0.13 | 0.13 | 60042 | 0.19 | 42283 | 8807 | 0.21 | 0.21 | 163793 | 0.05 |
-| q_resnet50 | 1830 | 1418 | 0.77 | 0.76 | 13291 | 0.11 | 853 | 744 | 0.87 | 0.88 | 5864 | 0.13 |
+| mobilenet_v2 | 7554 | 7540 | 1.00 | 1.03 | 29780 | 0.25 | 2271 | 2268 | 1.00 | 1.00 | 21100 | 0.11 |
+| mobilenet_v2_int8 | 3614 | 2739 | 0.76 | 0.76 | 17442 | 0.16 | 1301 | 1224 | 0.94 | 0.90 | 17848 | 0.07 |
+| transformer | 9342 | 9317 | 1.00 | 1.00 | 45378 | 0.21 | 3176 | 3079 | 0.97 | 0.93 | 44848 | 0.07 |
+| transformer_int8 | 12721 | 5030 | 0.40 | 0.39 | 25485 | 0.20 | 13253 | 4691 | 0.35 | 0.35 | 21403 | 0.22 |
+| q_mobilenet_v1_u8 | 12235 | 3511 | 0.29 | 0.28 | 15640 | 0.22 | 3226 | 1388 | 0.43 | 0.42 | 12255 | 0.11 |
+| f_convnext_tiny | 30039 | 18065 | 0.60 | 0.59 | 53568 | 0.34 | 9550 | 5237 | 0.55 | 0.57 | 52574 | 0.10 |
+| f_densenet121 | 8378 | 7049 | 0.84 | 0.86 | 21387 | 0.33 | 3398 | 3028 | 0.89 | 0.96 | 15311 | 0.20 |
+| f_efficientnet_b0 | 3021 | 2691 | 0.89 | 0.95 | 10187 | 0.26 | 1679 | 1504 | 0.90 | 0.88 | 8996 | 0.17 |
+| f_mobilenet_v3_small | 389 | 394 | 1.01 | 1.03 | 1135 | 0.35 | 363 | 350 | 0.96 | 0.98 | 1284 | 0.27 |
+| f_nasnet_mobile | 36613 | 25133 | 0.69 | 0.70 | 61637 | 0.41 | 14486 | 10320 | 0.71 | 0.70 | 50423 | 0.20 |
+| f_resnet50 | 18891 | 13296 | 0.70 | 0.81 | 36534 | 0.36 | 5015 | 2914 | 0.58 | 0.72 | 19731 | 0.15 |
+| h_convnext_tiny | 44141 | 3417 | 0.08 | 0.08 | 36354 | 0.09 | 12981 | 1807 | 0.14 | 0.14 | 36765 | 0.05 |
+| h_densenet121 | 1499 | 1483 | 0.99 | 0.98 | 7324 | 0.20 | 1821 | 1564 | 0.86 | 0.86 | 6120 | 0.26 |
+| h_efficientnet_b0 | 2473 | 2014 | 0.81 | 0.83 | 6518 | 0.31 | 2185 | 1660 | 0.76 | 0.76 | 15317 | 0.11 |
+| h_mobilenet_v3_small | 399 | 331 | 0.83 | 0.85 | 835 | 0.40 | 407 | 416 | 1.02 | 1.00 | 10481 | 0.04 |
+| h_nasnet_mobile | 26154 | 20952 | 0.80 | 0.83 | 42567 | 0.49 | 15329 | 11717 | 0.76 | 0.78 | 146630 | 0.08 |
+| h_resnet50 | 2125 | 1777 | 0.84 | 0.82 | 13326 | 0.13 | 1258 | 1152 | 0.92 | 0.92 | 6135 | 0.19 |
+| q_convnext_tiny | 48410 | 2741 | 0.06 | 0.05 | 33003 | 0.08 | 17767 | 1853 | 0.10 | 0.10 | 24685 | 0.08 |
+| q_densenet121 | 1291 | 1134 | 0.88 | 0.87 | 6867 | 0.17 | 1407 | 902 | 0.64 | 0.65 | 5385 | 0.17 |
+| q_efficientnet_b0 | 1256 | 1043 | 0.83 | 0.82 | 9968 | 0.10 | 879 | 734 | 0.84 | 0.81 | 28678 | 0.03 |
+| q_mobilenet_v3_small | 990 | 248 | 0.25 | 0.25 | 1597 | 0.16 | 1329 | 245 | 0.18 | 0.18 | 13223 | 0.02 |
+| q_nasnet_mobile | 87460 | 11582 | 0.13 | 0.13 | 60042 | 0.19 | 42819 | 8974 | 0.21 | 0.21 | 163793 | 0.05 |
+| q_resnet50 | 1933 | 1412 | 0.73 | 0.74 | 13291 | 0.11 | 865 | 748 | 0.86 | 0.83 | 5864 | 0.13 |
 
-The host is noisy: back-to-back runs of one binary vary 5-15% at T=1 and more at T=4 (e.g. XNNPACK f_densenet121
-T=4: min 3055, median of medians 4311 us). Medians of per-run medians give the same picture (port / XNNPACK:
-mobilenet_v2 1.02 / 1.03, transformer 0.99 / 0.91, f_mobilenet_v3_small 1.01 / 0.87, f_densenet121 0.90 / 0.85).
-Against the builtin kernels the port is 2-50x faster on all 23 models at both thread counts. Against XNNPACK it is
-faster or within 5% on 22 of 23 at T=1 (behind: mobilenet_v2 1.02-1.05) and 21 of 23 at T=4 (mobilenet_v2
-1.03-1.05; f_densenet121 1.07 by min, 0.85 by median). Exact mode vs builtin (3 rounds, min us, T=1 / T=4):
-q_resnet50 1846 vs 13402 / 822 vs 5578, mobilenet_v2_int8 4390 vs 17412 / 1590 vs 16820, f_efficientnet_b0 5026
-vs 9812 / 3253 vs 8587, h_resnet50 1780 vs 12816 / 1188 vs 5791, transformer 19443 vs 44923 / 7800 vs 44535
-(unchanged by this round: within noise of 30cc103's exact mode). Invoke allocates nothing once warm on all 23 models
-at T=1 / T=4 (BenchmarkModel; a few bytes per invoke show up only with < 0.5 s warm-up, from tiered JIT).
+The host is noisy: back-to-back runs of one binary vary 5-15% at T=1 and more at T=4, and two copies of the same build
+differed by 4% in one A/B; four such 7-round runs (this build and three intermediate ones) gave port / before for
+mobilenet_v2 T=1 of 0.97, 0.95, 1.04 and 0.97 by min (0.98-1.07 by median of medians). This run: against XNNPACK the port is faster or within 5% on
+all 23 models at T=1 (closest: f_mobilenet_v3_small 1.01, mobilenet_v2 1.00, transformer 1.00, h_densenet121 0.99)
+and at T=4 (h_mobilenet_v3_small 1.02 by min, 0.61 by median; mobilenet_v2 1.00). Medians of per-run medians: port /
+XNNPACK mobilenet_v2 1.01 / 1.01 (before 1.01 / 1.05), f_mobilenet_v3_small 0.98 / 0.90. f_resnet50's 0.70 / 0.58 (before
+0.81 / 0.72) is partly noise: three earlier runs gave port / before 0.95-1.08. Against the builtin kernels the port is
+2-50x faster on all 23 models at both thread counts. Exact mode was not re-timed (its outputs are unchanged, below).
+Invoke allocates nothing once warm on all 23 models and the four reduction / softmax models at T=1 / T=4
+(BenchmarkModel; 33 bytes per invoke showed once for h_convnext_tiny T=4 after 0.5 s of warm-up, 0 with base or new
+build on reruns: tiered JIT).
 
 Regressions found on 2026-12-26 (A/B against ccc4dac, the build of the 2026-12-23 table, in the same rounds; the
 float models' ratios vs that table moved with the host, not the code):
@@ -2166,10 +2167,60 @@ Gaps to XNNPACK closed (same bytes; hashes of all outputs below):
 Output check: SHA-256 of the outputs of 47 model files (the 23 benchmark models, conv3d_big, transpose_conv_big, the
 22 xchk_conv models), default and exact mode, T=1 and T=4, identical before / after on all four tiers (no switch =
 AVX-512, `DOTNET_EnableAVX512=0`, `DOTNET_EnableAVX2=0`, `DOTNET_EnableAVX=0`).
-- [ ] Open: float mobilenet_v2 at 1.02-1.05x (float GEMM / depthwise already use XNNPACK's kernels' order; the stem
-  conv's edge pixels multiply zeros like XNNPACK's zero buffer, ~8 us); f_mobilenet_v3_small T=1 ~1.0x; SOFTMAX rows
-  of 128 still 1.2x XNNPACK, rsum rows 1.4x (per-row overhead); the grouped qd8 conv with more than one channel per
-  group still runs one GEMM per group.
+- [x] (2026-12-26 b) float mobilenet_v2 is at 1.00x XNNPACK at T=1 and T=4 in the run above (was 1.02-1.05x).
+
+Round of 2026-12-26 (b): per-op profile of float mobilenet_v2 against XNNPACK's own per-operator profile (LiteRT
+`CompiledModel` on CPU with `enable_profiling`, XNNPACK's per-operator events through `LiteRtGetProfilerEvents`;
+harness `xprof.c` in scratch, linked against the wheel's libLiteRt.so), plus XNNPACK operators timed in isolation
+(operator API, same shapes). Findings (T=1, us; in-model minima over 300 invokes):
+- Stem conv (224x224x3 -> 32, 3x3 s2): 260 vs XNNPACK 198 isolated. The 4-pixel blocks carried the pixel stride in a
+  register (an `imul` and three `lea` per tap) and every pixel with a padded tap (4 per row plus the whole last row)
+  ran one pixel at a time on two FMA chains (latency bound, ~13% of the layer).
+- 1x1 convolutions with a partial row block (14x14 = 196 rows, 7x7 = 49) ran the leftover rows one at a time on two
+  chains; with small K the per-tile epilogue's `+ -0` (bias first) cost 3-4%.
+- Depthwise 3x3: the stride-2 layers went through the generic 4-pixel loop (index and offset loads per tap); stride-1
+  layers whose three input rows exceed L1 (112x112x32: a 42 KiB band) read them channel block by channel block.
+- In the model, depthwise is still 1.11x (T=1) / 1.25x (T=4) XNNPACK's in-model time while it is at or below it in
+  isolation: its output buffers are cold (arena offsets last touched several ops earlier). Writing the outputs
+  beforehand (experiment) brings depthwise from 1150 to 1085 us (XNNPACK 1082) and the convolutions from 5438 to
+  5378 (XNNPACK 5420), so ~125 us of the remaining gap is buffer placement, not kernels. Software prefetch of the next
+  output row did not help.
+- MEAN over the last axis (default mode) went through `XnnReduce`'s general contiguous loop: three 64-bit divisions
+  and a call per row. SOFTMAX rows: one rmax accumulator and the lane fold through the stack.
+Changes (all default mode; outputs unchanged, hashes below):
+- [x] `DirectSmallC`: eight- and four-pixel blocks with the pixel stride a generic constant (stride · C = 6 or 3; 16
+  accumulators for 32 channels, 8 for 16), two pointers per tap loop; padded-tap pixels in groups of four through
+  per-tap pointers (zeros for padding, the same chains). Stem 3x3 s2: mobilenet_v2 251 -> 189 us (XNNPACK 198),
+  f_efficientnet_b0 52 -> 38, f_mobilenet_v3_small (16 channels) 35 -> 27.
+- [x] Float GEMM: partial row blocks (AVX-512) four rows at a time against one panel (a last group of one to three
+  repeating its last row, not stored: eight chains per pass, the panel read once as one stream, prefetched 16 k steps
+  ahead); the 16-wide tail panel's partial blocks as eight rows the same way. f_convnext_tiny (FCs / convolutions
+  with 4 rows) T=1: FULLY_CONNECTED 16.7 -> 15.9 ms, CONV_2D 1.46 -> 1.38 ms (per-op profile, min of 4 runs). The
+  bias-first epilogue skips the `+ -0` (an identity: accumulators are never subnormal under FTZ): 28x28x32 -> 192
+  73.5 -> 70.4 us (XNNPACK 70), 14x14x64 -> 384 72.5 -> 69.5 (69.8). (Tried and dropped: single rows against four
+  panels at once: 1x1280 -> 1000 174 -> 140 us with the weights cached, but 434 -> 682 us in the model, where the
+  weights stream from memory and four interleaved panel streams prefetch worse; panel-major order in groups of four
+  panels: no measurable gain.)
+- [x] `XnnDepthwise`: `Interior4K3S2` (3x3 stride 2: the 3 x 9 window of four pixels swept column by column, each
+  input vector loaded once; 56x56x144 70 -> 58 us, 28x28x192 15.9 -> 13.0, 48x48x96 25.5 -> 21.2); 3x3 stride-1 rows
+  whose three input rows take 42 KiB or more run `Interior4K3S1` (pixel blocks outside) instead of `RowK3S1`
+  (112x112x32 in-model 179 -> 144 us, 28x28x192 60 -> 52; 48x48x32 and 24x24x144 stay by rows, 5-20% faster there).
+  Depthwise in-order totals: mobilenet_v2 T=1 1197 -> 1094 us, T=4 512 -> 477. (Tried and dropped: edge pixels in
+  pointer groups of four with the zero buffer, no gain over the per-pixel path.)
+- [x] MEAN / SUM over whole rows (`XnnReduce`, normalized S1 = S3 = 1): +0 + rsum(row) · scale per row without the
+  index arithmetic: 512x128 6.9 -> 1.9 us (XNNPACK ~3.2), 128x1024 4.6 -> 3.3 (~3.9).
+- [x] SOFTMAX (AVX-512, FTZ scope): rmax with XNNPACK's four accumulators (avx512f_u64_acc4) and the lanes folded in
+  registers: 4x128x128 27.1 -> 22.0 us (XNNPACK ~23.4), 8x1000 3.1 -> 2.8 (~2.7).
+- [x] Tests: `XnnChainOrderTests` (bit-exact against the XNNPACK chains written out as scalar FMAs): GEMM partial row
+  blocks / tail panels / panel-major sweeps, stem convolutions (constant-stride blocks, groups, 16/32/48 channels),
+  depthwise (row and pixel-block 3x3 stride 1, 3x3 stride 2, 5x5, channel tails), T=1 and T=4.
+Output check: SHA-256 of the outputs of the same 47 model files, default and exact mode, T=1 and T=4, identical to
+e87d18d's on all four tiers (no switch = AVX-512, `DOTNET_EnableAVX512=0`, `DOTNET_EnableAVX2=0`, `DOTNET_EnableAVX=0`).
+- [ ] Open: depthwise outputs land in cold arena memory (above: ~125 us of mobilenet_v2 T=1, more at T=4); the
+  TFLite arena planner's placement differs from XNNPACK's, which the port does not reproduce. MEAN over 7x7x1280
+  (discontiguous rdsum) costs 8-11 us in the model vs 2.6 isolated (XNNPACK 3-8). The grouped qd8 conv with more than
+  one channel per group still runs one GEMM per group (none of the 23 models has such a layer). Not yet looked at:
+  AVX2 (`Kernel6`) for the same partial-row-block and `+ -0` epilogue costs.
 
 Recent int8 work: requantization folded into one 64-bit rounding shift (`Requantize.Params`), masked partial-panel
 epilogue, 8x32 VNNI tile, A rows (flip / im2col) built inside the GEMM tiles, paired-tap int8 depthwise

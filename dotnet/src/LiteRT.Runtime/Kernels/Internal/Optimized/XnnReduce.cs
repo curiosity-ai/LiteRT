@@ -85,6 +85,16 @@ internal static unsafe class XnnReduce
 
         public readonly void Run(long start, long end)
         {
+            if (S1 == 1 && S3 == 1 && Simd512.IsSupported)
+            {
+                // Rows reduced whole (the usual last-axis MEAN / SUM): output o is +0 + rsum(row o) · scale, without the
+                // per-output index arithmetic and call.
+                float* x = In + start * S5;
+                int n = (int)S5;
+                float scale = Scale;
+                for (long o = start; o < end; o++, x += n) Out[o] = 0.0f + ReduceKernel.RsumAvx512Core(x, n) * scale;
+                return;
+            }
             for (long o = start; o < end; o++)
             {
                 long i4 = o % S4, i2 = o / S4 % S2, i0 = o / (S4 * S2);

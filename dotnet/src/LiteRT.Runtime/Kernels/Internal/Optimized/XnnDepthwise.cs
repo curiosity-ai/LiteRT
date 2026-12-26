@@ -23,6 +23,15 @@ namespace LiteRT.Runtime.Kernels.Internal.Optimized;
 
 public static unsafe class XnnDepthwise
 {
+    /// <summary>
+    /// 3x3 / stride 1 rows whose three input rows (the reuse distance of a vertical tap) take fewer bytes than this run
+    /// <see cref="RowK3S1"/> (channel blocks outside, weights in registers); larger bands run <see cref="Interior4K3S1"/>
+    /// (pixel blocks outside, all channels inside, so the input is read in address order). Measured on a 48 KiB L1d
+    /// (2026-12-26): 112x112x32 (a 42 KiB band) 179 -> 144 us, 28x28x192 60 -> 52; 48x48x32 and 24x24x144 (18 / 40.5
+    /// KiB) are 5-20% faster by rows.
+    /// </summary>
+    private const long RowBandBytes = 42 * 1024;
+
     /// <summary>Largest unipass dwconv primary tile on x86 / ARM (25p): larger windows go through IGEMM.</summary>
     public const int MaxUnipassTaps = 25;
 
@@ -105,10 +114,19 @@ public static unsafe class XnnDepthwise
                 if (k3s1 && oxHi - ox >= 4)
                 {
                     int blocks = (oxHi - ox) / 4;
-                    RowK3S1(rowBase + (long)(ox - padW) * inC, (long)inW * inC, fData, bData, outRow + (long)ox * outC, outC,
-                        blocks, a.Min, a.Max);
+                    if (3L * inW * inC * sizeof(float) < RowBandBytes)
+                        RowK3S1(rowBase + (long)(ox - padW) * inC, (long)inW * inC, fData, bData, outRow + (long)ox * outC, outC,
+                            blocks, a.Min, a.Max);
+                    else
+                        for (int bk = 0; bk < blocks; bk++)
+                            Interior4K3S1(rowBase + (long)(ox + 4 * bk - padW) * inC, (long)inW * inC, fData, bData,
+                                outRow + (long)(ox + 4 * bk) * outC, outC, a.Min, a.Max);
                     ox += 4 * blocks;
                 }
+                if (Simd512.IsSupported && fh == 3 && fw == 3 && sw == 2 && dh == 1 && dw == 1 && colMajor)
+                    for (; ox + 4 <= oxHi; ox += 4)
+                        Interior4K3S2(rowBase + (long)(ox * 2 - padW) * inC, (long)inW * inC, fData, bData, outRow + (long)ox * outC,
+                            outC, a.Min, a.Max);
                 for (; ox + 4 <= oxHi; ox += 4)
                 {
                     float* p0 = rowBase + (long)(ox * sw - padW) * inC;
@@ -287,6 +305,62 @@ public static unsafe class XnnDepthwise
         int* tapIx = stackalloc int[9];
         for (int t = 0; t < 9; t++) { int kx = t / 3, ky = t % 3; tapIx[t] = ky * 3 + kx; rel[t] = ky * rowStride + kx * px; }
         Interior4Tail(p0, px, f, bias, dst, rel, tapIx, 9, c, ch, min, max);
+    }
+
+    /// <summary>3x3, stride 2, no dilation: four adjacent interior pixels read a 3 x 9 input window, swept column by
+    /// column (each input vector loaded once); each pixel's chain still runs column-major (kx outer, ky inner) from the
+    /// bias.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Interior4K3S2(float* p0, long rowStride, float* f, float* bias, float* dst, int c, float min, float max)
+    {
+        int ch = 0;
+        var lo = Vector512.Create(min);
+        var hi = Vector512.Create(max);
+        long px = c;
+        for (; ch <= c - 16; ch += 16)
+        {
+            float* fc = f + ch;
+            var w0 = Vector512.Load(fc); var w1 = Vector512.Load(fc + 1L * c); var w2 = Vector512.Load(fc + 2L * c);
+            var w3 = Vector512.Load(fc + 3L * c); var w4 = Vector512.Load(fc + 4L * c); var w5 = Vector512.Load(fc + 5L * c);
+            var w6 = Vector512.Load(fc + 6L * c); var w7 = Vector512.Load(fc + 7L * c); var w8 = Vector512.Load(fc + 8L * c);
+            var init = bias != null ? Vector512.Load(bias + ch) : Vector512<float>.Zero;
+            Vector512<float> a0 = init, a1 = init, a2 = init, a3 = init;
+            float* r0 = p0 + ch, r1 = r0 + rowStride, r2 = r1 + rowStride;
+            Vector512<float> x0, x1, x2;
+            // Column j of the window: pixel q uses it as kx = j - 2q.
+            x0 = Vector512.Load(r0); x1 = Vector512.Load(r1); x2 = Vector512.Load(r2);
+            a0 = Vector512.FusedMultiplyAdd(x0, w0, a0); a0 = Vector512.FusedMultiplyAdd(x1, w3, a0); a0 = Vector512.FusedMultiplyAdd(x2, w6, a0);
+            x0 = Vector512.Load(r0 + px); x1 = Vector512.Load(r1 + px); x2 = Vector512.Load(r2 + px);
+            a0 = Vector512.FusedMultiplyAdd(x0, w1, a0); a0 = Vector512.FusedMultiplyAdd(x1, w4, a0); a0 = Vector512.FusedMultiplyAdd(x2, w7, a0);
+            x0 = Vector512.Load(r0 + 2 * px); x1 = Vector512.Load(r1 + 2 * px); x2 = Vector512.Load(r2 + 2 * px);
+            a0 = Vector512.FusedMultiplyAdd(x0, w2, a0); a0 = Vector512.FusedMultiplyAdd(x1, w5, a0); a0 = Vector512.FusedMultiplyAdd(x2, w8, a0);
+            a1 = Vector512.FusedMultiplyAdd(x0, w0, a1); a1 = Vector512.FusedMultiplyAdd(x1, w3, a1); a1 = Vector512.FusedMultiplyAdd(x2, w6, a1);
+            x0 = Vector512.Load(r0 + 3 * px); x1 = Vector512.Load(r1 + 3 * px); x2 = Vector512.Load(r2 + 3 * px);
+            a1 = Vector512.FusedMultiplyAdd(x0, w1, a1); a1 = Vector512.FusedMultiplyAdd(x1, w4, a1); a1 = Vector512.FusedMultiplyAdd(x2, w7, a1);
+            x0 = Vector512.Load(r0 + 4 * px); x1 = Vector512.Load(r1 + 4 * px); x2 = Vector512.Load(r2 + 4 * px);
+            a1 = Vector512.FusedMultiplyAdd(x0, w2, a1); a1 = Vector512.FusedMultiplyAdd(x1, w5, a1); a1 = Vector512.FusedMultiplyAdd(x2, w8, a1);
+            a2 = Vector512.FusedMultiplyAdd(x0, w0, a2); a2 = Vector512.FusedMultiplyAdd(x1, w3, a2); a2 = Vector512.FusedMultiplyAdd(x2, w6, a2);
+            x0 = Vector512.Load(r0 + 5 * px); x1 = Vector512.Load(r1 + 5 * px); x2 = Vector512.Load(r2 + 5 * px);
+            a2 = Vector512.FusedMultiplyAdd(x0, w1, a2); a2 = Vector512.FusedMultiplyAdd(x1, w4, a2); a2 = Vector512.FusedMultiplyAdd(x2, w7, a2);
+            x0 = Vector512.Load(r0 + 6 * px); x1 = Vector512.Load(r1 + 6 * px); x2 = Vector512.Load(r2 + 6 * px);
+            a2 = Vector512.FusedMultiplyAdd(x0, w2, a2); a2 = Vector512.FusedMultiplyAdd(x1, w5, a2); a2 = Vector512.FusedMultiplyAdd(x2, w8, a2);
+            a3 = Vector512.FusedMultiplyAdd(x0, w0, a3); a3 = Vector512.FusedMultiplyAdd(x1, w3, a3); a3 = Vector512.FusedMultiplyAdd(x2, w6, a3);
+            x0 = Vector512.Load(r0 + 7 * px); x1 = Vector512.Load(r1 + 7 * px); x2 = Vector512.Load(r2 + 7 * px);
+            a3 = Vector512.FusedMultiplyAdd(x0, w1, a3); a3 = Vector512.FusedMultiplyAdd(x1, w4, a3); a3 = Vector512.FusedMultiplyAdd(x2, w7, a3);
+            x0 = Vector512.Load(r0 + 8 * px); x1 = Vector512.Load(r1 + 8 * px); x2 = Vector512.Load(r2 + 8 * px);
+            a3 = Vector512.FusedMultiplyAdd(x0, w2, a3); a3 = Vector512.FusedMultiplyAdd(x1, w5, a3); a3 = Vector512.FusedMultiplyAdd(x2, w8, a3);
+            Clamp512(a0, lo, hi).Store(dst + ch);
+            Clamp512(a1, lo, hi).Store(dst + c + ch);
+            Clamp512(a2, lo, hi).Store(dst + 2L * c + ch);
+            Clamp512(a3, lo, hi).Store(dst + 3L * c + ch);
+        }
+        if (ch < c)
+        {
+            long* rel = stackalloc long[9];
+            int* tapIx = stackalloc int[9];
+            for (int t = 0; t < 9; t++) { int kx = t / 3, ky = t % 3; tapIx[t] = ky * 3 + kx; rel[t] = ky * rowStride + kx * px; }
+            Interior4Tail(p0, 2 * px, f, bias, dst, rel, tapIx, 9, c, ch, min, max);
+        }
     }
 
     /// <summary>3x3, stride 1, no dilation: four adjacent interior pixels share a 3 x 6 input window, loaded once per

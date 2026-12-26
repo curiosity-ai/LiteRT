@@ -568,6 +568,9 @@ public static unsafe class Gemm
         public bool XnnSse;
     }
 
+    /// <summary>Prefetch distance of the partial-row kernels, in floats of the packed panel (16 k steps).</summary>
+    private const int EdgePrefetch = 512;
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void RunTiles(in Args g, long start, long end)
     {
@@ -593,7 +596,7 @@ public static unsafe class Gemm
             {
                 if (p == g.Panels - 1 && g.TailWidth == 16) Kernel8x16(rows, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols, bf);
                 else if (rows == mr) Kernel8x32(k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, cols, bf);
-                else KernelEdge512(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf);
+                else EdgeRows512(rows, cols, k, ap, lda, bp, cp, ldc, biasP, actMin, actMax, bf);
             }
             else if (rows == mr && cols == nr)
             {
@@ -697,8 +700,22 @@ public static unsafe class Gemm
             StoreMasked(c, c70, c71, pb0, pb1, lo, hi, m0, m1);
             return;
         }
-        Vector512<float> bias0 = Vector512.Create(-0f), bias1 = bias0;
-        if (bias != null) { bias0 = Vector512.Load(bias); bias1 = Vector512.Load(bias + 16); }
+        if (bias == null)
+        {
+            // Bias first (or none): the epilogue's + -0 is the identity (accumulators are never subnormal under FTZ, and
+            // without FTZ there is no DAZ either), so it is skipped.
+            Clamp(c00, lo, hi).Store(c); Clamp(c01, lo, hi).Store(c + 16); c += ldc;
+            Clamp(c10, lo, hi).Store(c); Clamp(c11, lo, hi).Store(c + 16); c += ldc;
+            Clamp(c20, lo, hi).Store(c); Clamp(c21, lo, hi).Store(c + 16); c += ldc;
+            Clamp(c30, lo, hi).Store(c); Clamp(c31, lo, hi).Store(c + 16); c += ldc;
+            Clamp(c40, lo, hi).Store(c); Clamp(c41, lo, hi).Store(c + 16); c += ldc;
+            Clamp(c50, lo, hi).Store(c); Clamp(c51, lo, hi).Store(c + 16); c += ldc;
+            Clamp(c60, lo, hi).Store(c); Clamp(c61, lo, hi).Store(c + 16); c += ldc;
+            Clamp(c70, lo, hi).Store(c); Clamp(c71, lo, hi).Store(c + 16);
+            return;
+        }
+        var bias0 = Vector512.Load(bias);
+        var bias1 = Vector512.Load(bias + 16);
         Clamp(c00 + bias0, lo, hi).Store(c); Clamp(c01 + bias1, lo, hi).Store(c + 16); c += ldc;
         Clamp(c10 + bias0, lo, hi).Store(c); Clamp(c11 + bias1, lo, hi).Store(c + 16); c += ldc;
         Clamp(c20 + bias0, lo, hi).Store(c); Clamp(c21 + bias1, lo, hi).Store(c + 16); c += ldc;
@@ -717,7 +734,6 @@ public static unsafe class Gemm
         System.Runtime.Intrinsics.X86.Avx512F.MaskStore(c + 16, m1, Clamp(v1 + b1, lo, hi));
     }
 
-    /// <summary>Fewer than MR rows (AVX-512): one row at a time with masked stores.</summary>
     /// <summary>
     /// The 16-wide tail panel: up to 8 rows x <paramref name="cols"/> (&lt;= 16) columns, one accumulator per row (same
     /// per-output FMA order and epilogue as the 32-wide tile).
@@ -756,46 +772,100 @@ public static unsafe class Gemm
             Narrow16Store(c6, pb, lo, hi, c + 6 * lc, mask); Narrow16Store(c7, pb, lo, hi, c + 7 * lc, mask);
             return;
         }
-        for (int r = 0; r < rows; r++)
-        {
-            float* ar = a + (long)r * lda;
-            float* bb = b;
-            var acc = init;
-            for (int kk = 0; kk < k; kk++, bb += 16) acc = Vector512.FusedMultiplyAdd(Vector512.Create(ar[kk]), Vector512.Load(bb), acc);
-            Narrow16Store(acc, pb, lo, hi, c + (long)r * ldc, mask);
-        }
+        EdgeRows16(rows, k, a, lda, b, c, ldc, init, pb, lo, hi, mask);
     }
 
+    /// <summary>Fewer than 8 rows of the 16-wide tail panel (<see cref="Kernel8x16"/>).</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void KernelEdge512(int rows, int cols, int k, float* a, int lda, float* b, float* c, int ldc,
-        float* bias, float actMin, float actMax, bool biasFirst)
+    private static void EdgeRows16(int rows, int k, float* a, int lda, float* b, float* c, int ldc, Vector512<float> init,
+        Vector512<float> pb, Vector512<float> lo, Vector512<float> hi, Vector512<float> mask)
     {
-        var lo = Vector512.Create(actMin);
-        var hi = Vector512.Create(actMax);
-        var m0 = Vector512.LessThan(LaneIndex, Vector512.Create((float)cols));
-        var m1 = Vector512.LessThan(LaneIndex, Vector512.Create((float)(cols - 16)));
-        Vector512<float> pb0 = Vector512.Create(-0f), pb1 = pb0;
+        // Fewer than 8 rows: the missing rows repeat the last one and are not stored (one row's chain alone would be
+        // bound by the FMA latency; eight take the same time).
+        Vector512<float> c0 = init, c1 = init, c2 = init, c3 = init, c4 = init, c5 = init, c6 = init, c7 = init;
+        long la = lda;
+        float* p0 = a, p1 = a + Math.Min(1, rows - 1) * la, p2 = a + Math.Min(2, rows - 1) * la, p3 = a + Math.Min(3, rows - 1) * la;
+        float* p4 = a + Math.Min(4, rows - 1) * la, p5 = a + Math.Min(5, rows - 1) * la, p6 = a + Math.Min(6, rows - 1) * la;
+        float* p7 = a + Math.Min(7, rows - 1) * la;
+        for (long kk = 0; kk < k; kk++, b += 16)
+        {
+            var w = Vector512.Load(b);
+            c0 = Vector512.FusedMultiplyAdd(Vector512.Create(p0[kk]), w, c0);
+            c1 = Vector512.FusedMultiplyAdd(Vector512.Create(p1[kk]), w, c1);
+            c2 = Vector512.FusedMultiplyAdd(Vector512.Create(p2[kk]), w, c2);
+            c3 = Vector512.FusedMultiplyAdd(Vector512.Create(p3[kk]), w, c3);
+            c4 = Vector512.FusedMultiplyAdd(Vector512.Create(p4[kk]), w, c4);
+            c5 = Vector512.FusedMultiplyAdd(Vector512.Create(p5[kk]), w, c5);
+            c6 = Vector512.FusedMultiplyAdd(Vector512.Create(p6[kk]), w, c6);
+            c7 = Vector512.FusedMultiplyAdd(Vector512.Create(p7[kk]), w, c7);
+        }
+        long lc = ldc;
+        Narrow16Store(c0, pb, lo, hi, c, mask);
+        if (rows > 1) Narrow16Store(c1, pb, lo, hi, c + lc, mask);
+        if (rows > 2) Narrow16Store(c2, pb, lo, hi, c + 2 * lc, mask);
+        if (rows > 3) Narrow16Store(c3, pb, lo, hi, c + 3 * lc, mask);
+        if (rows > 4) Narrow16Store(c4, pb, lo, hi, c + 4 * lc, mask);
+        if (rows > 5) Narrow16Store(c5, pb, lo, hi, c + 5 * lc, mask);
+        if (rows > 6) Narrow16Store(c6, pb, lo, hi, c + 6 * lc, mask);
+        if (rows > 7) Narrow16Store(c7, pb, lo, hi, c + 7 * lc, mask);
+    }
+
+    /// <summary>
+    /// Fewer than MR rows (AVX-512) of one 32-wide panel (<paramref name="cols"/> ≤ 32 columns stored): four rows at a
+    /// time, a last group of one to three repeating its last row (not stored), so every pass over the panel has eight
+    /// independent chains (one row alone is bound by the FMA latency) and the panel is read as one stream. Same
+    /// per-output FMA order and epilogue as <see cref="Kernel8x32"/>.
+    /// </summary>
+    private static void EdgeRows512(int rows, int cols, int k, float* a, int lda, float* b, float* c, int ldc, float* bias,
+        float actMin, float actMax, bool biasFirst)
+    {
+        for (int r = 0; r < rows; r += 4)
+            Edge4x32(Math.Min(4, rows - r), k, a + (long)r * lda, lda, b, c + (long)r * ldc, ldc, bias, actMin, actMax, cols, biasFirst);
+    }
+
+    /// <summary>The chain start and epilogue bias of a 32-column slice (see <see cref="Kernel8x32"/>), and its store masks.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EdgeInit(float* bias, int cols, bool biasFirst, out Vector512<float> i0, out Vector512<float> i1,
+        out Vector512<float> pb0, out Vector512<float> pb1, out Vector512<float> m0, out Vector512<float> m1)
+    {
+        m0 = Vector512.LessThan(LaneIndex, Vector512.Create((float)cols));
+        m1 = Vector512.LessThan(LaneIndex, Vector512.Create((float)(cols - 16)));
+        pb0 = Vector512.Create(-0f); pb1 = pb0;
         if (bias != null)
         {
-            pb0 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias, m0, Vector512<float>.Zero);
-            pb1 = System.Runtime.Intrinsics.X86.Avx512F.MaskLoad(bias + 16, m1, Vector512<float>.Zero);
+            pb0 = Avx512F.MaskLoad(bias, m0, Vector512<float>.Zero);
+            pb1 = Avx512F.MaskLoad(bias + 16, m1, Vector512<float>.Zero);
         }
-        Vector512<float> i0 = default, i1 = default;
+        i0 = default; i1 = default;
         if (biasFirst) { i0 = pb0; i1 = pb1; pb0 = Vector512.Create(-0f); pb1 = pb0; }
-        for (int r = 0; r < rows; r++)
+    }
+
+    /// <summary>One to four rows x one 32-wide panel; missing rows repeat the last one and are not stored.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void Edge4x32(int rows, int k, float* a, int lda, float* b, float* c, int ldc, float* bias, float actMin, float actMax,
+        int cols, bool biasFirst)
+    {
+        EdgeInit(bias, cols, biasFirst, out var i0, out var i1, out var pb0, out var pb1, out var m0, out var m1);
+        Vector512<float> c00 = i0, c01 = i1, c10 = i0, c11 = i1, c20 = i0, c21 = i1, c30 = i0, c31 = i1;
+        float* a0 = a, a1 = a + Math.Min(1, rows - 1) * (long)lda, a2 = a + Math.Min(2, rows - 1) * (long)lda, a3 = a + Math.Min(3, rows - 1) * (long)lda;
+        for (int kk = 0; kk < k; kk++, b += 32)
         {
-            float* ar = a + (long)r * lda;
-            float* bb = b;
-            Vector512<float> acc0 = i0, acc1 = i1;
-            for (int kk = 0; kk < k; kk++)
-            {
-                var av = Vector512.Create(ar[kk]);
-                acc0 = Vector512.FusedMultiplyAdd(av, Vector512.Load(bb), acc0);
-                acc1 = Vector512.FusedMultiplyAdd(av, Vector512.Load(bb + 16), acc1);
-                bb += 32;
-            }
-            StoreMasked(c + (long)r * ldc, acc0, acc1, pb0, pb1, lo, hi, m0, m1);
+            // Few rows: little compute per line of the packed panel, which then streams from memory; prefetch it.
+            Sse.Prefetch0(b + EdgePrefetch);
+            Sse.Prefetch0(b + EdgePrefetch + 16);
+            var b0 = Vector512.Load(b);
+            var b1 = Vector512.Load(b + 16);
+            var av = Vector512.Create(a0[kk]); c00 = Vector512.FusedMultiplyAdd(av, b0, c00); c01 = Vector512.FusedMultiplyAdd(av, b1, c01);
+            av = Vector512.Create(a1[kk]); c10 = Vector512.FusedMultiplyAdd(av, b0, c10); c11 = Vector512.FusedMultiplyAdd(av, b1, c11);
+            av = Vector512.Create(a2[kk]); c20 = Vector512.FusedMultiplyAdd(av, b0, c20); c21 = Vector512.FusedMultiplyAdd(av, b1, c21);
+            av = Vector512.Create(a3[kk]); c30 = Vector512.FusedMultiplyAdd(av, b0, c30); c31 = Vector512.FusedMultiplyAdd(av, b1, c31);
         }
+        var lo = Vector512.Create(actMin);
+        var hi = Vector512.Create(actMax);
+        StoreMasked(c, c00, c01, pb0, pb1, lo, hi, m0, m1);
+        if (rows > 1) StoreMasked(c + ldc, c10, c11, pb0, pb1, lo, hi, m0, m1);
+        if (rows > 2) StoreMasked(c + 2L * ldc, c20, c21, pb0, pb1, lo, hi, m0, m1);
+        if (rows > 3) StoreMasked(c + 3L * ldc, c30, c31, pb0, pb1, lo, hi, m0, m1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

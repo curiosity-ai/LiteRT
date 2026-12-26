@@ -338,7 +338,7 @@ public static unsafe class ReduceKernel
 
     /// <summary>The AVX-512 body of <see cref="XnnRsumAvx512"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float RsumAvx512Core(float* x, int n)
+    internal static float RsumAvx512Core(float* x, int n)
     {
         int i = 0;
         Vector512<float> acc0 = Vector512<float>.Zero, acc1 = Vector512<float>.Zero;

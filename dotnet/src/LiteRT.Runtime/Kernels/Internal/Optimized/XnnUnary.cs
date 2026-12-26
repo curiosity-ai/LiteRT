@@ -1241,11 +1241,27 @@ public static unsafe class XnnUnary
         float max = float.NegativeInfinity;
         if (n >= 16)
         {
+            // rmax avx512f_u64_acc4: four accumulators over blocks of 64, folded (0, 1), (2, 3), (0, 2), then blocks of
+            // 16 into the first. (Without NaNs the max does not depend on the order; a NaN makes every output NaN.)
             var vm = Vector512.Create(float.NegativeInfinity);
+            if (n >= 64)
+            {
+                Vector512<float> vm1 = vm, vm2 = vm, vm3 = vm;
+                for (; i <= n - 64; i += 64)
+                {
+                    vm = Avx512F.Max(vm, Vector512.Load(x + i));
+                    vm1 = Avx512F.Max(vm1, Vector512.Load(x + i + 16));
+                    vm2 = Avx512F.Max(vm2, Vector512.Load(x + i + 32));
+                    vm3 = Avx512F.Max(vm3, Vector512.Load(x + i + 48));
+                }
+                vm = Avx512F.Max(Avx512F.Max(vm, vm1), Avx512F.Max(vm2, vm3));
+            }
             for (; i <= n - 16; i += 16) vm = Avx512F.Max(vm, Vector512.Load(x + i));
+            // The lanes folded in registers (DAZ: a subnormal max reads as zero in x - max, like the flushed one).
             var m256 = Avx.Max(vm.GetLower(), vm.GetUpper());
             var m128 = Sse.Max(m256.GetLower(), m256.GetUpper());
-            for (int k = 0; k < 4; k++) max = Math.Max(max, Ftz(m128.GetElement(k)));
+            m128 = Sse.Max(m128, Sse.MoveHighToLow(m128, m128));
+            max = Sse.MaxScalar(m128, Sse.Shuffle(m128, m128, 0x55)).ToScalar();
         }
         for (; i < n; i++) max = Math.Max(max, Ftz(x[i]));
         var vmax = Vector512.Create(max);

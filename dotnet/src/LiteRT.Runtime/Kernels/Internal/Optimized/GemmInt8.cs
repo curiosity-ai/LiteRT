@@ -582,7 +582,11 @@ public static unsafe class GemmInt8
         int chunks = ((g.Panels + 1) / 2 + AmxPairs - 1) / AmxPairs;
         long blocks = (long)rowBlocks * chunks;
         int threads = ctx?.EffectiveNumThreads ?? 1;
-        if (threads <= 1 || (long)g.M * g.N * g.Kp < (1 << 18) || blocks == 1)
+        // AMX computes the products of a small GEMM in far less time than a fork-join and the cross-core traffic of
+        // its operands cost (~2 us per job, ~12 GB/s between cores on the 4-core Sapphire Rapids VM): fewer than 2^20
+        // multiply-adds and 2^15 outputs stay on one thread. (Measured per node at 1 and 4 threads on the int8 /
+        // dynamic-range MobileNet / EfficientNet models: below that every multithreaded call was slower.)
+        if (threads <= 1 || ((long)g.M * g.N * g.Kp < (1 << 20) && (long)g.M * g.N < (1 << 15)) || blocks == 1)
         {
             RunAmxBlocks(in g, in a, in epi, 0, blocks);
             return;

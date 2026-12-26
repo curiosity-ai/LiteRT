@@ -2231,13 +2231,26 @@ Recheck of the two T=4 outliers (2026-12-26 d, same host type, 20 interleaved ro
 1.00 (per-round min ratios 0.86-1.20): the 1.12 above was noise. h_mobilenet_v3_small min-of-min 350 / 321 = 1.09
 (per-round median 1.13), median of medians 472 / 746 = 0.63: the gap is real at the minimum, while the port's typical
 invoke is faster.
-- [ ] h_mobilenet_v3_small at T=4: the port does not scale on this model. In the same rounds (`abbm.sh`, 10 rounds,
-      min): T=1 257 us, T=2 332, T=3 343, T=4 359 (XNNPACK T=4 321 in the rounds above, T=1 399 in the table). Per node in order (`nodet` INORDER,
-      min): T=1 sums to 251 us, T=4 to 333; every node is slower at T=4, the serial ones too (HARD_SWISH 0.7 -> 3.0 us,
-      MEAN, MUL: their inputs were written by the other cores), and the threaded depthwise / hybrid 1x1 convs gain
-      nothing (node 9 18.5 -> 26.8 us). Lowering XnnUnary's parallel threshold to 2-8K values made it 3-15% slower.
-      Lead: per-op parallel thresholds by work (the depthwise one is 32K multiply-adds) tuned on the 23 models, so that
-      maps of 6x6 / 3x3 stay on one core.
+- [x] h_mobilenet_v3_small at T=4 (2026-12-26 e; 4-core Sapphire Rapids VM, 2.1 GHz, AMX, `lscpu`): the port no
+      longer slows down with threads: 15 interleaved rounds (`abbm.sh`, BenchmarkModel min / median of medians) T=4
+      340 / 470 us -> 276 / 386 (0.81 / 0.82), T=1 261 / 258 unchanged; XNNPACK in the same session T=1 304, T=4 345
+      (it also gets slower with threads here). Findings: (a) with every kernel forced serial inside a 4-thread context
+      the model runs in 266 us (= T=1), with the pool's workers spinning but given no work in 280: spinning costs the
+      serial ops ~5%, and neither shorter spins (300 / 100 us, `LITERT_SPIN_US` A/B, 7 rounds on three models) nor
+      parking the workers helped the whole model, so the 2 ms spin stays; (b) an empty 4-thread job costs ~2 us on
+      average (0.7 min) and data written by one core reads at ~12-15 GB/s from another (vs ~60 GB/s from its own
+      cache, a 2-thread microbenchmark), so a split op's output costs the next op ~5 us per 64 KiB: that is why serial
+      HARD_SWISH / MEAN / MUL after threaded ops got slower, and why small threaded kernels lost even in isolation
+      (per node, 1 vs 4 threads, `calib.sh` over 8 models). Changes (outputs unchanged; per-node thread decisions of
+      the other models' kernels are the same): AMX GEMMs with fewer than 2^20 multiply-adds and 2^15 outputs stay on
+      one thread (was 2^18 multiply-adds; their tiles finish in 1-7 us); the hybrid depthwise kernel splits from 2^16
+      input values, or 2^19 multiply-adds with three output rows per thread (was 2^16 multiply-adds; on 6x6 / 12x12
+      maps the split was 1.2-2x slower); int8 flat ADD / SUB / MUL from 2^15 elements (was 2^13). Tried and dropped:
+      splitting the hybrid depthwise by channel blocks with each task building its own pairs (still slower than one
+      thread below ~10 us). 23-model table at T=4 (5 rounds, before -> after, port / XNNPACK by min): h_mobilenet_v3_small
+      1.11 -> 0.85, q_mobilenet_v3_small 0.23 -> 0.21, q_convnext_tiny 0.12 -> 0.11, mobilenet_v2_int8 0.99 -> 0.92,
+      h_efficientnet_b0 0.83 -> 0.82; the rest within the host's noise (identical code at T=1 differed by up to 25% between
+      columns in the same rounds; h_resnet50, whose per-node thread decisions are unchanged, read 0.84 -> 0.89).
 Exact mode was not re-timed (its outputs are unchanged, below).
 Invoke allocates nothing once warm on all 23 models at T=1 and T=4 (BenchmarkModel, before and after), and every
 arena is the same size as b46c4a3's (MiB): mobilenet_v2 6.32, mobilenet_v2_int8 1.58, transformer 1.38,

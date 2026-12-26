@@ -733,7 +733,9 @@ internal static unsafe partial class QuantArith
             // Port note: upstream's builtin int8 ADD/MUL are single-threaded; elementwise work is split
             // across the CPU backend's threads here (results are per element, so identical).
             int flatThreads = ctx?.EffectiveNumThreads ?? 1;
-            if (flatThreads > 1 && total >= 1 << 13)
+            // 2^15 elements: smaller ADD / MUL / SUB were slower split across threads than on one (fork-join and
+            // cross-core traffic of the operands, 4 cores).
+            if (flatThreads > 1 && total >= 1 << 15)
             {
                 var task = new FlatTask { K = MakeInt8Arith(op, p), P = p, N = total, A = (sbyte*)in1.Data, B = (sbyte*)in2.Data, O = (sbyte*)output.Data };
                 ctx!.ExecuteRanges(flatThreads, (total + 15) / 16, ref task);

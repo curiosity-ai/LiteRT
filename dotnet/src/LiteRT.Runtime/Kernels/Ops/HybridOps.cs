@@ -828,7 +828,12 @@ internal static unsafe class HybridDepthwise
             if (d.InputPairs.Length < pairsNeed) d.InputPairs = new int[pairsNeed];
             int threads = ctx?.EffectiveNumThreads ?? 1;
             long work = (long)outH * outW * c * fh * fw;
-            bool parallel = threads > 1 && work >= 1 << 16;
+            // Port note: both passes move (q − zp) pairs between cores when split by rows, which costs more than the
+            // taps save on small images: split from 2^16 input values, or for windows with enough taps per value
+            // (2^19 multiply-adds) and at least three output rows per thread (measured on the dynamic-range
+            // MobileNet / EfficientNet / NASNet depthwise layers at 1 and 4 threads, in model order).
+            bool parallel = threads > 1 && work >= 1 << 16
+                            && ((long)inH * inW * c >= 1 << 16 || (work >= 1 << 19 && outH >= 3 * threads));
             fixed (int* inPairs = d.InputPairs)
             {
                 // Port note: both passes and the taps are split by rows across the backend's threads (each core builds

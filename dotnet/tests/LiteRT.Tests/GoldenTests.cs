@@ -66,7 +66,9 @@ public class GoldenTests(ITestOutputHelper output)
                            || ((string)c[0]).StartsWith("xnn_qb4w_", StringComparison.Ordinal)
                            || ((string)c[0]).StartsWith("xnn_qd8_conv_", StringComparison.Ordinal)
                            || ((string)c[0]).StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal)
-                           || (string)c[0] == "fc_int4_blockwise");
+                           || ((string)c[0]).StartsWith("xnn_qd8_fc_", StringComparison.Ordinal)
+                           || ((string)c[0]).StartsWith("xnn_qd8_bmm_", StringComparison.Ordinal)
+                           || (string)c[0] is "fc_int4_blockwise" or "exact_f32_hybrid_batch_matmul" or "q_batch_matmul_mixed");
 
     /// <summary>
     /// Float kernels that the default mode runs in XNNPACK's arithmetic match upstream's default CPU path bit for bit:
@@ -102,14 +104,26 @@ public class GoldenTests(ITestOutputHelper output)
         if (name.StartsWith("xnn_qd8_conv_", StringComparison.Ordinal) || name.StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal)
             || name.StartsWith("xnn_qd8_fc_", StringComparison.Ordinal))
             bitExact = !System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported && (Qd8.FusedEpilogue || name.EndsWith("_builtin", StringComparison.Ordinal));
+        // Dynamically quantized BATCH_MATMUL (and the hybrid BATCH_MATMULs of two older goldens): the same GEMMs without
+        // a bias, where fma(x, s, 0) and x · s + 0 round alike, so every x86 tier matches (checked against the pinned
+        // XNNPACK with its tiers masked).
+        if (name.StartsWith("xnn_qd8_bmm_", StringComparison.Ordinal) || name is "exact_f32_hybrid_batch_matmul" or "q_batch_matmul_mixed")
+            bitExact = true;
+        // On Arm64 KleidiAI's qp8 rows (rounded half away from zero) differ from XNNPACK's x86 ones by whole steps on the
+        // half-integer `ties` rows, beyond any float tolerance: there the port is held to upstream's aarch64 recording.
+        string key = "output_xnnpack_";
+        if (System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported && HasArm64Recording(name)
+            && (name.StartsWith("xnn_qd8_bmm_", StringComparison.Ordinal) || name.StartsWith("xnn_qd8_fc_", StringComparison.Ordinal)
+                || name is "exact_f32_hybrid_batch_matmul" or "q_batch_matmul_mixed"))
+            (key, bitExact) = ("output_xnnpack_arm64_", true);
         if (System.Runtime.Intrinsics.Arm.AdvSimd.IsSupported && name.StartsWith("xnn_f32_", StringComparison.Ordinal)
             && !NeonSameAsX86XnnCases.Any(p => name.StartsWith(p, StringComparison.Ordinal)))
             bitExact = false;
         // Off AVX-512, rsqrt / sqrt start from vrsqrtps instead of vrsqrt14ps: where FTZ skips the Newton step
         // (x > 2^126) that estimate's error stays, so allow twice XNNPACK's own deviation from the builtin kernels.
         bool slack = avx512Only && !bitExact;
-        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: bitExact, xnnSlack: slack);
-        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: bitExact, xnnSlack: slack);
+        RunCase(name, numThreads: 1, exact: false, againstXnnpack: true, bitExact: bitExact, xnnSlack: slack, xnnKey: key);
+        RunCase(name, numThreads: 4, exact: false, againstXnnpack: true, bitExact: bitExact, xnnSlack: slack, xnnKey: key);
     }
 
     public static IEnumerable<object[]> XnnQuantizedCases() =>
@@ -201,7 +215,8 @@ public class GoldenTests(ITestOutputHelper output)
     private static readonly string[] Arm64XnnPrefixes = ["xnn_f32_", "xnn_q8_", "xnn_qd8_", "xnn_qb4w_", "avg_pool_xnn_"];
 
     /// <summary>Other cases with <c>output_xnnpack_arm64_*</c> (the quantized ones of <see cref="XnnQuantizedCases"/>).</summary>
-    private static readonly string[] Arm64XnnNames = ["q_mean_spatial", "q_add_mul_mean", "q_leaky_relu", "q_transpose_conv", "q_uint8_ops"];
+    private static readonly string[] Arm64XnnNames = ["q_mean_spatial", "q_add_mul_mean", "q_leaky_relu", "q_transpose_conv", "q_uint8_ops",
+        "exact_f32_hybrid_batch_matmul", "q_batch_matmul_mixed"];
 
     private static bool HasArm64Recording(string name) =>
         Arm64XnnPrefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal)) || Arm64XnnNames.Contains(name);

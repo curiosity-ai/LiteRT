@@ -628,7 +628,7 @@ internal static unsafe class FullyConnectedQd8
         d.Gemm.PackedSource = (nint)int8Filter.Data;
     }
 
-    private struct QuantizeRowsTask : IRangeTask
+    internal struct QuantizeRowsTask : IRangeTask
     {
         public float* X, Inv;
         public byte* Dst;

@@ -12,7 +12,9 @@ public class SimdTierTests
     {
         var d = new TheoryData<string, string>();
         string[] models = ["q_conv2d", "q_conv2d_1x1", "q_conv2d_stride2_valid", "q_conv_groups_dw", "q_e2e_cnn", "q_e2e_attention",
-            "q_fc_per_channel_bias", "q_fc_nonconst_weights", "hybrid_fc", "hybrid_conv", "hybrid_lstm_seq", "q_conv_int4", "q_batch_matmul_int8", "q_batch_matmul_mixed"];
+            "q_fc_per_channel_bias", "q_fc_nonconst_weights", "hybrid_fc", "hybrid_conv", "hybrid_lstm_seq", "q_conv_int4", "q_batch_matmul_int8", "q_batch_matmul_mixed",
+            // Dynamically quantized BATCH_MATMUL (qd8 rows x one packed rhs per rhs batch).
+            "xnn_qd8_bmm_pc_m128_k256_n96", "xnn_qd8_bmm_pt_adjx_adjy_b2_k36_m6_n10", "xnn_qd8_bmm_ties_pc_rhsbatch_m1_b4_k64_n16"];
         foreach (var kind in Enum.GetNames<GemmInt8.TileKind>())
             if (kind != nameof(GemmInt8.TileKind.Auto))
                 foreach (var m in models)

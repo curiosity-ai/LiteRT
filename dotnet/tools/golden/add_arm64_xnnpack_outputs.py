@@ -23,7 +23,9 @@ from ai_edge_litert import interpreter as litert
 
 PREFIXES = ("xnn_f32_", "xnn_q8_", "xnn_qd8_", "xnn_qb4w_", "avg_pool_xnn_")
 # Quantized cases whose default mode follows XNNPACK (GoldenTests.XnnQuantizedCases).
-NAMES = ("q_mean_spatial", "q_add_mul_mean", "q_leaky_relu", "q_transpose_conv", "q_uint8_ops")
+NAMES = ("q_mean_spatial", "q_add_mul_mean", "q_leaky_relu", "q_transpose_conv", "q_uint8_ops",
+         # Hybrid BATCH_MATMULs, which the delegate runs dynamically quantized (KleidiAI's qp8 on aarch64).
+         "exact_f32_hybrid_batch_matmul", "q_batch_matmul_mixed")
 
 
 def run(model_path, inputs, invokes):

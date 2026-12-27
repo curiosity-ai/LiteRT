@@ -186,6 +186,8 @@ public static unsafe partial class BatchMatMulKernel
         /// <summary>Default mode, int8 x int8 -> int8 that the XNNPACK delegate takes: XNNPACK's fp32 requantization
         /// scale s_a · s_b / s_out (float); 0 selects the builtin kernel's MultiplyByQuantizedMultiplier.</summary>
         public float XnnScale;
+        /// <summary>Default mode, float32 x constant int8 that the XNNPACK delegate takes (BatchMatMulQd8.cs); null otherwise.</summary>
+        public Qd8State? Qd8;
         public void EnsureLhs(long n)
         {
             if (n <= LhsScratchSize) return;
@@ -209,6 +211,8 @@ public static unsafe partial class BatchMatMulKernel
             BlockSums.Free();
             foreach (var pk in RhsPacks) pk.Dispose();
             QBias.Free(); QMult.Free(); QShift.Free(); QLeft.Free(); QRight.Free(); QScale.Free(); LhsT.Free();
+            Qd8?.Dispose();
+            Qd8 = null;
         }
     }
 
@@ -334,12 +338,20 @@ public static unsafe partial class BatchMatMulKernel
                 EnsureEq(a.Scale.Length, p.AdjY ? rhs.Dims[rr - 2] : rhs.Dims[rr - 1]);
             }
             int kk = p.AdjX ? lhs.Dims[^2] : lhs.Dims[^1];
-            long rows = lhs.NumElements / Math.Max(kk, 1);
-            od.HybridQuant.Get<byte>(Math.Max(lhs.NumElements, 1));
-            od.HybridRow.Get<float>(Math.Max(kk, 1));
-            od.HybridScales.Get<float>(rows);
-            od.HybridOffsets.Get<int>(rows);
-            od.HybridRowSums.Get<int>(rhs.NumElements / Math.Max(kk, 1));
+            EnsureEq(kk, p.AdjY ? rhs.Dims[^1] : rhs.Dims[^2]);
+            if (XnnTakesHybrid(c, p, lhs, rhs, output))
+                PrepareQd8(p, od, lhs, rhs);
+            else
+            {
+                od.Qd8?.Dispose();
+                od.Qd8 = null;
+                long rows = lhs.NumElements / Math.Max(kk, 1);
+                od.HybridQuant.Get<byte>(Math.Max(lhs.NumElements, 1));
+                od.HybridRow.Get<float>(Math.Max(kk, 1));
+                od.HybridScales.Get<float>(rows);
+                od.HybridOffsets.Get<int>(rows);
+                od.HybridRowSums.Get<int>(rhs.NumElements / Math.Max(kk, 1));
+            }
         }
         Ensure(lhs.Dims.Length >= 2 && lhs.Dims.Length <= 5);
         Ensure(rhs.Dims.Length >= 2 && rhs.Dims.Length <= 5);
@@ -498,7 +510,8 @@ public static unsafe partial class BatchMatMulKernel
         }
         if (data.Hybrid)
         {
-            EvalHybrid(p, data, lhs, rhs, output);
+            if (data.Qd8 != null) EvalQd8(c, p, data, lhs, rhs, output);
+            else EvalHybrid(p, data, lhs, rhs, output);
             return TfLiteStatus.Ok;
         }
         if (data.UseGemm && !ForceReference)

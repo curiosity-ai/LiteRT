@@ -2083,9 +2083,9 @@ paths disagree by 2.5 on the top logit).
   upstream's optimized kernels (which themselves differ from reference by 1 LSB in places).
 - Allocation tests: after warm-up, `Invoke` allocates 0 managed bytes for every golden model except
   value-dependent-shape ops and control flow.
-- `dotnet test` → 4097 passing (1 skipped: the Arm64-only theory) on each of the AVX-512, AVX2, AVX and SSE tiers
-  (2026-12-26 e); extra goldens (`LITERT_EXTRA_GOLDEN_DIR`, Sapphire Rapids set) 2414 / 2414. Arm64 under qemu:
-  4300 passing, 0 skipped (see "ARM64 under emulation").
+- `dotnet test` → 4233 passing (1 skipped: the Arm64-only theory) on each of the AVX-512, AVX2, AVX and SSE tiers
+  (2026-12-27); extra goldens (`LITERT_EXTRA_GOLDEN_DIR`, Sapphire Rapids set, golden filter) 2506 passing, 1 skipped.
+  Arm64 under qemu: 4457 passing, 0 skipped (see "ARM64 under emulation").
 
 ## ARM64 under emulation (2026-12-26)
 
@@ -2190,9 +2190,35 @@ choices) had never run. They now run under qemu-user on the x86 host.
     pqs8_qc8w / qc4w (int8 FC and conv), kai f32 depthwise 9pvc. i8mm (Neoverse-N2 / V1, Apple M2+): qb4w 1x4c16s2 /
     16x4c16s2, qc8w 1x4c8 / 16x4c8, qc4w 1x8c16s2 / 8x8c16s2 (kr 16 / 8; per-output arithmetic likely the same, not
     checked), not ported: the port follows the dotprod kernels there.
-- [ ] Dynamic-range (float x int8) BATCH_MATMUL in default mode still runs the builtin hybrid kernel on every
-  architecture; the delegate takes it (VisitBatchMatMulNode: qdint8 input, qint8 / qcint8 weights), XNNPACK runs qd8
-  on x86 and KleidiAI qp8 (qcint8) on aarch64 (found while checking the KleidiAI routes; no XNNPACK golden yet).
+- [x] Dynamic-range (float x int8) BATCH_MATMUL in default mode like XNNPACK (2026-12-27, `BatchMatMulQd8.cs`). What
+  the delegate takes (VisitBatchMatMulNode): a float32 lhs and an int8 rhs with zero zero points, per-tensor (a
+  normal positive scale) or per-channel on N (rank − 1, or rank − 2 with adj_y), float32 output; not int4 (no int4
+  case in CheckTensorFloat32OrQCInt8Type; the builtin kernel has none either). How: adj_x becomes a static transpose
+  of the float lhs, then a qdint8 convert (one scale / zero point per row of K values), the rhs a static qcint8 value
+  (a per-tensor scale expanded to every channel and rhs batch), XNN_FLAG_TRANSPOSE_B for adj_y, batch dimensions
+  broadcast by the operator; batch_matrix_multiply_nc_qd8_f32_qc8w with const weights (one packed matrix per rhs
+  batch) on the qd8 / qdu8 qc8w GEMM configs of fully connected layers, no bias, clamp to ±infinity, mr = 1 for
+  one-row batches; on AArch64 xnn_subgraph_optimize_packed_lhs gives it qpint8 (KleidiAI qai8dxp x qsi8cxp, as for
+  FULLY_CONNECTED). It is never lowered to a fully connected node. The port runs FullyConnectedQd8's row
+  quantization, GEMM and epilogue (KleidiAI rows and unfused epilogue on Arm64 with dot products), one GEMM over all
+  rows when the rhs has one batch, else whole batches per task. Port note: a runtime (non-constant) int8 rhs keeps
+  the builtin kernel (the delegate would define it as static data at delegation time). New goldens `xnn_qd8_bmm_*`
+  (`tools/golden/make_xnn_qd8_bmm_golden.py`, 11 cases: per-tensor / per-channel, adj_x / adj_y, rhs batches, lhs and
+  4-D batch broadcast, m = 1, half-integer tie rows, a 128 x 256 x 96 case), plus `output_xnnpack_arm64_*` for them and
+  for `exact_f32_hybrid_batch_matmul` / `q_batch_matmul_mixed`: bit-exact with the x86 recording on all four x86
+  tiers (no bias, so the sse kernels' x · s + 0 equals the fused fma(x, s, 0); checked against the pinned XNNPACK with
+  its tiers masked, tiers 0-3 all equal to the wheel) and with the aarch64 recording under qemu, 1 and 4 threads;
+  exact mode is unchanged (EvalHybrid, bit-exact with the builtin kernel). The older `xnn_qd8_fc_*` goldens are now
+  in XnnpackFloatKernelsAreBitExact too (on Arm64 against their aarch64 recording). Before, the default mode was off by
+  up to 6.6 on the tie rows (the builtin kernel's rounding) and ~1e-6 elsewhere. Sapphire Rapids (AMX), interleaved
+  min-of-mins, us, XNNPACK / port before (EvalHybrid) / port now: T=1 128x256x96 10 / 1703 / 13, 128x1024x1024
+  122 / 122498 / 167, 1x1024x4096 158 / 67461 / 99, adj_y 64x512x512 17 / 8761 / 21, 8 batches of 128x64x128
+  44-53 / 5825 / 63; T=4 9 / 1686 / 6, 53 / 122747 / 50, 12 / 64891 / 12, 15 / 8856 / 12, 15 / 5508 / 20. The real
+  LLM in the LiteRT-LM tests has no hybrid BATCH_MATMUL (all its BATCH_MATMULs are float x float).
+- [ ] Exact mode's hybrid BATCH_MATMUL (EvalHybrid) is a scalar loop: 4-100x slower than upstream's builtin kernel
+  (128x1024x1024: 122 ms vs 15 ms). Only exact mode runs it now.
+- [ ] int8 / uint8 / int16 RESIZE_BILINEAR is not implemented (ResizeKernel rejects non-float inputs); upstream's
+  builtin kernel supports them and the XNNPACK delegate takes int8 / uint8 (VisitResizeBilinearNode).
 - [ ] f16 kernels (neonfp16arith) on Arm64: no golden exercises them.
 - [x] FTZ on Linux arm64 (2026-12-26 e): `XnnFpu` maps a second thunk there (mrs / msr FPCR, FZ | FZ16, as
   pthreadpool's disable_fpu_denormals), with `__clear_cache` from libgcc_s after mapping (`NativeCode.MapExecutable`

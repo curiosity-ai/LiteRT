@@ -80,6 +80,8 @@ KERNELS = [
     "xnn_f16_raddstoreexpminusmax_ukernel__avx512fp16_rr2_p2_u32",
     "xnn_f16_f32acc_raddstoreexpminusmax_ukernel__avx512f_rr1_p2_u16",
     "xnn_f16_f32acc_raddstoreexpminusmax_ukernel__avx2_rr1_p2_u32",
+    # AVERAGE_POOL_2D (f16_avgpool_config: 9 taps per pass, f32 sums stored as f16 between passes).
+    "xnn_f16_avgpool_minmax_ukernel_9p__f16c_u8",
     # SUM / MEAN (f16_f32acc_rsum_config: rsum for the innermost axis, rdsum 7p7x otherwise).
     "xnn_f16_f32acc_rsum_ukernel__avx512skx_u32_acc2", "xnn_f16_f32acc_rsum_ukernel__f16c_u32_acc4",
     "xnn_f16_f32acc_rdsum_ukernel_7p7x__avx512skx_u64", "xnn_f16_f32acc_rdsum_ukernel_7p7x__f16c_u32",

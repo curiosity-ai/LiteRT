@@ -42,7 +42,7 @@ internal sealed unsafe class XnnF16Kernels
     private readonly int[] _dwChannelTile = new int[4];
     private readonly nint[] _binary = new nint[8 * 3];
     private readonly nint[] _unary = new nint[(int)XnnF16Native.UnaryOp.Count];
-    private readonly nint _vmulcaddc, _radd, _rsum, _rdsum;
+    private readonly nint _vmulcaddc, _radd, _rsum, _rdsum, _avgpool;
     public readonly int RdsumWidth;
 
     internal XnnF16Kernels(XnnF16Tier tier)
@@ -169,6 +169,7 @@ internal sealed unsafe class XnnF16Kernels
         _rsum = E(skxReduce ? Offsets.xnn_f16_f32acc_rsum_ukernel__avx512skx_u32_acc2 : Offsets.xnn_f16_f32acc_rsum_ukernel__f16c_u32_acc4);
         _rdsum = E(skxReduce ? Offsets.xnn_f16_f32acc_rdsum_ukernel_7p7x__avx512skx_u64 : Offsets.xnn_f16_f32acc_rdsum_ukernel_7p7x__f16c_u32);
         RdsumWidth = skxReduce ? 64 : 32;
+        _avgpool = E(Offsets.xnn_f16_avgpool_minmax_ukernel_9p__f16c_u8);
     }
 
     // ---- GEMM / IGEMM ----
@@ -285,6 +286,20 @@ internal sealed unsafe class XnnF16Kernels
 
     public long PackedDwConvSize(int index, int c) =>
         (long)((c + _dwChannelTile[index] - 1) / _dwChannelTile[index]) * _dwChannelTile[index] * (DwPrimaryTiles[index] + 1);
+
+    // ---- Average pooling ----
+
+    /// <summary>xnn_f16_avgpool_minmax_ukernel_9p (output_pixels, kernel_elements, channels, input pointers (input_increment
+    /// bytes per pixel; pointers other than <paramref name="zero"/> offset by <paramref name="inputOffset"/>), zero,
+    /// per-pixel f16 multipliers, output (output_increment bytes per pixel), params {scale, min, max}): passes of 9 taps,
+    /// each pass's sum stored in the output as f16, the last one scaled and clamped.</summary>
+    public void AvgPool(int outputPixels, int kernelElements, int channels, ushort** input, nuint inputOffset, ushort* zero, ushort* multiplier,
+        ushort* output, nuint inputIncrement, nuint outputIncrement, ushort* scaleMinMax)
+    {
+        var k = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, nuint, ushort**, nuint, nuint, ushort*, ushort*, ushort*, nuint, nuint, ushort*, void>)_avgpool;
+        k((nuint)outputPixels, (nuint)kernelElements, (nuint)channels, input, inputOffset, 0, zero, multiplier, output, inputIncrement, outputIncrement,
+            scaleMinMax);
+    }
 
     // ---- vmulcaddc (1x1 depthwise) ----
 

@@ -545,8 +545,9 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       or a variable reads them), rounding of fp32-fallback inputs), `Kernels/Ops/XnnF16Ops.cs` (CONV_2D: FULLY_CONNECTED
       for 1x1 / one group / no padding like xnn_define_convolution_2d, vmulcaddc, unipass dwconv 3/4/9/25 taps, IGEMM;
       FULLY_CONNECTED; BATCH_MATMUL with a runtime right-hand side; the binary ops incl. PRELU and SQUARED_DIFFERENCE;
-      21 unary ops and 1x1 pools as clamps; AVERAGE_POOL_2D (managed emulation of the 9p8x f16c passes and the separable
-      decomposition); MAX_POOL_2D; SOFTMAX; MEAN / SUM / REDUCE_MAX / REDUCE_MIN; PAD; the copy ops), and
+      21 unary ops and 1x1 pools as clamps; AVERAGE_POOL_2D (XNNPACK's 9p f16c kernel over the column-major indirection,
+      per-pixel f16 multipliers, and the separable decomposition; until 2026-12-27 a managed emulation: MobileNetV2's
+      global pool 45.9 -> 5.1 us at T=1, Xeon 2.3 GHz AMX-FP16); MAX_POOL_2D; SOFTMAX; MEAN / SUM / REDUCE_MAX / REDUCE_MIN; PAD; the copy ops), and
       `XnnF16Native` (XNNPACK's own f16 micro-kernels from the pinned source, `tools/f16/gen_f16.py`, 108 entry points:
       .NET 11 has no AVX512-FP16 / F16C intrinsics; `LITERT_DISABLE_AMX=1` drops to the avx512fp16 kernels,
       `LITERT_DISABLE_XNN_F16=1` unmaps them and the flag is then refused). Goldens `xnn_fp16/*` (`tools/golden/make_xnn_fp16_golden.py`: the

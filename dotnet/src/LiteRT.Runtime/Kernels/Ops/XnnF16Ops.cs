@@ -785,10 +785,30 @@ internal static unsafe partial class XnnF16Ops
 
     private static class AvgPoolF16
     {
+        /// <summary>One pooling pass's indirection (taps of every output pixel of one batch image, column-major: the
+        /// input offset in bytes, or the zero buffer) and per-pixel multipliers f16(1 / valid taps).</summary>
+        internal sealed class Pass : IDisposable
+        {
+            public readonly NativeScratch Ind = new(), Mult = new();
+            public int Key = -1;
+            public void Dispose()
+            {
+                Ind.Dispose();
+                Mult.Dispose();
+            }
+        }
+
         internal sealed class State : IDisposable
         {
-            public readonly NativeScratch Mid = new();
-            public void Dispose() => Mid.Dispose();
+            public readonly NativeScratch Mid = new(), Zero = new();
+            public readonly Pass First = new(), Second = new();
+            public void Dispose()
+            {
+                Mid.Dispose();
+                Zero.Dispose();
+                First.Dispose();
+                Second.Dispose();
+            }
         }
 
         public static void Eval(TfLiteContext c, TfLiteNode node, XnnFp16Plan plan, XnnFp16Plan.NodeInfo info)
@@ -805,87 +825,93 @@ internal static unsafe partial class XnnF16Ops
             XnnActivationRange(node, p.Activation, out float min, out float max);
             ushort* x = plan.Half(node.Inputs[0]);
             ushort* y = plan.HalfOut(node.Outputs[0]);
+            var zero = (ushort*)st.Zero.Ensure((long)ch * 2 + 256);
+            new Span<byte>(zero, ch * 2 + 256).Clear();
+            var k = plan.Kernels!;
+            var ctx = c.CpuBackendContext;
             if (!XnnAvgPool.ShouldDecompose(p.FilterHeight, p.FilterWidth, p.StrideHeight, p.StrideWidth, h, w, p.Padding == TfLitePadding.Same,
                     out bool horizontalFirst))
             {
-                Pool(x, y, b, h, w, ch, p.FilterHeight, p.FilterWidth, p.StrideHeight, p.StrideWidth, pad.Height, pad.Width, oh, ow, min, max);
+                Pool(k, ctx, st.First, zero, x, y, b, h, w, ch, p.FilterHeight, p.FilterWidth, p.StrideHeight, p.StrideWidth, pad.Height, pad.Width,
+                    oh, ow, min, max);
             }
             else if (horizontalFirst)
             {
                 // decompose_separable_pooling_node: pass 1 unclamped, pass 2 with the activation; the intermediate is f16.
                 var mid = (ushort*)st.Mid.Ensure((long)b * h * ow * ch * 2 + 128);
-                Pool(x, mid, b, h, w, ch, 1, p.FilterWidth, 1, p.StrideWidth, 0, pad.Width, h, ow, float.NegativeInfinity, float.PositiveInfinity);
-                Pool(mid, y, b, h, ow, ch, p.FilterHeight, 1, p.StrideHeight, 1, pad.Height, 0, oh, ow, min, max);
+                Pool(k, ctx, st.First, zero, x, mid, b, h, w, ch, 1, p.FilterWidth, 1, p.StrideWidth, 0, pad.Width, h, ow,
+                    float.NegativeInfinity, float.PositiveInfinity);
+                Pool(k, ctx, st.Second, zero, mid, y, b, h, ow, ch, p.FilterHeight, 1, p.StrideHeight, 1, pad.Height, 0, oh, ow, min, max);
             }
             else
             {
                 var mid = (ushort*)st.Mid.Ensure((long)b * oh * w * ch * 2 + 128);
-                Pool(x, mid, b, h, w, ch, p.FilterHeight, 1, p.StrideHeight, 1, pad.Height, 0, oh, w, float.NegativeInfinity, float.PositiveInfinity);
-                Pool(mid, y, b, oh, w, ch, 1, p.FilterWidth, 1, p.StrideWidth, 0, pad.Width, oh, ow, min, max);
+                Pool(k, ctx, st.First, zero, x, mid, b, h, w, ch, p.FilterHeight, 1, p.StrideHeight, 1, pad.Height, 0, oh, w,
+                    float.NegativeInfinity, float.PositiveInfinity);
+                Pool(k, ctx, st.Second, zero, mid, y, b, oh, w, ch, 1, p.FilterWidth, 1, p.StrideWidth, 0, pad.Width, oh, ow, min, max);
             }
             plan.Commit(node.Outputs[0]);
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static float H(ushort v) => (float)BitConverter.UInt16BitsToHalf(v);
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static ushort R(float v) => BitConverter.HalfToUInt16Bits((Half)v);
-
-        /// <summary>xnn_f16_avgpool_minmax_ukernel_9p__f16c_u8 over XNNPACK's indirection (taps column-major, the zero
-        /// buffer for padded taps): passes of 9 summed as ((i0 + i1) + i8) + (i6 + i7) and (i2 + i3) + (i4 + i5) in
-        /// f32, added to the previous pass's f16 output, stored as f16; the last pass times the f16 multiplier
-        /// f16(1 / valid taps) (pixelwise: TF SAME; otherwise every window is whole), clamped, rounded.</summary>
-        internal static void Pool(ushort* input, ushort* output, int batches, int inH, int inW, int c, int kh, int kw, int sh, int sw,
-            int padTop, int padLeft, int outH, int outW, float min, float max)
+        private struct PoolTask : IRangeTask
         {
-            int taps = kh * kw, passes = Math.Max(1, (taps + 8) / 9);
-            ushort vmin = R(min), vmax = R(max);
-            float fmin = H(vmin), fmax = H(vmax);
-            long* off = stackalloc long[passes * 9];
-            for (int bb = 0; bb < batches; bb++)
+            public XnnF16Kernels K;
+            public ushort* In, Out, Zero, Mult;
+            public nint* Ind;
+            public int InH, InW, C, OutH, OutW, Taps;
+            public ushort Min, Max;
+
+            public void Run(long start, long end)
+            {
+                ushort* prm = stackalloc ushort[4];
+                prm[0] = 0x3C00; // the per-pixel multipliers replace the scale
+                prm[1] = Min;
+                prm[2] = Max;
+                for (long r = start; r < end; r++)
+                {
+                    int bb = (int)(r / OutH), oy = (int)(r % OutH);
+                    K.AvgPool(OutW, Taps, C, (ushort**)(Ind + (long)oy * OutW * Taps), (nuint)(In + (long)bb * InH * InW * C), Zero,
+                        Mult + (long)oy * OutW, Out + ((long)bb * OutH + oy) * OutW * C, (nuint)(Taps * sizeof(nint)), (nuint)(C * 2), prm);
+                }
+            }
+        }
+
+        /// <summary>XNNPACK's average pooling with xnn_f16_avgpool_minmax_ukernel_9p (taps column-major, the zero buffer for
+        /// padded taps; the multiplier f16(1 / valid taps): TF SAME counts only the taps inside the input, otherwise
+        /// every window is whole), one micro-kernel call per output row.</summary>
+        internal static void Pool(XnnF16Kernels k, CpuBackendContext ctx, Pass pass, ushort* zero, ushort* input, ushort* output, int batches,
+            int inH, int inW, int c, int kh, int kw, int sh, int sw, int padTop, int padLeft, int outH, int outW, float min, float max)
+        {
+            int taps = kh * kw;
+            int key = HashCode.Combine(HashCode.Combine(inH, inW, c, kh, kw), HashCode.Combine(sh, sw, padTop, padLeft, outH, outW), (nint)zero);
+            if (pass.Key != key)
+            {
+                var ind = (nint*)pass.Ind.Ensure((long)outH * outW * taps * sizeof(nint) + 64);
+                var mult = (ushort*)pass.Mult.Ensure((long)outH * outW * 2 + 64);
                 for (int oy = 0; oy < outH; oy++)
                     for (int ox = 0; ox < outW; ox++)
                     {
                         int y0 = oy * sh - padTop, x0 = ox * sw - padLeft;
                         int ys = Math.Max(y0, 0), ye = Math.Min(y0 + kh, inH), xs = Math.Max(x0, 0), xe = Math.Min(x0 + kw, inW);
-                        float scale = H(R(1.0f / (float)((ye - ys) * (xe - xs))));
-                        for (int t = 0; t < passes * 9; t++)
+                        mult[(long)oy * outW + ox] = XnnF16Native.Half(1.0f / (float)((ye - ys) * (xe - xs)));
+                        nint* e = ind + ((long)oy * outW + ox) * taps;
+                        for (int t = 0; t < taps; t++)
                         {
-                            long v = -1;
-                            if (t < taps)
-                            {
-                                int iy = y0 + t % kh, ix = x0 + t / kh;
-                                if ((uint)iy < (uint)inH && (uint)ix < (uint)inW) v = (((long)bb * inH + iy) * inW + ix) * c;
-                            }
-                            off[t] = v;
-                        }
-                        ushort* dst = output + (((long)bb * outH + oy) * outW + ox) * c;
-                        for (int ch = 0; ch < c; ch++)
-                        {
-                            float prev = 0f;
-                            for (int pass = 0; pass < passes; pass++)
-                            {
-                                long* o = off + pass * 9;
-                                ushort* xc = input + ch;
-                                float i0 = o[0] < 0 ? 0f : H(xc[o[0]]), i1 = o[1] < 0 ? 0f : H(xc[o[1]]), i2 = o[2] < 0 ? 0f : H(xc[o[2]]);
-                                float i3 = o[3] < 0 ? 0f : H(xc[o[3]]), i4 = o[4] < 0 ? 0f : H(xc[o[4]]), i5 = o[5] < 0 ? 0f : H(xc[o[5]]);
-                                float i6 = o[6] < 0 ? 0f : H(xc[o[6]]), i7 = o[7] < 0 ? 0f : H(xc[o[7]]), i8 = o[8] < 0 ? 0f : H(xc[o[8]]);
-                                float s018 = (i0 + i1) + i8;
-                                float s23 = i2 + i3, s45 = i4 + i5, s67 = i6 + i7;
-                                float s2345 = s23 + s45, s01678 = s018 + s67;
-                                float acc = prev + (s2345 + s01678);
-                                if (pass < passes - 1) prev = H(R(acc));
-                                else
-                                {
-                                    acc *= scale;
-                                    acc = acc > fmin ? acc : fmin; // _mm256_max_ps(acc, min)
-                                    acc = acc < fmax ? acc : fmax;
-                                    dst[ch] = R(acc);
-                                }
-                            }
+                            int iy = y0 + t % kh, ix = x0 + t / kh;
+                            e[t] = (uint)iy < (uint)inH && (uint)ix < (uint)inW ? (nint)(((long)iy * inW + ix) * c * 2) : (nint)zero;
                         }
                     }
+                pass.Key = key;
+            }
+            var task = new PoolTask
+            {
+                K = k, In = input, Out = output, Zero = zero, Mult = (ushort*)pass.Mult.Ptr, Ind = (nint*)pass.Ind.Ptr, InH = inH, InW = inW, C = c,
+                OutH = outH, OutW = outW, Taps = taps, Min = XnnF16Native.Half(min), Max = XnnF16Native.Half(max),
+            };
+            long rows = (long)batches * outH;
+            int threads = ThreadsFor(ctx, rows * outW * taps * c);
+            if (threads > 1 && rows > 1) ctx.ExecuteRanges((int)Math.Min(threads, rows), rows, ref task);
+            else task.Run(0, rows);
         }
     }
 

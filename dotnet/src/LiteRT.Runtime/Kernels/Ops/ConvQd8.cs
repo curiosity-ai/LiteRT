@@ -54,7 +54,8 @@ internal unsafe struct Qd8ImageEpilogue : IInt8Epilogue
             for (int r = 0; r < rows; r++)
             {
                 var v = Vector512.FusedMultiplyAdd(Vector512.ConvertToSingle(Vector512.Load(acc + r * 16) - rs) * inv, fs, b);
-                Qd8Vec.Store(Result + (long)(m0 + r) * Ldc + n0, Vector512.Min(Vector512.Max(v, lo), hi), mask, cols);
+                // vmaxps(acc, min) then vminps(acc, max), as XNNPACK's kernels: a NaN becomes the lower bound.
+                Qd8Vec.Store(Result + (long)(m0 + r) * Ldc + n0, Avx512F.Min(Avx512F.Max(v, lo), hi), mask, cols);
             }
             return;
         }
@@ -67,7 +68,7 @@ internal unsafe struct Qd8ImageEpilogue : IInt8Epilogue
                 int n = n0 + j;
                 int dot = unchecked(ar[j] - RowSums[n] * Offset);
                 float v = Qd8.Epilogue((float)dot, InvScale, FilterScales[n], Bias[n], ArmMr4);
-                res[j] = MathF.Min(MathF.Max(v, ActMin), ActMax);
+                res[j] = Qd8.ClampEpilogue(v, ActMin, ActMax);
             }
         }
     }

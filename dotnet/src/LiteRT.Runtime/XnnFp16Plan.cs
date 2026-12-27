@@ -658,6 +658,7 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
                     info.Qd8Convert = tier switch
                     {
                         XnnF16Tier.Arm64Fp16 => Qd8HalfConvert.NeonFp16,
+                        XnnF16Tier.Avx512Fp16 or XnnF16Tier.AmxFp16 => Qd8HalfConvert.Avx512Fp16,
                         >= XnnF16Tier.Avx512Skx => Qd8HalfConvert.Avx512Skx,
                         XnnF16Tier.Avx2 => Qd8HalfConvert.Scalar,
                         _ => Qd8HalfConvert.None,

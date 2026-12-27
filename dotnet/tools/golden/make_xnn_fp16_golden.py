@@ -687,6 +687,30 @@ def case_dynamic_quant_conv_tiny():
     return h.build(), [xs]
 
 
+def case_dynamic_quant_conv_nan():
+    """NaNs in a dynamically quantized CONV_2D's input: which NaN, if any, the tier's f16 rminmax keeps decides the
+    image's quantization parameters (avx512fp16_u128_acc4 / avx512skx_u64_acc4: vminph / vminps return the second
+    operand on NaN, so a NaN in an accumulator is replaced by the lane's next element and one in the last step or the
+    tail survives; scalar_u2_acc2 on AVX2: int16 order of the sign-complemented bits, a positive NaN is the maximum and a
+    negative one the minimum; neonfp16arith: FMIN / FMAX propagate NaN). One image per placement (486 values each)."""
+    r = rng(22)
+    h = HandModel()
+    s = [6, 9, 9, 6]
+    x = h.input("x", s, np.float32)
+    c0, _ = qconv(h, x, s, 10, 3, r, name="c0")
+    h.output(c0)
+    xs = (r.standard_normal(s) * 2 + 0.3).astype(np.float32)
+    flat = xs.reshape(6, -1)
+    nan, neg = np.float32(np.nan), np.float32(-np.nan)
+    flat[0, 5] = nan          # first block: replaced by the lane's next element on x86 (vector kernels)
+    flat[1, 485] = nan        # last element (the masked tail)
+    flat[2, 300] = neg        # a negative NaN in the 16 / 32-value blocks
+    flat[3, 130] = nan        # second 128-block, lane 2 (avx512fp16) / third 64-block (skx)
+    flat[3, 470] = neg
+    flat[4, 450] = nan        # a single-vector block near the end (lane 2 of the last 16-block on avx512skx)
+    return h.build(), [xs]
+
+
 def case_dynamic_quant_tconv():
     """Refused upstream: a dynamically quantized TRANSPOSE_CONV (xnn_define_deconvolution_2d takes qdint8 -> fp32 only)."""
     r = rng(22)
@@ -736,7 +760,8 @@ def case_variables():
 
 
 CASES.update({"dynamic_quant_fc": case_dynamic_quant_fc, "dynamic_quant_conv": case_dynamic_quant_conv,
-              "dynamic_quant_conv_tiny": case_dynamic_quant_conv_tiny, "variables": case_variables})
+              "dynamic_quant_conv_tiny": case_dynamic_quant_conv_tiny, "dynamic_quant_conv_nan": case_dynamic_quant_conv_nan,
+              "variables": case_variables})
 # Recorded with the default flags only (the model's metadata selects f16 on Arm64): output_xnnpack_fp16_arm64_<i>.
 METADATA_CASES = {"reduced_precision": case_reduced_precision}
 # Models the port refuses with FORCE_FP16 (the npz holds fp16_port_refused = 1 and no fp16 arrays).

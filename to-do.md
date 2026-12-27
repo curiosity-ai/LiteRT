@@ -41,8 +41,8 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
 - XNNPACK's FORCE_FP16 flag, the rest (2026-12-27 the default mode reproduces it for every delegated builtin op,
   the odml composites, MediaPipe's deconvolution, float32 variables and the dynamically quantized FULLY_CONNECTED /
   CONV_2D, x86 and Arm64, see the entry under Phase 4): still refused with ErrorUnsupported is an odml composite
-  reading an fp32 fallback's output (only some of its nodes would be rewritten) (M). Not reproduced (NaN only): which
-  NaN XNNPACK's f16 rminmax keeps in the dynamically quantized CONV_2D's convert. Arm64 (2026-12-27) checked under qemu only:
+  reading an fp32 fallback's output (only some of its nodes would be rewritten) (M). The f16 rminmax of the dynamically
+  quantized CONV_2D's convert with NaN inputs is reproduced since 2026-12-27 (see the Phase 4 entry). Arm64 (2026-12-27) checked under qemu only:
   real-hardware FZ16 / NaN behaviour and the other uarchs' kernel choices (Cortex-A55 / A75 / Exynos GEMMs) are open,
   see (b). The default mode's FLOAT16 ops on Arm64 (HalfOps, XnnHalfUnary: x86-form emulations, not the neonfp16arith
   kernels) (M).
@@ -628,6 +628,16 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       builtin kernel on the partition's fp32 output). TRANSPOSE_CONV / BATCH_MATMUL with int8 weights: the delegate
       defines a qd8 node with an f16 output, which xnn_define_deconvolution_2d / xnn_define_batch_matrix_multiply reject
       (qdint8 -> fp32 only): upstream's CompiledModel fails, the port refuses the flag (XnnPackFlagsSupport.Check).
+      NaN inputs of the CONV_2D convert (2026-12-27): `Qd8.MinMaxHalf` ports init_f16_rminmax_config's kernels per tier
+      (avx512fp16_u128_acc4 on amx / avx512fp16, avx512skx_u64_acc4, scalar_u2_acc2 on avx2 (int16 order of the
+      sign-complemented bits: a positive NaN is the max, a negative one the min), neonfp16arith_u32_acc4 (FMIN / FMAX
+      propagate NaN)); vminph / vminps return the second operand on NaN, so the lane structure decides whether a NaN
+      survives (images with NaNs reduce single-threaded with it; without NaN every order gives the same min / max).
+      The qd8 conv image epilogue now clamps as XNNPACK's x86 kernels do (vmaxps(acc, min), vminps(acc, max): a NaN
+      from a NaN scale becomes the lower bound; it propagated before), which also fixes the f32 default-flag path on
+      such inputs. Golden `xnn_fp16/dynamic_quant_conv_nan` (six images: NaNs in the first block, the tail, the 16 /
+      32-value blocks, a negative NaN, none), recorded on amx / avx512fp16 / avx512skx / avx2 / avx / sse and Arm64
+      under qemu: bit for bit on every tier, T=1 and T=4.
       READ_VARIABLE / ASSIGN_VARIABLE of float32 variables (`XnnF16Kind.Variable`): copies of the f16 value (the variable
       is one f16 XNNPACK value); an ASSIGN_VARIABLE of an fp32 fallback's output rewrites the variable to fp32
       (kTransparent), and the reads after it copy fp32 values (the AVX / SSE recordings).

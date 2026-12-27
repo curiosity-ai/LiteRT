@@ -26,8 +26,9 @@ using static LiteRT.Runtime.Kernels.KernelUtil;
 namespace LiteRT.Runtime.Kernels.Ops;
 
 /// <summary>Which f16 -> qs8 micro-kernel XNNPACK's fp16 -> qdint8 convert runs (<see cref="Qd8.QuantizeImageHalf"/>);
-/// None: the input is float32 (xnn_compute_f32_qx8_convert).</summary>
-internal enum Qd8HalfConvert : byte { None, Avx512Skx, Scalar, NeonFp16 }
+/// None: the input is float32 (xnn_compute_f32_qx8_convert). Avx512Fp16: the avx512skx convert with the
+/// avx512fp16 rminmax (init_f16_rminmax_config picks it on AVX512-FP16 CPUs).</summary>
+internal enum Qd8HalfConvert : byte { None, Avx512Skx, Scalar, NeonFp16, Avx512Fp16 }
 
 /// <summary>Per-row qd8 activation quantization parameters (xnn_qd8_quantization_params).</summary>
 internal static unsafe class Qd8
@@ -452,13 +453,19 @@ internal static unsafe class Qd8
     /// AArch64 neonfp16arith: the product rounded to f16 (vmulq_f16), vcvtnq_s16_f16 (NaN -> 0, saturating), the zero
     /// point added with int16 saturation, vqmovn; XNNPACK runs with FPCR.FZ16, so the f16 rminmax and the multiply read
     /// subnormal f16 inputs as zero.
-    /// Port note: XNNPACK's f16 rminmax reduction order (which NaN survives) is not reproduced; the float32 one is used.
+    /// The min / max are XNNPACK's f16 rminmax of the tier (<see cref="MinMaxHalf"/>); without NaN inputs every order
+    /// gives the same values, so the port reduces in float32 (chunked across threads for large images).
     /// </summary>
     public static void QuantizeImageHalf(float* x, int n, byte* dst, CpuBackendContext ctx, Qd8HalfConvert cvt, out int zeroPoint, out float invScale)
     {
         int threads = ctx.EffectiveNumThreads;
         float mn, mx;
-        if (threads <= 1 || n < 1 << 16)
+        if (HasNaN(x, n))
+        {
+            threads = 1;
+            MinMaxHalf(x, n, cvt, out mn, out mx);
+        }
+        else if (threads <= 1 || n < 1 << 16)
         {
             threads = 1;
             MinMax(x, n, out mn, out mx);
@@ -498,6 +505,99 @@ internal static unsafe class Qd8
                 float v = x[i] * s;
                 if (float.IsNaN(v) && BitConverter.SingleToInt32Bits(v) < 0) dst[i] = 0; // -128 + 128
             }
+    }
+
+    /// <summary>
+    /// XNNPACK's f16 rminmax micro-kernel of the convert's tier on f16 values held as float32 (init_f16_rminmax_config):
+    /// avx512fp16_u128_acc4 (32 f16 lanes, four accumulators over blocks of 128, then blocks of 32, a masked tail and
+    /// the vminph / vmaxph horizontal tree), avx512skx_u64_acc4 (cvtph2ps into 16 float lanes, four accumulators over
+    /// blocks of 64, then 16, a masked tail, vminps / vmaxps tree), scalar_u2_acc2 on the AVX2 tier (min / max of the
+    /// sign-complemented f16 bits as int16: a NaN with the sign bit set is the minimum, one without it the maximum),
+    /// neonfp16arith_u32_acc4 on Arm64 (FMIN / FMAX propagate NaN). x86's vminps / vmaxps / vminph / vmaxph return their
+    /// second operand where either is NaN, so the order decides which NaN survives, and whether one does.
+    /// </summary>
+    internal static void MinMaxHalf(float* x, int n, Qd8HalfConvert cvt, out float mn, out float mx)
+    {
+        switch (cvt)
+        {
+            case Qd8HalfConvert.Avx512Fp16: MinMaxLanes(x, n, 32, out mn, out mx); return;
+            case Qd8HalfConvert.Avx512Skx: MinMaxLanes(x, n, 16, out mn, out mx); return;
+            case Qd8HalfConvert.Scalar:
+            {
+                int kmin = SignComplement(0x7C00), kmax = SignComplement(0xFC00); // +inf, -inf
+                for (int i = 0; i < n; i++)
+                {
+                    int k = SignComplement(BitConverter.HalfToUInt16Bits((Half)x[i]));
+                    kmin = Math.Min(kmin, k);
+                    kmax = Math.Max(kmax, k);
+                }
+                mn = (float)BitConverter.UInt16BitsToHalf((ushort)SignComplement((ushort)kmin));
+                mx = (float)BitConverter.UInt16BitsToHalf((ushort)SignComplement((ushort)kmax));
+                return;
+            }
+            default:
+            {
+                mn = float.PositiveInfinity;
+                mx = float.NegativeInfinity;
+                for (int i = 0; i < n; i++)
+                {
+                    float v = x[i];
+                    mn = float.IsNaN(v) || float.IsNaN(mn) ? float.NaN : MathF.Min(mn, v);
+                    mx = float.IsNaN(v) || float.IsNaN(mx) ? float.NaN : MathF.Max(mx, v);
+                }
+                return;
+            }
+        }
+    }
+
+    /// <summary>math_signcomplement_f16: the f16 bits as an int16 that orders like the value (NaNs beyond the infinities).</summary>
+    private static short SignComplement(ushort a) => (short)((a & 0x7FFF) ^ -(((short)a < 0) ? 1 : 0));
+
+    /// <summary>The avx512 rminmax kernels' lane structure for <paramref name="lanes"/> lanes (16: skx, 32: fp16).</summary>
+    private static void MinMaxLanes(float* x, int n, int lanes, out float mn, out float mx)
+    {
+        int block = 4 * lanes;
+        var a = new float[4, lanes];
+        var b = new float[4, lanes];
+        for (int k = 0; k < 4; k++)
+            for (int l = 0; l < lanes; l++) { a[k, l] = float.PositiveInfinity; b[k, l] = float.NegativeInfinity; }
+        int i = 0;
+        for (; n - i >= block; i += block)
+            for (int k = 0; k < 4; k++)
+                for (int l = 0; l < lanes; l++)
+                {
+                    float v = x[i + k * lanes + l];
+                    a[k, l] = MinPs(a[k, l], v);
+                    b[k, l] = MaxPs(b[k, l], v);
+                }
+        var va = new float[lanes];
+        var vb = new float[lanes];
+        for (int l = 0; l < lanes; l++)
+        {
+            va[l] = MinPs(MinPs(a[0, l], a[1, l]), MinPs(a[2, l], a[3, l]));
+            vb[l] = MaxPs(MaxPs(b[0, l], b[1, l]), MaxPs(b[2, l], b[3, l]));
+        }
+        for (; n - i >= lanes; i += lanes)
+            for (int l = 0; l < lanes; l++)
+            {
+                va[l] = MinPs(va[l], x[i + l]);
+                vb[l] = MaxPs(vb[l], x[i + l]);
+            }
+        for (int l = 0; i + l < n; l++) // masked tail: the inactive lanes keep the accumulator
+        {
+            va[l] = MinPs(va[l], x[i + l]);
+            vb[l] = MaxPs(vb[l], x[i + l]);
+        }
+        // Horizontal tree: halves (low op high) down to 4 lanes, movehl (lanes l, l + 2 in 32-bit units), movehdup
+        // (lane 0 op lane 1); in f16 lanes the 32-bit shuffles pair lanes (l, l + 4), (l, l + 2), then (0, 1).
+        for (int w = lanes / 2; w >= 1; w /= 2)
+            for (int l = 0; l < w; l++)
+            {
+                va[l] = MinPs(va[l], va[l + w]);
+                vb[l] = MaxPs(vb[l], vb[l + w]);
+            }
+        mn = va[0];
+        mx = vb[0];
     }
 
     private static bool HasNaN(float* x, int n)

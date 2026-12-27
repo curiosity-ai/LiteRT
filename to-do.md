@@ -5,6 +5,57 @@ same commit that lands them; add newly discovered work where it belongs.
 
 Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 
+## Open items (summary, audited 2026-12-27)
+
+Every open `[ ]` item, plus the two this audit moved to `[~]` (SDOT tile, float BATCH_MATMUL golden), grouped by what
+it needs; the full entries (history, measurements) stay where they are. The older `[~]` entries are phase progress
+markers and were not part of this audit. Sizes are rough: S = hours, M = a day or two, L = a week or more.
+
+(a) Needs GPU hardware (pocl has no fp16; CPU timings say nothing about GPU speed) — Phase 5:
+- GPU fp16 storage and arithmetic (`GpuOptions.Precision` Fp16 / Default).
+- GPU performance pass (ConvBuffer1x1, Winograd, ConvPowerVR block sizes, work-group tuning, Texture2D).
+- Benchmarks against upstream's GPU delegate on the same device.
+
+(b) Needs real ARM hardware ("ARM64 under emulation"):
+- Speed of every Arm64 path (qemu only checks correctness), including a future SDOT tile.
+- Real-hardware FPCR / FZ and NaN behaviour beyond qemu, XNNPACK's core-dependent choices (cortex-a55 / a75 asm
+  kernels, i8mm, SVE / SME, KleidiAI); recordings so far use Neoverse-N1 features only.
+
+(c) Can be done here:
+- Performance leads (each M, measured on this VM's noise, see the entries): mobilenet_v2_int8 at T=4 (1.09x median /
+  1.00x min on 2026-12-27; the late 1x1 convolutions scale poorly from T=2 to T=4); AMX int8 GEMM on small N / low K
+  (~1.5x XNNPACK on those layers); int8 depthwise row build store-bound; static splits on unequal vCPUs (~10% at
+  T=4); float GEMM at N = 4096 (row-stride aliasing), K blocking for deep products, the 1024-wide dynamic-range
+  FULLY_CONNECTED at T=4; in-model depthwise on mobilenet_v2's large layers (~1.02-1.06x) and grouped qd8 conv with
+  several channels per group (one GEMM per group); blockwise int4 FULLY_CONNECTED on the AVX2 tier (`PanelC8Avx2`,
+  not row-tiled).
+- Arm64 SDOT (`Dp`) tile for GemmInt8 (M; correctness under qemu, speed needs (b)).
+- f16 golden for the neonfp16arith kernels on Arm64 (S-M; qemu's neoverse-n1 has FP16, recording needs the arm64
+  wheel under qemu like the other `output_xnnpack_arm64_*` arrays).
+- `output_xnnpack_*` arrays for the float `batch_matmul*` goldens (S; the kernel already runs XNNPACK's order).
+- rdsum2: squared reductions over non-innermost axes, other mu broadcasts (S-M).
+- XNNPACK FTZ / DAZ coverage of the f16 ops (XnnHalfUnary, HalfOps) (M).
+- The "Open from 2026-12-26 c" checks: ConvQd8's threaded min / max with NaN inputs, qc2w clamp order, f16 ops
+  against XNNPACK's per-op f16 kernels / fp32 fallback (S-M each).
+- `RuntimeOptions` effects: `CompressQuantizationZeroPoints` (M: every per-channel kernel takes one zero point) and
+  `EnableProfiling` / a CompiledModel profiler (M).
+- Public `Model.Metadata(key)` (litert_model.h) on top of `FlatBufferModel.GetMetadata` (S).
+- XNNPACK's FORCE_FP16 flag (L: f16 kernels for the whole default-mode op set; LiteRT-LM never sets it).
+- LiteRT-LM engine vs the interpreter's AUTO path (YNNPACK registered too): compare text scores (S-M).
+
+(d) Out of scope / optional / not ours to do:
+- NPU / vendor dispatch API; the Tensor API (`tensor/`) graph-building port.
+- Faster SSE-tier int8 (compatibility fallback only).
+- A mode reproducing upstream's aarch64 builtin-kernel build (exact mode targets the x86 build, as CLAUDE.md
+  defines it).
+- NaN-payload-only differences: ELU on the SSE tier (depends on XNNPACK's thread tiling), the AVX tier's GEMM with
+  two or more NaNs per chain (JIT register allocation), SUM / MEAN with two or more NaN inputs.
+- FTZ / DAZ on Windows / macOS (`XnnFpu` maps code on Linux x64 / arm64 only; untestable here).
+- Watch item: the one-off ".NET TP Worker overflowed sigaltstack" on the AVX tier (2026-12-23; no recurrence
+  recorded here since).
+- The qemu how-to for CLAUDE.md (the maintainer edits CLAUDE.md) and the Azure DevOps pipeline (the maintainer sets
+  it up).
+
 ---
 
 ## Phase 0 — Foundations
@@ -100,8 +151,11 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
       (`DOTNET_EnableAVX512=0`) and SSE (`DOTNET_EnableAVX2=0`) tiers. 1-thread min latency (ms),
       AVX-512 / AVX2 / SSE: mobilenet_v2 5.7/14.1/29.2, transformer 8.9/10.5/38.3,
       efficientnet_b0 3.5/5.9/12.5, mobilenet_v2_int8 4.2/16.8/77.1
-- [ ] uint8 / int16×int8 GEMM; AdvSimd SDOT (`Dp`) int8 tile (correctness can be checked under qemu, see "ARM64 under
-      emulation"; its speed needs ARM hardware)
+- [~] uint8 / int16×int8 GEMM; AdvSimd SDOT (`Dp`) int8 tile (correctness can be checked under qemu, see "ARM64 under
+      emulation"; its speed needs ARM hardware). Audit 2026-12-27: the uint8 GEMM is done (`UInt8RequantEpilogue` on
+      the GemmInt8 tiles: Σ x·(w − 128) on raw uint8 x plus row-sum and per-channel corrections) and int16 × int8 dots
+      run exact through `SubByteDot.DotI16I8` (Int16Ops.cs); still open: a `Dp` (SDOT) tile for GemmInt8 (only the
+      qd8 FULLY_CONNECTED uses `Dp`; GemmInt8 on Arm64 runs the 128-bit pairwise-widening tile).
 - [ ] Faster SSE-tier int8 (pmaddubsw-style tile) — SSE tier is a compatibility fallback only
 - [x] Hybrid (float activations × int8 weights) GEMM (`HybridEpilogue` on `GemmInt8`) + quantize helpers
 - [x] Float16 / BFloat16 conversion helpers (`HalfUtil`: RNE float <-> half / bfloat16, Eigen's NaN handling)
@@ -397,7 +451,8 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       (model pruning, call-graph closure of dispatch subgraphs, expected dispatch function names).
 - [ ] `RuntimeOptions` effects not ported yet: `CompressQuantizationZeroPoints` (interpreter_builder.cc stores identical
       per-channel zero points once; needs every per-channel kernel to accept one zero point) and `EnableProfiling`
-      (a CompiledModel profiler / `GetProfiler`)
+      (a CompiledModel profiler / `GetProfiler`). Audit 2026-12-27: still so; `Options.cs` stores and returns both
+      values, nothing reads them.
 - [x] XNNPACK's native lowering of the `odml.rms_norm` and `odml.swiglu` composites (2026-12-24,
       `Kernels/Ops/OdmlComposites.cs`, port of xnnpack_delegate.cc's VisitRmsNormCompositeNode / VisitSwigluCompositeNode):
       the default mode runs them as XNNPACK does (rsum2 · 1/n + eps, XNNPACK's rsqrt, x · inv_rms · weight with broadcast
@@ -1013,7 +1068,10 @@ CPU: closing the XNNPACK gap (in progress)
       the NEON loop vqrdmulh = SRDHM then (h >> rs) + bit rs − 1 of h; int8 / uint8 / int16 in and out; the scalar loop
       does the rest and other ISAs). `QuantizeRequantizeVecTests` checks it against the scalar loop, both roundings,
       ties, every type pair. 2^20 int8 values (ratio 1/3): 6.5 -> 0.46 ms (reference), 7.4 -> 0.43 ms (NEON).
-- [ ] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms)
+- [x] Float MobileNetV2 at 4 threads (3.4 vs 2.4 ms). Superseded: the 1.4x gap closed in the 2026-12-26 (b) / (f)
+      rounds (see "Performance status": 20 interleaved rounds, per-round median ratio 1.000). Rechecked 2026-12-27
+      (9 interleaved rounds at 177f8cc, median / min us): port 2462 / 2230 vs XNNPACK 2338 / 2174 (1.05x / 1.03x);
+      what remains is the in-model depthwise item under "Performance status".
 
 Decision: ML Drift (the current upstream GPU kernel library) is not in this repository, only its delegate glue
 (`ml_drift_delegate/`). Its open-source predecessor `tflite/delegates/gpu` is here in full, with the same
@@ -1145,9 +1203,10 @@ Correctness work that can be validated here (pocl):
       conditions (ADD before a convolution only when it reads no out-of-image element). Port notes: not for
       CONVOLUTION_TRANSPOSED; MUL before a grouped convolution is skipped (upstream indexes the multiplier by the
       per-group channel). Hand-built golden `gpu_conv_fusions` + `ConvolutionsAbsorbMulAndAdd` (11 nodes -> 5 GPU ops)
-- [ ] merge_padding_with_pooling: not applied. Upstream's GPU pooling skips out-of-image taps, so merging an explicit
+- [x] merge_padding_with_pooling: not applied. Upstream's GPU pooling skips out-of-image taps, so merging an explicit
       zero PAD changes results against TfLite's PAD + pooling (average pooling, or max pooling of negative values);
-      the port keeps the PAD (results match the CPU)
+      the port keeps the PAD (results match the CPU). Audit 2026-12-27: a decision, not open work (Port note in
+      `LiteRT.Gpu/Common/ModelBuilder.cs`, next to the transformations that are applied).
 - [x] GPU-side layout conversion (BHWC <-> slices; upstream's converter kernels in cl/api.cc): the host copies flat
       BHWC floats into a device buffer and `bhwc_to_slices` / `slices_to_bhwc` kernels reorder them
       (`InferenceContext.ConverterSource`); non-float32 tensors are still widened / quantized on the host
@@ -1171,7 +1230,9 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
 
 - [ ] NPU / vendor dispatch API (likely out of scope; evaluate)
 - [ ] Tensor API (`tensor/`) graph-building port (optional)
-- [ ] Model metadata / signature tooling
+- [ ] Model metadata / signature tooling. Audit 2026-12-27: the runtime reads metadata
+      (`FlatBufferModel.GetMetadata(name)`) and signatures (`SignatureRunner`, `Model` / `Signature`); the public
+      `Model` has no port of litert_model.h's `Metadata(key)` yet, and there is no tooling beyond that.
 - [x] Models stored in a byte range of a larger file (`FlatBufferModel.BuildFromFile(path, offset, length)`,
       `Model.CreateFromFile(path, offset, length)`): port of `BuildFromAllocation(MMAPAllocation(path, offset, length))`,
       used by the LiteRT-LM port (curiosity-ai/LiteRT-LM) for the sections of a `.litertlm` file
@@ -1547,7 +1608,8 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       Dynamic FC (runtime weights, M <= 4, in-process): 1.6-4.5x faster than the Dot shortcut. One slower case:
       fp16_weights_cnn's FULLY_CONNECTED (M 1, K 1024, N 10, weights from a DEQUANTIZE) 0.85 -> 1.8 us: XNNPACK's
       single FMA chain per output over K = 1024 is latency bound (the Dot shortcut used several partial sums).
-- [ ] Platforms without `XnnFpu` (Windows, macOS, ARM, x86 without the mapped code): the kernels run without FTZ /
+- [ ] Platforms without `XnnFpu` (Windows, macOS, ARM, x86 without the mapped code; audit 2026-12-27: Linux arm64
+      has it since 2026-12-26 e, `NativeCode` maps code on Linux x64 / arm64 only): the kernels run without FTZ /
       DAZ, so subnormal inputs or results can differ from XNNPACK there (XnnUnary, the qd8 / c4 scalar paths and the
       DAZ emulations of MAXIMUM / MINIMUM / clamp / NEG / ROUND / FLOOR / CEIL / SQUARE / MAX_POOL / REDUCE_MAX /
       REDUCE_MIN still match; SUM / MEAN and TRANSPOSE_CONV rely on the MXCSR bits).
@@ -1722,12 +1784,16 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       0.998, mobilenet_v2 1.006; T=4 0.743, 0.072, 0.581, 0.75 (3 vs 4 us), 1.039, 1.007, 0.975, 0.983.
 - [ ] NaN payloads of SUM / MEAN outputs with two or more NaN inputs (x86 addps returns its first operand's NaN; which
       operand comes first is the compiler's choice in both XNNPACK and the JIT).
-- [ ] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
+- [~] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
       visible (BATCH_MATMUL). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs NEON), so this can only match per
       ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA (separate multiply and add), the
-      port uses FMA like XNNPACK.
-- [ ] Testing note: in .NET 11 `DOTNET_EnableAVX512F=0` no longer disables AVX-512 (`Avx512F.IsSupported` stays true);
+      port uses FMA like XNNPACK. Audit 2026-12-27: float BATCH_MATMUL runs XNNPACK's batch matrix multiply in the
+      default mode (`MatMulAndResize.cs`: `XnnGemmKind.BatchMatMul` packing, FTZ + DAZ; exact mode keeps the builtin
+      order), and the LLM prefill check below matched XNNPACK op by op; left: the float `batch_matmul*` goldens have
+      no `output_xnnpack_*` arrays (`tools/golden/add_xnnpack_outputs.py`), so no golden pins it per tier.
+- [x] Testing note: in .NET 11 `DOTNET_EnableAVX512F=0` no longer disables AVX-512 (`Avx512F.IsSupported` stays true);
       use `DOTNET_EnableAVX512=0` for the FMA3 tier (`DOTNET_EnableAVX2=0`: AVX tier, `DOTNET_EnableAVX=0`: SSE tier).
+      (Audit 2026-12-27: a note, not a task; CLAUDE.md's Build & test section states it.)
 
 ---
 
@@ -2036,7 +2102,8 @@ paths disagree by 2.5 on the top logit).
       when the graph has sub(x, mu), which the converter places after the variance): the MEAN gets x and mu as
       inputs 3 and 4 and squares its own x − mu (`SquaredDifferenceSources`). Goldens `xnn_f32_layer_norm_5x768`,
       `xnn_f32_variance_no_sub_4x101`.
-- [ ] rdsum2 (squared reductions over non-innermost axes) and mu broadcasts other than one value per row.
+- [ ] rdsum2 (squared reductions over non-innermost axes) and mu broadcasts other than one value per row. (Audit
+      2026-12-27: still open; ReduceOps.cs's squared path is last-axis rows only.)
 - [ ] Seen once (2026-12-23, `DOTNET_EnableAVX2=0` tier): the test host stopped after 53 tests, the kernel log showing
       ".NET TP Worker overflowed sigaltstack"; three reruns of that tier passed (2519). Watch for a recurrence.
 - [x] Speed (LiteRT-LM `tools/benchmark`, 64 prefill / 32 decode tokens, 4 threads, alternating with upstream's
@@ -2075,7 +2142,9 @@ paths disagree by 2.5 on the top logit).
       (median of 3 profiles) the convolutions 753 -> 717 us, late 1x1 convs ~10% faster. T=1 / T=2 within noise
       (T=2 2026 -> 1998 us, XNNPACK 1864, 12 rounds). Model table (T=1 / T=4, 22 models, min of 3 interleaved rounds):
       no regression beyond this host's swings (T=1 readings of one binary vary 20-30% between rounds now).
-- [ ] mobilenet_v2_int8 T=4 analysis (2026-12-24), for the remaining 1.05-1.10x:
+- [ ] mobilenet_v2_int8 T=4 analysis (2026-12-24), for the remaining 1.05-1.10x. Audit 2026-12-27: still open; the
+      23-model rerun at e353fce (2026-12-26 f) measured 1.03x min / 1.01x median, and 9 interleaved rounds at 177f8cc
+      (median / min us): port 1494 / 1314 vs XNNPACK 1372 / 1320 (1.09x / 1.00x).
       - perf task-clock with fixed invoke counts: the port's kernels use less CPU than XNNPACK's at T=1 (GEMM 1458 vs
         2064, depthwise 1544 vs 1930 core-us per invoke) but inflate more at T=4 (GEMM 2350 vs 2333, depthwise 2136 vs
         2067: x1.61 / x1.38 against XNNPACK's x1.13 / x1.07); pool spinning 1850 vs XNNPACK's 1298 core-us.
@@ -2155,7 +2224,7 @@ paths disagree by 2.5 on the top logit).
 
 The Arm64 paths (AdvSimd kernels, the `Tier.Neon` XNNPACK unary kernels, the 128-bit int8 GEMM tile, the FMA
 choices) had never run. They now run under qemu-user on the x86 host.
-- [ ] How-to (for CLAUDE.md's Build & test section; not added there yet):
+- [ ] How-to (for CLAUDE.md's Build & test section; not added there yet — CLAUDE.md is the maintainer's to edit):
   ```bash
   apt-get install -y qemu-user-static libc6-arm64-cross libstdc++6-arm64-cross libgcc-s1-arm64-cross
   bash dotnet-install.sh --channel 11.0 --quality preview --architecture arm64 --install-dir $HOME/.dotnet-arm64
@@ -2504,12 +2573,13 @@ e87d18d's on all four tiers (no switch = AVX-512, `DOTNET_EnableAVX512=0`, `DOTN
   (an identity, as in `Kernel8x32`). `DOTNET_EnableAVX512=0`, mobilenet_v2 CONV_2D in-model T=1 9574 -> 9390 us;
   f_resnet50 T=1 whole model 0.80x / 0.79x (min / median, two 7-round A/B runs), h_resnet50 1.02 / 1.01, mobilenet_v2
   1.02 / 0.95 and f_efficientnet_b0 0.92 / 1.13 (noise).
-- [ ] Tried and dropped: MEAN over 7x7x1280 swept row by row (partial sums kept in the output, the same bytes,
+- [x] Tried and dropped: MEAN over 7x7x1280 swept row by row (partial sums kept in the output, the same bytes,
   test written): isolated 2.7 -> 2.4 us and in the model (T=1, AVX-512) 8.7 -> 8.3, but T=4 7.4 -> 9.2 and AVX2 8.5
   -> 9.8 (64-channel thread chunks lose the register accumulators). Most of the in-model MEAN cost is not its data:
   reading the input just before the node saves only ~1 us (8.7-10.0 -> 7.4-7.7), and SOFTMAX shows the same pattern
   (0.3 us isolated, 3.5 in the model; XNNPACK ~2), so it looks like code / object metadata gone cold after the large
-  convolutions (not verified without PMU counters).
+  convolutions (not verified without PMU counters). (Audit 2026-12-27: checked off as the record of a dropped
+  experiment; it was never open work.)
 Output check: SHA-256 of the outputs of the same 47 model files, default and exact mode, T=1 and T=4, identical to
 b46c4a3's on all four tiers (no switch = AVX-512, `DOTNET_EnableAVX512=0`, `DOTNET_EnableAVX2=0`,
 `DOTNET_EnableAVX=0`). Arena sizes are unchanged (no planner change); the depthwise zero row is the existing shared

@@ -63,8 +63,10 @@ public sealed class GpuOptions
     public enum StorageType { Default = 0, Buffer = 1, Texture2D = 2 }
 
     /// <summary>
-    /// Calculation precision. Port note: the port's kernels compute in fp32 for every setting (fp16 storage and
-    /// arithmetic are not implemented yet), which is upstream's <c>Fp32</c> behavior.
+    /// Calculation precision: Fp16 stores and computes in half (F16), Fp16WithFp32Accum stores in half and accumulates
+    /// convolutions / fully connected / depthwise / transposed convolutions / matmuls in float (F32_F16), Fp32 and
+    /// Default compute in float. Devices without cl_khr_fp16 run Fp16 settings in float. Port note: see
+    /// <c>CompiledModel.GpuDelegateOptionsFor</c> for the mapping onto the OpenCL delegate (upstream: ML Drift).
     /// </summary>
     public PrecisionType Precision { get; set; }
 

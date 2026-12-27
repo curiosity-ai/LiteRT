@@ -9,7 +9,7 @@ public sealed class ElementwiseOperation : GpuOperation
     private readonly string _code;
     private readonly BHWC _dst;
 
-    public ElementwiseOperation(Node node)
+    public ElementwiseOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(precision)
     {
         Node = node;
         _dst = node.Outputs[0].Shape;
@@ -37,28 +37,36 @@ public sealed class ElementwiseOperation : GpuOperation
         }
         else
         {
-            op = OneInputCode(node);
+            op = OneInputCode(node, precision);
             second = "";
             param = "";
         }
         if (attr?.RuntimeTensorIsSecond == true) op = op.Replace("$1", "§").Replace("$2", "$1").Replace("§", "$2");
         string body = op.Replace("$0", "r").Replace("$1", "in0").Replace("$2", "in1");
+        // Only CAST reads or writes float-stored integer values (its input / output may be int32).
+        var in0v = node.Inputs[0];
+        var outv = node.Outputs[0];
         _code = Prelude + $$"""
             FLT4 read_bcast(__global FLT4* p, int4 sh, int c, int x, int y, int s, int b) {
               int xx = sh.x == 1 ? 0 : x, yy = sh.y == 1 ? 0 : y, ss = sh.z == 1 ? 0 : s, bb = sh.w == 1 ? 0 : b;
               FLT4 v = p[TIDX(xx, yy, ss, bb, sh.x, sh.y, sh.w)];
               return c == 1 ? (FLT4)(v.x) : v;
             }
-            __kernel void main_function(__global FLT4* src0, int4 s0shape, int s0chan, {{param}}
-                                        __global FLT4* dst, int4 dshape, int dchan) {
+            FLT4 read_bcast_f32(__global float4* p, int4 sh, int c, int x, int y, int s, int b) {
+              int xx = sh.x == 1 ? 0 : x, yy = sh.y == 1 ? 0 : y, ss = sh.z == 1 ? 0 : s, bb = sh.w == 1 ? 0 : b;
+              FLT4 v = TO_FLT4(p[TIDX(xx, yy, ss, bb, sh.x, sh.y, sh.w)]);
+              return c == 1 ? (FLT4)(v.x) : v;
+            }
+            __kernel void main_function(__global {{Ptr(in0v)}}* src0, int4 s0shape, int s0chan, {{param}}
+                                        __global {{Ptr(outv)}}* dst, int4 dshape, int dchan) {
               int X = get_global_id(0), Y = get_global_id(1), S = get_global_id(2);
               if (X >= dshape.x * dshape.w || Y >= dshape.y || S >= dshape.z) return;
               int x = X / dshape.w, b = X % dshape.w;
-              FLT4 in0 = read_bcast(src0, s0shape, s0chan, x, Y, S, b);
+              FLT4 in0 = {{(Mismatch(in0v) ? "read_bcast_f32" : "read_bcast")}}(src0, s0shape, s0chan, x, Y, S, b);
               {{(second.Length > 0 ? $"FLT4 in1 = {second};" : "")}}
               FLT4 r;
               {{body}}
-              dst[TIDX(x, Y, S, b, dshape.x, dshape.y, dshape.w)] = mask_lanes(r, S, dchan);
+              {{StoreTo(outv, "dst", "TIDX(x, Y, S, b, dshape.x, dshape.y, dshape.w)", "r", "S", "dchan")}}
             }
             """;
         var s0 = node.Inputs[0].Shape;
@@ -84,7 +92,7 @@ public sealed class ElementwiseOperation : GpuOperation
     public override (int X, int Y, int Z) Grid => (_dst.W * _dst.B, _dst.H, _dst.Slices);
 
     /// <summary>GetOneInputCode (precise, non-native variants: the port builds F32 programs).</summary>
-    private static string OneInputCode(Node node) => node.Type switch
+    private static string OneInputCode(Node node, CalculationsPrecision precision) => node.Type switch
     {
         OperationType.Abs => "$0 = fabs($1);",
         OperationType.Cast => node.Attributes switch
@@ -119,18 +127,26 @@ public sealed class ElementwiseOperation : GpuOperation
         OperationType.Square => "$0 = $1 * $1;",
         OperationType.Tanh => "$0 = tanh($1);",
         OperationType.Relu => ReluCode((ReLUAttributes)node.Attributes!),
-        OperationType.QuantizeAndDequantize => QuantizeAndDequantizeCode((QuantizeAndDequantizeAttributes)node.Attributes!),
+        OperationType.QuantizeAndDequantize => QuantizeAndDequantizeCode((QuantizeAndDequantizeAttributes)node.Attributes!, precision),
         _ => throw new GpuDelegateException($"No elementwise code for {node.Type}."),
     };
 
-    /// <summary>quantize_and_dequantize.cc CreateQuantizeAndDequantize (F32 precision: the attributes as floats).</summary>
-    private static string QuantizeAndDequantizeCode(QuantizeAndDequantizeAttributes a) => $$"""
-        {
-          FLT4 clamped_value = min(INIT_FLT4({{F(a.Max)}}), max(INIT_FLT4({{F(a.Min)}}), $1));
-          FLT4 quantized_value = round((clamped_value - INIT_FLT4({{F(a.Min)}})) / INIT_FLT4({{F(a.Scale)}}));
-          $0 = quantized_value * INIT_FLT4({{F(a.Scale)}}) + INIT_FLT4({{F(a.Min)}});
-        }
-        """;
+    /// <summary>
+    /// quantize_and_dequantize.cc CreateQuantizeAndDequantize: the attributes as floats (F32) or halves (the INIT_FLT4
+    /// of the literals rounds them as <c>half(float)</c> does); in the F16 precisions a scale below the smallest normal
+    /// half (2^-14 ~ 0.000062f) is raised to 0.000062f.
+    /// </summary>
+    private static string QuantizeAndDequantizeCode(QuantizeAndDequantizeAttributes a, CalculationsPrecision precision)
+    {
+        float scale = precision != CalculationsPrecision.F32 && a.Scale < 0.000062f ? 0.000062f : a.Scale;
+        return $$"""
+            {
+              FLT4 clamped_value = min(INIT_FLT4({{F(a.Max)}}), max(INIT_FLT4({{F(a.Min)}}), $1));
+              FLT4 quantized_value = round((clamped_value - INIT_FLT4({{F(a.Min)}})) / INIT_FLT4({{F(scale)}}));
+              $0 = quantized_value * INIT_FLT4({{F(scale)}}) + INIT_FLT4({{F(a.Min)}});
+            }
+            """;
+    }
 
     /// <summary>relu.cc CreateReLU.</summary>
     private static string ReluCode(ReLUAttributes a)

@@ -11,8 +11,10 @@ Every open `[ ]` item, plus the SDOT tile this audit moved to `[~]`, grouped by 
 it needs; the full entries (history, measurements) stay where they are. The older `[~]` entries are phase progress
 markers and were not part of this audit. Sizes are rough: S = hours, M = a day or two, L = a week or more.
 
-(a) Needs GPU hardware (pocl has no fp16; CPU timings say nothing about GPU speed) — Phase 5:
-- GPU fp16 storage and arithmetic (`GpuOptions.Precision` Fp16 / Default).
+(a) Needs GPU hardware (CPU timings say nothing about GPU speed) — Phase 5:
+- GPU fp16 on real GPUs: the F16 / F32_F16 precisions are ported and validated on Intel's OpenCL CPU runtime
+  (2026-12-27, see Phase 5); driver-specific numerics (native math, FMA contraction, denormals, round-to-zero
+  devices) and the vendor-specific kernel variants (Adreno native functions, AMD fma) need the hardware.
 - GPU performance pass (ConvBuffer1x1, Winograd, ConvPowerVR block sizes, work-group tuning, Texture2D).
 - Benchmarks against upstream's GPU delegate on the same device.
 
@@ -1233,7 +1235,17 @@ Decision: ML Drift (the current upstream GPU kernel library) is not in this repo
 architecture (GraphFloat32 model builder, transformations, kernel-generating tasks, OpenCL runtime), so the port
 follows `tflite/delegates/gpu` with the OpenCL backend (`cl/`). OpenCL is reached by P/Invoke to the system
 `libOpenCL` (no extra dependency). Kernels are validated in CI-less containers with pocl (portable OpenCL on the
-CPU: `apt-get install pocl-opencl-icd`); GPU tests skip when no OpenCL device is present. Performance work needs
+CPU: `apt-get install pocl-opencl-icd`); GPU tests skip when no OpenCL device is present. The half precisions need
+a device with cl_khr_fp16, which pocl 5.0 lacks: Intel's OpenCL CPU runtime reports it. Install (2026-12-27, no apt
+source needed): from https://apt.repos.intel.com/oneapi/pool/main/ download
+`intel-oneapi-runtime-dpcpp-sycl-opencl-cpu-2026.3.0-625_amd64.deb`, `intel-oneapi-runtime-tbb-2023.3.0-376_amd64.deb`
+and `intel-oneapi-runtime-compilers-2026.3.0-625_amd64.deb` (libimf / libsvml / libirng / libintlc), `dpkg -x` each
+into one directory, copy its `opt/intel` to `/opt/intel` and write `/opt/intel/oneapi/redist/lib/libintelocl.so` into
+`/etc/OpenCL/vendors/intel-cpu.icd`. With both ICDs installed the F32 tests keep running on the first device (pocl)
+and the half-precision rows pick the cl_khr_fp16 device (`GpuDelegateOptions.DeviceFilter`); without one they are
+reported as skipped. `OCL_ICD_VENDORS=/etc/OpenCL/vendors/intel-cpu.icd` runs everything on Intel's runtime.
+Also tried: Mesa rusticl on llvmpipe (`mesa-opencl-icd` 25.2.8, `RUSTICL_ENABLE=llvmpipe`) reports cl_khr_fp16
+but crashes (SIGSEGV in the compiler) on any kernel calling sin / cos / tan, float or half, so it was removed. Performance work needs
 a real GPU and is out of reach in this container.
 
 - [x] Delegate API in the runtime (prerequisite; `InterpreterBuilder.Build` fails when a delegate fails, like upstream): `TfLiteDelegate` (Prepare, buffer-handle copy / free, flags),
@@ -1282,9 +1294,8 @@ a real GPU and is out of reach in this container.
 - [~] `InferenceContext` (device buffers per value, intermediates shared, constants uploaded once, programs cached by
       source, arguments bound at build time, host conversion of partition inputs / outputs) and `GpuDelegate`
       (GetOpsToReplace: supported nodes -> PreviewDelegatePartitioning -> largest MaxDelegatedPartitions partitions;
-      a delegate kernel per partition). To do: OpenCL `TensorBuffer` type (zero-copy device buffers), fp16
-      storage / arithmetic (`GpuOptions.Precision` is accepted, every setting computes in fp32), GPU-side layout
-      conversion
+      a delegate kernel per partition). To do: OpenCL `TensorBuffer` type (zero-copy device buffers), GPU-side layout
+      conversion (both since done, below)
 - [x] Device memory sharing (`Common/MemoryManagement.cs`, port of `memory_management`: NAIVE, EQUALITY,
       GREEDY_IN_ORDER, GREEDY_BY_BREADTH, GREEDY_BY_SIZE (objects and aligned offsets), GREEDY_BEST): intermediate
       values share buffers by usage interval with GREEDY_BEST, as `cl/inference_context.cc` does for buffers;
@@ -1375,8 +1386,38 @@ Correctness work that can be validated here (pocl):
 - [x] `max_delegated_partitions` > 1: golden `two_gpu_regions` (two GPU regions split by REVERSE_V2);
       `SeveralPartitionsAreDelegated` checks 1 -> the larger region only, 2 -> two delegate kernels, outputs match
 
-Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed):
-- [ ] fp16 storage and arithmetic (`GpuOptions.Precision` Fp16 / Default; today every setting computes in fp32)
+- [x] fp16 precisions (2026-12-27, validated on Intel's OpenCL CPU runtime 2026.3, see the install note above):
+      `CalculationsPrecision` F32 / F32_F16 / F16 (`Tasks/Precision.cs`): cl/api.cc GetPrecision after
+      ResolveAutoPriority (MAX_PRECISION first -> F32, second -> F32_F16, else F16; raised to F32_F16 / F32 without
+      cl_khr_fp16), delegate.cc's is_precision_loss_allowed / inference_priority1..3 (`GpuDelegateOptions`, defaults
+      of TfLiteGpuDelegateOptionsV2Default: F32), `GpuDelegate.Precision`. LiteRT `GpuOptions.Precision`: Fp32 ->
+      is_precision_loss_allowed 0, Fp16 -> 1 (F16), Fp16WithFp32Accum -> MIN_LATENCY, MAX_PRECISION (F32_F16),
+      Default -> F32 (port note: upstream hands it to ML Drift, not in this repository). Every program starts with
+      GetCommonOpenCLDefines for its precision (FLT / FLT4 / ACCUM_FLT4 / TO_FLT4 / TO_ACCUM_TYPE / INIT_FLT ...);
+      tensors are stored as half (DeduceDataTypeFromPrecision), constants and weights rounded to half on the host
+      (round to nearest even, as upstream's half(float)), partition inputs rounded by the converter kernels
+      (`bhwc_to_slices_f16`). Per task, as upstream: conv / depthwise / FC / transposed conv accumulate in
+      ACCUM_FLT4 from zero and add the bias after TO_FLT4 (conv_generic's F32_F16 `r += TO_ACCUM_TYPE(S.x * F0 +
+      ...)` and F16 `r += F * S.c`, depthwise `TO_ACCUM_TYPE(src * w)`, FC's half `partial`); average pooling,
+      softmax, reduce, cumsum and bilinear / nearest resize coordinates in float; QUANTIZE_AND_DEQUANTIZE raises scales
+      below 2^-14 to 0.000062 and rounds its parameters to half. The F32 code is unchanged (its bias-first sums kept;
+      pocl results identical). Port notes: integer values (non-constant int32 tensors, argmax indices) keep float
+      storage when only CAST / ONE_HOT / GATHER indices / MAX_UNPOOLING indices / the host touch them (upstream: INT32
+      tensors), constant GATHER indices stay float; matmul and grouped convolution (scalar loops) accumulate in a
+      port-added ACCUM_FLT; the Adreno native-function and AMD fma variants are not generated; FC sums its input slices
+      in one work item (upstream splits them over WG_Y threads). Tests (`GpuFp16Tests.cs`): `GpuTaskPrecisionTests`
+      (ports of common/tasks/*_test_util.cc for conv_generic, depthwise, fully_connected incl. FullyConnectedExtraLarge
+      with eps 2.45e-3 / 1.38 / 39 (F32_F16 lands exactly on upstream's 1.38), convolution_transposed, pooling,
+      softmax, reduce, resize, quantize_and_dequantize, 30 elementwise cases, cumsum, plus large-integer GATHER / CAST)
+      in each precision with upstream's eps; `GpuPrecisionTests.FloatGoldenModelsMatchTheCpuInHalfPrecision`: the
+      341 golden models of GpuDelegateTests.FloatGoldens with delegated nodes, in F32_F16 / F16 against the CPU kernels on the same half-rounded inputs (values
+      beyond the half range not compared), scaled error max |gpu - cpu| / max(1, max |cpu|) within 1e-2 / 2e-2 (worst
+      2.4e-3 / 1.0e-2; median 3e-5), two GPU runs bit for bit equal; `GpuAcceleratorPrecisionTests` (CompiledModel,
+      F32 fallback on pocl). The golden runners now fail on kTfLiteDelegateError (a delegate kernel that failed to
+      build was counted as "not delegated", which hid an OpenCL compile error during this work). Remaining hardware-only: real-GPU numerics (driver half math, FMA contraction, denormal
+      flushing), the vendor kernel variants, fp16 speed.
+
+Needs a real GPU (CPU timings say nothing about GPU speed):
 - [ ] Performance pass: upstream's specialized generators (ConvBuffer1x1, Winograd 4x4-to-6x6, ConvPowerVR
       block sizes, ConcatZ / ConcatXY, depthwise 3x3), work-group tuning, texture storage (Texture2D)
 - [ ] Benchmarks against upstream's GPU delegate on the same device

@@ -279,9 +279,8 @@ public sealed unsafe class CompiledModel : IDisposable
             failure = "No OpenCL GPU device is available.";
             shared = null;
         }
-        var gpu = shared != null
-            ? new LiteRT.Gpu.GpuDelegate(new LiteRT.Gpu.GpuDelegateOptions { AllowNonGpuDevices = o.AllowNonGpuDevices }, shared)
-            : new LiteRT.Gpu.GpuDelegate(new LiteRT.Gpu.GpuDelegateOptions { AllowNonGpuDevices = o.AllowNonGpuDevices });
+        var options = GpuDelegateOptionsFor(o);
+        var gpu = shared != null ? new LiteRT.Gpu.GpuDelegate(options, shared) : new LiteRT.Gpu.GpuDelegate(options);
         if (failure == null)
         {
             var s = _interpreter.ModifyGraphWithDelegate(gpu, _activeSubgraphIndices);
@@ -297,9 +296,36 @@ public sealed unsafe class CompiledModel : IDisposable
         throw new LiteRtException(LiteRtStatus.ErrorUnsupported, failure);
     }
 
+    /// <summary>
+    /// The GPU delegate options for <see cref="GpuOptions"/>. Precision: Fp32 is is_precision_loss_allowed = 0 (F32),
+    /// Fp16 is is_precision_loss_allowed = 1 (F16), Fp16WithFp32Accum puts MAX_PRECISION second (F32_F16: half
+    /// storage and arithmetic, float accumulation in the convolution-like kernels, which is what upstream's option
+    /// asks for), Default keeps TfLiteGpuDelegateOptionsV2Default (MAX_PRECISION first: F32). Precisions the device
+    /// cannot run (no cl_khr_fp16) are raised to F32 as cl/api.cc GetPrecision does. Port note: upstream's LiteRT GPU
+    /// accelerator hands the setting to ML Drift (not in this repository); the port maps it onto the OpenCL delegate's
+    /// inference priorities.
+    /// </summary>
+    internal static LiteRT.Gpu.GpuDelegateOptions GpuDelegateOptionsFor(GpuOptions o)
+    {
+        var d = new LiteRT.Gpu.GpuDelegateOptions { AllowNonGpuDevices = o.AllowNonGpuDevices };
+        switch (o.Precision)
+        {
+            case GpuOptions.PrecisionType.Fp32: d.IsPrecisionLossAllowed = 0; break;
+            case GpuOptions.PrecisionType.Fp16: d.IsPrecisionLossAllowed = 1; break;
+            case GpuOptions.PrecisionType.Fp16WithFp32Accum:
+                d.InferencePriority1 = LiteRT.Gpu.Tasks.GpuInferencePriority.MinLatency;
+                d.InferencePriority2 = LiteRT.Gpu.Tasks.GpuInferencePriority.MaxPrecision;
+                break;
+        }
+        return d;
+    }
+
     /// <summary>Whether the GPU accelerator runs part of the model, and how many of its nodes.</summary>
     public bool IsGpuAccelerated => _gpu != null;
     public int GpuDelegatedNodeCount => _gpu?.DelegatedNodes.Count ?? 0;
+
+    /// <summary>The GPU accelerator's calculation precision (null when the GPU does not run part of the model).</summary>
+    internal LiteRT.Gpu.Tasks.CalculationsPrecision? GpuPrecision => _gpu?.Precision;
 
     /// <summary>Port of <c>CompiledModel::Create</c>.</summary>
     public static CompiledModel Create(Environment env, Model model, Options? options = null) =>

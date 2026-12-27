@@ -29,6 +29,8 @@ public class GpuDelegateTests(ITestOutputHelper output)
         totalNodes = it.PrimarySubgraph.ExecutionPlan.Count;
         var status = it.ModifyGraphWithDelegate(gpu);
         details = string.Join("; ", gpu.RejectedNodes.Values.Distinct().Take(3));
+        // A delegate kernel that fails to build (e.g. an OpenCL compile error) is a failure, not a refusal.
+        Assert.NotEqual(TfLiteStatus.DelegateError, status);
         if (status != TfLiteStatus.Ok || gpu.DelegatedNodes.Count == 0) return 0;
         plan?.AddRange(it.PrimarySubgraph.ExecutionPlan.Select(n => it.PrimarySubgraph.NodeAndRegistration(n).registration.BuiltinCode));
         Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());

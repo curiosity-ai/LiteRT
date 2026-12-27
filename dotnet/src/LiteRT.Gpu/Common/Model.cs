@@ -67,6 +67,13 @@ public sealed class Value
     /// MediaPipe argmax indices); host copies to a float32 tensor write the integers' bits.
     /// </summary>
     public bool Int32Data { get; set; }
+    /// <summary>The value holds integers: a non-constant int32 TfLite tensor, or <see cref="Int32Data"/>.</summary>
+    public bool IntegerValues { get; set; }
+    /// <summary>
+    /// Set by the inference context: the value's device buffer holds float in every precision (integer values whose
+    /// producer and consumers all read / write them as such). Port note: upstream gives such values INT32 tensors.
+    /// </summary>
+    public bool FloatStorage { get; set; }
     public Node? Producer { get; set; }
     public List<Node> Consumers { get; } = [];
 }

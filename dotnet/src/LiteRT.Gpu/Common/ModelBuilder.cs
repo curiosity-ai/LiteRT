@@ -23,6 +23,7 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
         var t = context.GetTensor(tensorIndex);
         v = graph.NewValue(BHWC.FromTensor(t), tensorIndex);
         if (t.AllocationType == TfLiteAllocationType.MmapRo) v.ConstData = ReadFloats(t);
+        else if (t.Type == TfLiteType.Int32) v.IntegerValues = true;
         else if (allowQuantOps && t.Type is TfLiteType.Int8 or TfLiteType.UInt8) v.QuantParams = PopulateQuantParams(t);
         tensorToValue[tensorIndex] = v;
         return v;
@@ -111,6 +112,7 @@ public sealed unsafe class ObjectReader(TfLiteContext context, GraphFloat32 grap
         }
         var v = graph.NewValue(BHWC.FromTensor(t), tensorIndex);
         if (allowQuantOps && t.Type is TfLiteType.Int8 or TfLiteType.UInt8) v.QuantParams = PopulateQuantParams(t);
+        if (t.Type == TfLiteType.Int32) v.IntegerValues = true;
         tensorToValue[tensorIndex] = v;
         GraphFloat32.SetProducer(n, v);
     }

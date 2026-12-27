@@ -216,11 +216,11 @@ internal static unsafe class ConvQd8
         }
         XnnActivationRange(node, p.Activation, out float actMin, out float actMax);
         var ctx = c.CpuBackendContext;
-        // FORCE_FP16 (XnnFp16Plan): the f16 -> qd8 convert of an f16 input, and on AArch64 the qd8-f16-qc8w igemm
-        // (neondotfp16arith: fma(acc · inv_scale, filter_scale, bias) for every mr) when the node runs in f16.
+        // FORCE_FP16 (XnnFp16Plan): the f16 -> qd8 convert of an f16 input. On AArch64 the qd8-f16-qc8w igemm has the
+        // qd8-f32 kernels' epilogue (Linux, assembly: 4x16c4__asm_aarch64_neondotfp16arith_ld128 multiplies by
+        // kernel_scale · inv_scale and adds the bias; mr = 1 the C 1x16c4 kernel's fma), so ArmMr4 applies to both.
         var fp16 = node?.Fp16;
         var cvt = fp16?.Qd8Convert ?? Qd8HalfConvert.None;
-        bool armF16 = fp16 is { Kind: XnnF16Kind.DynamicConv2D, Mode: XnnFp16Mode.Exact } && !X86Base.IsSupported;
         if (d.DwWeights != null)
         {
             fixed (float* fs = d.FilterScales)
@@ -236,7 +236,7 @@ internal static unsafe class ConvQd8
                         {
                             Result = (float*)output.Data + (long)b * rows * outC, Ldc = outC, InvScale = inv, Offset = zp + 128,
                             RowSums = d.DwZeroSums, FilterScales = fs, Bias = (float*)bias.Data, ActMin = actMin, ActMax = actMax,
-                            ArmMr4 = Qd8.ArmMr4(rows) && !armF16,
+                            ArmMr4 = Qd8.ArmMr4(rows),
                         },
                     };
                     int tasks = Math.Min(ctx.EffectiveNumThreads, outH);
@@ -259,7 +259,7 @@ internal static unsafe class ConvQd8
                         {
                             Result = (float*)output.Data + (long)b * rows * outC + g * cg, Ldc = outC, InvScale = inv, Offset = zp + 128,
                             RowSums = rs, FilterScales = fs + g * cg, Bias = (float*)bias.Data + g * cg, ActMin = actMin, ActMax = actMax,
-                            ArmMr4 = Qd8.ArmMr4(rows) && !armF16,
+                            ArmMr4 = Qd8.ArmMr4(rows),
                         };
                         // The image holds q + 128; padding taps read zp + 128 (XNNPACK's zero buffer of the zero point).
                         var src = new QuantConv.Im2ColA

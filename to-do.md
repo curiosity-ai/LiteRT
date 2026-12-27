@@ -622,7 +622,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       Arm64 neonfp16arith: an f16 product, FZ16 on its inputs and the rminmax, vcvtnq NaN -> 0, `Qd8.QuantizeImageHalf`);
       without F16C xnn_init_f16_to_qs8_cvt_config is NULL, so the convert is rewritten to f32 -> qd8 on the rounded input;
       after an fp32 fallback it is f32 -> qd8 too. The convolution is the qd8-f16-qc8w igemm where the f16 GEMM config is
-      valid (avx512amx 16x64c4, avx2 3x8c8, neondotfp16arith 4x8c4: the qd8-f32 epilogue (fused on Arm64 for every mr)
+      valid (avx512amx 16x64c4, avx2 3x8c8, Arm64 Linux 4x16c4__asm_aarch64_neondotfp16arith_ld128 / 1x16c4: the qd8-f32 epilogue (Arm64: acc · (kernel_scale · inv_scale) + bias for mr = 4, fma for mr = 1; corrected 2026-12-27, it was fused for every mr)
       with f16-rounded bounds, then cvtps2ph; mode Exact, the port's qd8 kernel with its output rounded), qd8-f32 (fp32
       output) without F16C. DEPTHWISE_CONV_2D with int8 weights has no dynamically quantized path in the delegate (the
       builtin kernel on the partition's fp32 output). TRANSPOSE_CONV / BATCH_MATMUL with int8 weights: the delegate
@@ -635,7 +635,9 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       survives (images with NaNs reduce single-threaded with it; without NaN every order gives the same min / max).
       The qd8 conv image epilogue now clamps as XNNPACK's x86 kernels do (vmaxps(acc, min), vminps(acc, max): a NaN
       from a NaN scale becomes the lower bound; it propagated before), which also fixes the f32 default-flag path on
-      such inputs. Golden `xnn_fp16/dynamic_quant_conv_nan` (six images: NaNs in the first block, the tail, the 16 /
+      such inputs; on Arm64 math_min_f32 / math_max_f32 are fminf / fmaxf (`Qd8.QuantizationParams`: a NaN operand
+      gives the other one), and the f16 conv's mr = 4 epilogue is the ld128 assembly kernel's (above), which the NaN
+      golden's scale-1 images exposed (two outputs one f16 ulp off). Golden `xnn_fp16/dynamic_quant_conv_nan` (six images: NaNs in the first block, the tail, the 16 /
       32-value blocks, a negative NaN, none), recorded on amx / avx512fp16 / avx512skx / avx2 / avx / sse and Arm64
       under qemu: bit for bit on every tier, T=1 and T=4.
       READ_VARIABLE / ASSIGN_VARIABLE of float32 variables (`XnnF16Kind.Variable`): copies of the f16 value (the variable

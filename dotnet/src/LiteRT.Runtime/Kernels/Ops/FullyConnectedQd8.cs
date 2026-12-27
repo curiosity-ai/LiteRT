@@ -41,7 +41,7 @@ internal static unsafe class Qd8
     public static void QuantizationParams(float min, float max, out float scale, out int zeroPoint, out float invScale)
     {
         const float qmin = sbyte.MinValue, qmax = sbyte.MaxValue;
-        // math_min_f32(a, b) = b < a ? b : a, math_max_f32(a, b) = b < a ? a : b on x86 (NaN: see MinF / MaxF).
+        // math_min_f32 / math_max_f32 (NaN: see MinF / MaxF).
         float rmin = MinF(0.0f, min);
         float rmax = MaxF(0.0f, max);
         scale = rmin == rmax ? 1.0f : (qmax - qmin) / (rmax - rmin);
@@ -64,12 +64,12 @@ internal static unsafe class Qd8
     public static float ClampEpilogue(float v, float min, float max) =>
         X86Base.IsSupported ? MinPs(MaxPs(v, min), max) : MathF.Min(MathF.Max(v, min), max);
 
-    // XNNPACK's math_min_f32 / math_max_f32 (src/xnnpack/math.h, x86 and other non-ARMv8 targets).
-    // Port note: ARMv8 builds use fminf / fmaxf there (a NaN operand gives the other one); only NaN rows differ.
+    // XNNPACK's math_min_f32 / math_max_f32 (src/xnnpack/math.h): b < a ? b : a (b < a ? a : b) on x86; ARMv8 builds use
+    // __builtin_fminf / fmaxf (a NaN operand gives the other one).
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float MinF(float a, float b) => b < a ? b : a;
+    private static float MinF(float a, float b) => X86Base.IsSupported ? (b < a ? b : a) : float.MinNumber(a, b);
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static float MaxF(float a, float b) => b < a ? a : b;
+    private static float MaxF(float a, float b) => X86Base.IsSupported ? (b < a ? a : b) : float.MaxNumber(a, b);
 
     // minps / maxps on one lane: the second operand unless the first compares below (above) it, so b where either is NaN.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

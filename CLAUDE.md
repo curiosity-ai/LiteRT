@@ -8,13 +8,22 @@ lives entirely under `dotnet/`. The task backlog and phase plan are in
 
 ## Goals (in priority order)
 
-1. **Correctness / fidelity** — numerically match upstream LiteRT on CPU.
-   Float kernels: within a few ULP / `1e-5` relative of the reference runtime.
-   Quantized kernels: **bit-exact** (same fixed-point math, same rounding) in exact mode
-   (`InterpreterOptions.ExactRequantization = true`, or `LITERT_EXACT_REQUANTIZATION=1`). By default
-   int8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / SUB / MUL requantize like XNNPACK (upstream's default CPU
-   path): `(float)acc · scale`, round half to even. That matches XNNPACK exactly and stays within one
-   quantization step per op of the builtin kernels. Other quantized kernels are bit-exact in both modes.
+1. **Correctness / fidelity** — numerically match upstream LiteRT on CPU. There are two modes:
+   - **Default mode** reproduces XNNPACK (upstream's default CPU path) **bit for bit** for every op the XNNPACK
+     delegate takes, per x86 SIMD tier: the same microkernels the tier would pick, the same summation order, the
+     delegate's subgraph rewrites (clamp merging, composites), and XNNPACK's FTZ + DAZ (set via `XnnFpu.Enter()`
+     scopes; Linux x64 only). This covers, among others, float conv / depthwise / FC / BATCH_MATMUL / pooling /
+     reductions / resize / TRANSPOSE_CONV / unary and binary ops; dynamic-range (qd8 / qb4w) FC and conv; and
+     int8 / uint8 CONV_2D, DEPTHWISE_CONV_2D, FULLY_CONNECTED, BATCH_MATMUL, ADD, SUB, MUL, MEAN, SUM, LEAKY_RELU,
+     TRANSPOSE_CONV, QUANTIZE and the LUT ops (LOGISTIC / TANH / ELU), which requantize like XNNPACK
+     (`(float)acc · scale`, round half to even; within one quantization step per op of the builtin kernels).
+     Ops the delegate does not take run the builtin kernels, as upstream does. Known gaps (NaN payloads, ARM) are
+     listed in `to-do.md`. Checked against the per-tier XNNPACK golden `tests/golden/xnnpack_f32_tiers.json`
+     (`tools/golden/xnnpack_f32_tier_golden.c`, `XnnpackTierKernelsTests`) and `output_xnnpack_*` golden arrays.
+   - **Exact mode** (`InterpreterOptions.ExactRequantization = true`, or `LITERT_EXACT_REQUANTIZATION=1`) reproduces
+     upstream's builtin kernels as upstream's x86 build runs them (NEON code via NEON_2_SSE, Eigen, ruy): quantized
+     kernels **bit-exact** (same fixed-point math, same rounding), float kernels bit-exact where the reference
+     golden was recorded on the same CPU, otherwise within a few ULP / `1e-5` relative.
 2. **Performance** — comparable to upstream CPU kernels. Use `Vector128/256/512<T>`,
    `System.Numerics.Tensors.TensorPrimitives`, hardware intrinsics (AVX2/AVX-512/
    AdvSimd) and multithreading; avoid allocations on the `Invoke` hot path.
@@ -74,6 +83,9 @@ export PATH=$HOME/.dotnet:$PATH DOTNET_CLI_TELEMETRY_OPTOUT=1
 cd dotnet && dotnet build -c Release LiteRT.slnx && dotnet test -c Release tests/LiteRT.Tests
 # or simply: dotnet/build.sh
 ```
+
+SIMD tiers: run the suite with no switch (AVX-512 here), `DOTNET_EnableAVX512=0` (AVX2 / FMA3), `DOTNET_EnableAVX2=0`
+(AVX) and `DOTNET_EnableAVX=0` (SSE). In .NET 11 `DOTNET_EnableAVX512F=0` does not disable AVX-512.
 
 Benchmarking (always warm up: tiered JIT makes the first ~100 invokes slower):
 

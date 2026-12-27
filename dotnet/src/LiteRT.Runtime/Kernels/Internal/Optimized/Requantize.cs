@@ -119,6 +119,22 @@ public static class Requantize
         return Avx512F.PermuteVar16x32x2(te.AsInt32(), Vector512.Create(0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30), to.AsInt32());
     }
 
+    /// <summary>
+    /// ruy's x86 fixed-point multiplier (<see cref="RuyRequantEpilogue"/>) for 16 lanes, constants from
+    /// <see cref="Prepare"/>: t = (p + 2^30) &gt;&gt; 31, then (t + 2^(e−1)) &gt;&gt; e for e &gt; 0, both rounding half up, are
+    /// one shift (p + 2^30 + 2^(30+e)) &gt;&gt; (31 + e); ruy's overflow value 2^(31−e) (when t + 2^(e−1) &gt; INT32_MAX) is
+    /// what that shift gives there too, since t &lt; 2^31 for multipliers below 2^31.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector512<int> ApplyRuy(Vector512<int> x, in Params q)
+    {
+        if (q.AnyLeftShift) x = Avx512F.ShiftLeftLogicalVariable(x, q.LeftShift.AsUInt32());
+        var te = Avx512F.ShiftRightArithmeticVariable(Avx512F.Multiply(x, q.Mult) + q.NudgeEven, q.ShiftEven);
+        var to = Avx512F.ShiftRightArithmeticVariable(
+            Avx512F.Multiply(Avx512F.ShiftRightLogical(x.AsInt64(), 32).AsInt32(), q.MultOdd) + q.NudgeOdd, q.ShiftOdd);
+        return Avx512F.PermuteVar16x32x2(te.AsInt32(), Vector512.Create(0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30), to.AsInt32());
+    }
+
     /// <summary>Requantizes 16 int32 accumulators: clamp(MBQM(acc + bias) + offset).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector512<int> Stage(Vector512<int> acc, Vector512<int> bias, in Params q,
@@ -199,6 +215,39 @@ public static class Requantize
         float f = (float)acc * scale;
         f = MathF.Min(MathF.Max(f, actMin - outputOffset), actMax - outputOffset);
         return (int)MathF.Round(f, MidpointRounding.ToEven) + outputOffset;
+    }
+
+    /// <summary>
+    /// The uint8 (qu8) requantization of XNNPACK's micro-kernels for this machine: <see cref="Fp32Scalar"/> on x86
+    /// (minmax-fp32 kernels), <see cref="RndnuScalar"/> on AArch64 (qu8 GEMM / IGEMM, DWCONV and VMUL are the
+    /// minmax-rndnu neon kernels there: src/configs/gemm-config.c, dwconv-config.c, binary-elementwise-config.c).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Qu8Scalar(int acc, float scale, int outputOffset, int actMin, int actMax) =>
+        System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported
+            ? RndnuScalar(acc, scale, outputOffset, actMin, actMax)
+            : Fp32Scalar(acc, scale, outputOffset, actMin, actMax);
+
+    /// <summary>
+    /// XNNPACK's rndnu requantization (xnn_init_qu8_conv_minmax_rndnu_neon_params / xnn_init_qu8_mul_minmax_rndnu_neon_params
+    /// and the neon kernels): multiplier = the scale's 24-bit significand &lt;&lt; 7, shift = 126 − exponent split into
+    /// post = max(shift, 1) and pre = shift − post; vqshl(acc, −pre) (saturating left shift), vqdmulh (doubling high half,
+    /// truncated, saturating), vrshl by −post (rounding right shift, half up), vqmovn to int16, vqadd of the zero point,
+    /// vqmovun to uint8, then the clamp.
+    /// </summary>
+    public static int RndnuScalar(int acc, float scale, int outputOffset, int actMin, int actMax)
+    {
+        uint bits = BitConverter.SingleToUInt32Bits(scale);
+        int multiplier = (int)(((bits & 0x007FFFFFu) | 0x00800000u) << 7);
+        int shift = 127 + 31 - 32 - (int)(bits >> 23);
+        int post = Math.Max(shift, 1), pre = shift - post;
+        long a = Math.Clamp((long)acc << -pre, int.MinValue, int.MaxValue);
+        long h = Math.Min((2 * a * multiplier) >> 32, int.MaxValue);
+        long r = (h + (1L << (post - 1))) >> post;
+        int v16 = (int)Math.Clamp(r, short.MinValue, short.MaxValue);
+        v16 = Math.Clamp(v16 + outputOffset, short.MinValue, short.MaxValue);
+        int u8 = Math.Clamp(v16, 0, 255);
+        return Math.Min(Math.Max(u8, actMin), actMax);
     }
 
     /// <summary>XNNPACK's requantization scale, computed in float: <c>input_scale · filter_scale[c] / output_scale</c>.</summary>

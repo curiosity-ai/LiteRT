@@ -8,13 +8,16 @@ namespace LiteRT.Runtime.Kernels.Ops;
 public readonly struct AbsF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Abs(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Abs(x); }
 public readonly struct AbsI : IUnaryOp<int> { public static int Invoke(int x) => x < 0 ? unchecked(-x) : x; public static Vector<int> Invoke(Vector<int> x) => Vector.Abs(x); }
 public readonly struct NegOp<T> : IUnaryOp<T> where T : unmanaged, INumber<T> { public static T Invoke(T x) => -x; public static Vector<T> Invoke(Vector<T> x) => -x; }
-public readonly struct ExpF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Exp(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Exp(x); }
-public readonly struct LogF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Log(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Log(x); }
+// Port note: the builtin kernels call std::exp / std::log / std::sin / std::cos per element; MathF maps to the same
+// C library functions, while Vector.Exp / Log / Sin / Cos are approximations that differ by an ulp or more, so these
+// stay scalar (exact mode; the default mode runs XNNPACK's kernels, see XnnUnary).
+public readonly struct ExpF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Exp(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Exp(x); public static bool IsVectorizable => false; }
+public readonly struct LogF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Log(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Log(x); public static bool IsVectorizable => false; }
 public readonly struct SqrtF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Sqrt(x); public static Vector<float> Invoke(Vector<float> x) => Vector.SquareRoot(x); }
 public readonly struct RsqrtF : IUnaryOp<float> { public static float Invoke(float x) => 1f / MathF.Sqrt(x); public static Vector<float> Invoke(Vector<float> x) => Vector<float>.One / Vector.SquareRoot(x); }
 public readonly struct SquareF : IUnaryOp<float> { public static float Invoke(float x) => x * x; public static Vector<float> Invoke(Vector<float> x) => x * x; }
-public readonly struct SinF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Sin(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Sin(x); }
-public readonly struct CosF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Cos(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Cos(x); }
+public readonly struct SinF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Sin(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Sin(x); public static bool IsVectorizable => false; }
+public readonly struct CosF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Cos(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Cos(x); public static bool IsVectorizable => false; }
 public readonly struct FloorF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Floor(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Floor(x); }
 public readonly struct CeilF : IUnaryOp<float> { public static float Invoke(float x) => MathF.Ceiling(x); public static Vector<float> Invoke(Vector<float> x) => Vector.Ceiling(x); }
 public readonly struct RoundF : IUnaryOp<float>
@@ -29,6 +32,39 @@ public readonly struct RoundF : IUnaryOp<float>
     }
     public static Vector<float> Invoke(Vector<float> x) => throw new NotSupportedException();
     public static bool IsVectorizable => false;
+}
+// XNNPACK's kernels for the ops below as they run under DAZ (default mode; upstream delegates the ops to XNNPACK):
+// a subnormal input reads as a signed zero. NEG is 0 - x there (vneg: +0 for +-0 and subnormals, NaN quieted), ROUND
+// is roundps (ties to even, -0 for -0.5 < x < 0), SQUARE flushes a subnormal x * x (FTZ; x * x never rounds to
+// FLT_MIN from below, so the flush is exact).
+public readonly struct XnnNegF : IUnaryOp<float>
+{
+    public static float Invoke(float x) => 0f - XnnDenormals.Daz(x);
+    public static Vector<float> Invoke(Vector<float> x) => Vector<float>.Zero - XnnMaximumOp.DazV(x);
+}
+public readonly struct XnnFloorF : IUnaryOp<float>
+{
+    public static float Invoke(float x) => MathF.Floor(XnnDenormals.Daz(x));
+    public static Vector<float> Invoke(Vector<float> x) => Vector.Floor(XnnMaximumOp.DazV(x));
+}
+public readonly struct XnnCeilF : IUnaryOp<float>
+{
+    public static float Invoke(float x) => MathF.Ceiling(XnnDenormals.Daz(x));
+    public static Vector<float> Invoke(Vector<float> x) => Vector.Ceiling(XnnMaximumOp.DazV(x));
+}
+public readonly struct XnnRoundF : IUnaryOp<float>
+{
+    public static float Invoke(float x) => MathF.Round(XnnDenormals.Daz(x), MidpointRounding.ToEven);
+    public static Vector<float> Invoke(Vector<float> x) => Vector.Round(XnnMaximumOp.DazV(x));
+}
+public readonly struct XnnSquareF : IUnaryOp<float>
+{
+    public static float Invoke(float x) { float y = x * x; return y < XnnDenormals.FltMin ? 0f : y; }
+    public static Vector<float> Invoke(Vector<float> x)
+    {
+        var y = x * x;
+        return Vector.ConditionalSelect(Vector.LessThan(y, new Vector<float>(XnnDenormals.FltMin)), Vector<float>.Zero, y);
+    }
 }
 public readonly struct SignOp<T> : IUnaryOp<T> where T : unmanaged, INumber<T>
 {
@@ -57,7 +93,23 @@ public static unsafe class UnaryKernels
         return c.ResizeTensor(output, CopyDims(input));
     }
 
-    private static TfLiteRegistration Float<TOp>(string name) where TOp : IUnaryOp<float> => new()
+    /// <summary>An XNNPACK f32 unary kernel (<see cref="XnnUnary"/>); false when none applies on this machine.</summary>
+    internal delegate bool XnnKernel(ReadOnlySpan<float> x, Span<float> y, CpuBackendContext? ctx);
+
+    /// <summary>
+    /// The float path: upstream's default CPU path delegates these ops to XNNPACK, so the default mode runs
+    /// XNNPACK's micro-kernel (<paramref name="xnn"/>) when there is one for this ISA; exact mode (and machines
+    /// without one) keep the builtin-kernel port.
+    /// </summary>
+    private static void FloatEval<TOp>(TfLiteContext c, TfLiteTensor input, TfLiteTensor output, XnnKernel? xnn) where TOp : IUnaryOp<float>
+    {
+        var x = input.AsReadOnlySpan<float>();
+        var y = output.AsSpan<float>();
+        if (xnn != null && !c.CpuBackendContext.ExactRequantization && xnn(x, y, c.CpuBackendContext)) return;
+        Elementwise.Unary<float, TOp>(x, y, c.CpuBackendContext);
+    }
+
+    private static TfLiteRegistration Float<TOp>(string name, XnnKernel? xnn = null) where TOp : IUnaryOp<float> => new()
     {
         Prepare = Prepare,
         Invoke = (c, n) =>
@@ -65,17 +117,19 @@ public static unsafe class UnaryKernels
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
             if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, name);
-            Elementwise.Unary<float, TOp>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext);
+            FloatEval<TOp>(c, input, output, xnn);
             return TfLiteStatus.Ok;
         },
     };
 
-    public static TfLiteRegistration RegisterExp() => Float<ExpF>("EXP");
-    public static TfLiteRegistration RegisterLog() => Quantizable<LogF>(QuantUnary.Op.Log, "LOG");
-    public static TfLiteRegistration RegisterSqrt() => Quantizable<SqrtF>(QuantUnary.Op.Sqrt, "SQRT");
+    // Port note: EXP / LOG / SQRT / RSQRT / SIN / COS run XNNPACK's kernels by default (rational approximations,
+    // rsqrt + Newton-Raphson for SQRT / RSQRT), see XnnUnary.
+    public static TfLiteRegistration RegisterExp() => Float<ExpF>("EXP", XnnUnary.Exp);
+    public static TfLiteRegistration RegisterLog() => Quantizable<LogF>(QuantUnary.Op.Log, "LOG", XnnUnary.Log);
+    public static TfLiteRegistration RegisterSqrt() => Quantizable<SqrtF>(QuantUnary.Op.Sqrt, "SQRT", XnnUnary.Sqrt);
 
     /// <summary>A float kernel whose int8 / quantized int16 inputs go to <see cref="QuantUnary"/>.</summary>
-    private static TfLiteRegistration Quantizable<TOp>(QuantUnary.Op op, string name) where TOp : IUnaryOp<float> => new()
+    private static TfLiteRegistration Quantizable<TOp>(QuantUnary.Op op, string name, XnnKernel? xnn = null) where TOp : IUnaryOp<float> => new()
     {
         Init = (c, n, b) => new QuantUnary.Data(),
         Prepare = (c, n) => QuantUnary.Prepare(c, n, op),
@@ -84,19 +138,25 @@ public static unsafe class UnaryKernels
             var input = GetInput(c, n, 0);
             var output = GetOutput(c, n, 0);
             if (input.Type != TfLiteType.Float32) return QuantUnary.Eval(c, n, op);
-            Elementwise.Unary<float, TOp>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext);
+            FloatEval<TOp>(c, input, output, xnn);
             return TfLiteStatus.Ok;
         },
     };
     /// <summary>elementwise.cc RSQRT: float, int8 (GetInvSqrtQuantizedMultiplierExp) or int16 (LUT).</summary>
-    public static TfLiteRegistration RegisterRsqrt() => Quantizable<RsqrtF>(QuantUnary.Op.Rsqrt, "RSQRT");
+    public static TfLiteRegistration RegisterRsqrt() => Quantizable<RsqrtF>(QuantUnary.Op.Rsqrt, "RSQRT", XnnUnary.Rsqrt);
 
-    public static TfLiteRegistration RegisterSquare() => Float<SquareF>("SQUARE");
-    public static TfLiteRegistration RegisterSin() => Float<SinF>("SIN");
-    public static TfLiteRegistration RegisterCos() => Float<CosF>("COS");
-    public static TfLiteRegistration RegisterFloor() => Float<FloorF>("FLOOR");
-    public static TfLiteRegistration RegisterCeil() => Float<CeilF>("CEIL");
-    public static TfLiteRegistration RegisterRound() => Float<RoundF>("ROUND");
+    public static TfLiteRegistration RegisterSquare() => Float<SquareF>("SQUARE", Xnn<XnnSquareF>);
+    public static TfLiteRegistration RegisterSin() => Float<SinF>("SIN", XnnUnary.Sin);
+    public static TfLiteRegistration RegisterCos() => Float<CosF>("COS", XnnUnary.Cos);
+    public static TfLiteRegistration RegisterFloor() => Float<FloorF>("FLOOR", Xnn<XnnFloorF>);
+    public static TfLiteRegistration RegisterCeil() => Float<CeilF>("CEIL", Xnn<XnnCeilF>);
+    public static TfLiteRegistration RegisterRound() => Float<RoundF>("ROUND", Xnn<XnnRoundF>);
+
+    private static bool Xnn<TOp>(ReadOnlySpan<float> x, Span<float> y, CpuBackendContext? ctx) where TOp : IUnaryOp<float>
+    {
+        Elementwise.Unary<float, TOp>(x, y, ctx);
+        return true;
+    }
 
     public static TfLiteRegistration RegisterAbs() => new()
     {
@@ -126,6 +186,8 @@ public static unsafe class UnaryKernels
             var output = GetOutput(c, n, 0);
             switch (input.Type)
             {
+                case TfLiteType.Float32 when !c.CpuBackendContext.ExactRequantization:
+                    Elementwise.Unary<float, XnnNegF>(input.AsReadOnlySpan<float>(), output.AsSpan<float>(), c.CpuBackendContext); break;
                 case TfLiteType.Float32: Elementwise.Unary<float, NegOp<float>>(input.AsReadOnlySpan<float>(), output.AsSpan<float>()); break;
                 case TfLiteType.Int32: Elementwise.Unary<int, NegOp<int>>(input.AsReadOnlySpan<int>(), output.AsSpan<int>()); break;
                 case TfLiteType.Int64: Elementwise.Unary<long, NegOp<long>>(input.AsReadOnlySpan<long>(), output.AsSpan<long>()); break;

@@ -4,6 +4,9 @@
 // Intermediate values share device buffers like upstream (memory_management, GREEDY_BEST).
 // Partition inputs / outputs are converted between the host's BHWC layout and the device's slice layout on the GPU
 // (like the converter kernels of cl/api.cc): the host copies flat BHWC floats, a converter kernel reorders them.
+// Precision: the context is built for one CalculationsPrecision (cl/api.cc GetPrecision); in F32_F16 / F16 tensors
+// are stored in half (DeduceDataTypeFromPrecision), constants are rounded to half on the host (upstream's
+// half(float), round to nearest even) and the converters round partition inputs to half on the device.
 using LiteRT.Gpu.Common;
 using LiteRT.Gpu.Tasks;
 using LiteRT.Runtime;
@@ -36,10 +39,13 @@ public sealed unsafe class InferenceContext : IDisposable
 
     /// <summary>
     /// Converter kernels (port of the BHWC &lt;-&gt; tensor converters of cl/api.cc / tensor_type_util): one work item per
-    /// destination float; lanes past the channel count are written as zero.
+    /// destination element; lanes past the channel count are written as zero. <c>_f16</c> variants (half storage) round
+    /// to nearest even on the way in and widen exactly on the way out.
     /// </summary>
-    internal const string ConverterSource = """
-        __kernel void bhwc_to_slices(__global const float* src, __global float* dst, int B, int H, int W, int C, int total) {
+    internal static string ConverterSource(bool half) => Converters("float", "") + (half ? "#pragma OPENCL EXTENSION cl_khr_fp16 : enable\n" + Converters("half", "_f16") : "");
+
+    private static string Converters(string t, string suffix) => $$"""
+        __kernel void bhwc_to_slices{{suffix}}(__global const float* src, __global {{t}}* dst, int B, int H, int W, int C, int total) {
           int i = get_global_id(0);
           if (i >= total) return;
           int lane = i & 3, r = i >> 2;
@@ -47,28 +53,35 @@ public sealed unsafe class InferenceContext : IDisposable
           int x = r % W; r /= W;
           int y = r % H;
           int c = (r / H) * 4 + lane;
-          dst[i] = c < C ? src[((b * H + y) * W + x) * C + c] : 0.0f;
+          dst[i] = c < C ? ({{t}})src[((b * H + y) * W + x) * C + c] : ({{t}})0.0f;
         }
-        __kernel void slices_to_bhwc(__global const float* src, __global float* dst, int B, int H, int W, int C, int total) {
+        __kernel void slices_to_bhwc{{suffix}}(__global const {{t}}* src, __global float* dst, int B, int H, int W, int C, int total) {
           int i = get_global_id(0);
           if (i >= total) return;
           int c = i % C, r = i / C;
           int x = r % W; r /= W;
           int y = r % H;
           int b = r / H;
-          dst[i] = src[((((c >> 2) * H + y) * W + x) * B + b) * 4 + (c & 3)];
+          dst[i] = (float)src[((((c >> 2) * H + y) * W + x) * B + b) * 4 + (c & 3)];
         }
+
         """;
+
+    /// <summary>The context's precision.</summary>
+    public CalculationsPrecision Precision { get; }
+
+    /// <summary>Whether a value's device buffer holds half (the F16 precisions, except float-stored integer values).</summary>
+    private bool IsHalf(Value v) => GpuPrecision.StoresHalf(Precision) && !v.FloatStorage;
 
     private const int ConverterGroup = 64;
 
     private IoBinding NewBinding(Value v, int tensorIndex, bool input)
     {
-        _converterProgram ??= new ClProgram(_env.Context, ConverterSource);
+        _converterProgram ??= new ClProgram(_env.Context, ConverterSource(GpuPrecision.StoresHalf(Precision)));
         var s = v.Shape;
         int hostCount = checked(s.B * s.H * s.W * s.C);
         var flat = Own(new ClBuffer(_env.Context, (long)hostCount * sizeof(float)));
-        var k = new ClKernel(_converterProgram, input ? "bhwc_to_slices" : "slices_to_bhwc", _env.Device);
+        var k = new ClKernel(_converterProgram, (input ? "bhwc_to_slices" : "slices_to_bhwc") + (IsHalf(v) ? "_f16" : ""), _env.Device);
         int total = input ? checked(s.Slices * s.H * s.W * s.B * 4) : hostCount;
         k.ResetBindingCounter();
         k.SetMemoryAuto(input ? flat.Handle : _buffers[v].Handle);
@@ -86,10 +99,25 @@ public sealed unsafe class InferenceContext : IDisposable
     /// <summary>Host-order float copies of non-float32 partition inputs / outputs (bool, int32, float16).</summary>
     private float[] _hostScratch = [];
 
-    public InferenceContext(GpuEnvironment env, GraphFloat32 graph, IReadOnlyDictionary<int, Value> tensorToValue, int[] outputTensors)
+    public InferenceContext(GpuEnvironment env, GraphFloat32 graph, IReadOnlyDictionary<int, Value> tensorToValue, int[] outputTensors,
+        CalculationsPrecision precision = CalculationsPrecision.F32)
     {
         _env = env;
         _graph = graph;
+        if (!GpuPrecision.IsSupported(env.Device.Info, precision))
+            throw new GpuException($"Precision {precision} is not supported by the device (no cl_khr_fp16).");
+        Precision = precision;
+        // Integer values stay in float storage when every node touching them reads / writes them as integers.
+        foreach (var v in graph.Values)
+        {
+            bool aware = v.IntegerValues && v.ConstData == null;
+            if (aware && v.Producer != null)
+                aware = OperationSelector.WritesIntegers(v.Producer, v.Producer.Outputs.IndexOf(v));
+            foreach (var c in v.Consumers)
+                for (int i = 0; i < c.Inputs.Count && aware; i++)
+                    if (c.Inputs[i] == v && !OperationSelector.ReadsIntegers(c, i)) aware = false;
+            v.FloatStorage = aware;
+        }
         try
         {
             var outputSet = new HashSet<int>(outputTensors);
@@ -105,11 +133,12 @@ public sealed unsafe class InferenceContext : IDisposable
             {
                 if (v.Consumers.Count == 0 && v.Producer == null && !outputSet.Contains(v.TensorIndex)) continue;
                 var s = v.Shape;
-                long bytes = (long)s.Slices * s.H * s.W * s.B * 4 * sizeof(float);
+                long bytes = (long)s.Slices * s.H * s.W * s.B * 4 * (IsHalf(v) ? 2 : sizeof(float));
                 if (v.ConstData != null)
                 {
                     var dev = ToDevice(v.ConstData, s);
-                    _buffers[v] = Own(ClBuffer.Create<float>(env.Context, dev, readOnly: true));
+                    _buffers[v] = Own(IsHalf(v) ? ClBuffer.Create<Half>(env.Context, ToHalf(dev), readOnly: true)
+                        : ClBuffer.Create<float>(env.Context, dev, readOnly: true));
                 }
                 else if (v.Producer == null || outputSet.Contains(v.TensorIndex) || updates.Contains(v)) _buffers[v] = Own(new ClBuffer(env.Context, bytes));
                 else
@@ -133,7 +162,7 @@ public sealed unsafe class InferenceContext : IDisposable
             foreach (var u in graph.VariableUpdates) _outputs.Add(NewBinding(u, u.TensorIndex, input: false));
             foreach (var node in graph.Nodes)
             {
-                var op = OperationSelector.FromNode(node);
+                var op = OperationSelector.FromNode(node, precision);
                 if (!_programs.TryGetValue(op.Code, out var program))
                 {
                     program = new ClProgram(env.Context, op.Code);
@@ -175,7 +204,9 @@ public sealed unsafe class InferenceContext : IDisposable
                 case TensorArg t: kernel.SetMemoryAuto(_buffers[t.Value].Handle); break;
                 case ConstBufferArg c:
                 {
-                    var b = ClBuffer.Create<float>(_env.Context, c.Data, readOnly: true);
+                    var b = GpuPrecision.StoresHalf(Precision) && !c.Float32
+                        ? ClBuffer.Create<Half>(_env.Context, ToHalf(c.Data), readOnly: true)
+                        : ClBuffer.Create<float>(_env.Context, c.Data, readOnly: true);
                     _constBuffers.Add(b);
                     kernel.SetMemoryAuto(b.Handle);
                     break;
@@ -253,6 +284,33 @@ public sealed unsafe class InferenceContext : IDisposable
         if (owner != null) _env.Queue.WaitForCompletion();
     }
 
+    /// <summary>
+    /// Runs the graph on host arrays keyed by tensor index (BHWC float data of every partition input; the outputs are
+    /// written into the arrays of their indices). Port of the test executor's ExecuteGPUOperation (cl/cl_test.h), for
+    /// operation tests that need no TfLite graph.
+    /// </summary>
+    public void Run(IReadOnlyDictionary<int, float[]> tensors)
+    {
+        foreach (var b in _inputs)
+        {
+            b.Converter.SetMemory(0, b.Flat.Handle);
+            b.Flat.Write<float>(_env.Queue, tensors[b.TensorIndex]);
+            Convert(b);
+        }
+        foreach (var (op, kernel) in _ops)
+        {
+            var g = op.Grid;
+            var wg = op.WorkGroup;
+            _env.Queue.Dispatch(kernel, ((g.X + wg.X - 1) / wg.X, (g.Y + wg.Y - 1) / wg.Y, (g.Z + wg.Z - 1) / wg.Z), wg);
+        }
+        foreach (var b in _outputs)
+        {
+            b.Converter.SetMemory(1, b.Flat.Handle);
+            Convert(b);
+            b.Flat.Read<float>(_env.Queue, tensors[b.TensorIndex]);
+        }
+    }
+
     private Span<float> Scratch(long n)
     {
         if (_hostScratch.Length < n) _hostScratch = new float[n];
@@ -307,6 +365,14 @@ public sealed unsafe class InferenceContext : IDisposable
 
     private static int AffineQuantize(float x, TfLiteTensor t, int min, int max) =>
         Math.Clamp((int)LiteRT.Runtime.Kernels.Internal.QuantizationUtil.TfLiteRound(x / t.Params.Scale) + t.Params.ZeroPoint, min, max);
+
+    /// <summary>Host float -> half, rounded to nearest even (upstream's <c>half(float)</c>, fp16_ieee_from_fp32_value).</summary>
+    public static Half[] ToHalf(ReadOnlySpan<float> src)
+    {
+        var r = new Half[src.Length];
+        for (int i = 0; i < src.Length; i++) r[i] = (Half)src[i];
+        return r;
+    }
 
     /// <summary>BHWC (host) -> slices (device): element (b, y, x, c) goes to float ((s*H + y)*W + x)*B + b)*4 + c%4.</summary>
     public static float[] ToDevice(ReadOnlySpan<float> src, BHWC s)

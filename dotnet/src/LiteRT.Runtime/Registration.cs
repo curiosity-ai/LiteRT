@@ -23,5 +23,10 @@ public sealed class TfLiteRegistration
     public TfLiteRegistration Clone() => (TfLiteRegistration)MemberwiseClone();
 
     /// <summary>Port of <c>GetTFLiteOpName</c>.</summary>
-    public string OpName => BuiltinCode == BuiltinOperator.Custom ? CustomName ?? "UnknownCustomOp" : BuiltinCode.ToString();
+    public string OpName => BuiltinCode switch
+    {
+        BuiltinOperator.Custom => CustomName ?? "UnknownCustomOp",
+        BuiltinOperator.Delegate when CustomName != null => CustomName,
+        _ => BuiltinOperatorNames.Name(BuiltinCode),
+    };
 }

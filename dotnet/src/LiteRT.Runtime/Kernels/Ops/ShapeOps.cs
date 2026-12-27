@@ -460,11 +460,29 @@ public static unsafe class CastKernel
                     Write(output, i, new Val(0, PackedInt.Get(input.Data, input.Type, i), 0, 1));
                 return TfLiteStatus.Ok;
             }
+            if (input.Type == TfLiteType.Float32 && output.Type == TfLiteType.Float16 && XnnF32ToF16NoF16C(c, input))
+            {
+                XnnHalfUnary.NarrowNoF16C((float*)input.Data, (ushort*)output.Data, count);
+                return TfLiteStatus.Ok;
+            }
             for (long i = 0; i < count; i++)
                 Write(output, i, Read(input, i));
             return TfLiteStatus.Ok;
         },
     };
+
+    /// <summary>
+    /// Port note: upstream's default CPU path delegates a CAST of a dynamic float32 tensor to float16 to XNNPACK
+    /// (xnn_unary_convert, tflite/delegates/xnnpack/xnnpack_delegate.cc VisitUnaryNode). Its x86 kernels without F16C
+    /// (src/f32-f16-vcvt/{avx,sse41,sse2}.c.in: integer and scaled-float tricks) give every NaN the half 0x7E00 with
+    /// the input's sign; the F16C / AVX-512 kernels (vcvtps2ph) keep the top payload bits like <c>(Half)x</c>, and all
+    /// other values round alike on every tier (checked per tier against XNNPACK on every float32 input). .NET exposes
+    /// F16C only together with AVX2, so the port keys the canonical NaN on x86 without AVX2 (an AVX CPU with F16C but
+    /// no AVX2, e.g. Ivy Bridge, would run XNNPACK's f16c kernel there).
+    /// </summary>
+    private static bool XnnF32ToF16NoF16C(TfLiteContext c, TfLiteTensor input) =>
+        XnnHalfUnary.Fp32Fallback && !c.CpuBackendContext.ExactRequantization && !IsConstantTensor(input) && input.Dims.Length <= 6;
+
 
     /// <summary>A value carried with enough precision for any source type.</summary>
     private readonly struct Val(double d, long l, ulong u, int kind)

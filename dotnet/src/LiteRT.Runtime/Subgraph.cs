@@ -493,8 +493,39 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         return TfLiteStatus.Ok;
     }
 
+    /// <summary>Default mode with XNNPACK's FORCE_FP16 flag: the f16 plan of the delegate's nodes (built before the
+    /// first Prepare).</summary>
+    private XnnFp16Plan? _fp16Plan;
+
+    internal XnnFp16Plan? Fp16Plan => _fp16Plan;
+
+    /// <summary>The partitions the XNNPACK delegate would form from <paramref name="nodes"/> (FORCE_FP16 plan).</summary>
+    internal TfLiteStatus PartitionForFp16(IReadOnlyList<int> nodes, List<NodeSubset> subsets) => PartitionGraph(nodes, subsets);
+
+    internal void ReplaceRegistrationForFp16(int nodeIndex, TfLiteRegistration registration) =>
+        _nodes[nodeIndex] = (_nodes[nodeIndex].node, registration);
+
+    /// <summary>The model's "reduced_precision_support" metadata allows FP16 inference and accumulation (see
+    /// <see cref="ReducedPrecision"/>).</summary>
+    internal bool ReducedPrecisionFp16;
+
+    /// <summary>Whether the XNNPACK delegate runs this subgraph's float32 nodes in f16 (Subgraph::Create's enable_fp16):
+    /// FORCE_FP16, or (xnn_is_f16_native_supported: Arm64 with FEAT_FP16) the model's reduced-precision metadata.</summary>
+    internal bool XnnFp16Enabled =>
+        (_context.CpuBackendContext.XnnPackFlags & XnnPackFlags.ForceFp16) != 0 ||
+        ReducedPrecisionFp16 && Kernels.Internal.Optimized.XnnF16Native.DefaultTier == Kernels.Internal.Optimized.XnnF16Tier.Arm64Fp16;
+
     private TfLiteStatus PrepareOpsAndTensors()
     {
+        if (_fp16Plan == null && XnnFp16Enabled && !_context.CpuBackendContext.ExactRequantization)
+        {
+            try { _fp16Plan = XnnFp16Plan.Build(this); }
+            catch (TfLiteException e)
+            {
+                ReportError(e.Message);
+                return TfLiteStatus.Error;
+            }
+        }
         int lastPrepared = 0; // upstream initialises last_exec_plan_index_prepared to 0
         var s = PrepareOpsStartingAt(_nextExecutionPlanIndexToPrepare, _executionPlan, ref lastPrepared);
         if (s != TfLiteStatus.Ok) return s;
@@ -515,6 +546,7 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         }
         _nextExecutionPlanIndexToPlanAllocation = lastPrepared + 1;
         FuseInt8Luts();
+        FuseXnnClamps();
         return TfLiteStatus.Ok;
     }
 
@@ -581,6 +613,87 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         }
     }
 
+    /// <summary>Clamp nodes merged into the bounds of the node that produces their input (default mode): node index ->
+    /// (input tensor, absorbing node). They copy their input when that node applied the bounds.</summary>
+    private readonly Dictionary<int, (int Input, int Absorber)> _xnnClampCopies = [];
+
+    /// <summary>Number of clamp nodes currently merged into their producer (tests).</summary>
+    internal int XnnFusedClampCount => _xnnClampCopies.Count;
+
+    /// <summary>
+    /// Port of XNNPACK's <c>optimize_common_subgraphs_merge_clamps</c> (src/subgraph.c), which the delegate's subgraph
+    /// gets on upstream's default CPU path: a float clamp node (RELU, RELU6, RELU_N1_TO_1, a 1x1 pool, MAXIMUM / MINIMUM
+    /// with a static scalar; <see cref="Kernels.Ops.XnnClamps.IsClampNode"/>) whose input has no other reader (nor is a
+    /// graph output) and is produced by a node with output bounds (<c>has_clamp</c>: CONV_2D, DEPTHWISE_CONV_2D,
+    /// FULLY_CONNECTED, TRANSPOSE_CONV, AVERAGE_POOL_2D, MAX_POOL_2D) is folded into those bounds and elided; chains of
+    /// clamps fold into the same producer. The producers' epilogues clamp in their own operand order (the pools and
+    /// the sse GEMMs: maxps(acc, min), so a -0 against a zero bound becomes +0 and a NaN the bound; the clamp node:
+    /// vmaxps(min, x)), so zero signs and NaNs can change.
+    /// Port note: the producer applies the merged bounds when it runs XNNPACK's operator
+    /// (<see cref="Kernels.KernelUtil.XnnActivationRange"/>); the elided node then copies its input (the producer's
+    /// output, already clamped), otherwise it runs. A clamp merged into a clamp (XNNPACK merges those too) gives the same
+    /// bits as both, so clamp producers are left alone. Not applied in exact mode or when all tensors are preserved.
+    /// </summary>
+    private void FuseXnnClamps()
+    {
+        foreach (int ni in _executionPlan) _nodes[ni].node.XnnFusedClamp = false;
+        _xnnClampCopies.Clear();
+        if (PreserveAllTensors || _context.CpuBackendContext.ExactRequantization) return;
+        int prepared = Math.Min(_nextExecutionPlanIndexToPrepare, _executionPlan.Count);
+        Dictionary<int, int>? producer = null, readers = null, absorber = null;
+        for (int pi = 0; pi < prepared; pi++)
+        {
+            int ni = _executionPlan[pi];
+            var (node, reg) = _nodes[ni];
+            if (!Kernels.Ops.XnnClamps.IsClampNode(_context, node, reg, out int input, out float lo, out float hi)) continue;
+            if (producer == null)
+            {
+                producer = [];
+                readers = [];
+                absorber = [];
+                foreach (int n2 in _executionPlan)
+                {
+                    var nd = _nodes[n2].node;
+                    foreach (int t in nd.Outputs) producer[t] = n2;
+                    foreach (int t in nd.Inputs) if (t >= 0) readers[t] = readers.GetValueOrDefault(t) + 1;
+                }
+                foreach (int t in _outputs) readers[t] = readers.GetValueOrDefault(t) + 1000;
+            }
+            if (readers!.GetValueOrDefault(input) != 1 || _tensors[input].IsVariable || !producer.TryGetValue(input, out int pn)) continue;
+            int target = absorber!.TryGetValue(pn, out int a) ? a : pn;
+            var (pnode, preg) = _nodes[target];
+            if (pnode.Delegate != null || pnode.Outputs.Length < 1 || _tensors[pnode.Outputs[0]].Type != TfLiteType.Float32) continue;
+            TfLiteFusedActivation? act = pnode.BuiltinData switch
+            {
+                TfLiteConvParams p when preg.BuiltinCode == BuiltinOperator.Conv2D => p.Activation,
+                TfLiteDepthwiseConvParams p when preg.BuiltinCode == BuiltinOperator.DepthwiseConv2D => p.Activation,
+                TfLiteFullyConnectedParams p when preg.BuiltinCode == BuiltinOperator.FullyConnected => p.Activation,
+                TfLiteTransposeConvParams p when preg.BuiltinCode == BuiltinOperator.TransposeConv => p.Activation,
+                TfLitePoolParams p when preg.BuiltinCode is BuiltinOperator.AveragePool2D or BuiltinOperator.MaxPool2D => p.Activation,
+                _ => null,
+            };
+            if (act == null) continue;
+            // The delegate takes a float FULLY_CONNECTED with runtime weights or bias only with DYNAMIC_FULLY_CONNECTED.
+            if (preg.BuiltinCode == BuiltinOperator.FullyConnected && pnode.Inputs.Length >= 2 && pnode.Inputs[1] >= 0
+                && _tensors[pnode.Inputs[1]].Type == TfLiteType.Float32
+                && !Kernels.Ops.FullyConnectedKernel.XnnTakesFloat(_tensors[pnode.Inputs[1]],
+                    pnode.Inputs.Length > 2 && pnode.Inputs[2] >= 0 ? _tensors[pnode.Inputs[2]] : null, _context.CpuBackendContext.XnnPackFlags)) continue;
+            // The delegate takes convolutions only with static (or quasi-static) filters.
+            if (preg.BuiltinCode is BuiltinOperator.Conv2D or BuiltinOperator.DepthwiseConv2D or BuiltinOperator.TransposeConv
+                && (pnode.Inputs.Length < 2 || pnode.Inputs[1] < 0
+                    || !(Kernels.KernelUtil.IsConstantTensor(_tensors[pnode.Inputs[1]]) || _tensors[pnode.Inputs[1]].QuasiStatic))) continue;
+            float min, max;
+            if (pnode.XnnFusedClamp) { min = pnode.XnnFusedMin; max = pnode.XnnFusedMax; }
+            else Kernels.KernelUtil.CalculateActivationRange(act.Value, true, out min, out max);
+            Kernels.Ops.XnnClamps.Merge(ref min, ref max, lo, hi);
+            pnode.XnnFusedClamp = true;
+            pnode.XnnFusedMin = min;
+            pnode.XnnFusedMax = max;
+            absorber[ni] = target;
+            _xnnClampCopies[ni] = (input, target);
+        }
+    }
+
     /// <summary>The MUL kernel run on all 256 x values against act[x] (input <paramref name="actSide"/>).</summary>
     private static byte[] BuildMulLut(Kernels.Ops.QuantArithParams q, byte[] act, int actSide)
     {
@@ -627,6 +740,7 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
             return TfLiteStatus.Error;
         }
         _cancelled = false;
+        _fp16Plan?.BeginInvoke();
         try
         {
             for (int planIndex = 0; planIndex < _executionPlan.Count; planIndex++)
@@ -676,7 +790,20 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                         Kernels.Ops.QuantActivations.ApplyLut(fused.Lut, _tensors[fused.Input], _tensors[node.Outputs[0]], _context.CpuBackendContext);
                         s = TfLiteStatus.Ok;
                     }
-                    else s = OpInvoke(reg, node);
+                    else if (_xnnClampCopies.Count > 0 && _xnnClampCopies.TryGetValue(nodeIndex, out var merged)
+                             && _nodes[merged.Absorber].node.XnnFusedApplied)
+                    {
+                        // A clamp merged into its producer's bounds (FuseXnnClamps), which the producer applied.
+                        var src = _tensors[merged.Input];
+                        var dst = _tensors[node.Outputs[0]];
+                        if (src.Data != dst.Data) System.Buffer.MemoryCopy(src.Data, dst.Data, dst.Bytes, Math.Min(src.Bytes, dst.Bytes));
+                        s = TfLiteStatus.Ok;
+                    }
+                    else
+                    {
+                        node.XnnFusedApplied = false;
+                        s = OpInvoke(reg, node);
+                    }
                 }
                 catch (TfLiteException e)
                 {
@@ -908,8 +1035,14 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     public IReadOnlyList<TfLiteDelegate> DelegatesApplied => _delegatesApplied;
     public bool HasDelegates => _delegatesApplied.Count > 0;
 
-    /// <summary>Upstream <c>DisableDelegateClustering</c> / <c>DisableDelegateNodeFusion</c> (InterpreterOptions).</summary>
-    public bool DisableDelegateClustering { get; set; }
+    /// <summary>Upstream <c>DisableDelegateClustering</c> / <c>DisableDelegateNodeFusion</c> (InterpreterOptions). Port note:
+    /// settable on the subgraph too; clustering is disabled when either the subgraph or its options disable it.</summary>
+    public bool DisableDelegateClustering
+    {
+        get => _disableDelegateClustering || (_options?.DisableDelegateClustering ?? false);
+        set => _disableDelegateClustering = value;
+    }
+    private bool _disableDelegateClustering;
     public bool DisableDelegateNodeFusion { get; set; }
 
     /// <summary>Port of <c>IsFullyDelegated</c>.</summary>
@@ -1246,6 +1379,7 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
             t.FreeData();
         }
         _memoryPlanner?.Dispose();
+        _fp16Plan?.Dispose();
     }
 }
 

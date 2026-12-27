@@ -15,6 +15,37 @@ public class CompiledModelTests
     [InlineData("concat")]
     public void RunMatchesUpstream(string name) => RunAndCompare(name, null);
 
+    /// <summary>Model::GetInputTensorType / GetOutputTensorType (from the flatbuffer) agree with the compiled model's
+    /// types and, for these static models, with its interpreter's layouts, by index and by name.</summary>
+    [Theory]
+    [InlineData("e2e_cnn")]
+    [InlineData("e2e_attention")]
+    [InlineData("concat")]
+    public void ModelTensorTypesMatchCompiledModel(string name)
+    {
+        using var model = Model.CreateFromFile(Golden(name + ".tflite"));
+        using var compiled = CompiledModel.Create(Environment.Create(), model, HardwareAccelerator.Cpu);
+        var sig = model.GetSignature(0);
+        for (int i = 0; i < sig.InputNames.Count; i++)
+        {
+            var expected = compiled.GetInputTensorType(0, i);
+            Assert.Equal(expected.ElementType, model.GetInputTensorType(0, i).ElementType);
+            Assert.Equal(expected.Layout.Dimensions, model.GetInputTensorType(0, i).Layout.Dimensions);
+            Assert.Equal(expected.Layout.Dimensions, model.GetInputTensorType(0, sig.InputNames[i]).Layout.Dimensions);
+            Assert.Equal(expected.Layout, compiled.GetInputTensorLayout(0, i));
+        }
+        for (int i = 0; i < sig.OutputNames.Count; i++)
+        {
+            var expected = compiled.GetOutputTensorType(0, i);
+            Assert.Equal(expected.ElementType, model.GetOutputTensorType(0, i).ElementType);
+            Assert.Equal(expected.Layout.Dimensions, model.GetOutputTensorType(0, i).Layout.Dimensions);
+            Assert.Equal(expected.Layout.Dimensions, model.GetOutputTensorType(0, sig.OutputNames[i]).Layout.Dimensions);
+            Assert.Equal(expected.Layout, compiled.GetOutputTensorLayouts(0)[i]);
+        }
+        Assert.Throws<LiteRtException>(() => model.GetInputTensorType(0, sig.InputNames.Count));
+        Assert.Throws<LiteRtException>(() => model.GetOutputTensorType(0, "no such output"));
+    }
+
     /// <summary>The GPU accelerator (OpenCL; pocl's CPU device in containers) through the CompiledModel API.</summary>
     [Theory]
     [InlineData("e2e_cnn")]
@@ -144,8 +175,10 @@ public class CompiledModelTests
         using var env = Environment.Create();
         using var model = Model.CreateFromFile(Golden("add.tflite"));
         using var compiled = CompiledModel.Create(env, model);
-        compiled.ResizeInputTensor(0, [1, 3, 4, 5]);
-        compiled.ResizeInputTensor(1, [1, 3, 4, 5]);
+        // add.tflite has static shapes: only the non-strict resize accepts new ones.
+        Assert.Throws<LiteRtException>(() => compiled.ResizeInputTensor(0, [1, 3, 4, 5]));
+        compiled.ResizeInputTensorNonStrict(0, [1, 3, 4, 5]);
+        compiled.ResizeInputTensorNonStrict(1, [1, 3, 4, 5]);
         var inputs = compiled.CreateInputBuffers();
         var outputs = compiled.CreateOutputBuffers();
         Assert.Equal([1, 3, 4, 5], outputs[0].TensorType.Layout.Dimensions);
@@ -156,6 +189,110 @@ public class CompiledModelTests
         compiled.Run(inputs, outputs);
         var r = outputs[0].ToArray<float>();
         for (int i = 0; i < 60; i++) Assert.Equal(i + 0.5f, r[i]);
+    }
+
+    [Fact]
+    public void WarmRunDoesNotAllocate()
+    {
+        // The decode loop of an LLM calls Run once per token: positional and name-keyed Run must not allocate.
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("add.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        var inputs = compiled.CreateInputBuffers();
+        var outputs = compiled.CreateOutputBuffers();
+        var sig = model.GetSignature(0);
+        var inMap = new Dictionary<string, TensorBuffer>();
+        var outMap = new Dictionary<string, TensorBuffer>();
+        for (int i = 0; i < inputs.Length; i++) inMap[sig.InputNames[i]] = inputs[i];
+        for (int i = 0; i < outputs.Length; i++) outMap[sig.OutputNames[i]] = outputs[i];
+        for (int i = 0; i < 20; i++)
+        {
+            compiled.Run(inputs, outputs);
+            compiled.Run(sig.Key, inMap, outMap);
+        }
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++) compiled.Run(inputs, outputs);
+        long positional = GC.GetAllocatedBytesForCurrentThread() - before;
+        before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 100; i++) compiled.Run(sig.Key, inMap, outMap);
+        long named = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal((0L, 0L), (positional, named));
+    }
+
+    /// <summary>TensorBuffer::Duplicate / Get / Clear: duplicated handles share the memory, tensor type and event of
+    /// the underlying buffer, which outlives every handle but the last.</summary>
+    [Fact]
+    public void DuplicatedTensorBuffersShareTheUnderlyingBuffer()
+    {
+        var type = new RankedTensorType(ElementType.Float32, new Layout([2, 3]));
+        var original = TensorBuffer.CreateManaged(type);
+        original.Write<float>([1, 2, 3, 4, 5, 6]);
+        var dup = original.Duplicate();
+        Assert.Same(original.Get(), dup.Get());
+        Assert.Equal(original.Size, dup.Size);
+        Assert.Equal(TensorBufferType.HostMemory, dup.BufferType);
+        dup.AsSpan<float>()[0] = 42;
+        Assert.Equal(42f, original.AsSpan<float>()[0]);
+        using var other = TensorBuffer.CreateManaged(type);
+        Assert.NotSame(original.Get(), other.Get());
+        // The event belongs to the underlying buffer.
+        using var env = Environment.Create();
+        original.SetEvent(Event.CreateManaged(env, Event.EventType.Custom));
+        Assert.True(dup.HasEvent);
+        dup.ClearEvent();
+        Assert.False(original.HasEvent);
+        // Disposing one handle keeps the buffer alive for the other.
+        original.Dispose();
+        Assert.Equal([42f, 2, 3, 4, 5, 6], dup.ToArray<float>());
+        var dup2 = dup.Duplicate();
+        dup.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => dup.Duplicate());
+        dup2.Clear();
+        Assert.All(dup2.ToArray<float>(), v => Assert.Equal(0f, v));
+        dup2.Dispose();
+    }
+
+    /// <summary>CompiledModel::GetSignatureKeys / GetSignatureInputNames / GetInputBufferRequirements(signature key,
+    /// input name).</summary>
+    [Fact]
+    public void SignatureQueriesByKey()
+    {
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Golden("e2e_cnn.tflite"));
+        using var compiled = CompiledModel.Create(env, model);
+        var keys = compiled.GetSignatureKeys();
+        Assert.Equal(model.Signatures.Select(s => s.Key), keys);
+        var sig = model.GetSignature(0);
+        Assert.Equal(sig.InputNames, compiled.GetSignatureInputNames(keys[0]));
+        Assert.Equal(sig.OutputNames, compiled.GetSignatureOutputNames(keys[0]));
+        var req = compiled.GetInputBufferRequirements(keys[0], sig.InputNames[0]);
+        Assert.Equal([TensorBufferType.HostMemory], req.SupportedTypes);
+        Assert.Equal(compiled.GetInputTensorType(keys[0], sig.InputNames[0]).Bytes, req.BufferSize);
+        Assert.Throws<LiteRtException>(() => compiled.GetSignatureInputNames("no_such_signature"));
+        Assert.Throws<LiteRtException>(() => compiled.GetInputBufferRequirements(keys[0], "no_such_input"));
+    }
+
+    /// <summary>FlatBufferModel::VerifyAndBuildFromBuffer on caller-owned memory reads the model in place.</summary>
+    [Fact]
+    public unsafe void FlatBufferModelFromCallerOwnedBuffer()
+    {
+        byte[] bytes = File.ReadAllBytes(Golden("e2e_cnn.tflite"));
+        fixed (byte* p = bytes)
+        {
+            using var m = LiteRT.Runtime.FlatBufferModel.VerifyAndBuildFromBuffer(p, bytes.Length);
+            Assert.True(m.BasePointer == p);
+            Assert.True(m.HasTfliteIdentifier);
+            Assert.Equal(bytes.Length, m.Length);
+            byte[] corrupt = (byte[])bytes.Clone();
+            corrupt.AsSpan(4, 4).Clear();
+            bool rejected = false;
+            fixed (byte* q = corrupt)
+            {
+                try { LiteRT.Runtime.FlatBufferModel.VerifyAndBuildFromBuffer(q, corrupt.Length).Dispose(); }
+                catch (InvalidDataException) { rejected = true; }
+            }
+            Assert.True(rejected);
+        }
     }
 
     [Fact]
@@ -251,8 +388,8 @@ public class CompiledModelTests
         using var compiled = CompiledModel.Create(env, model);
         foreach (var shape in new[] { new[] { 1, 2, 2, 2 }, [2, 3, 4, 5], [1, 1, 1, 3] })
         {
-            compiled.ResizeInputTensor(0, shape);
-            compiled.ResizeInputTensor(1, shape);
+            compiled.ResizeInputTensorNonStrict(0, shape);
+            compiled.ResizeInputTensorNonStrict(1, shape);
             var inputs = compiled.CreateInputBuffers();
             var outputs = compiled.CreateOutputBuffers();
             int n = shape.Aggregate(1, (a, b) => a * b);

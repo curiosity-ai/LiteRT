@@ -99,7 +99,7 @@ public static unsafe class Elementwise
     private static void UnaryRange<T, TOp>(T* i, T* o, int n) where T : unmanaged where TOp : IUnaryOp<T>
     {
         int k = 0;
-        if (TOp.HasVector512 && System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated)
+        if (TOp.HasVector512 && Simd512.IsSupported)
         {
             int vl = System.Runtime.Intrinsics.Vector512<T>.Count;
             for (; k <= n - vl; k += vl)

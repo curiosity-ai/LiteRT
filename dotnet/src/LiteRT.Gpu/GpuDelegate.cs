@@ -2,6 +2,7 @@
 // with an InferenceContext per partition) and delegate_options.h (TfLiteGpuDelegateOptionsV2, subset).
 using LiteRT.Gpu.Cl;
 using LiteRT.Gpu.Common;
+using LiteRT.Gpu.Tasks;
 using LiteRT.Runtime;
 
 namespace LiteRT.Gpu;
@@ -24,6 +25,37 @@ public sealed class GpuDelegateOptions
     /// QUANTIZE_AND_DEQUANTIZE after every op whose output is quantized.
     /// </summary>
     public bool EnableQuantizedInference { get; set; } = true;
+
+    /// <summary>
+    /// Upstream <c>is_precision_loss_allowed</c>: -1 (default) uses the inference priorities; 0 means MAX_PRECISION
+    /// first (F32), anything else MIN_LATENCY first (F16 where the device supports it).
+    /// </summary>
+    public int IsPrecisionLossAllowed { get; set; } = -1;
+
+    /// <summary>Upstream <c>inference_priority1..3</c> (defaults MAX_PRECISION, AUTO, AUTO as TfLiteGpuDelegateOptionsV2Default).</summary>
+    public GpuInferencePriority InferencePriority1 { get; set; } = GpuInferencePriority.MaxPrecision;
+    public GpuInferencePriority InferencePriority2 { get; set; } = GpuInferencePriority.Auto;
+    public GpuInferencePriority InferencePriority3 { get; set; } = GpuInferencePriority.Auto;
+
+    /// <summary>
+    /// Port extension: only OpenCL devices this accepts are used (e.g. one with cl_khr_fp16 when several OpenCL
+    /// platforms are installed). Upstream takes the first GPU.
+    /// </summary>
+    public Func<GpuInfo, bool>? DeviceFilter { get; set; }
+
+    /// <summary>
+    /// The calculation precision these options select on a device (delegate.cc's InferenceOptions from
+    /// is_precision_loss_allowed / the priorities, then cl/api.cc ResolveAutoPriority and GetPrecision).
+    /// </summary>
+    public CalculationsPrecision PrecisionFor(GpuInfo device)
+    {
+        GpuInferencePriority p1, p2 = GpuInferencePriority.Auto, p3 = GpuInferencePriority.Auto;
+        if (IsPrecisionLossAllowed == -1) (p1, p2, p3) = (InferencePriority1, InferencePriority2, InferencePriority3);
+        else p1 = IsPrecisionLossAllowed == 0 ? GpuInferencePriority.MaxPrecision : GpuInferencePriority.MinLatency;
+        if (!GpuPrecision.IsValid(p1, p2, p3)) throw new GpuDelegateException("Invalid inference priorities.");
+        (p1, p2, p3) = GpuPrecision.ResolveAutoPriority(p1, p2, p3);
+        return GpuPrecision.Select(device, p1, p2, p3);
+    }
 }
 
 /// <summary>Port of the GPU delegate (OpenCL backend).</summary>
@@ -47,7 +79,10 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
         _sharedEnv = true;
     }
 
-    public GpuEnvironment Environment => _env ??= GpuEnvironment.Create(_options.AllowNonGpuDevices);
+    public GpuEnvironment Environment => _env ??= GpuEnvironment.Create(_options.AllowNonGpuDevices, accept: _options.DeviceFilter);
+
+    /// <summary>The calculation precision of the delegate's kernels (cl/api.cc GetPrecision for its device).</summary>
+    public CalculationsPrecision Precision => _options.PrecisionFor(Environment.Device.Info);
 
     // ---- buffer handles (TfLite buffer-handle API over OpenCL buffers) ----
 
@@ -129,9 +164,9 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
         if (chosen.Count == 0) return TfLiteStatus.Ok;
         try
         {
-            _ = Environment;
+            _ = Precision;
         }
-        catch (GpuException e)
+        catch (Exception e) when (e is GpuException or GpuDelegateException)
         {
             context.ReportError($"GPU delegate: {e.Message}");
             return TfLiteStatus.DelegateError;
@@ -181,7 +216,7 @@ public sealed class GpuDelegate : TfLiteDelegate, IDisposable
             try
             {
                 var graph = ModelBuilder.BuildModel(c, p, d._options.EnableQuantizedInference, out var map);
-                _context = new InferenceContext(d.Environment, graph, map, p.OutputTensors);
+                _context = new InferenceContext(d.Environment, graph, map, p.OutputTensors, d.Precision);
             }
             catch (Exception e) when (e is GpuException or GpuDelegateException)
             {

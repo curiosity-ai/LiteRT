@@ -212,9 +212,9 @@ public sealed class GpuEnvironment : IDisposable
     }
 
     /// <summary>Creates the default environment; see <see cref="ClDevice.CreateDefault"/> for <paramref name="allowNonGpu"/>.</summary>
-    public static GpuEnvironment Create(bool allowNonGpu = false, bool profiling = false)
+    public static GpuEnvironment Create(bool allowNonGpu = false, bool profiling = false, Func<GpuInfo, bool>? accept = null)
     {
-        var device = ClDevice.CreateDefault(allowNonGpu);
+        var device = ClDevice.CreateDefault(allowNonGpu, accept);
         var context = new ClContext(device);
         try
         {
@@ -231,10 +231,10 @@ public sealed class GpuEnvironment : IDisposable
     public static bool IsOpenClAvailable => OpenCL.IsAvailable;
 
     /// <summary>Tries to create an environment; null when OpenCL or a suitable device is missing.</summary>
-    public static GpuEnvironment? TryCreate(bool allowNonGpu = false)
+    public static GpuEnvironment? TryCreate(bool allowNonGpu = false, Func<GpuInfo, bool>? accept = null)
     {
         if (!OpenCL.IsAvailable) return null;
-        try { return Create(allowNonGpu); }
+        try { return Create(allowNonGpu, accept: accept); }
         catch (GpuException) { return null; }
     }
 

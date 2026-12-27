@@ -1,12 +1,54 @@
-// Port of litert/cc/litert_environment.h.
+// Port of litert/cc/litert_environment.h and the options of litert/core/environment{,_options}.cc.
 namespace LiteRT;
 
 /// <summary>Port of <c>litert::Environment</c>: process-level runtime state shared by compiled models.</summary>
 public sealed class Environment : IDisposable
 {
+    // LiteRtEnvironmentOptionsT: one value per tag, the first one set (SetOption without overwrite).
+    private readonly List<EnvironmentOptions.Option> _options = [];
+
     private Environment() { }
 
     public static Environment Create() => new();
+
+    /// <summary>Port of <c>Environment::Create(const EnvironmentOptions&amp;)</c>. Port note: the options are kept for
+    /// <see cref="GetOptions"/> and read by the runtime where the port implements them (the magic number options, read
+    /// by <see cref="CompiledModel.Create(Environment, Model, Options?)"/>); the NPU, dispatch, compiler cache and
+    /// non-OpenCL GPU options have no effect.</summary>
+    public static Environment Create(EnvironmentOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var env = new Environment();
+        foreach (var option in options.GetOptions())
+        {
+            if (option.Tag == EnvironmentOptions.Tag.RuntimeAbiVersion)
+                throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "kLiteRtEnvOptionTagRuntimeAbiVersion cannot be set by caller.");
+            ArgumentNullException.ThrowIfNull(option.Value);
+            if (!env.FindOption(option.Tag, out _)) env._options.Add(option);
+        }
+        return env;
+    }
+
+    /// <summary>Port of <c>Environment::Create(Span&lt;const Option&gt;)</c>.</summary>
+    public static Environment Create(IEnumerable<EnvironmentOptions.Option> options) => Create(new EnvironmentOptions(options));
+
+    /// <summary>Port of <c>Environment::GetOptions</c>.</summary>
+    public EnvironmentOptions GetOptions() => new(_options);
+
+    /// <summary>Port of <c>LiteRtEnvironmentT::GetOption</c> (<c>FindOption</c>).</summary>
+    internal bool FindOption(EnvironmentOptions.Tag tag, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? value)
+    {
+        foreach (var option in _options)
+        {
+            if (option.Tag == tag)
+            {
+                value = option.Value;
+                return true;
+            }
+        }
+        value = null;
+        return false;
+    }
 
     private HardwareAccelerator? _supported;
 

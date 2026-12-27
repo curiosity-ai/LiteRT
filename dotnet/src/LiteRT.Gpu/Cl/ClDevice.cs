@@ -54,9 +54,10 @@ public sealed unsafe class ClDevice
     /// Port of <c>CreateDefaultGPUDevice</c>: the first GPU of the platforms (upstream also ranks by a
     /// performance indicator on some vendors).
     /// Port note: with <paramref name="allowNonGpu"/> other OpenCL devices (e.g. pocl's CPU device) are accepted
-    /// when no GPU exists, so the kernels can be validated on machines without a GPU.
+    /// when no GPU exists, so the kernels can be validated on machines without a GPU. <paramref name="accept"/> (port
+    /// extension) skips devices it rejects, e.g. to pick a device with cl_khr_fp16 among several OpenCL platforms.
     /// </summary>
-    public static ClDevice CreateDefault(bool allowNonGpu = false)
+    public static ClDevice CreateDefault(bool allowNonGpu = false, Func<GpuInfo, bool>? accept = null)
     {
         uint n;
         ClErrors.Check(OpenCL.GetPlatformIDs(0, null, &n), "clGetPlatformIDs");
@@ -71,8 +72,13 @@ public sealed unsafe class ClDevice
                 var devices = new nint[nd];
                 fixed (nint* d = devices)
                     if (OpenCL.GetDeviceIDs(platform, type, nd, d, null) != 0) continue;
-                return new ClDevice(devices[0], platform);
+                foreach (var id in devices)
+                {
+                    var device = new ClDevice(id, platform);
+                    if (accept == null || accept(device.Info)) return device;
+                }
             }
-        throw new GpuException(allowNonGpu ? "No OpenCL device found." : "No GPU OpenCL device found.");
+        throw new GpuException(accept != null ? "No accepted OpenCL device found."
+            : allowNonGpu ? "No OpenCL device found." : "No GPU OpenCL device found.");
     }
 }

@@ -56,6 +56,13 @@ public static unsafe class PackedDispatch
         return r;
     }
 
+    /// <summary>
+    /// True while a kernel wrapped by <see cref="WrapPackedFilter"/> runs with an unpacked int4 / int2 filter. The XNNPACK
+    /// delegate rejects int8 CONV_2D / DEPTHWISE_CONV_2D with such filters (mixed input / filter types), so upstream's
+    /// default path runs them with the builtin kernels: the default mode keeps their arithmetic too.
+    /// </summary>
+    [ThreadStatic] internal static bool UnpackedFilter;
+
     private static TfLiteStatus WithUnpackedFilter(TfLiteContext c, TfLiteNode n, int inputIndex, KernelInvokeFn? fn)
     {
         if (fn == null) return TfLiteStatus.Ok;
@@ -83,12 +90,15 @@ public static unsafe class PackedDispatch
         t.Type = TfLiteType.Int8;
         t.Data = (byte*)copy.Data;
         t.Bytes = count;
+        bool outer = UnpackedFilter;
+        UnpackedFilter = true;
         try
         {
             return fn(c, n);
         }
         finally
         {
+            UnpackedFilter = outer;
             t.Type = type;
             t.Data = data;
             t.Bytes = bytes;

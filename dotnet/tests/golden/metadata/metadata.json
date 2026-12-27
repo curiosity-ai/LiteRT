@@ -1,0 +1,66 @@
+{
+ "../add": {
+  "keys": [
+   "CONVERSION_METADATA",
+   "min_runtime_version"
+  ],
+  "values": {
+   "CONVERSION_METADATA": "100000000000000008000e000800040008000000100000002400000000000600080004000600000004000000000000000c001800140010000c0004000c000000b5c3369148f619f203000000020000000400000006000000322e32322e300000",
+   "min_runtime_version": "312e352e300000000000000000000000"
+  }
+ },
+ "../conv2d_1x1": {
+  "keys": [
+   "CONVERSION_METADATA",
+   "min_runtime_version"
+  ],
+  "values": {
+   "CONVERSION_METADATA": "100000000000000008000e000800040008000000100000002400000000000600080004000600000004000000000000000c001800140010000c0004000c00000065ec1b54f920142b02000000020000000400000006000000322e32322e300000",
+   "min_runtime_version": "312e352e300000000000000000000000"
+  }
+ },
+ "../q_batch_matmul_int8": {
+  "keys": [],
+  "values": {}
+ },
+ "../while_keras_lstm_seq": {
+  "keys": [
+   "CONVERSION_METADATA",
+   "min_runtime_version"
+  ],
+  "values": {
+   "CONVERSION_METADATA": "100000000000000008000e000800040008000000100000002400000000000600080004000600000004000000000000000c001800140010000c0004000c000000f938aef9e1a25b9602000000020000000400000006000000322e32302e300000",
+   "min_runtime_version": "312e31352e3000000000000000000000"
+  }
+ },
+ "metadata_bad_appended_range": {
+  "error": "LiteRtError",
+  "status": "kLiteRtStatusErrorInvalidFlatbuffer"
+ },
+ "metadata_bad_buffer_index": {
+  "error": "LiteRtError",
+  "status": "kLiteRtStatusErrorInvalidArgument"
+ },
+ "metadata_entries": {
+  "keys": [
+   "",
+   "appended",
+   "appended_tail",
+   "binary",
+   "dup",
+   "empty",
+   "min_runtime_version",
+   "ключ"
+  ],
+  "values": {
+   "": "6e616d656c657373",
+   "appended": "68656c6c6f20776f726c64",
+   "appended_tail": "7461696c21",
+   "binary": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+   "dup": "6669727374",
+   "empty": "",
+   "min_runtime_version": "312e352e300000000000000000000000",
+   "ключ": "d0b7d0bdd0b0d187d0b5d0bdd0b8d0b5"
+  }
+ }
+}

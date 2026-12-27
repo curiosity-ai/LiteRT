@@ -17,7 +17,7 @@ public abstract class SimpleOperation : GpuOperation
     protected BHWC Dst;
     protected string Source = "";
 
-    protected SimpleOperation(Node node)
+    protected SimpleOperation(Node node, CalculationsPrecision precision) : base(precision)
     {
         Node = node;
         Dst = node.Outputs[0].Shape;
@@ -58,19 +58,44 @@ public abstract class SimpleOperation : GpuOperation
     }
 
     protected static float[] BiasOrZero(float[]? bias, int n) => PadToSlices(bias ?? new float[n]);
+
+    /// <summary>
+    /// The accumulator declaration of the convolution-like kernels. F32 keeps the port's float code (bias as the
+    /// initial value); the F16 precisions follow conv_generic.cc / depthwise_conv.cc / fully_connected.cc:
+    /// <c>ACCUM_FLT4 r = INIT_ACCUM_FLT4(0.0f)</c>, the bias added after <c>TO_FLT4(r)</c>.
+    /// </summary>
+    protected string AccumInit => Precision == CalculationsPrecision.F32 ? "FLT4 r = bias[S];" : "ACCUM_FLT4 r = INIT_ACCUM_FLT4(0.0f);";
+
+    /// <summary>The F16 precisions' result <c>res = TO_FLT4(r) + bias</c> of the convolution-like kernels.</summary>
+    protected string AccumResult => Precision == CalculationsPrecision.F32 ? "" : "FLT4 res = TO_FLT4(r) + bias[S];";
+
+    /// <summary>The store of the convolution-like kernels' result.</summary>
+    protected string AccumStore => Precision == CalculationsPrecision.F32 ? Store : Store.Replace("mask_lanes(r,", "mask_lanes(res,");
+
+    /// <summary>
+    /// One input slice <c>v</c> times the I4O4 weights <c>wp[0..3]</c> (wp[k] = 4 outputs of input channel k), added
+    /// to <c>r</c>: F32 as one sum (the port's float code), F32_F16 as conv_generic.cc's
+    /// <c>r += TO_ACCUM_TYPE(S.x * F0 + S.y * F1 + S.z * F2 + S.w * F3)</c>, F16 as its four <c>r += F * S.c</c>.
+    /// </summary>
+    protected string MacI4O4(string wp, string v) => Precision switch
+    {
+        CalculationsPrecision.F32 => $"r += {wp}[0] * {v}.x + {wp}[1] * {v}.y + {wp}[2] * {v}.z + {wp}[3] * {v}.w;",
+        CalculationsPrecision.F32_F16 => $"r += TO_ACCUM_TYPE({v}.x * {wp}[0] + {v}.y * {wp}[1] + {v}.z * {wp}[2] + {v}.w * {wp}[3]);",
+        _ => $"r += {wp}[0] * {v}.x; r += {wp}[1] * {v}.y; r += {wp}[2] * {v}.z; r += {wp}[3] * {v}.w;",
+    };
 }
 
 /// <summary>CONV_2D: one work item per output slice, accumulating over taps and input slices.</summary>
 public sealed class Convolution2DOperation : SimpleOperation
 {
-    public Convolution2DOperation(Node node) : base(node)
+    public Convolution2DOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var a = (Convolution2DAttributes)node.Attributes!;
         Source = Prelude + $$"""
             __kernel void main_function(__global FLT4* src, int4 sshape, int schan, __global FLT4* w, __global FLT4* bias,
                                         __global FLT4* dst, int4 dshape, int dchan) {
             {{Head}}
-              FLT4 r = bias[S];
+              {{AccumInit}}
               for (int ky = 0; ky < {{a.KH}}; ky++) {
                 int iy = Y * {{a.StrideH}} - {{a.PadTop}} + ky * {{a.DilationH}};
                 if (iy < 0 || iy >= sshape.y) continue;
@@ -80,11 +105,12 @@ public sealed class Convolution2DOperation : SimpleOperation
                   __global FLT4* wp = w + ((S * {{a.KH}} + ky) * {{a.KW}} + kx) * sshape.z * 4;
                   for (int s = 0; s < sshape.z; s++, wp += 4) {
                     FLT4 v = src[TIDX(ix, iy, s, b, sshape.x, sshape.y, sshape.w)];
-                    r += wp[0] * v.x + wp[1] * v.y + wp[2] * v.z + wp[3] * v.w;
+                    {{MacI4O4("wp", "v")}}
                   }
                 }
               }
-              {{Store}}
+              {{AccumResult}}
+              {{AccumStore}}
             }
             """;
         AddTensor(node.Inputs[0]);
@@ -99,7 +125,7 @@ public sealed class Convolution2DOperation : SimpleOperation
 /// <summary>DEPTHWISE_CONV_2D: output channel oc reads input channel oc / M.</summary>
 public sealed class DepthwiseConvolutionOperation : SimpleOperation
 {
-    public DepthwiseConvolutionOperation(Node node) : base(node)
+    public DepthwiseConvolutionOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var a = (DepthwiseConvolution2DAttributes)node.Attributes!;
         int oc = a.Channels * a.DepthMultiplier, os = (oc + 3) / 4, taps = a.KH * a.KW;
@@ -117,11 +143,14 @@ public sealed class DepthwiseConvolutionOperation : SimpleOperation
                               read_scalar(src, sshape, b, iy, ix, min((c0 + 2) / {a.DepthMultiplier}, schan - 1)),
                               read_scalar(src, sshape, b, iy, ix, min((c0 + 3) / {a.DepthMultiplier}, schan - 1)));
               """;
+        // depthwise_conv.cc: r += TO_ACCUM_TYPE(src_final * f) in the F16 precisions.
+        string wv = $"w[S * {taps} + ky * {a.KW} + kx]";
+        string dwMac = Precision == CalculationsPrecision.F32 ? $"r += {wv} * v;" : $"r += TO_ACCUM_TYPE(v * {wv});";
         Source = Prelude + $$"""
             __kernel void main_function(__global FLT4* src, int4 sshape, int schan, __global FLT4* w, __global FLT4* bias,
                                         __global FLT4* dst, int4 dshape, int dchan) {
             {{Head}}
-              FLT4 r = bias[S];
+              {{AccumInit}}
               for (int ky = 0; ky < {{a.KH}}; ky++) {
                 int iy = Y * {{a.StrideH}} - {{a.PadTop}} + ky * {{a.DilationH}};
                 if (iy < 0 || iy >= sshape.y) continue;
@@ -129,10 +158,11 @@ public sealed class DepthwiseConvolutionOperation : SimpleOperation
                   int ix = x * {{a.StrideW}} - {{a.PadLeft}} + kx * {{a.DilationW}};
                   if (ix < 0 || ix >= sshape.x) continue;
                   {{read}}
-                  r += w[S * {{taps}} + ky * {{a.KW}} + kx] * v;
+                  {{dwMac}}
                 }
               }
-              {{Store}}
+              {{AccumResult}}
+              {{AccumStore}}
             }
             """;
         AddTensor(node.Inputs[0]);
@@ -147,9 +177,14 @@ public sealed class DepthwiseConvolutionOperation : SimpleOperation
 /// <summary>FULLY_CONNECTED: output row r (in B, H, W order) reads input row r, whose channels are the K inputs.</summary>
 public sealed class FullyConnectedOperation : SimpleOperation
 {
-    public FullyConnectedOperation(Node node) : base(node)
+    public FullyConnectedOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var a = (FullyConnectedAttributes)node.Attributes!;
+        // fully_connected.cc: FLT4 partial = v.x * w0; partial += v.y * w1; ...; s += TO_ACCUM_TYPE(partial).
+        // Port note: one work item sums every input slice in order (upstream splits them over WG_Y threads).
+        string fcMac = Precision == CalculationsPrecision.F32
+            ? MacI4O4("wp", "v")
+            : "FLT4 partial = v.x * wp[0]; partial += v.y * wp[1]; partial += v.z * wp[2]; partial += v.w * wp[3]; r += TO_ACCUM_TYPE(partial);";
         Source = Prelude + $$"""
             __kernel void main_function(__global FLT4* src, int4 sshape, int schan, __global FLT4* w, __global FLT4* bias,
                                         __global FLT4* dst, int4 dshape, int dchan) {
@@ -157,13 +192,14 @@ public sealed class FullyConnectedOperation : SimpleOperation
               int row = (b * dshape.y + Y) * dshape.x + x;
               int ix = row % sshape.x; row /= sshape.x;
               int iy = row % sshape.y; int ib = row / sshape.y;
-              FLT4 r = bias[S];
+              {{AccumInit}}
               __global FLT4* wp = w + S * sshape.z * 4;
               for (int s = 0; s < sshape.z; s++, wp += 4) {
                 FLT4 v = src[TIDX(ix, iy, s, ib, sshape.x, sshape.y, sshape.w)];
-                r += wp[0] * v.x + wp[1] * v.y + wp[2] * v.z + wp[3] * v.w;
+                {{fcMac}}
               }
-              {{Store}}
+              {{AccumResult}}
+              {{AccumStore}}
             }
             """;
         AddTensor(node.Inputs[0]);
@@ -178,7 +214,7 @@ public sealed class FullyConnectedOperation : SimpleOperation
 /// <summary>AVERAGE_POOL_2D / MAX_POOL_2D over the in-bounds part of each window.</summary>
 public sealed partial class Pooling2DOperation : SimpleOperation
 {
-    public Pooling2DOperation(Node node) : base(node)
+    public Pooling2DOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var a = (Pooling2DAttributes)node.Attributes!;
         if (a.OutputIndices)
@@ -186,13 +222,14 @@ public sealed partial class Pooling2DOperation : SimpleOperation
             WithIndices(node, a);
             return;
         }
-        string init = a.Max ? "INIT_FLT4(-FLT_MAX)" : "INIT_FLT4(0.0f)";
-        string acc = a.Max ? "r = max(r, v);" : "r += v;";
-        string fin = a.Max ? "" : "r /= (FLT)max(count, 1);";
+        // pooling.cc: average pooling accumulates in float (Read<float>, TO_FLT4(r / window_size)); max in FLT.
+        string init = a.Max ? "FLT4 r = INIT_FLT4(-FLT_MAX);" : "float4 sum = (float4)(0.0f);";
+        string acc = a.Max ? "r = max(r, v);" : "sum += convert_float4(v);";
+        string fin = a.Max ? "" : "FLT4 r = TO_FLT4(sum / (float)max(count, 1));";
         Source = Prelude + $$"""
             __kernel void main_function(__global FLT4* src, int4 sshape, int schan, __global FLT4* dst, int4 dshape, int dchan) {
             {{Head}}
-              FLT4 r = {{init}};
+              {{init}}
               int count = 0;
               for (int ky = 0; ky < {{a.KH}}; ky++) {
                 int iy = Y * {{a.StrideH}} - {{a.PadTop}} + ky;
@@ -226,7 +263,7 @@ public sealed partial class Pooling2DOperation
     {
         Source = Prelude + $$"""
             __kernel void main_function(__global FLT4* src, int4 sshape, int schan, __global FLT4* dst, int4 dshape, int dchan,
-                                        __global FLT4* dst_indices) {
+                                        __global {{(StoredAsFloat(node.Outputs[1]) ? "float4" : "FLT4")}}* dst_indices) {
             {{Head}}
               FLT4 r = INIT_FLT4(-10000.0f);
               int4 indexes = (int4)(0);
@@ -245,7 +282,7 @@ public sealed partial class Pooling2DOperation
                 }
               }
               {{Store}}
-              dst_indices[TIDX(x, Y, S, b, dshape.x, dshape.y, dshape.w)] = mask_lanes(convert_float4(indexes), S, dchan);
+              dst_indices[TIDX(x, Y, S, b, dshape.x, dshape.y, dshape.w)] = {{(StoredAsFloat(node.Outputs[1]) ? "mask_lanes_f32(convert_float4(indexes), S, dchan)" : "mask_lanes(TO_FLT4(indexes), S, dchan)")}};
             }
             """;
         AddTensor(node.Inputs[0]);
@@ -259,17 +296,17 @@ public sealed partial class Pooling2DOperation
 /// <summary>SOFTMAX over channels: exp((x - max) * beta) / sum, like the reference kernel.</summary>
 public sealed class SoftmaxOperation : SimpleOperation
 {
-    public SoftmaxOperation(Node node) : base(node)
+    public SoftmaxOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var a = (SoftmaxAttributes)node.Attributes!;
         Source = Prelude + $$"""
             __kernel void main_function(__global FLT4* src, int4 sshape, int schan, __global FLT4* dst, int4 dshape, int dchan) {
             {{Head}}
-              FLT m = -FLT_MAX;
-              for (int c = 0; c < schan; c++) m = max(m, read_scalar(src, sshape, b, Y, x, c));
-              FLT sum = INIT_FLT(0.0f);
-              for (int c = 0; c < schan; c++) sum += exp((read_scalar(src, sshape, b, Y, x, c) - m) * INIT_FLT({{F(a.Beta)}}));
-              FLT4 r = exp((src[TIDX(x, Y, S, b, sshape.x, sshape.y, sshape.w)] - m) * INIT_FLT({{F(a.Beta)}})) / sum;
+              float m = -FLT_MAX;
+              for (int c = 0; c < schan; c++) m = max(m, (float)read_scalar(src, sshape, b, Y, x, c));
+              float sum = 0.0f;
+              for (int c = 0; c < schan; c++) sum += exp(((float)read_scalar(src, sshape, b, Y, x, c) - m) * {{F(a.Beta)}});
+              FLT4 r = TO_FLT4(exp((convert_float4(src[TIDX(x, Y, S, b, sshape.x, sshape.y, sshape.w)]) - m) * {{F(a.Beta)}}) / sum);
               {{Store}}
             }
             """;
@@ -283,7 +320,7 @@ public sealed class SoftmaxOperation : SimpleOperation
 /// <summary>Shared code of the per-channel remapping kernels (concat, reshape, transpose, pad).</summary>
 public abstract class ChannelMapOperation : SimpleOperation
 {
-    protected ChannelMapOperation(Node node) : base(node) { }
+    protected ChannelMapOperation(Node node, CalculationsPrecision precision) : base(node, precision) { }
 
     /// <summary>Builds a kernel whose <paramref name="lane"/> code sets <c>v</c> for output coordinates o[0..3] = (b, y, x, c).</summary>
     protected void Build(string parameters, string lane, string prologue = "")
@@ -319,13 +356,22 @@ public abstract class ChannelMapOperation : SimpleOperation
     }
 
     /// <summary>read_scalar of a rank-r tensor from TfLite-order coordinate expressions.</summary>
-    protected static string ReadTfl(string src, string shape, IReadOnlyList<string> coords)
+    protected static string ReadTfl(string src, string shape, IReadOnlyList<string> coords, string fn = "read_scalar")
     {
         var pos = Bhwc.Positions(coords.Count);
         var bhwc = new[] { "0", "0", "0", "0" };
         for (int d = 0; d < coords.Count; d++) bhwc[pos[d]] = coords[d];
-        return $"read_scalar({src}, {shape}, {bhwc[0]}, {bhwc[1]}, {bhwc[2]}, {bhwc[3]})";
+        return $"{fn}({src}, {shape}, {bhwc[0]}, {bhwc[1]}, {bhwc[2]}, {bhwc[3]})";
     }
+
+    /// <summary>
+    /// Scalar accumulation of the port's per-channel kernels (matmul, grouped convolution): FLT in F32 (the port's
+    /// float code); in the F16 precisions an ACCUM_FLT sum of FLT products, as the vector kernels'
+    /// <c>r += TO_ACCUM_TYPE(...)</c>. Port note: upstream runs these through conv_generic's vector loops.
+    /// </summary>
+    protected string AccDecl => Precision == CalculationsPrecision.F32 ? "FLT acc = INIT_FLT(0.0f);" : "ACCUM_FLT acc = 0.0f;";
+    protected string Acc(string product) => Precision == CalculationsPrecision.F32 ? $"acc += {product};" : $"acc += TO_ACCUM_FLT({product});";
+    protected string AccValue => Precision == CalculationsPrecision.F32 ? "acc" : "(FLT)acc";
 
     protected void AddOutput()
     {
@@ -338,7 +384,7 @@ public abstract class ChannelMapOperation : SimpleOperation
 /// <summary>CONCATENATION along a BHWC axis.</summary>
 public sealed class ConcatOperation : ChannelMapOperation
 {
-    public ConcatOperation(Node node) : base(node)
+    public ConcatOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         int axis = ((ConcatAttributes)node.Attributes!).Axis;
         var p = new StringBuilder();
@@ -362,7 +408,7 @@ public sealed class ConcatOperation : ChannelMapOperation
 /// <summary>RESHAPE: the element at the same row-major BHWC index.</summary>
 public sealed class ReshapeOperation : ChannelMapOperation
 {
-    public ReshapeOperation(Node node) : base(node)
+    public ReshapeOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         Build("__global FLT4* src, int4 sshape, int schan,", """
                   int L = ((o[0] * dshape.y + o[1]) * dshape.x + o[2]) * dchan + o[3];
@@ -379,7 +425,7 @@ public sealed class ReshapeOperation : ChannelMapOperation
 /// <summary>TRANSPOSE: input position Perm[k] takes output coordinate k.</summary>
 public sealed class TransposeOperation : ChannelMapOperation
 {
-    public TransposeOperation(Node node) : base(node)
+    public TransposeOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var p = ((TransposeAttributes)node.Attributes!).Perm;
         Build("__global FLT4* src, int4 sshape, int schan,", $$"""
@@ -395,7 +441,7 @@ public sealed class TransposeOperation : ChannelMapOperation
 /// <summary>PAD / PADV2 (constant mode).</summary>
 public sealed class PadOperation : ChannelMapOperation
 {
-    public PadOperation(Node node) : base(node)
+    public PadOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var a = (PadAttributes)node.Attributes!;
         Build("__global FLT4* src, int4 sshape, int schan,", $$"""
@@ -412,7 +458,7 @@ public sealed class PadOperation : ChannelMapOperation
 /// <summary>MEAN / SUM / REDUCE_PROD / REDUCE_MAX / REDUCE_MIN over a set of BHWC axes.</summary>
 public sealed class ReduceOperation : ChannelMapOperation
 {
-    public ReduceOperation(Node node) : base(node)
+    public ReduceOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var ax = ((ReduceAttributes)node.Attributes!).Axes;
         var s = node.Inputs[0].Shape;
@@ -421,25 +467,26 @@ public sealed class ReduceOperation : ChannelMapOperation
         long count = (long)n[0] * n[1] * n[2] * n[3];
         (string init, string acc, string fin) = node.Type switch
         {
-            OperationType.Mean => ("0.0f", "a += e;", $"v = a / INIT_FLT({F(count)});"),
-            OperationType.ReduceSum => ("0.0f", "a += e;", "v = a;"),
-            OperationType.ReduceProduct => ("1.0f", "a *= e;", "v = a;"),
-            OperationType.ReduceMaximum => ("-FLT_MAX", "a = max(a, e);", "v = a;"),
-            OperationType.ReduceMinimum => ("FLT_MAX", "a = min(a, e);", "v = a;"),
+            OperationType.Mean => ("0.0f", "a += e;", $"v = (FLT)(a / {F(count)});"),
+            OperationType.ReduceSum => ("0.0f", "a += e;", "v = (FLT)a;"),
+            OperationType.ReduceProduct => ("1.0f", "a *= e;", "v = (FLT)a;"),
+            OperationType.ReduceMaximum => ("-FLT_MAX", "a = max(a, e);", "v = (FLT)a;"),
+            OperationType.ReduceMinimum => ("FLT_MAX", "a = min(a, e);", "v = (FLT)a;"),
             _ => throw new GpuDelegateException($"No reduce code for {node.Type}."),
         };
-        // The output's row-major index equals that of the keep-dims shape; decompose it there.
+        // The output's row-major index equals that of the keep-dims shape; decompose it there. reduce.cc accumulates
+        // half sources in float (GetAccumType).
         Build("__global FLT4* src, int4 sshape, int schan,", $$"""
                   int L = ((o[0] * dshape.y + o[1]) * dshape.x + o[2]) * dchan + o[3];
                   int kc = L % {{keep[3]}}; L /= {{keep[3]}};
                   int kx = L % {{keep[2]}}; L /= {{keep[2]}};
                   int ky = L % {{keep[1]}}; int kb = L / {{keep[1]}};
-                  FLT a = {{init}};
+                  float a = {{init}};
                   for (int rb = 0; rb < {{n[0]}}; rb++)
                     for (int ry = 0; ry < {{n[1]}}; ry++)
                       for (int rx = 0; rx < {{n[2]}}; rx++)
                         for (int rc = 0; rc < {{n[3]}}; rc++) {
-                          FLT e = read_scalar(src, sshape, kb + rb, ky + ry, kx + rx, kc + rc);
+                          float e = read_scalar(src, sshape, kb + rb, ky + ry, kx + rx, kc + rc);
                           {{acc}}
                         }
                   {{fin}}
@@ -455,7 +502,7 @@ public sealed class ReduceOperation : ChannelMapOperation
 /// </summary>
 public sealed class MeanStddevNormalizationOperation : ChannelMapOperation
 {
-    public MeanStddevNormalizationOperation(Node node) : base(node)
+    public MeanStddevNormalizationOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         Build("__global FLT4* src, int4 sshape, int schan,", """
                   float sum = 0.0f;
@@ -479,7 +526,7 @@ public sealed class MeanStddevNormalizationOperation : ChannelMapOperation
 /// </summary>
 public sealed class LstmCellOperation : ChannelMapOperation
 {
-    public LstmCellOperation(Node node) : base(node)
+    public LstmCellOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         const string Sig = "INIT_FLT(1.0f) / (INIT_FLT(1.0f) + exp(INIT_FLT(-1.0f) * {0}))";
         string R(int g) => $"read_scalar(act, ashape, o[0], 0, 0, o[3] + {g} * dchan)";
@@ -504,7 +551,7 @@ public sealed class LstmCellOperation : ChannelMapOperation
 /// <summary>RESIZE_BILINEAR / RESIZE_NEAREST_NEIGHBOR (reference/resize_bilinear.h, resize_nearest_neighbor.h).</summary>
 public sealed class ResizeOperation : SimpleOperation
 {
-    public ResizeOperation(Node node) : base(node)
+    public ResizeOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var a = (Resize2DAttributes)node.Attributes!;
         var s = node.Inputs[0].Shape;
@@ -514,16 +561,17 @@ public sealed class ResizeOperation : SimpleOperation
         string body;
         if (a.Bilinear)
         {
-            string scaled(string v, float sc) => a.HalfPixelCenters ? $"((FLT){v} + 0.5f) * {F(sc)} - 0.5f" : $"(FLT){v} * {F(sc)}";
+            // resize.cc / ReadBilinear: coordinates and interpolation in float, TO_FLT4 of the result.
+            string scaled(string v, float sc) => a.HalfPixelCenters ? $"((float){v} + 0.5f) * {F(sc)} - 0.5f" : $"(float){v} * {F(sc)}";
             body = $$"""
-                  FLT fy = {{scaled("Y", sy)}}, fx = {{scaled("x", sx)}};
+                  float fy = {{scaled("Y", sy)}}, fx = {{scaled("x", sx)}};
                   int y0 = max((int)floor(fy), 0), y1 = min((int)ceil(fy), sshape.y - 1);
                   int x0 = max((int)floor(fx), 0), x1 = min((int)ceil(fx), sshape.x - 1);
-                  FLT dy = fy - y0, dx = fx - x0;
-                  FLT4 r = src[TIDX(x0, y0, S, b, sshape.x, sshape.y, sshape.w)] * (1 - dy) * (1 - dx) +
-                           src[TIDX(x0, y1, S, b, sshape.x, sshape.y, sshape.w)] * dy * (1 - dx) +
-                           src[TIDX(x1, y0, S, b, sshape.x, sshape.y, sshape.w)] * (1 - dy) * dx +
-                           src[TIDX(x1, y1, S, b, sshape.x, sshape.y, sshape.w)] * dy * dx;
+                  float dy = fy - y0, dx = fx - x0;
+                  FLT4 r = TO_FLT4(convert_float4(src[TIDX(x0, y0, S, b, sshape.x, sshape.y, sshape.w)]) * (1 - dy) * (1 - dx) +
+                           convert_float4(src[TIDX(x0, y1, S, b, sshape.x, sshape.y, sshape.w)]) * dy * (1 - dx) +
+                           convert_float4(src[TIDX(x1, y0, S, b, sshape.x, sshape.y, sshape.w)]) * (1 - dy) * dx +
+                           convert_float4(src[TIDX(x1, y1, S, b, sshape.x, sshape.y, sshape.w)]) * dy * dx);
                 """;
         }
         else
@@ -531,7 +579,7 @@ public sealed class ResizeOperation : SimpleOperation
             string offset = a.HalfPixelCenters ? "0.5f" : "0.0f";
             string near(string v, float sc, string size)
             {
-                string e = a.AlignCorners ? $"(int)round(((FLT){v} + {offset}) * {F(sc)})" : $"(int)floor(((FLT){v} + {offset}) * {F(sc)})";
+                string e = a.AlignCorners ? $"(int)round(((float){v} + {offset}) * {F(sc)})" : $"(int)floor(((float){v} + {offset}) * {F(sc)})";
                 e = $"min({e}, {size} - 1)";
                 return a.HalfPixelCenters ? $"max({e}, 0)" : e;
             }
@@ -557,7 +605,7 @@ public sealed class ResizeOperation : SimpleOperation
 /// </summary>
 public sealed class MatMulOperation : ChannelMapOperation
 {
-    public MatMulOperation(Node node) : base(node)
+    public MatMulOperation(Node node, CalculationsPrecision precision = CalculationsPrecision.F32) : base(node, precision)
     {
         var a = (MatMulAttributes)node.Attributes!;
         if (a.Rank2)
@@ -567,9 +615,9 @@ public sealed class MatMulOperation : ChannelMapOperation
             string rB = a.AdjY ? "read_scalar(srcB, shB, o[3], 0, 0, k)" : "read_scalar(srcB, shB, k, 0, 0, o[3])";
             string kd = a.AdjX ? "shA.w" : "chA";
             Build("__global FLT4* srcA, int4 shA, int chA, __global FLT4* srcB, int4 shB, int chB,", $$"""
-                      FLT acc = INIT_FLT(0.0f);
-                      for (int k = 0; k < {{kd}}; k++) acc += {{rA}} * {{rB}};
-                      v = acc;
+                      {{AccDecl}}
+                      for (int k = 0; k < {{kd}}; k++) {{Acc(rA + " * " + rB)}}
+                      v = {{AccValue}};
                 """);
             AddTensor(node.Inputs[0]);
             AddTensor(node.Inputs[1]);
@@ -582,9 +630,9 @@ public sealed class MatMulOperation : ChannelMapOperation
         Build("__global FLT4* srcA, int4 shA, int chA, __global FLT4* srcB, int4 shB, int chB,", $$"""
                   int ab = shA.w == 1 ? 0 : o[0], ay = shA.y == 1 ? 0 : o[1];
                   int bb = shB.w == 1 ? 0 : o[0], by = shB.y == 1 ? 0 : o[1];
-                  FLT acc = INIT_FLT(0.0f);
-                  for (int k = 0; k < {{kDim}}; k++) acc += {{readA}} * {{readB}};
-                  v = acc;
+                  {{AccDecl}}
+                  for (int k = 0; k < {{kDim}}; k++) {{Acc(readA + " * " + readB)}}
+                  v = {{AccValue}};
             """);
         AddTensor(node.Inputs[0]);
         AddTensor(node.Inputs[1]);

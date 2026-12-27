@@ -24,6 +24,9 @@ public sealed partial class BuiltinOpResolver : MutableOpResolver
         // Port note: upstream runs the MediaPipe custom ops through the XNNPACK delegate (its default CPU path); the
         // port has no XNNPACK delegate, so their kernels are registered here.
         MediaPipeOps.AddMediaPipeOps(this);
+        // Port note: likewise the custom op odml.scaled_dot_product_attention, which XNNPACK lowers itself (exact mode:
+        // the genai reference kernel, upstream's GenAIOpsRegisterer).
+        AddCustom(OdmlSdpaCustomKernel.CustomName, OdmlSdpaCustomKernel.Register());
 
         Add(BuiltinOperator.Add, AddKernel.Register());
         Add(BuiltinOperator.Sub, SubKernel.Register());
@@ -108,6 +111,14 @@ public sealed partial class BuiltinOpResolver : MutableOpResolver
         Half(BuiltinOperator.Greater, HalfKernels.PrepareCompare, HalfKernels.Greater);
         Half(BuiltinOperator.GreaterEqual, HalfKernels.PrepareCompare, HalfKernels.GreaterEqual);
         Half(BuiltinOperator.Sum, HalfKernels.PrepareSum, HalfKernels.Sum);
+        // No builtin 16-bit path; XNNPACK's in the default mode.
+        void XnnHalf(BuiltinOperator op, Func<TfLiteContext, TfLiteNode, TfLiteStatus> prepare, Func<TfLiteContext, TfLiteNode, TfLiteStatus> eval)
+        {
+            if (FindOp(op, 1) is { } r) add(op, HalfDispatch.WithXnnHalf(r, prepare, eval));
+        }
+        XnnHalf(BuiltinOperator.Sub, HalfKernels.PrepareXnnBinary, HalfKernels.SubXnn);
+        XnnHalf(BuiltinOperator.Div, HalfKernels.PrepareXnnBinary, HalfKernels.DivXnn);
+        XnnHalf(BuiltinOperator.Relu, HalfKernels.PrepareXnnUnary, HalfKernels.ReluXnn);
         if (FindOp(BuiltinOperator.Quantize, 1) is { } q) add(BuiltinOperator.Quantize, HalfDispatch.WidenHalfInput(q));
     }
 

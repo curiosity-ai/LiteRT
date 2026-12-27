@@ -201,6 +201,7 @@ internal sealed class PoolingWithIndicesOperationParser : IOperationParser
         {
             reader.AddOutput(node, tfNode.Outputs[1]);
             node.Outputs[1].Int32Data = true;
+            node.Outputs[1].IntegerValues = true;
             attr.OutputIndices = true;
         }
     }

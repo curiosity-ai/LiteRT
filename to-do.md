@@ -240,6 +240,23 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
 - [x] Grouped hybrid CONV_2D (reference HybridConvPerChannel)
 - [x] Hybrid BATCH_MATMUL, EMBEDDING_LOOKUP, int4 hybrid weights (FC / CONV_2D)
 - [x] Sparse hybrid weights (1x16 ledger kernel; port requires int8 1x16 blocks, which is all upstream reads correctly)
+- [x] Quantized RESIZE_BILINEAR (2026-12-27; it rejected non-float input): exact mode runs the builtin kernels as
+      upstream's x86 build does: uint8 `optimized_ops::ResizeBilinear` (ResizeBilinear888Uint8 for an exact 8x half-pixel
+      upsample of a multiple of 8 channels, computed in closed form: its 8.8 accumulators are exact mod 2^16; else
+      ResizeBilinearGenericSmallChannel's float weights), int8 / int16 `reference_ops::ResizeBilinearInteger` (Q10
+      weights, int64 sums, double rounding). Default mode runs XNNPACK's s8 / u8 ibilinear (Q11 weights from the float
+      indirection, exact 32-bit integer lerps: the sse2 / sse41 / neon kernels compute the same integers, so every x86
+      tier and Arm64 agree) when the delegate takes the node (VisitResizeBilinearNode: int8 / uint8 per-tensor, constant
+      size, same input / output quantization), else the builtin kernels; on Arm64 the builtin uint8 float loop is
+      contracted like upstream's aarch64 build (clang fmuladd: fma(v + 0.5, scale, -0.5) and fma(p3, s3, fma(p2, s2,
+      fma(p0, s0, p1 · s1)))). Port note: with mismatched input / output quantization upstream's AUTO path fails to
+      prepare (XNNPACK's define step rejects it after the delegate claimed the node); the port runs the builtin kernel.
+      RESIZE_NEAREST_NEIGHBOR 8-bit without flags now uses optimized_ops' 16.16 fixed-point source indices (the float
+      ones differ on some shapes). Goldens `xnn_q8_resize_*` (`make_xnn_q8_resize_golden.py`: align_corners, half-pixel,
+      legacy, up / down, 2x and 8x, 1x1, a dynamic size, int8 / uint8 / int16, nearest with each flag) with output_0
+      (builtin), output_xnnpack_0 and output_xnnpack_arm64_0, all bit-exact on every tier and on Arm64 (qemu), and
+      `resize_q_bilinear_requant_i8` (builtin only). `XnnResizeBilinearQ8MatchesScalarKernel`,
+      `ResizeBilinear888Uint8RoundsExactValue`
 
 ### 3c. Recurrent & misc
 - [x] UNIDIRECTIONAL_SEQUENCE_LSTM float (port of lstm_eval EvalFloat: CIFG, peephole, layer norm, projection,

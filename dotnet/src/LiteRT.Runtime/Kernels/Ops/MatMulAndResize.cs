@@ -1,5 +1,5 @@
 // Ports of tflite/kernels/{batch_matmul,resize_bilinear,resize_nearest_neighbor,l2norm}.cc
-// (float paths).
+// (float paths; the quantized resizes are in ResizeQuantized.cs).
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
@@ -1181,12 +1181,18 @@ public static unsafe partial class BatchMatMulKernel
     }
 }
 
-public static unsafe class ResizeKernel
+public static unsafe partial class ResizeKernel
 {
     private static TfLiteStatus ResizeOutput(TfLiteContext c, TfLiteTensor input, TfLiteTensor size, TfLiteTensor output)
     {
         var s = size.AsReadOnlySpan<int>();
-        return c.ResizeTensor(output, [input.Dims[0], s[0], s[1], input.Dims[3]]);
+        // ResizeTensorLike: no allocation in the steady state of a dynamic (runtime) size.
+        Span<int> dims = stackalloc int[4];
+        dims[0] = input.Dims[0];
+        dims[1] = s[0];
+        dims[2] = s[1];
+        dims[3] = input.Dims[3];
+        return c.ResizeTensorLike(output, dims);
     }
 
     public static TfLiteRegistration Register(bool bilinear) => new()
@@ -1228,7 +1234,7 @@ public static unsafe class ResizeKernel
             if (bilinear)
             {
                 var p = (TfLiteResizeBilinearParams)n.BuiltinData!;
-                if (input.Type != TfLiteType.Float32) return UnsupportedType(input.Type, "RESIZE_BILINEAR");
+                if (input.Type != TfLiteType.Float32) return BilinearQuantized(c, input, size, output, p);
                 // Port note: upstream's default CPU path delegates a float RESIZE_BILINEAR with a constant size to
                 // XNNPACK (VisitResizeBilinearNode); outside exact mode the port runs XNNPACK's resize.
                 if (!c.CpuBackendContext.ExactRequantization && IsConstantTensor(size))
@@ -1239,7 +1245,10 @@ public static unsafe class ResizeKernel
             else
             {
                 var p = (TfLiteResizeNearestNeighborParams)n.BuiltinData!;
-                Nearest(input, output, p.AlignCorners, p.HalfPixelCenters);
+                // resize_nearest_neighbor.cc: 8-bit types run optimized_ops::ResizeNearestNeighbor, whose 16.16
+                // fixed-point source indices can differ from the reference's float ones (no flags only).
+                if (ShapeHelpers.ElementSize(input) == 1 && !p.AlignCorners && !p.HalfPixelCenters) NearestFixedPoint8(input, output);
+                else Nearest(input, output, p.AlignCorners, p.HalfPixelCenters);
             }
             return TfLiteStatus.Ok;
         },

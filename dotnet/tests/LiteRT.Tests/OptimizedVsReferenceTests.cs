@@ -708,4 +708,73 @@ public unsafe class OptimizedVsReferenceTests
                 Assert.True(MathF.Abs(wide[i * n + j] - narrow[i * n + j]) <= 1e-5f, $"wide {i},{j}");
             }
     }
+
+    /// <summary>XNNPACK's int8 / uint8 bilinear resize: the vectorized, threaded kernel equals the scalar_u1 formula.</summary>
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(false, 4)]
+    [InlineData(true, 1)]
+    [InlineData(true, 4)]
+    public void XnnResizeBilinearQ8MatchesScalarKernel(bool signed, int threads)
+    {
+        var rng = new Random(7 + threads);
+        using var cpu = new CpuBackendContext { MaxNumThreads = threads };
+        for (int iter = 0; iter < 60; iter++)
+        {
+            int b = 1 + rng.Next(2), ih = 1 + rng.Next(12), iw = 1 + rng.Next(12), c = 1 + rng.Next(40);
+            int oh = 1 + rng.Next(40), ow = 1 + rng.Next(40);
+            int mode = rng.Next(3);
+            bool align = mode == 1, half = mode == 2;
+            var input = new byte[b * ih * iw * c];
+            rng.NextBytes(input);
+            var got = new byte[b * oh * ow * c];
+            var want = new byte[got.Length];
+            fixed (byte* ip = input)
+            fixed (byte* gp = got)
+            fixed (byte* wp = want)
+            {
+                if (signed)
+                {
+                    LiteRT.Runtime.Kernels.Internal.Optimized.XnnResizeBilinear.RunQ8((sbyte*)ip, (sbyte*)gp, b, ih, iw, c, oh, ow, align, half, cpu);
+                    LiteRT.Runtime.Kernels.Internal.Optimized.XnnResizeBilinear.ReferenceQ8((sbyte*)ip, (sbyte*)wp, b, ih, iw, c, oh, ow, align, half);
+                }
+                else
+                {
+                    LiteRT.Runtime.Kernels.Internal.Optimized.XnnResizeBilinear.RunQ8(ip, gp, b, ih, iw, c, oh, ow, align, half, cpu);
+                    LiteRT.Runtime.Kernels.Internal.Optimized.XnnResizeBilinear.ReferenceQ8(ip, wp, b, ih, iw, c, oh, ow, align, half);
+                }
+            }
+            Assert.True(got.AsSpan().SequenceEqual(want), $"iter {iter}: {b}x{ih}x{iw}x{c} -> {oh}x{ow} mode {mode}");
+        }
+    }
+
+    /// <summary>The port of ResizeBilinear888Uint8 rounds the exact bilinear value (a multiple of 1/256) half up.</summary>
+    [Fact]
+    public void ResizeBilinear888Uint8RoundsExactValue()
+    {
+        var rng = new Random(11);
+        for (int iter = 0; iter < 20; iter++)
+        {
+            int b = 1 + rng.Next(2), ih = 1 + rng.Next(4), iw = 1 + rng.Next(4), c = 8 * (1 + rng.Next(3));
+            var input = new byte[b * ih * iw * c];
+            rng.NextBytes(input);
+            var got = new byte[b * ih * 8 * iw * 8 * c];
+            fixed (byte* ip = input)
+            fixed (byte* gp = got)
+                ResizeKernel.Bilinear888Uint8(ip, gp, b, ih, iw, c);
+            int k = 0;
+            for (int n = 0; n < b; n++)
+                for (int y = 0; y < ih * 8; y++)
+                    for (int x = 0; x < iw * 8; x++)
+                        for (int ch = 0; ch < c; ch++, k++)
+                        {
+                            double sy = Math.Clamp((y + 0.5) / 8 - 0.5, 0, ih - 1), sx = Math.Clamp((x + 0.5) / 8 - 0.5, 0, iw - 1);
+                            int y0 = (int)sy, x0 = (int)sx, y1 = Math.Min(y0 + 1, ih - 1), x1 = Math.Min(x0 + 1, iw - 1);
+                            double dy = sy - y0, dx = sx - x0;
+                            double At(int yy, int xx) => input[((n * ih + yy) * iw + xx) * c + ch];
+                            double v = At(y0, x0) * (1 - dy) * (1 - dx) + At(y1, x0) * dy * (1 - dx) + At(y0, x1) * (1 - dy) * dx + At(y1, x1) * dy * dx;
+                            Assert.Equal((int)Math.Floor(v + 0.5), got[k]);
+                        }
+        }
+    }
 }

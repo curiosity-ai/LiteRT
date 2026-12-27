@@ -7,7 +7,7 @@ Legend: `[x]` done · `[~]` in progress / partial · `[ ]` todo
 
 ## Open items (summary, audited 2026-12-27)
 
-Every open `[ ]` item, plus the two this audit moved to `[~]` (SDOT tile, float BATCH_MATMUL golden), grouped by what
+Every open `[ ]` item, plus the SDOT tile this audit moved to `[~]`, grouped by what
 it needs; the full entries (history, measurements) stay where they are. The older `[~]` entries are phase progress
 markers and were not part of this audit. Sizes are rough: S = hours, M = a day or two, L = a week or more.
 
@@ -32,7 +32,6 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
 - Arm64 SDOT (`Dp`) tile for GemmInt8 (M; correctness under qemu, speed needs (b)).
 - f16 golden for the neonfp16arith kernels on Arm64 (S-M; qemu's neoverse-n1 has FP16, recording needs the arm64
   wheel under qemu like the other `output_xnnpack_arm64_*` arrays).
-- `output_xnnpack_*` arrays for the float `batch_matmul*` goldens (S; the kernel already runs XNNPACK's order).
 - rdsum2: squared reductions over non-innermost axes, other mu broadcasts (S-M).
 - XNNPACK FTZ / DAZ coverage of the f16 ops (XnnHalfUnary, HalfOps) (M).
 - The "Open from 2026-12-26 c" checks: ConvQd8's threaded min / max with NaN inputs, qc2w clamp order, f16 ops
@@ -1784,13 +1783,19 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       0.998, mobilenet_v2 1.006; T=4 0.743, 0.072, 0.581, 0.75 (3 vs 4 us), 1.039, 1.007, 0.975, 0.983.
 - [ ] NaN payloads of SUM / MEAN outputs with two or more NaN inputs (x86 addps returns its first operand's NaN; which
       operand comes first is the compiler's choice in both XNNPACK and the JIT).
-- [~] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
+- [x] Other float kernels in XNNPACK's exact order where dynamic quantization downstream makes 1-ULP differences
       visible (BATCH_MATMUL). XNNPACK's choice is ISA-specific (AVX-512 vs AVX vs NEON), so this can only match per
       ISA. Note: the `ai-edge-litert` wheel's builtin float GEMM is built without FMA (separate multiply and add), the
       port uses FMA like XNNPACK. Audit 2026-12-27: float BATCH_MATMUL runs XNNPACK's batch matrix multiply in the
       default mode (`MatMulAndResize.cs`: `XnnGemmKind.BatchMatMul` packing, FTZ + DAZ; exact mode keeps the builtin
-      order), and the LLM prefill check below matched XNNPACK op by op; left: the float `batch_matmul*` goldens have
-      no `output_xnnpack_*` arrays (`tools/golden/add_xnnpack_outputs.py`), so no golden pins it per tier.
+      order), and the LLM prefill check below matched XNNPACK op by op. 2026-12-27: the float `batch_matmul*` and
+      `exact_f32_batch_matmul{,_adj_y}` goldens now carry `output_xnnpack_*` (the wheel's AUTO path, AVX-512 host) and
+      `output_xnnpack_arm64_*` (aarch64 wheel under qemu, identical to the x86 arrays); `XnnpackFloatKernelsAreBitExact`
+      holds them bit for bit on the AVX-512 / FMA3 tiers (XNNPACK's avx512f and fma3 kernels give the same chains) and
+      `XnnpackArm64OutputsAreBitExact` on Arm64; the AVX / SSE tiers get the float tolerance there (XNNPACK's avx / sse
+      kernels multiply and add separately: 13-4266 values per case differ from the recording). Checked against the pinned
+      XNNPACK with its tiers masked (the delegate's subgraph: transpose for adj_x, TRANSPOSE_B, static B for a constant
+      rhs): the port is bit-exact on all four tiers, no mismatch found.
 - [x] Testing note: in .NET 11 `DOTNET_EnableAVX512F=0` no longer disables AVX-512 (`Avx512F.IsSupported` stays true);
       use `DOTNET_EnableAVX512=0` for the FMA3 tier (`DOTNET_EnableAVX2=0`: AVX tier, `DOTNET_EnableAVX=0`: SSE tier).
       (Audit 2026-12-27: a note, not a task; CLAUDE.md's Build & test section states it.)

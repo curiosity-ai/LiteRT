@@ -3,8 +3,8 @@
 
 Usage: add_xnnpack_outputs.py <golden_dir> [name_filter]
 
-For every quantized case (name prefix "q_") and dynamic-range case (PATTERNS below; XNNPACK runs their fully
-connected layers dynamically quantized, which the port reproduces by default), runs the model with the
+For every quantized case (name prefix "q_"), dynamic-range case (XNNPACK runs their fully connected layers
+dynamically quantized, which the port reproduces by default) and float BATCH_MATMUL case (PATTERNS below), runs the model with the
 default delegates enabled and stores the outputs as output_xnnpack_<i> in its .npz (existing arrays are
 kept unchanged). The C# port's default fp32 requantization uses XNNPACK's arithmetic, so its golden test
 compares against these too.
@@ -31,7 +31,9 @@ def run(model_path, inputs, invokes):
     return [interp.get_tensor(d["index"]) for d in interp.get_output_details()]
 
 
-PATTERNS = ["q_*.npz", "hybrid_*.npz", "fc_int4_*.npz", "sparse_fc_hybrid.npz", "lstm_hybrid_*.npz"]
+PATTERNS = ["q_*.npz", "hybrid_*.npz", "fc_int4_*.npz", "sparse_fc_hybrid.npz", "lstm_hybrid_*.npz",
+            # Float BATCH_MATMUL, which the default mode runs in XNNPACK's batch matrix multiply order.
+            "batch_matmul*.npz", "exact_f32_batch_matmul*.npz"]
 
 
 def main():

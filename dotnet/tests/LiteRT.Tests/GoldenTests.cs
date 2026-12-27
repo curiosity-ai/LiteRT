@@ -68,7 +68,16 @@ public class GoldenTests(ITestOutputHelper output)
                            || ((string)c[0]).StartsWith("xnn_qd8_tconv_", StringComparison.Ordinal)
                            || ((string)c[0]).StartsWith("xnn_qd8_fc_", StringComparison.Ordinal)
                            || ((string)c[0]).StartsWith("xnn_qd8_bmm_", StringComparison.Ordinal)
-                           || (string)c[0] is "fc_int4_blockwise" or "exact_f32_hybrid_batch_matmul" or "q_batch_matmul_mixed");
+                           || (string)c[0] is "fc_int4_blockwise" or "exact_f32_hybrid_batch_matmul" or "q_batch_matmul_mixed"
+                           || FloatBatchMatMulCases.Contains((string)c[0]));
+
+    /// <summary>Float BATCH_MATMUL goldens with XNNPACK outputs: the default mode runs XNNPACK's f32 batch matrix multiply
+    /// (packed B, one FMA chain per output over k).</summary>
+    private static readonly string[] FloatBatchMatMulCases =
+    [
+        "batch_matmul", "batch_matmul_adj", "batch_matmul_adj_x", "batch_matmul_adj_y_small_m", "batch_matmul_adj_y_small_m_bcast",
+        "batch_matmul_const_rhs", "batch_matmul_rank2", "exact_f32_batch_matmul", "exact_f32_batch_matmul_adj_y",
+    ];
 
     /// <summary>
     /// Float kernels that the default mode runs in XNNPACK's arithmetic match upstream's default CPU path bit for bit:
@@ -109,6 +118,11 @@ public class GoldenTests(ITestOutputHelper output)
         // XNNPACK with its tiers masked).
         if (name.StartsWith("xnn_qd8_bmm_", StringComparison.Ordinal) || name is "exact_f32_hybrid_batch_matmul" or "q_batch_matmul_mixed")
             bitExact = true;
+        // Float BATCH_MATMUL: XNNPACK's avx512f and fma3 GEMMs run the same FMA chains (the recording, made with the
+        // avx512f kernels, pins both tiers; NEON's neonfma kernels too, the aarch64 recording is identical); its avx / sse
+        // kernels multiply and add separately like the port there, so the float tolerance applies on those tiers.
+        if (FloatBatchMatMulCases.Contains(name))
+            bitExact = System.Runtime.Intrinsics.X86.Fma.IsSupported || System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported;
         // On Arm64 KleidiAI's qp8 rows (rounded half away from zero) differ from XNNPACK's x86 ones by whole steps on the
         // half-integer `ties` rows, beyond any float tolerance: there the port is held to upstream's aarch64 recording.
         string key = "output_xnnpack_";
@@ -218,7 +232,7 @@ public class GoldenTests(ITestOutputHelper output)
 
     /// <summary>Other cases with <c>output_xnnpack_arm64_*</c> (the quantized ones of <see cref="XnnQuantizedCases"/>).</summary>
     private static readonly string[] Arm64XnnNames = ["q_mean_spatial", "q_add_mul_mean", "q_leaky_relu", "q_transpose_conv", "q_uint8_ops",
-        "exact_f32_hybrid_batch_matmul", "q_batch_matmul_mixed"];
+        "exact_f32_hybrid_batch_matmul", "q_batch_matmul_mixed", .. FloatBatchMatMulCases];
 
     private static bool HasArm64Recording(string name) =>
         Arm64XnnPrefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal)) || Arm64XnnNames.Contains(name);

@@ -15,9 +15,21 @@ public sealed class XnnFp16Tests
     private const XnnPackFlags Fp16Flags = XnnPackFlags.Default | XnnPackFlags.ForceFp16;
     private static string Dir => Path.Combine(GoldenTests.GoldenDir, "xnn_fp16");
 
+    /// <summary>Cases the wheel's CompiledModel refuses with FORCE_FP16 (*_refused, batch_matmul_const_rhs) or the port
+    /// does (*_port_refused) have no FORCE_FP16 recordings.</summary>
+    private static bool Refused(string n) => n == "batch_matmul_const_rhs" || n.EndsWith("_refused", StringComparison.Ordinal);
+
     public static IEnumerable<object[]> Cases() =>
         Directory.GetFiles(Path.Combine(GoldenTests.GoldenDir, "xnn_fp16"), "*.tflite").Select(f => Path.GetFileNameWithoutExtension(f))
-            .Where(n => n != "batch_matmul_const_rhs").Order().Select(n => new object[] { n });
+            .Where(n => !Refused(n)).Order().Select(n => new object[] { n });
+
+    public static IEnumerable<object[]> RefusedCases() =>
+        Directory.GetFiles(Path.Combine(GoldenTests.GoldenDir, "xnn_fp16"), "*.tflite").Select(f => Path.GetFileNameWithoutExtension(f))
+            .Where(Refused).Order().Select(n => new object[] { n });
+
+    /// <summary>The flags a case was recorded with besides QS8 | QU8 (| FORCE_FP16).</summary>
+    private static XnnPackFlags ExtraFlags(Dictionary<string, NpyArray> io) =>
+        io.TryGetValue("xnn_flags_extra", out var e) ? (XnnPackFlags)BitConverter.ToInt32(e.Data, 0) : XnnPackFlags.None;
 
     /// <summary>The golden array suffix of an f16 tier on this SIMD tier.</summary>
     private static string? TierKey(XnnF16Tier tier) => tier switch
@@ -82,13 +94,14 @@ public sealed class XnnFp16Tests
         Assert.True(io.ContainsKey($"output_xnnpack_fp16_{key}_0"), $"no {key} recording");
         XnnF16Native.TierOverride = tier;
         byte[][] got;
-        try { got = Run(name, Fp16Flags, threads, out _); }
+        try { got = Run(name, Fp16Flags | ExtraFlags(io), threads, out _); }
         finally { XnnF16Native.TierOverride = null; }
         var bad = new List<string>();
         for (int o = 0; o < got.Length; o++)
         {
-            int d = Differences(io[$"output_xnnpack_fp16_{key}_{o}"].Data, got[o]);
-            if (d != 0) bad.Add($"output {o}: {d} of {got[o].Length / 4} values differ");
+            var want = io[$"output_xnnpack_fp16_{key}_{o}"].Data;
+            int d = want.Length == got[o].Length ? Differences(want, got[o]) : -1;
+            if (d != 0) bad.Add($"output {o}: {d} of {got[o].Length} bytes' words differ");
         }
         Assert.True(bad.Count == 0, $"{name} ({key}): " + string.Join("; ", bad));
     }
@@ -100,20 +113,42 @@ public sealed class XnnFp16Tests
     {
         if (!Avx512F.IsSupported) return; // recorded with the wheel's avx512 f32 kernels
         var io = Npz.Load(Path.Combine(Dir, name + ".npz"));
-        var got = Run(name, XnnPackFlags.Default, 1, out _);
+        var got = Run(name, XnnPackFlags.Default | ExtraFlags(io), 1, out _);
         for (int o = 0; o < got.Length; o++)
             Assert.True(Differences(io[$"output_xnnpack_{o}"].Data, got[o]) == 0, $"{name} output {o}");
     }
 
-    /// <summary>Upstream's delegate fails on a BATCH_MATMUL with a constant right-hand side under FORCE_FP16; the port
-    /// refuses the flag for such a model.</summary>
-    [Fact]
-    public void ConstantRhsBatchMatMulIsRefusedLikeUpstream()
+    /// <summary>Upstream's delegate fails under FORCE_FP16 on a BATCH_MATMUL with a constant right-hand side, the lowered
+    /// odml.scaled_dot_product_attention (composite and custom op) and MediaPipe's argmax pooling; the port refuses the
+    /// flag for those models, and for the dynamically quantized FULLY_CONNECTED it does not reproduce. The refusal comes
+    /// from the model check or, where it needs the interpreter's tensors, from AllocateTensors.</summary>
+    [Theory]
+    [MemberData(nameof(RefusedCases))]
+    public void RefusedLikeUpstream(string name)
     {
         if (XnnF16Native.DefaultTier == XnnF16Tier.None) return;
-        using var model = FlatBufferModel.BuildFromFile(Path.Combine(Dir, "batch_matmul_const_rhs.tflite"));
-        Assert.Contains("BATCH_MATMUL", XnnPackFlagsSupport.Check(model, Fp16Flags));
+        var io = Npz.Load(Path.Combine(Dir, name + ".npz"));
+        Assert.True(io.ContainsKey(name.EndsWith("_port_refused", StringComparison.Ordinal) ? "fp16_port_refused" : "fp16_refused"));
+        Assert.DoesNotContain(io.Keys, k => k.StartsWith("output_xnnpack_fp16_", StringComparison.Ordinal));
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(Dir, name + ".tflite"));
         Assert.Null(XnnPackFlagsSupport.Check(model, XnnPackFlags.Default));
+        string expect = name switch
+        {
+            "batch_matmul_const_rhs" => "BATCH_MATMUL",
+            "mp_argmax_refused" => "MaxPoolingWithArgmax2D",
+            "hybrid_fc_port_refused" => "dynamically quantized",
+            _ => "scaled_dot_product_attention",
+        };
+        string? why = XnnPackFlagsSupport.Check(model, Fp16Flags);
+        if (why == null)
+        {
+            var errors = new DefaultErrorReporter();
+            using var it = new InterpreterBuilder(model, new BuiltinOpResolver(), errors,
+                new InterpreterOptions { ExactRequantization = false, XnnPackFlags = Fp16Flags }).Build();
+            Assert.NotEqual(TfLiteStatus.Ok, it.AllocateTensors());
+            why = string.Join("\n", errors.Messages);
+        }
+        Assert.Contains(expect, why);
     }
 
     /// <summary>Invoke allocates nothing on the FORCE_FP16 path (T=1 and T=4; best of a few rounds, tiered JIT).</summary>
@@ -127,10 +162,20 @@ public sealed class XnnFp16Tests
     [InlineData("softmax", 1)]
     [InlineData("batch_matmul", 1)]
     [InlineData("shape_ops", 4)]
+    [InlineData("transpose_conv", 1)]
+    [InlineData("transpose_conv", 4)]
+    [InlineData("mp_deconv_same_k3", 1)]
+    [InlineData("dynamic_fc", 1)]
+    [InlineData("quantize", 1)]
+    [InlineData("cast", 1)]
+    [InlineData("fallback_consumers", 1)]
+    [InlineData("rms_norm_weight_1x64", 1)]
+    [InlineData("swiglu_silu", 1)]
+    [InlineData("swiglu_gelu_tanh", 4)]
     public void InvokeDoesNotAllocate(string name, int threads)
     {
         if (XnnF16Native.DefaultTier == XnnF16Tier.None) return;
-        Run(name, Fp16Flags, threads, out var it, keep: true);
+        Run(name, Fp16Flags | ExtraFlags(Npz.Load(Path.Combine(Dir, name + ".npz"))), threads, out var it, keep: true);
         using (it)
         {
             for (int i = 0; i < 50; i++) it!.Invoke();

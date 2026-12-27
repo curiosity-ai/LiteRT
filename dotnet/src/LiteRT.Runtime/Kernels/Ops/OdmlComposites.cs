@@ -89,6 +89,10 @@ internal static unsafe partial class OdmlComposites
     {
         public float Epsilon = 1e-6f;
         public bool HasWeight;
+        /// <summary>FORCE_FP16 on x86 without F16C (XnnFp16Plan, float32 tensors holding the f16 inputs): XNNPACK's fp32
+        /// fallback keeps the convert nodes, so inv_rms (or, for eps &lt;= 2.5e-10, the product) is rounded to f16, the
+        /// multiplies run in fp32 and the output stays fp32 (an internal value of the partition).</summary>
+        internal bool ForceFp16NoF16C;
         private int _rows, _channels;
         private int[] _weightRowOffset = [];
         private int _weightChannelStride;
@@ -218,7 +222,8 @@ internal static unsafe partial class OdmlComposites
                     X = x, X16 = (Half*)input.Data, W = weight == null ? null : (float*)weight.Data, Inv = inv, Out = output.Data,
                     WeightRowOffset = wro, WeightChannelStride = _weightChannelStride, C = _channels, Eps = Epsilon,
                     Scale = 1.0f / _channels, Half = half,
-                    MultiplyInFp32 = half && Epsilon <= 2.5e-10f, Fp32Fallback = half && XnnHalfUnary.Fp32Fallback,
+                    MultiplyInFp32 = (half || ForceFp16NoF16C) && Epsilon <= 2.5e-10f, Fp32Fallback = half && XnnHalfUnary.Fp32Fallback,
+                    ForceFp16NoF16C = !half && ForceFp16NoF16C,
                 };
                 int threads = ctx.EffectiveNumThreads;
                 bool parallel = threads > 1 && _rows >= threads && (long)_rows * _channels >= 1 << 13;
@@ -245,7 +250,7 @@ internal static unsafe partial class OdmlComposites
             public int* WeightRowOffset;
             public int WeightChannelStride, C, Phase;
             public float Eps, Scale;
-            public bool Half, MultiplyInFp32, Fp32Fallback;
+            public bool Half, MultiplyInFp32, Fp32Fallback, ForceFp16NoF16C;
 
             [MethodImpl(MethodImplOptions.AggressiveOptimization)]
             public readonly void Run(long start, long end)
@@ -262,6 +267,27 @@ internal static unsafe partial class OdmlComposites
                     float inv = Inv[r];
                     float* w = W == null ? null : W + WeightRowOffset[r];
                     int ws = WeightChannelStride;
+                    if (ForceFp16NoF16C)
+                    {
+                        float* o = (float*)Out + r * c;
+                        static float F16(float v) => (float)BitConverter.UInt16BitsToHalf(XnnHalfUnary.NarrowNoF16C(v));
+                        if (MultiplyInFp32)
+                            for (int i = 0; i < c; i++)
+                            {
+                                float norm = F16(x[i] * inv);
+                                o[i] = w == null ? norm : norm * w[i * ws];
+                            }
+                        else
+                        {
+                            float inv16 = F16(inv);
+                            for (int i = 0; i < c; i++)
+                            {
+                                float norm = x[i] * inv16;
+                                o[i] = w == null ? norm : norm * w[i * ws];
+                            }
+                        }
+                        continue;
+                    }
                     if (!Half)
                     {
                         float* o = (float*)Out + r * c;

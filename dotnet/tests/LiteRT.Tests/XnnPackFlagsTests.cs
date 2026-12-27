@@ -90,7 +90,8 @@ public sealed class XnnPackFlagsTests
     // FORCE_FP16 (XnnFp16Tests): reproduced on x86-64, refused on Arm64 and for uncovered operators.
     [InlineData("add.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.ForceFp16), true)]
     [InlineData("add.tflite", (uint)XnnPackFlags.ForceFp16, true)]
-    [InlineData("transpose_conv.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.ForceFp16), false)]
+    [InlineData("transpose_conv.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.ForceFp16), true)]
+    [InlineData("hybrid_fc.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.ForceFp16), false)] // dynamically quantized
     [InlineData("add.tflite", 0u, true)] // a float model: QS8 / QU8 do not matter
     [InlineData("add.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.TransientIndirectionBuffer | XnnPackFlags.VariableOperators |
         XnnPackFlags.EnableLatestOperators | XnnPackFlags.EnableSubgraphReshaping), true)]

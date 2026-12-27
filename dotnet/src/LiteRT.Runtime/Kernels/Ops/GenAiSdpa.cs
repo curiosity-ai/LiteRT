@@ -58,6 +58,9 @@ public static unsafe class OdmlSdpaCustomKernel
     internal static (bool Lowered, string? Failure) Lowering(TfLiteNode n) =>
         n.UserData is OpData d ? (d.Lowered, d.LoweringFailure) : (false, null);
 
+    /// <summary>The lowering XNNPACK's delegate takes the node with (checked in Init), or null.</summary>
+    internal static OdmlComposites.Lowering? LoweringOf(TfLiteNode n) => n.UserData is OpData d ? d.Lowering : null;
+
     private static float[] Resize(float[] data, int[] shape)
     {
         long count = 1;

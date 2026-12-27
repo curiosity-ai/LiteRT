@@ -404,12 +404,190 @@ def case_inverted_residual_cnn():
     return h.build(), [r.random(s, dtype=np.float32)]
 
 
+def case_cast():
+    """Float CASTs between f16 arithmetic (the f32 -> f16 and f16 -> f32 converts XNNPACK elides: the f32 tensors are f16
+    values), a FLOAT16 graph output, and int32 <-> f32 casts (not delegated: TFLite truncates, XNNPACK rounds)."""
+    r = rng(14)
+    h = HandModel()
+    s = [3, 40]
+    x, y, ii = h.input("x", s, np.float32), h.input("y", s, np.float32), h.input("i", s, np.int32)
+    a = h.tensor("a", s, np.float32)
+    h.op("ADD", [x, y], [a], "AddOptions", fb.AddOptionsT())
+    c16 = h.tensor("c16", s, np.float16)
+    h.op("CAST", [a], [c16])
+    c32 = h.tensor("c32", s, np.float32)
+    h.op("CAST", [c16], [c32])
+    m = h.tensor("m", s, np.float32)
+    h.op("MUL", [c32, y], [m], "MulOptions", fb.MulOptionsT())
+    fi = h.tensor("fi", s, np.float32)
+    h.op("CAST", [ii], [fi])
+    m2 = h.tensor("m2", s, np.float32)
+    h.op("MUL", [fi, a], [m2], "MulOptions", fb.MulOptionsT())
+    ti = h.tensor("ti", s, np.int32)
+    h.op("CAST", [m2], [ti])
+    xh = h.tensor("xh", s, np.float16)
+    h.op("CAST", [x], [xh])
+    h.output(m, m2, ti, c16, xh)
+    return h.build(), [(3 * r.standard_normal(s)).astype(np.float32), r.standard_normal(s).astype(np.float32),
+                       r.integers(-5, 5, s).astype(np.int32)]
+
+
+def case_quantize():
+    """QUANTIZE of f16 values (int8 and uint8: XNNPACK's f16 -> qs8 kernel or the reference), an int8 ADD, DEQUANTIZE
+    to f16 (int8: the AVX2 qs8 -> f16 kernel with the f16 scale; uint8: the reference), a DEQUANTIZE of an int8
+    constant (unpacked statically), and a QUANTIZE of an external input."""
+    r = rng(15)
+    h = HandModel()
+    s = [2, 61]
+    x, y = h.input("x", s, np.float32), h.input("y", s, np.float32)
+    a = h.tensor("a", s, np.float32)
+    h.op("ADD", [x, y], [a], "AddOptions", fb.AddOptionsT())
+    q = h._tensor("q", s, np.int8, quant=(0.0173, 3))
+    h.op("QUANTIZE", [a], [q])
+    q2 = h._tensor("q2", s, np.int8, quant=(0.0213, -2))
+    h.op("ADD", [q, q], [q2], "AddOptions", fb.AddOptionsT())
+    d = h.tensor("d", s, np.float32)
+    h.op("DEQUANTIZE", [q2], [d])
+    m = h.tensor("m", s, np.float32)
+    h.op("MUL", [d, y], [m], "MulOptions", fb.MulOptionsT())
+    qu = h._tensor("qu", s, np.uint8, quant=(0.0191, 128))
+    h.op("QUANTIZE", [m], [qu])
+    du = h.tensor("du", s, np.float32)
+    h.op("DEQUANTIZE", [qu], [du])
+    cq = h.const("cq", r.integers(-127, 127, s).astype(np.int8), quant=(0.0071, 0))
+    cd = h.tensor("cd", s, np.float32)
+    h.op("DEQUANTIZE", [cq], [cd])
+    m3 = h.tensor("m3", s, np.float32)
+    h.op("ADD", [du, cd], [m3], "AddOptions", fb.AddOptionsT())
+    qx = h._tensor("qx", s, np.int8, quant=(0.0109, -7))
+    h.op("QUANTIZE", [x], [qx])
+    h.output(m3, q, d, qx)
+    return h.build(), [(1.5 * r.standard_normal(s)).astype(np.float32), r.standard_normal(s).astype(np.float32)]
+
+
+def case_dynamic_fc():
+    """FULLY_CONNECTED with runtime weights and bias under DYNAMIC_FULLY_CONNECTED (XNNPACK's dynamic f16 fully connected:
+    weights packed every run): graph-input weights, weights from an f16 node with a constant bias, one row."""
+    r = rng(16)
+    h = HandModel()
+    x, w, b = h.input("x", [5, 24], np.float32), h.input("w", [17, 24], np.float32), h.input("b", [17], np.float32)
+    y = h.tensor("y", [5, 17], np.float32)
+    h.op("FULLY_CONNECTED", [x, w, b], [y], "FullyConnectedOptions", fc_opts())
+    w2 = h.tensor("w2", [17, 24], np.float32)
+    h.op("MUL", [w, w], [w2], "MulOptions", fb.MulOptionsT())
+    y2 = h.tensor("y2", [5, 17], np.float32)
+    h.op("FULLY_CONNECTED", [x, w2, h.const("cb", r.standard_normal(17).astype(np.float32))], [y2], "FullyConnectedOptions", fc_opts(A.RELU))
+    x1 = h.input("x1", [1, 24], np.float32)
+    y3 = h.tensor("y3", [1, 17], np.float32)
+    h.op("FULLY_CONNECTED", [x1, w, -1], [y3], "FullyConnectedOptions", fc_opts())
+    h.output(y, y2, y3)
+    return h.build(), [r.standard_normal((5, 24)).astype(np.float32), r.standard_normal((17, 24)).astype(np.float32),
+                       r.standard_normal(17).astype(np.float32), r.standard_normal((1, 24)).astype(np.float32)]
+
+
+def case_transpose_conv():
+    """TRANSPOSE_CONV: sub-convolutions (stride 2, kernel 3 / 2 / 4), stride 1, a stride above the kernel (no
+    sub-convolutions), with and without bias, fused activations, two images."""
+    r = rng(17)
+    h = HandModel()
+    outs = []
+    s = [1, 5, 6, 8]
+    x = h.input("x", s, np.float32)
+    for i, (k, st, pad, oh, ow, bias, act) in enumerate([(3, 2, P.SAME, 10, 12, True, A.NONE), (2, 2, P.VALID, 10, 12, True, A.RELU),
+                                                          (3, 1, P.SAME, 5, 6, False, A.NONE), (2, 3, P.VALID, 15, 18, True, A.NONE),
+                                                          (4, 2, P.SAME, 10, 12, True, A.RELU6)]):
+        w = h.const(f"w{i}", (r.standard_normal((7, k, k, 8)) / 3).astype(np.float32))
+        shp = h.const(f"s{i}", np.array([1, oh, ow, 7], np.int32))
+        y = h.tensor(f"y{i}", [1, oh, ow, 7], np.float32)
+        o = fb.TransposeConvOptionsT()
+        o.padding, o.strideH, o.strideW, o.fusedActivationFunction = pad, st, st, act
+        ins = [shp, w, x] + ([h.const(f"b{i}", r.standard_normal(7).astype(np.float32))] if bias else [])
+        h.op("TRANSPOSE_CONV", ins, [y], "TransposeConvOptions", o)
+        outs.append(y)
+    s2 = [2, 4, 3, 5]
+    x2 = h.input("x2", s2, np.float32)
+    w = h.const("w5", (r.standard_normal((70, 3, 3, 5)) / 3).astype(np.float32))
+    y = h.tensor("y5", [2, 8, 6, 70], np.float32)
+    o = fb.TransposeConvOptionsT()
+    o.padding, o.strideH, o.strideW = P.SAME, 2, 2
+    h.op("TRANSPOSE_CONV", [h.const("s5", np.array([2, 8, 6, 70], np.int32)), w, x2, h.const("b5", r.standard_normal(70).astype(np.float32))],
+         [y], "TransposeConvOptions", o)
+    outs.append(y)
+    h.output(*outs)
+    return h.build(), [r.standard_normal(s).astype(np.float32), r.standard_normal(s2).astype(np.float32)]
+
+
+def case_fallback_consumers():
+    """Nodes reading an fp32 fallback's output (RESIZE_BILINEAR has no f16 kernel on x86) in the same partition:
+    FULLY_CONNECTED and BATCH_MATMUL (kNeedsXF16Inputs: the input converted back to f16, the node stays f16), a
+    TRANSPOSE_CONV (kTransparent: fp32), QUANTIZE (the f32 -> qs8 convert) and CAST (the f32 -> f16 convert)."""
+    r = rng(18)
+    h = HandModel()
+    x = h.input("x", [1, 3, 4, 8], np.float32)
+    rs = h.tensor("rs", [1, 6, 8, 8], np.float32)
+    o = fb.ResizeBilinearOptionsT()
+    o.halfPixelCenters = True
+    h.op("RESIZE_BILINEAR", [x, h.const("size", np.array([6, 8], np.int32))], [rs], "ResizeBilinearOptions", o)
+    fc = h.tensor("fc", [48, 12], np.float32)
+    h.op("FULLY_CONNECTED", [rs, h.const("w", (r.standard_normal((12, 8)) / 3).astype(np.float32)), h.const("b", r.standard_normal(12).astype(np.float32))],
+         [fc], "FullyConnectedOptions", fc_opts())
+    rhs = h.input("rhs", [1, 6, 8, 5], np.float32)
+    bm = h.tensor("bm", [1, 6, 8, 5], np.float32)
+    h.op("BATCH_MATMUL", [rs, rhs], [bm], "BatchMatMulOptions", fb.BatchMatMulOptionsT())
+    tc = h.tensor("tc", [1, 12, 16, 3], np.float32)
+    o = fb.TransposeConvOptionsT()
+    o.padding, o.strideH, o.strideW = P.SAME, 2, 2
+    h.op("TRANSPOSE_CONV", [h.const("ts", np.array([1, 12, 16, 3], np.int32)), h.const("tw", (r.standard_normal((3, 3, 3, 8)) / 3).astype(np.float32)), rs],
+         [tc], "TransposeConvOptions", o)
+    q = h._tensor("q", [1, 6, 8, 8], np.int8, quant=(0.013, 1))
+    h.op("QUANTIZE", [rs], [q])
+    c16 = h.tensor("c16", [1, 6, 8, 8], np.float16)
+    h.op("CAST", [rs], [c16])
+    h.output(fc, bm, tc, q, c16)
+    return h.build(), [r.standard_normal((1, 3, 4, 8)).astype(np.float32), r.standard_normal((1, 6, 8, 5)).astype(np.float32)]
+
+
 CASES = {
     "conv": case_conv, "depthwise": case_depthwise, "fully_connected": case_fully_connected,
     "batch_matmul": case_batch_matmul, "binary": case_binary, "pooling": case_pooling, "softmax": case_softmax,
     "reduce": case_reduce, "resize_bilinear": case_resize, "unary": case_unary, "shape_ops": case_shape_ops,
-    "inverted_residual_cnn": case_inverted_residual_cnn,
+    "inverted_residual_cnn": case_inverted_residual_cnn, "cast": case_cast, "quantize": case_quantize, "dynamic_fc": case_dynamic_fc,
+    "transpose_conv": case_transpose_conv, "fallback_consumers": case_fallback_consumers,
 }
+# Cases recorded with further XNNPACK flags (the npz holds xnn_flags = the flags of the FORCE_FP16 run).
+EXTRA_FLAGS = {"dynamic_fc": 0x8}
+# Models of other golden sets run here as they are (MediaPipe's deconvolution, the odml composites the delegate lowers
+# and one it rejects, which runs its decomposition): <name>: <path under the golden directory, without extension>.
+COPIES = {
+    "mp_deconv_same": "mp_deconv_same", "mp_deconv_same_k3": "mp_deconv_same_k3", "mp_deconv_valid": "mp_deconv_valid",
+    "rms_norm_weight_1x64": "xnn_f32_odml_rms_norm_2x8x64_weight_1x64", "rms_norm_no_weight": "xnn_f32_odml_rms_norm_4x32_no_weight",
+    "rms_norm_3x1003": "xnn_f32_odml_rms_norm_3x1003", "rms_norm_weight_4d": "odml_composites/rms_norm_FP32WithWeight4D",
+    "rms_norm_rejected": "odml_composites/rms_norm_HigherRankWeightNotDelegated",
+    "swiglu_silu": "xnn_f32_odml_swiglu_silu_2x3x48", "swiglu_gelu": "xnn_f32_odml_swiglu_gelu_1x4x32",
+    "swiglu_gelu_tanh": "xnn_f32_odml_swiglu_gelu_tanh_5x96", "swiglu_silu_two": "xnn_f32_odml_swiglu_silu_two_4x101",
+    "swiglu_gelu_pytorch_tanh_two": "xnn_f32_odml_swiglu_gelu_pytorch_tanh_two_3x77",
+}
+# Copies the wheel's CompiledModel cannot run with FORCE_FP16 (the delegate fails on them).
+COPIES_REFUSED = {"sdpa_composite_refused": "xnn_f32_odml_sdpa_mha_1x1x8x16_s32", "sdpa_custom_refused": "odml_composites/sdpa_CustomOpMHA",
+                  "mp_argmax_refused": "mp_argmax_same"}
+
+
+def case_hybrid_fc():
+    """Refused by the port (not upstream): a dynamically quantized FULLY_CONNECTED (XNNPACK converts the f16 input to qd8)."""
+    r = rng(19)
+    h = HandModel()
+    x = h.input("x", [4, 32], np.float32)
+    w = h.const("wq", r.integers(-127, 127, (12, 32)).astype(np.int8), quant=(0.01, 0))
+    y = h.tensor("y", [4, 12], np.float32)
+    h.op("FULLY_CONNECTED", [x, w, h.const("bq", r.standard_normal(12).astype(np.float32))], [y], "FullyConnectedOptions", fc_opts())
+    z = h.tensor("z", [4, 12], np.float32)
+    h.op("MUL", [y, y], [z], "MulOptions", fb.MulOptionsT())
+    h.output(z)
+    return h.build(), [r.standard_normal((4, 32)).astype(np.float32)]
+
+
+# Models the port refuses with FORCE_FP16 (the npz holds fp16_port_refused = 1 and no fp16 arrays).
+PORT_REFUSED = {"hybrid_fc_port_refused": case_hybrid_fc}
 # Models the wheel's CompiledModel cannot run with FORCE_FP16 (the npz holds fp16_refused = 1 instead of fp16 arrays).
 REFUSED = {"batch_matmul_const_rhs": case_batch_matmul_const_rhs}
 
@@ -452,25 +630,39 @@ def host_has_amx_fp16():
     return bool(eax >> 21 & 1)
 
 
+def all_refused():
+    return list(REFUSED) + list(COPIES_REFUSED)
+
+
 def record_tier(tier, out_dir):
     """--tier (under xnn_arch_mask.gdb): adds output_xnnpack_fp16_<tier>_<i> to every case."""
-    for name in list(CASES) + list(REFUSED):
+    for name in list(CASES) + list(COPIES) + all_refused():
         npz = os.path.join(out_dir, f"{name}.npz")
         arrays, inputs, like = load(npz)
-        if name in REFUSED:
+        flags = FP16_FLAGS | int(arrays.get("xnn_flags_extra", 0))
+        if name in all_refused():
             try:
-                run_compiled(npz[:-4] + ".tflite", inputs, FP16_FLAGS, like)
+                run_compiled(npz[:-4] + ".tflite", inputs, flags, like)
                 sys.exit(f"{name} ({tier}): expected the FORCE_FP16 run to fail")
             except RuntimeError:
                 print(f"{name} ({tier}): refused", flush=True)
             continue
-        got = run_compiled(npz[:-4] + ".tflite", inputs, FP16_FLAGS, like)
+        got = run_compiled(npz[:-4] + ".tflite", inputs, flags, like)
         for i, y in enumerate(got):
             arrays[f"output_xnnpack_fp16_{tier}_{i}"] = y
         np.savez_compressed(npz, **arrays)
         ref = next((t for t in TIERS if f"output_xnnpack_fp16_{t}_0" in arrays and t != tier), None)
-        same = [np.array_equal(a.view(np.uint32), arrays[f"output_xnnpack_fp16_{ref}_{i}"].view(np.uint32)) for i, a in enumerate(got)] if ref else []
+        same = [np.array_equal(a.view(np.uint8), arrays[f"output_xnnpack_fp16_{ref}_{i}"].view(np.uint8)) for i, a in enumerate(got)] if ref else []
         print(f"{name} ({tier}): == {ref} {same}", flush=True)
+
+
+def copy_case(golden_dir, src):
+    """A model of another golden set and its inputs."""
+    with open(os.path.join(golden_dir, src + ".tflite"), "rb") as f:
+        data = f.read()
+    with np.load(os.path.join(golden_dir, src + ".npz")) as z:
+        inputs = [z[f"input_{i}"] for i in range(sum(1 for k in z.files if k.startswith("input_") and k[6:].isdigit()))]
+    return data, inputs
 
 
 def main():
@@ -482,29 +674,41 @@ def main():
             sys.exit("the recording needs an AVX512-FP16 CPU (XNNPACK's native f16 kernels; the lower tiers are masks of it)")
     out_dir = os.path.join(sys.argv[1], "xnn_fp16")
     os.makedirs(out_dir, exist_ok=True)
-    for name, make in list(CASES.items()) + list(REFUSED.items()):
+    makers = [(n, m) for n, m in list(CASES.items()) + list(REFUSED.items()) + list(PORT_REFUSED.items())]
+    makers += [(n, (lambda src=src: copy_case(sys.argv[1], src))) for n, src in list(COPIES.items()) + list(COPIES_REFUSED.items())]
+    for name, make in makers:
         data, inputs = make()
         path = os.path.join(out_dir, f"{name}.tflite")
         with open(path, "wb") as f:
             f.write(data)
-        builtin = run_interpreter(path, inputs)
-        default = run_compiled(path, inputs, DEFAULT_FLAGS, builtin)
+        extra = EXTRA_FLAGS.get(name, 0)
+        try:
+            builtin = run_interpreter(path, inputs)
+        except RuntimeError:
+            builtin = None  # MediaPipe's custom ops: no builtin kernel (XNNPACK runs them)
+        if builtin is None:
+            # The source golden's outputs (recorded through XNNPACK, the only upstream kernel for these ops).
+            with np.load(os.path.join(sys.argv[1], COPIES.get(name, COPIES_REFUSED.get(name, name)) + ".npz")) as z:
+                key = "output_" if "output_0" in z.files else "output_xnnpack_"
+                builtin = [z[f"{key}{i}"] for i in range(sum(1 for k in z.files if k.startswith(key) and k[len(key):].isdigit()))]
+        default = run_compiled(path, inputs, DEFAULT_FLAGS | extra, builtin)
         arrays = {f"input_{i}": x for i, x in enumerate(inputs)}
-        if name in REFUSED:
+        for i in range(len(builtin)):
+            arrays[f"output_{i}"], arrays[f"output_xnnpack_{i}"] = builtin[i], default[i]
+        if extra:
+            arrays["xnn_flags_extra"] = np.array(extra, np.int32)
+        if name in PORT_REFUSED:
+            arrays["fp16_port_refused"] = np.array(1, np.int32)
+        elif name in REFUSED or name in COPIES_REFUSED:
             try:
-                run_compiled(path, inputs, FP16_FLAGS, builtin)
+                run_compiled(path, inputs, FP16_FLAGS | extra, builtin)
                 sys.exit(f"{name}: expected the FORCE_FP16 run to fail")
             except RuntimeError:
                 pass
-            for i in range(len(builtin)):
-                arrays[f"output_{i}"], arrays[f"output_xnnpack_{i}"] = builtin[i], default[i]
             arrays["fp16_refused"] = np.array(1, np.int32)
-            np.savez_compressed(os.path.join(out_dir, f"{name}.npz"), **arrays)
             print(f"{name}: FORCE_FP16 refused", flush=True)
-            continue
-        fp16 = run_compiled(path, inputs, FP16_FLAGS, builtin)
-        for i in range(len(builtin)):
-            arrays[f"output_{i}"], arrays[f"output_xnnpack_{i}"] = builtin[i], default[i]
+        else:
+            run_compiled(path, inputs, FP16_FLAGS | extra, builtin)
         np.savez_compressed(os.path.join(out_dir, f"{name}.npz"), **arrays)
     script = os.path.abspath(__file__)
     mask_gdb = os.path.join(os.path.dirname(script), "xnn_arch_mask.gdb")

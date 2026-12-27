@@ -36,11 +36,18 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
 - XNNPACK FTZ / DAZ coverage of the f16 ops (XnnHalfUnary, HalfOps) (M).
 - The "Open from 2026-12-26 c" checks: ConvQd8's threaded min / max with NaN inputs, qc2w clamp order, f16 ops
   against XNNPACK's per-op f16 kernels / fp32 fallback (S-M each).
-- XNNPACK's FORCE_FP16 flag, the rest (2026-12-27 the x86 default mode reproduces it for every delegated builtin op
-  but those below): float32 TRANSPOSE_CONV, CAST, QUANTIZE, DEQUANTIZE (other than of float16 constants), variables,
-  STABLEHLO_COMPOSITE / custom nodes (the odml composites, MediaPipe ops), FULLY_CONNECTED with runtime weights under
-  DYNAMIC_FULLY_CONNECTED, and Arm64 (neonfp16arith kernels; recording needs the arm64 wheel under qemu): refused with
-  ErrorUnsupported (M each). Speed: the managed f16 AVERAGE_POOL_2D (S), the GEMM tiling vs XNNPACK's (S-M).
+- XNNPACK's FORCE_FP16 flag, the rest (2026-12-27 the x86 default mode reproduces it for every delegated builtin op,
+  the odml composites and MediaPipe's deconvolution, see the entry under Phase 4): still refused with ErrorUnsupported
+  are variables (READ_VARIABLE / ASSIGN_VARIABLE / VAR_HANDLE with float32 values) and the dynamically quantized
+  FULLY_CONNECTED / CONV_2D / DEPTHWISE_CONV_2D / TRANSPOSE_CONV / BATCH_MATMUL (float input, integer weights: XNNPACK
+  converts the f16 input to qd8, with configs of its own and an fp32 fallback around it that the wheel's output
+  (rounded input, fp32 FULLY_CONNECTED output, but not the default kernel's result on the rounded input) does not
+  pin down; before 2026-12-27 the port ran them unflagged in fp32, wrongly), an odml composite reading an fp32
+  fallback's output (only some of its nodes would be rewritten), and Arm64 (neonfp16arith kernels) (M each).
+  Upstream itself fails on a BATCH_MATMUL with a constant right-hand side, the lowered
+  odml.scaled_dot_product_attention (composite or custom op: xnn_define_binary of the f16 query and the fp32 scale)
+  and MediaPipe's MaxPoolingWithArgmax2D / MaxUnpooling2D (fp32-only nodes); the port reports those as such.
+  Speed: the GEMM tiling vs XNNPACK's (S-M).
 - XNNPACK flags the port refuses (S-M each): QS8 / QU8 cleared for models with (u)int8 tensors (needs a per-flag
   split of the default mode's ExactRequantization switch), SLOW_CONSISTENT_ARITHMETIC, DISABLE_SUBGRAPH_RESHAPING,
   DISABLE_DYNAMICALLY_QUANTIZED_OPS.
@@ -492,7 +499,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       `xnn_f32_odml_*` (real decompositions; bit for bit XNNPACK on AVX-512, `tools/golden/make_odml_composite_golden.py`),
       `OdmlCompositeTests` (odml_rms_norm_test.cc and odml_swiglu_test.cc on upstream's models, outputs of the wheel's
       XNNPACK; FP16 bit for bit). `magic_number_composite.tflite` now matches upstream's CompiledModel output directly.
-      Not ported: FORCE_FP16 for the composites (the port refuses the flag for them; its 3 test cases; see below).
+      FORCE_FP16 for the composites: rms_norm / swiglu since 2026-12-27 (XnnFp16Plan); the lowered sdpa fails upstream.
 - [x] FP16 odml.swiglu (2026-12-25): XNNPACK's f16 subgraph (`XnnHalfUnary`: the AVX2 f16 sigmoid rr1_p2_rcp with
       vrcpps, the f16 / f32-accumulation tanh GELU rational 6/4 (FMA variant on AVX-512, mul + add on AVX), the scalar f16
       GELU rational 6/4 with every operation rounded to f16, f16 multiplies). Without AVX2 x86 XNNPACK has no f16
@@ -553,6 +560,24 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       Speed vs the wheel (CompiledModel, FORCE_FP16, Xeon 2.3 GHz with AMX-FP16, 4 cores, min of 7 interleaved rounds):
       MobileNetV2 T=1 2138 / 2403 us (1.12), T=4 760 / 828 us (1.08); the hand inverted-residual CNN T=1 44 / 53 us,
       T=4 52 / 48 us. Not covered: see the open items.
+      Added 2026-12-27 (each checked against the wheel's convert / node choices in the pinned delegate and
+      cvt_to_fp32.cc, goldens `xnn_fp16/{cast,quantize,dynamic_fc,transpose_conv,fallback_consumers}` and copies of the
+      mp_deconv_* / odml composite goldens, bit for bit on amx / avx512fp16 / avx512skx / avx2 / avx / sse, T=1 and T=4,
+      allocation-free): float CASTs (the f32 tensor is an f16 value, so f32 <-> f16 converts are elided or kNone:
+      the f16 value; int <-> float casts stay with TFLite); QUANTIZE (kNone: fp16 -> qint8 / quint8 with
+      XnnConvert.QuantizeHalf, or after an fp32 fallback XNNPACK's f32 -> qs8 on the fp32 value); DEQUANTIZE of a
+      runtime int8 / uint8 tensor (qint8 -> fp16: the AVX2 qs8_f16 kernel, (x - zp) · f16(scale) rounded; uint8 and
+      CPUs without AVX2: the reference kernel, (x - zp) · scale rounded); DEQUANTIZE of an int8 constant (unpacked
+      statically: PACK_TO_FP16 like other weights); FULLY_CONNECTED with runtime weights / bias under
+      DYNAMIC_FULLY_CONNECTED (XNNPACK's dynamic f16 operator: packed every run); TRANSPOSE_CONV and MediaPipe's
+      Convolution2DTransposeBias (`Kernels/Ops/XnnF16Deconv.cs`: the f16 GEMM config's IGEMM over XNNPACK's
+      sub-convolutions (a stride above 1 and neither above the kernel) or the generic deconvolution indirection; the
+      TRANSPOSE_CONV filter and bias are blocklisted FP32 values, so its fp32 fallback reads them unrounded);
+      odml.rms_norm (the lowering's FLOAT16 form on the f16 values; without F16C XNNPACK keeps its converts and
+      runs the multiplies in fp32, output not rounded: `OdmlComposites.RmsNorm.ForceFp16NoF16C`) and odml.swiglu (the
+      f16 sigmoid / GELU / multiply micro-kernels of the tier; without F16C the fp32 lowering on the rounded inputs).
+      Also fixed: FULLY_CONNECTED and BATCH_MATMUL after an fp32 fallback node stay f16 (kNeedsXF16Inputs on x86: the
+      fp32 input is converted back to f16), not fp32 as before; rejected composites keep their decompositions.
 - [x] FLOAT16 SUB / DIV / RELU in the default mode (2026-12-24, for LiteRT-LM's LiteRtLogitMaskRunner graphs): the
       builtin kernels have no 16-bit path, XNNPACK runs them (f16 -> f32 op -> f16; fused activations clamp with
       maxps / minps). `HalfDispatch.WithXnnHalf`; exact mode keeps the builtin refusal. Golden `xnn_f16/binary_unary`

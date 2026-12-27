@@ -170,6 +170,9 @@ public static unsafe class IfKernel
     internal static (bool Lowered, string? Failure) CompositeLowering(TfLiteNode n) =>
         n.UserData is OpData { Mode: Mode.Composite } d ? (d.Lowered, d.LoweringFailure) : (false, null);
 
+    /// <summary>The lowering XNNPACK's delegate takes the STABLEHLO_COMPOSITE node with (checked in Init), or null.</summary>
+    internal static OdmlComposites.Lowering? LoweringOf(TfLiteNode n) => n.UserData is OpData { Mode: Mode.Composite } d ? d.Lowering : null;
+
     private static TfLiteStatus Prepare(TfLiteContext c, TfLiteNode n)
     {
         var d = (OpData)n.UserData!;

@@ -21,7 +21,7 @@ using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
 
-internal static unsafe class XnnF16Ops
+internal static unsafe partial class XnnF16Ops
 {
     internal static TfLiteRegistration Wrap(TfLiteRegistration reg, XnnFp16Plan plan, XnnFp16Plan.NodeInfo info)
     {
@@ -48,6 +48,13 @@ internal static unsafe class XnnF16Ops
                 return ConvF16.Prepare(c, node, plan, info);
             case XnnF16Kind.FullyConnected:
                 return FcF16.Prepare(c, node, plan, info);
+            case XnnF16Kind.Deconvolution:
+            {
+                var ds = original?.Invoke(c, node) ?? TfLiteStatus.Ok;
+                return ds != TfLiteStatus.Ok ? ds : DeconvF16.Prepare(c, node, plan, info);
+            }
+            case XnnF16Kind.RmsNorm:
+                return CompositeF16.PrepareRmsNorm(c, node, original);
         }
         // Output shapes from the builtin kernel's Prepare (no weights to pack for these).
         var s = original?.Invoke(c, node) ?? TfLiteStatus.Ok;
@@ -85,6 +92,24 @@ internal static unsafe class XnnF16Ops
             case XnnF16Kind.Mean:
             case XnnF16Kind.Sum:
                 ReduceF16.Eval(c, node, plan, info);
+                break;
+            case XnnF16Kind.Cast:
+                ConvertF16.Cast(c, node, plan);
+                break;
+            case XnnF16Kind.Quantize:
+                ConvertF16.Quantize(c, node, plan, info);
+                break;
+            case XnnF16Kind.Dequantize:
+                ConvertF16.Dequantize(c, node, plan);
+                break;
+            case XnnF16Kind.Deconvolution:
+                DeconvF16.Eval(c, node, plan, info);
+                break;
+            case XnnF16Kind.RmsNorm:
+                CompositeF16.RmsNorm(c, node, plan);
+                break;
+            case XnnF16Kind.Swiglu:
+                CompositeF16.Swiglu(c, node, plan, info);
                 break;
             default:
                 throw new TfLiteException($"FORCE_FP16: no f16 operator for {info.Kind}.");
@@ -442,6 +467,9 @@ internal static unsafe class XnnF16Ops
             public int N, K;
             public bool PackedDone;
             public nint PackedSource;
+            /// <summary>Runtime weights or bias (DYNAMIC_FULLY_CONNECTED): XNNPACK's dynamic fully connected operator packs
+            /// them on every run.</summary>
+            public bool Dynamic;
             public void Dispose() => Packed.Dispose();
         }
 
@@ -458,7 +486,10 @@ internal static unsafe class XnnF16Ops
             Ensure(st.K > 0 && input.NumElements % st.K == 0);
             long m = input.NumElements / st.K;
             st.PackedDone = false;
-            if (IsConstantTensor(filter)) Pack(st, plan, node);
+            var bias = node.Inputs.Length > 2 && node.Inputs[2] >= 0 ? GetInput(c, node, 2) : null;
+            static bool Static(TfLiteTensor t) => IsConstantTensor(t) || t.QuasiStatic;
+            st.Dynamic = !Static(filter) || (bias != null && !Static(bias));
+            if (IsConstantTensor(filter) && !st.Dynamic) Pack(st, plan, node);
             node.Temporaries = [];
             output.Type = TfLiteType.Float32;
             int[] shape;
@@ -485,7 +516,7 @@ internal static unsafe class XnnF16Ops
         {
             var st = (State)info.State!;
             var filter = GetInput(c, node, 1);
-            if (!st.PackedDone || (!IsConstantTensor(filter) && st.PackedSource != (nint)filter.Data))
+            if (st.Dynamic || !st.PackedDone || (!IsConstantTensor(filter) && st.PackedSource != (nint)filter.Data))
             {
                 Pack(st, plan, node);
                 st.PackedSource = (nint)filter.Data;

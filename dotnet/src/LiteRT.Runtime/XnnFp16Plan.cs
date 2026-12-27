@@ -39,6 +39,18 @@ internal enum XnnF16Kind : byte
 {
     None, Unary, Binary, Conv2D, DepthwiseConv2D, FullyConnected, BatchMatMul, AveragePool, MaxPool, Softmax, Mean, Sum,
     ReduceMax, ReduceMin, ResizeBilinear, Copy, Pad,
+    /// <summary>CAST between float types (a convert XNNPACK elides or keeps: kNone / kElide).</summary>
+    Cast,
+    /// <summary>QUANTIZE from float32 (xnn_unary_convert fp16 -> qint8 / quint8: kNone).</summary>
+    Quantize,
+    /// <summary>DEQUANTIZE of a runtime int8 / uint8 tensor (qint8 / quint8 -> fp16: kNone).</summary>
+    Dequantize,
+    /// <summary>TRANSPOSE_CONV and MediaPipe's Convolution2DTransposeBias (xnn_define_deconvolution_2d).</summary>
+    Deconvolution,
+    /// <summary>The odml.rms_norm composite XNNPACK lowers (f16 multiplies around an fp32 variance).</summary>
+    RmsNorm,
+    /// <summary>The odml.swiglu composite XNNPACK lowers (even split, f16 activation, f16 multiplies).</summary>
+    Swiglu,
 }
 
 internal sealed unsafe class XnnFp16Plan : IDisposable
@@ -68,6 +80,7 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
     public int F16Nodes { get; private set; }
     public int ExactNodes { get; private set; }
     public int F32Nodes { get; private set; }
+    public int KeptNodes { get; private set; }
 
     private XnnFp16Plan(Subgraph sg, XnnF16Tier tier)
     {
@@ -133,6 +146,7 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
                 var p = (TfLiteConvParams)node.BuiltinData!;
                 if (node.Inputs.Length < 3 || node.Inputs[2] < 0) return XnnF16Kind.None; // "without bias"
                 var x = In(0); var w = In(1); var b = In(2);
+                if (F32(x) && IsQuantizedWeight(w)) { unsupported = DynamicallyQuantized("CONV_2D"); return XnnF16Kind.None; }
                 if (!F32(x) || !F32(w) || !F32(b) || !F32(Out(0)) || x.Dims.Length != 4 || w.Dims.Length != 4) return XnnF16Kind.None;
                 if (!Static(w) || !Static(b) || !Act(p.Activation) || p.StrideHeight <= 0 || p.StrideWidth <= 0 ||
                     p.DilationHeightFactor <= 0 || p.DilationWidthFactor <= 0) return XnnF16Kind.None;
@@ -144,6 +158,7 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
                 var p = (TfLiteDepthwiseConvParams)node.BuiltinData!;
                 if (node.Inputs.Length < 3 || node.Inputs[2] < 0) return XnnF16Kind.None;
                 var x = In(0); var w = In(1); var b = In(2);
+                if (F32(x) && IsQuantizedWeight(w)) { unsupported = DynamicallyQuantized("DEPTHWISE_CONV_2D"); return XnnF16Kind.None; }
                 if (!F32(x) || !F32(w) || !F32(b) || !F32(Out(0)) || x.Dims.Length != 4 || w.Dims.Length != 4) return XnnF16Kind.None;
                 if (!Static(w) || !Static(b) || !Act(p.Activation) || p.StrideHeight <= 0 || p.StrideWidth <= 0 ||
                     p.DilationHeightFactor <= 0 || p.DilationWidthFactor <= 0) return XnnF16Kind.None;
@@ -157,18 +172,21 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
                 if (node.Inputs.Length < 2 || node.Outputs.Length != 1) return XnnF16Kind.None;
                 var x = In(0); var w = In(1);
                 var b = node.Inputs.Length > 2 && node.Inputs[2] >= 0 ? In(2) : null;
+                if (F32(x) && IsQuantizedWeight(w)) { unsupported = DynamicallyQuantized("FULLY_CONNECTED"); return XnnF16Kind.None; }
                 if (!F32(x) || !F32(w) || (b != null && !F32(b)) || !F32(Out(0)) || w.Dims.Length != 2 || !Act(p.Activation)) return XnnF16Kind.None;
                 if (w.Sparsity != null) return XnnF16Kind.None;
+                // Runtime weights or bias (DYNAMIC_FULLY_CONNECTED): XNNPACK's dynamic f16 fully connected operator,
+                // which packs them every run.
                 if (!FullyConnectedKernel.XnnTakesFloat(w, b, flags)) return XnnF16Kind.None;
-                if (!Static(w) || (b != null && !Static(b)))
-                {
-                    unsupported = "FULLY_CONNECTED with runtime weights or bias (DYNAMIC_FULLY_CONNECTED) under FORCE_FP16";
-                    return XnnF16Kind.None;
-                }
                 return XnnF16Kind.FullyConnected;
             }
             case BuiltinOperator.BatchMatmul:
             {
+                if (node.Inputs.Length == 2 && F32(In(0)) && IsQuantizedWeight(In(1)))
+                {
+                    unsupported = DynamicallyQuantized("BATCH_MATMUL");
+                    return XnnF16Kind.None;
+                }
                 if (node.Inputs.Length != 2 || !F32(In(0)) || !F32(In(1)) || !F32(Out(0))) return XnnF16Kind.None;
                 if (In(0).Dims.Length < 2 || In(1).Dims.Length < 2 || !Rank(In(0)) || !Rank(In(1))) return XnnF16Kind.None;
                 if (Static(In(1)))
@@ -246,18 +264,80 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
                 return XnnF16Kind.Copy;
             }
             case BuiltinOperator.Cast:
-            case BuiltinOperator.Dequantize:
+            {
+                // VisitUnaryNode: dynamic float -> float casts only (constant inputs stay with TFLite).
+                if (node.Inputs.Length != 1 || node.Outputs.Length != 1) return XnnF16Kind.None;
+                var x = In(0); var y = Out(0);
+                bool fx = x.Type is TfLiteType.Float32 or TfLiteType.Float16, fy = y.Type is TfLiteType.Float32 or TfLiteType.Float16;
+                if (!fx || !fy || x.Type == y.Type || Static(x) || !Rank(x) || !Rank(y)) return XnnF16Kind.None;
+                return XnnF16Kind.Cast;
+            }
             case BuiltinOperator.Quantize:
+            {
+                if (node.Inputs.Length != 1 || node.Outputs.Length != 1 || !F32(In(0)) || !Rank(In(0))) return XnnF16Kind.None;
+                var y = Out(0);
+                // The convert the default mode runs as XNNPACK's (QuantizeKernel): per-tensor int8 / uint8.
+                if (y.Type is not (TfLiteType.Int8 or TfLiteType.UInt8) || y.Quantization.Affine is not { Scale.Length: 1 }) return XnnF16Kind.None;
+                return XnnF16Kind.Quantize;
+            }
+            case BuiltinOperator.Dequantize:
+            {
+                if (node.Inputs.Length != 1 || node.Outputs.Length != 1 || !F32(Out(0))) return XnnF16Kind.None;
+                var x = In(0);
+                // A DEQUANTIZE of a constant (float16, or affine int8) is unpacked statically by the delegate: its output
+                // is a static FP32 value (PACK_TO_FP16 for the f16 nodes that read it), the builtin kernel's result.
+                if (Static(x)) return XnnF16Kind.None;
+                if (x.Type is not (TfLiteType.Int8 or TfLiteType.UInt8) || x.Quantization.Affine is not { Scale.Length: 1 } || !Rank(x))
+                    return XnnF16Kind.None;
+                return XnnF16Kind.Dequantize;
+            }
             case BuiltinOperator.TransposeConv:
+            {
+                if (node.Inputs.Length < 3 || node.Outputs.Length != 1) return XnnF16Kind.None;
+                var shape = In(0); var w = In(1); var x = In(2);
+                if (F32(x) && IsQuantizedWeight(w)) { unsupported = DynamicallyQuantized("TRANSPOSE_CONV"); return XnnF16Kind.None; }
+                var b = node.Inputs.Length > 3 && node.Inputs[3] >= 0 ? In(3) : null;
+                var p = (TfLiteTransposeConvParams)node.BuiltinData!;
+                if (!F32(x) || !F32(w) || (b != null && !F32(b)) || !F32(Out(0)) || x.Dims.Length != 4 || w.Dims.Length != 4) return XnnF16Kind.None;
+                if (shape.Type != TfLiteType.Int32 || !KernelUtil.IsConstantTensor(shape) || shape.NumElements != 4) return XnnF16Kind.None;
+                if (!Static(w) || (b != null && !Static(b)) || !Act(p.Activation) || p.StrideHeight <= 0 || p.StrideWidth <= 0) return XnnF16Kind.None;
+                if (w.Dims[3] != x.Dims[3]) return XnnF16Kind.None;
+                return XnnF16Kind.Deconvolution;
+            }
+            case BuiltinOperator.StablehloComposite:
+            {
+                var lowering = IfKernel.LoweringOf(node);
+                if (lowering == null) return XnnF16Kind.None; // the decomposition (not an XNNPACK node)
+                return LoweringKind(lowering, out unsupported);
+            }
+            case BuiltinOperator.Custom:
+                switch (reg.CustomName)
+                {
+                    case MediaPipeTransposeConvKernel.CustomName:
+                    {
+                        if (node.Inputs.Length != 3 || !F32(In(0)) || !F32(In(1)) || !F32(In(2)) || !Static(In(1)) || !Static(In(2)))
+                            return XnnF16Kind.None;
+                        return XnnF16Kind.Deconvolution;
+                    }
+                    case MediaPipeMaxPoolingKernel.CustomName:
+                    case MediaPipeUnpoolingKernel.CustomName:
+                        // xnn_define_argmax_pooling_2d / xnn_define_unpooling_2d take fp32 values only: the delegate's
+                        // subgraph fails, and so does upstream's CompiledModel (checked against the wheel).
+                        unsupported = $"{reg.CustomName} under FORCE_FP16 (XNNPACK's delegate fails on it: its argmax pooling / " +
+                                      "unpooling nodes take fp32 values only; upstream's CompiledModel fails too)";
+                        return XnnF16Kind.None;
+                    case OdmlSdpaCustomKernel.CustomName:
+                    {
+                        var lowering = OdmlSdpaCustomKernel.LoweringOf(node);
+                        if (lowering == null) return XnnF16Kind.None;
+                        return LoweringKind(lowering, out unsupported);
+                    }
+                    default:
+                        return XnnF16Kind.None;
+                }
             case BuiltinOperator.VarHandle:
             case BuiltinOperator.ReadVariable:
             case BuiltinOperator.AssignVariable:
-            case BuiltinOperator.StablehloComposite:
-            case BuiltinOperator.Custom:
-                // DEQUANTIZE of a float16 constant is unpacked statically by the delegate (its output is a constant
-                // f16 value either way).
-                if (reg.BuiltinCode == BuiltinOperator.Dequantize && node.Inputs.Length == 1 && In(0).Type == TfLiteType.Float16 &&
-                    KernelUtil.IsConstantTensor(In(0))) return XnnF16Kind.None;
                 unsupported = $"{reg.OpName} with float32 tensors under FORCE_FP16";
                 return XnnF16Kind.None;
             default:
@@ -265,24 +345,68 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
         }
     }
 
+    /// <summary>An int2 / int4 / int8 constant weight read by a float node: XNNPACK's dynamically quantized (qd8)
+    /// operators.</summary>
+    private static bool IsQuantizedWeight(TfLiteTensor w) => w.Type is TfLiteType.Int8 or TfLiteType.Int4 or TfLiteType.Int2;
+
+    private static string DynamicallyQuantized(string op) =>
+        $"dynamically quantized {op} (float input, integer weights) under FORCE_FP16 (XNNPACK converts the f16 input to qd8 " +
+        "and may fall back to fp32 around it; not ported)";
+
+    private static XnnF16Kind LoweringKind(OdmlComposites.Lowering lowering, out string? unsupported)
+    {
+        unsupported = null;
+        switch (lowering)
+        {
+            case OdmlComposites.RmsNorm:
+                return XnnF16Kind.RmsNorm;
+            case OdmlComposites.Swiglu:
+                return XnnF16Kind.Swiglu;
+            default:
+                // VisitDotAttentionNode multiplies the f16 query by the FP32 static scale: xnn_define_binary rejects the
+                // mixed datatypes, so the delegate (and upstream's CompiledModel) fails (checked against the wheel).
+                unsupported = "odml.scaled_dot_product_attention under FORCE_FP16 (XNNPACK's delegate fails on it: " +
+                              "xnn_define_binary(multiply) of the fp16 query and the fp32 scale; upstream's CompiledModel fails too)";
+                return XnnF16Kind.None;
+        }
+    }
+
+    /// <summary>cvt_to_fp32.cc's OpAction for the nodes the port reproduces.</summary>
+    internal enum Action : byte
+    {
+        /// <summary>kTransparent: f16 unless an input was rewritten to fp32, then fp32.</summary>
+        Transparent,
+        /// <summary>kRewrite: fp32 (outputs fp32, f16 inputs converted).</summary>
+        Rewrite,
+        /// <summary>kNone: kept as defined (the converts: f16 or fp32 inputs as they are).</summary>
+        Keep,
+        /// <summary>kNeedsXF16Inputs (FULLY_CONNECTED / BATCH_MATMUL with an fp16 filter where f16 arithmetic is not
+        /// native): rewritten inputs are converted back to f16, the node stays f16.</summary>
+        NeedsF16Inputs,
+    }
+
     /// <summary>
-    /// cvt_to_fp32.cc GetOpActionFp16 for the kinds the port reproduces: whether the f16 micro-kernel configs the
-    /// node needs are valid on <paramref name="tier"/> (kTransparent) or the node is rewritten to fp32 (kRewrite).
-    /// XNNPACK's x86 f16 arithmetic is never "native" (xnn_is_f16_supported_natively), so elementwise and pooling
-    /// configs also need a micro-kernel tile above 1.
+    /// cvt_to_fp32.cc GetOpActionFp16 for the kinds the port reproduces: kTransparent when the f16 micro-kernel configs
+    /// the node needs are valid on <paramref name="tier"/>, else kRewrite. XNNPACK's x86 f16 arithmetic is never
+    /// "native" (xnn_is_f16_supported_natively), so elementwise and pooling configs also need a micro-kernel tile above 1,
+    /// and FULLY_CONNECTED / BATCH_MATMUL (fp16 filter: static weights are packed to fp16 before the rewrite) take
+    /// kNeedsXF16Inputs. The converts (CAST, QUANTIZE, DEQUANTIZE) are kNone.
     /// </summary>
-    internal static bool Transparent(XnnF16Kind kind, XnnF16Native.UnaryOp unary, XnnF16Tier tier)
+    internal static Action ActionOf(XnnF16Kind kind, XnnF16Native.UnaryOp unary, XnnF16Tier tier)
     {
         bool f16c = tier >= XnnF16Tier.Avx2;
         return kind switch
         {
-            XnnF16Kind.Copy or XnnF16Kind.Pad => true,
+            XnnF16Kind.Copy or XnnF16Kind.Pad => Action.Transparent,
             // f16 rmax / rmin configs exist on every x86 tier (scalar ones without F16C; reduce configs need no tile).
-            XnnF16Kind.ReduceMax or XnnF16Kind.ReduceMin => true,
+            XnnF16Kind.ReduceMax or XnnF16Kind.ReduceMin => Action.Transparent,
             // static_resize_bilinear_2d needs ibilinear and ibilinear_chw; x86 has no f16 ibilinear_chw.
-            XnnF16Kind.ResizeBilinear => false,
-            XnnF16Kind.Unary => f16c || unary is XnnF16Native.UnaryOp.Abs or XnnF16Native.UnaryOp.Cos or XnnF16Native.UnaryOp.Sin,
-            _ => f16c,
+            XnnF16Kind.ResizeBilinear => Action.Rewrite,
+            XnnF16Kind.Unary => f16c || unary is XnnF16Native.UnaryOp.Abs or XnnF16Native.UnaryOp.Cos or XnnF16Native.UnaryOp.Sin
+                ? Action.Transparent : Action.Rewrite,
+            XnnF16Kind.Cast or XnnF16Kind.Quantize or XnnF16Kind.Dequantize => Action.Keep,
+            XnnF16Kind.FullyConnected or XnnF16Kind.BatchMatMul => f16c ? Action.NeedsF16Inputs : Action.Rewrite,
+            _ => f16c ? Action.Transparent : Action.Rewrite,
         };
     }
 
@@ -377,26 +501,43 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
             {
                 var info = infos[ni];
                 var (node, reg) = sg.GetNodeAndRegistrationForDelegate(ni);
+                bool Overwritten(int t) => t >= 0 && tensors[t].Type == TfLiteType.Float32 && producerMode.TryGetValue(t, out var pm) &&
+                                           pm.Partition == part && infos[pm.Node].Mode == XnnFp16Mode.F32;
                 bool overwrittenInput = false;
-                foreach (int t in node.Inputs)
+                foreach (int t in node.Inputs) overwrittenInput |= Overwritten(t);
+                var action = ActionOf(info.Kind, info.Unary, tier);
+                if (info.Kind is XnnF16Kind.RmsNorm or XnnF16Kind.Swiglu)
                 {
-                    if (t < 0 || tensors[t].Type != TfLiteType.Float32) continue;
-                    if (producerMode.TryGetValue(t, out var pm) && pm.Partition == part && infos[pm.Node].Mode == XnnFp16Mode.F32)
-                        overwrittenInput = true;
+                    // The composites are several XNNPACK nodes; the port runs them whole: an fp32 input (from an fp32
+                    // fallback in the partition) would rewrite only some of them. Without F16C every node of theirs but
+                    // the rms_norm's converts falls back to fp32 (the fp32 mode below; OdmlComposites.RmsNorm keeps the
+                    // converts).
+                    if (overwrittenInput)
+                        throw new TfLiteException($"XNNPACK's FORCE_FP16 is not reproduced by the port for an {reg.OpName} composite " +
+                                                  "whose input comes from an fp32 fallback node.");
+                    if (tier == XnnF16Tier.NoF16C && IfKernel.LoweringOf(node) is OdmlComposites.RmsNorm rms) rms.ForceFp16NoF16C = true;
                 }
-                bool transparent = Transparent(info.Kind, info.Unary, tier);
-                if (!transparent || overwrittenInput) info.Mode = XnnFp16Mode.F32;
-                else info.Mode = info.Kind switch
+                info.Mode = action switch
                 {
-                    XnnF16Kind.Copy or XnnF16Kind.Pad or XnnF16Kind.MaxPool or XnnF16Kind.ReduceMax or XnnF16Kind.ReduceMin => XnnFp16Mode.Exact,
-                    XnnF16Kind.Unary when tier == XnnF16Tier.NoF16C && info.Unary == XnnF16Native.UnaryOp.Abs => XnnFp16Mode.Exact,
-                    _ => XnnFp16Mode.F16,
+                    Action.Rewrite => XnnFp16Mode.F32,
+                    Action.Transparent when overwrittenInput => XnnFp16Mode.F32,
+                    // The filter itself rewritten to fp32: the node sees an fp32 filter, kTransparent with a rewritten input.
+                    Action.NeedsF16Inputs when Overwritten(node.Inputs[1]) => XnnFp16Mode.F32,
+                    // A QUANTIZE of an fp32 value converts that value (XNNPACK's f32 -> qs8 / qu8, the default mode's kernel).
+                    Action.Keep when info.Kind == XnnF16Kind.Quantize && overwrittenInput => XnnFp16Mode.None,
+                    _ => info.Kind switch
+                    {
+                        XnnF16Kind.Copy or XnnF16Kind.Pad or XnnF16Kind.MaxPool or XnnF16Kind.ReduceMax or XnnF16Kind.ReduceMin => XnnFp16Mode.Exact,
+                        XnnF16Kind.Unary when tier == XnnF16Tier.NoF16C && info.Unary == XnnF16Native.UnaryOp.Abs => XnnFp16Mode.Exact,
+                        _ => XnnFp16Mode.F16,
+                    },
                 };
-                if (info.Mode != XnnFp16Mode.F16)
+                if (info.Mode is XnnFp16Mode.Exact or XnnFp16Mode.F32)
                 {
                     info.RoundInput = new bool[node.Inputs.Length];
                     info.Scratch = new NativeScratch?[node.Inputs.Length];
                     bool conv = info.Kind is XnnF16Kind.Conv2D or XnnF16Kind.DepthwiseConv2D;
+                    bool tconv = info.Op == BuiltinOperator.TransposeConv;
                     for (int i = 0; i < node.Inputs.Length; i++)
                     {
                         int t = node.Inputs[i];
@@ -405,7 +546,7 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
                         // The convolutions' filter and bias are FP32 values (the delegate's fp16 blocklist): an fp32
                         // convolution reads them unrounded; data-movement nodes copy f16 values (the parameter inputs
                         // are int32).
-                        bool blocklisted = conv && info.Mode == XnnFp16Mode.F32 && i >= 1;
+                        bool blocklisted = info.Mode == XnnFp16Mode.F32 && (conv && i >= 1 || tconv && i is 1 or 3);
                         info.RoundInput[i] = !overwritten && !blocklisted;
                     }
                     info.RoundOutputs = info.Kind == XnnF16Kind.Pad && info.Mode == XnnFp16Mode.Exact;
@@ -444,6 +585,9 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
                 case XnnFp16Mode.F32:
                     plan.F32Nodes++;
                     sg.ReplaceRegistrationForFp16(ni, plan.WrapRounding(reg, info));
+                    break;
+                default:
+                    plan.KeptNodes++; // an XNNPACK node whose kernel is the default mode's (a QUANTIZE of an fp32 value)
                     break;
             }
         }

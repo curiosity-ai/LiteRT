@@ -78,6 +78,13 @@ public static unsafe class MediaPipeTransposeConvKernel
         public void Dispose() => Xnn?.Dispose();
     }
 
+    /// <summary>Strides and the top / left padding the last Prepare computed (FORCE_FP16's f16 deconvolution).</summary>
+    internal static (int StrideH, int StrideW, int PadTop, int PadLeft) Geometry(TfLiteNode n)
+    {
+        var d = (OpData)n.UserData!;
+        return (d.Params.StrideHeight, d.Params.StrideWidth, d.PadTop, d.PadLeft);
+    }
+
     public static TfLiteRegistration Register() => new()
     {
         CustomName = CustomName,

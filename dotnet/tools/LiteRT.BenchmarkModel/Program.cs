@@ -1,6 +1,8 @@
 // Port of tflite/tools/benchmark/benchmark_model (subset): times model invocations.
 // Usage: LiteRT.BenchmarkModel --graph=<model.tflite> [--num_threads=N] [--num_runs=N] [--warmup_runs=N]
-//        [--warmup_min_secs=S] [--min_secs=S] [--max_secs=S]
+//        [--warmup_min_secs=S] [--min_secs=S] [--max_secs=S] [--xnnpack_flags=N]
+// --xnnpack_flags: the XNNPACK delegate flags (TFLITE_XNNPACK_DELEGATE_FLAG_*, as CpuOptions::SetXNNPackFlags), e.g. 7 for
+// QS8 | QU8 | FORCE_FP16.
 // As upstream, warm-up and timed runs each continue until both their run count and their minimum time are
 // reached (the timed runs stop at max_secs). The time minimums matter more here than upstream: .NET's tiered
 // JIT recompiles hot kernels with full optimization only after they have run for a while.
@@ -14,6 +16,7 @@ string? graph = null;
 int numThreads = 1, numRuns = 50, warmup = 1;
 double warmupMinSecs = 0.5, minSecs = 1.0, maxSecs = 150;
 bool profile = false;
+uint? xnnpackFlags = null;
 string? signature = null;
 foreach (var a in args)
 {
@@ -26,18 +29,20 @@ foreach (var a in args)
     else if (a.StartsWith("--min_secs=")) minSecs = double.Parse(a[11..], System.Globalization.CultureInfo.InvariantCulture);
     else if (a.StartsWith("--max_secs=")) maxSecs = double.Parse(a[11..], System.Globalization.CultureInfo.InvariantCulture);
     else if (a == "--enable_op_profiling=true") profile = true;
+    else if (a.StartsWith("--xnnpack_flags=")) xnnpackFlags = uint.Parse(a[16..]);
 }
 if (graph == null)
 {
     Console.Error.WriteLine("Usage: --graph=<model.tflite> [--num_threads=N] [--num_runs=N] [--warmup_runs=N] [--warmup_min_secs=S] " +
-                            "[--min_secs=S] [--max_secs=S] [--enable_op_profiling=true]");
+                            "[--min_secs=S] [--max_secs=S] [--enable_op_profiling=true] [--xnnpack_flags=N]");
     return 1;
 }
 
 var initSw = Stopwatch.StartNew();
 using var model = FlatBufferModel.BuildFromFile(graph);
 var reporter = new DefaultErrorReporter { WriteToStderr = true };
-using var interpreter = new InterpreterBuilder(model, new BuiltinOpResolver(), reporter).SetNumThreads(numThreads).Build();
+using var interpreter = new InterpreterBuilder(model, new BuiltinOpResolver(), reporter,
+    xnnpackFlags is uint xf ? new InterpreterOptions { XnnPackFlags = (XnnPackFlags)xf } : null).SetNumThreads(numThreads).Build();
 // --signature=KEY times that signature's subgraph instead of the primary one (inputs: deterministic pseudo-random data;
 // integer inputs are zero so that token ids and positions stay in range).
 var runner = signature is null ? null : interpreter.GetSignatureRunner(signature) ?? throw new ArgumentException($"No signature {signature}");

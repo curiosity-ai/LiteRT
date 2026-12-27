@@ -17,7 +17,8 @@ public sealed class XnnFp16Tests
 
     /// <summary>Cases the wheel's CompiledModel refuses with FORCE_FP16 (*_refused, batch_matmul_const_rhs) or the port
     /// does (*_port_refused) have no FORCE_FP16 recordings.</summary>
-    private static bool Refused(string n) => n == "batch_matmul_const_rhs" || n.EndsWith("_refused", StringComparison.Ordinal);
+    private static bool Refused(string n) => n == "batch_matmul_const_rhs" || n.EndsWith("_refused", StringComparison.Ordinal) ||
+                                             n == "reduced_precision";
 
     public static IEnumerable<object[]> Cases() =>
         Directory.GetFiles(Path.Combine(GoldenTests.GoldenDir, "xnn_fp16"), "*.tflite").Select(f => Path.GetFileNameWithoutExtension(f))
@@ -25,7 +26,7 @@ public sealed class XnnFp16Tests
 
     public static IEnumerable<object[]> RefusedCases() =>
         Directory.GetFiles(Path.Combine(GoldenTests.GoldenDir, "xnn_fp16"), "*.tflite").Select(f => Path.GetFileNameWithoutExtension(f))
-            .Where(Refused).Order().Select(n => new object[] { n });
+            .Where(n => Refused(n) && n != "reduced_precision").Order().Select(n => new object[] { n });
 
     /// <summary>The flags a case was recorded with besides QS8 | QU8 (| FORCE_FP16).</summary>
     private static XnnPackFlags ExtraFlags(Dictionary<string, NpyArray> io) =>
@@ -39,6 +40,7 @@ public sealed class XnnFp16Tests
         XnnF16Tier.Avx512Skx => "avx512skx",
         XnnF16Tier.Avx2 => "avx2",
         XnnF16Tier.NoF16C => Avx.IsSupported ? "avx" : "sse",
+        XnnF16Tier.Arm64Fp16 => "arm64",
         _ => null,
     };
 
@@ -48,6 +50,7 @@ public sealed class XnnFp16Tests
         var t = XnnF16Native.DefaultTier;
         if (t == XnnF16Tier.None) yield break;
         yield return [t];
+        if (t == XnnF16Tier.Arm64Fp16) yield break;
         if (t >= XnnF16Tier.AmxFp16) yield return [XnnF16Tier.Avx512Fp16];
         if (t >= XnnF16Tier.Avx512Fp16) yield return [XnnF16Tier.Avx512Skx];
     }
@@ -120,7 +123,8 @@ public sealed class XnnFp16Tests
 
     /// <summary>Upstream's delegate fails under FORCE_FP16 on a BATCH_MATMUL with a constant right-hand side, the lowered
     /// odml.scaled_dot_product_attention (composite and custom op) and MediaPipe's argmax pooling; the port refuses the
-    /// flag for those models, and for the dynamically quantized FULLY_CONNECTED it does not reproduce. The refusal comes
+    /// flag for those models, and for the dynamically quantized FULLY_CONNECTED it does not reproduce (not the metadata
+    /// case, see <see cref="ReducedPrecisionMetadata"/>). The refusal comes
     /// from the model check or, where it needs the interpreter's tensors, from AllocateTensors.</summary>
     [Theory]
     [MemberData(nameof(RefusedCases))]
@@ -149,6 +153,25 @@ public sealed class XnnFp16Tests
             why = string.Join("\n", errors.Messages);
         }
         Assert.Contains(expect, why);
+    }
+
+    /// <summary>The "reduced_precision_support" metadata ("fp16accfp16") without FORCE_FP16: on Arm64 with FEAT_FP16
+    /// (native f16 arithmetic) XNNPACK's delegate runs the same f16 subgraph (the aarch64 wheel's default-flag output,
+    /// equal to its FORCE_FP16 one); x86 ignores it.</summary>
+    [Fact]
+    public void ReducedPrecisionMetadata()
+    {
+        const string name = "reduced_precision";
+        var io = Npz.Load(Path.Combine(Dir, name + ".npz"));
+        var got = Run(name, XnnPackFlags.Default, 1, out var it, keep: true);
+        using (it)
+        {
+            bool arm = XnnF16Native.DefaultTier == XnnF16Tier.Arm64Fp16;
+            Assert.Equal(arm, it!.Subgraph(0).Fp16Plan != null);
+            if (!arm && !Avx512F.IsSupported) return; // the x86 recording ran the wheel's avx512 f32 kernels
+            for (int o = 0; o < got.Length; o++)
+                Assert.True(Differences(io[arm ? $"output_xnnpack_fp16_arm64_{o}" : $"output_xnnpack_{o}"].Data, got[o]) == 0, $"output {o}");
+        }
     }
 
     /// <summary>Invoke allocates nothing on the FORCE_FP16 path (T=1 and T=4; best of a few rounds, tiered JIT).</summary>
@@ -220,14 +243,21 @@ public sealed class XnnFp16Tests
     }
 
     /// <summary>Which nodes run in f16: on x86 without F16C XNNPACK's fp32 fallback takes nearly every node; with F16C
-    /// every covered node but RESIZE_BILINEAR (no f16 ibilinear on x86) and the data-movement nodes.</summary>
+    /// every covered node but RESIZE_BILINEAR (no f16 ibilinear_chw on x86) and the data-movement nodes; on Arm64
+    /// (FEAT_FP16) every covered node.</summary>
     [Fact]
     public void PlanFollowsTheTier()
     {
         var tier = XnnF16Native.DefaultTier;
         if (tier == XnnF16Tier.None) return;
         Run("resize_bilinear", Fp16Flags, 1, out var r, keep: true);
-        using (r) { var p = r!.Subgraph(0).Fp16Plan!; Assert.Equal(0, p.F16Nodes); Assert.Equal(3, p.F32Nodes); }
+        using (r)
+        {
+            // Arm64 has XNNPACK's f16 ibilinear (and ibilinear_chw), x86 not.
+            var p = r!.Subgraph(0).Fp16Plan!;
+            Assert.Equal(tier == XnnF16Tier.Arm64Fp16 ? 3 : 0, p.F16Nodes);
+            Assert.Equal(tier == XnnF16Tier.Arm64Fp16 ? 0 : 3, p.F32Nodes);
+        }
         Run("conv", Fp16Flags, 1, out var c, keep: true);
         using (c)
         {

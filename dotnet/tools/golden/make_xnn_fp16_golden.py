@@ -572,6 +572,29 @@ COPIES_REFUSED = {"sdpa_composite_refused": "xnn_f32_odml_sdpa_mha_1x1x8x16_s32"
                   "mp_argmax_refused": "mp_argmax_same"}
 
 
+def with_metadata(data, name, value):
+    """The model with a metadata entry (a buffer holding value)."""
+    import flatbuffers
+    m = fb.ModelT.InitFromObj(fb.Model.GetRootAs(data, 0))
+    buf = fb.BufferT()
+    buf.data = list(value)
+    m.buffers.append(buf)
+    md = fb.MetadataT()
+    md.name, md.buffer = name, len(m.buffers) - 1
+    m.metadata = (m.metadata or []) + [md]
+    b = flatbuffers.Builder(1024)
+    b.Finish(m.Pack(b), file_identifier=b"TFL3")
+    return bytes(b.Output())
+
+
+def case_reduced_precision():
+    """inverted_residual_cnn with "reduced_precision_support" = "fp16accfp16" metadata: without FORCE_FP16 the delegate
+    runs the f16 subgraph on CPUs with native f16 arithmetic (Arm64 FEAT_FP16), so its output_xnnpack_fp16_arm64_<i>
+    come from the default flags; x86 ignores the metadata (output_xnnpack_<i>)."""
+    data, inputs = case_inverted_residual_cnn()
+    return with_metadata(data, "reduced_precision_support", b"fp16accfp16"), inputs
+
+
 def case_hybrid_fc():
     """Refused by the port (not upstream): a dynamically quantized FULLY_CONNECTED (XNNPACK converts the f16 input to qd8)."""
     r = rng(19)
@@ -586,6 +609,8 @@ def case_hybrid_fc():
     return h.build(), [r.standard_normal((4, 32)).astype(np.float32)]
 
 
+# Recorded with the default flags only (the model's metadata selects f16 on Arm64): output_xnnpack_fp16_arm64_<i>.
+METADATA_CASES = {"reduced_precision": case_reduced_precision}
 # Models the port refuses with FORCE_FP16 (the npz holds fp16_port_refused = 1 and no fp16 arrays).
 PORT_REFUSED = {"hybrid_fc_port_refused": case_hybrid_fc}
 # Models the wheel's CompiledModel cannot run with FORCE_FP16 (the npz holds fp16_refused = 1 instead of fp16 arrays).
@@ -634,9 +659,11 @@ def all_refused():
     return list(REFUSED) + list(COPIES_REFUSED)
 
 
-def record_tier(tier, out_dir):
-    """--tier (under xnn_arch_mask.gdb): adds output_xnnpack_fp16_<tier>_<i> to every case."""
+def record_tier(tier, out_dir, only=()):
+    """--tier (under xnn_arch_mask.gdb) / --arm64: adds output_xnnpack_fp16_<tier>_<i> to every case."""
     for name in list(CASES) + list(COPIES) + all_refused():
+        if only and name not in only:
+            continue
         npz = os.path.join(out_dir, f"{name}.npz")
         arrays, inputs, like = load(npz)
         flags = FP16_FLAGS | int(arrays.get("xnn_flags_extra", 0))
@@ -668,6 +695,40 @@ def copy_case(golden_dir, src):
 def main():
     if sys.argv[1] == "--tier":
         record_tier(sys.argv[2], os.path.join(sys.argv[3], "xnn_fp16"))
+        return
+    if sys.argv[1] == "--metadata":
+        # x86: the metadata cases' inputs, builtin and default-flag outputs.
+        out_dir = os.path.join(sys.argv[2], "xnn_fp16")
+        for name, make in METADATA_CASES.items():
+            data, inputs = make()
+            path = os.path.join(out_dir, f"{name}.tflite")
+            with open(path, "wb") as f:
+                f.write(data)
+            builtin = run_interpreter(path, inputs)
+            default = run_compiled(path, inputs, DEFAULT_FLAGS, builtin)
+            arrays = {f"input_{i}": x for i, x in enumerate(inputs)}
+            for i in range(len(builtin)):
+                arrays[f"output_{i}"], arrays[f"output_xnnpack_{i}"] = builtin[i], default[i]
+            arrays["fp16_metadata"] = np.array(1, np.int32)
+            np.savez_compressed(os.path.join(out_dir, f"{name}.npz"), **arrays)
+        return
+    if sys.argv[1] == "--arm64-metadata":
+        out_dir = os.path.join(sys.argv[2], "xnn_fp16")
+        for name in METADATA_CASES:
+            npz = os.path.join(out_dir, f"{name}.npz")
+            arrays, inputs, like = load(npz)
+            got = run_compiled(npz[:-4] + ".tflite", inputs, DEFAULT_FLAGS, like)
+            forced = run_compiled(npz[:-4] + ".tflite", inputs, FP16_FLAGS, like)
+            for i, y in enumerate(got):
+                arrays[f"output_xnnpack_fp16_arm64_{i}"] = y
+            np.savez_compressed(npz, **arrays)
+            print(name, "default == FORCE_FP16:", [np.array_equal(a, b) for a, b in zip(got, forced)],
+                  "== fp32:", [np.array_equal(a, b) for a, b in zip(got, like)], flush=True)
+        return
+    if sys.argv[1] == "--arm64":
+        # The aarch64 wheel (under qemu-aarch64 with QEMU_CPU=neoverse-n1: FEAT_FP16, so XNNPACK's neonfp16arith
+        # kernels): output_xnnpack_fp16_arm64_<i> for every case already recorded on x86.
+        record_tier("arm64", os.path.join(sys.argv[2], "xnn_fp16"), only=sys.argv[3:])
         return
     with open("/proc/cpuinfo") as f:
         if "avx512_fp16" not in f.read():

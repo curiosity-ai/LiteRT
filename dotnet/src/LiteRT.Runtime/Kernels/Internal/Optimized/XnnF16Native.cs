@@ -6,6 +6,7 @@
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
 using Offsets = LiteRT.Runtime.Kernels.Internal.Optimized.XnnF16Native.Offsets;
+using Arm64Offsets = LiteRT.Runtime.Kernels.Internal.Optimized.XnnF16Native.Arm64Offsets;
 
 namespace LiteRT.Runtime.Kernels.Internal.Optimized;
 
@@ -28,6 +29,10 @@ public enum XnnF16Tier
     /// <summary>AVX512-FP16 and AMX-FP16 (CPUID.(7,1):EAX[21]): AMX-FP16 GEMMs (TDPFP16PS, pairs of k into f32 tiles,
     /// bias added at the end), otherwise <see cref="Avx512Fp16"/>'s kernels.</summary>
     AmxFp16,
+    /// <summary>AArch64 with FEAT_FP16 (HWCAP_FPHP | HWCAP_ASIMDHP): XNNPACK's neonfp16arith kernels (native f16
+    /// arithmetic; the aarch64 assembly 6x16 cortex_a75 / 1x16 ld64 GEMMs of the Cortex-A76 / Neoverse class), and f16
+    /// arithmetic counts as native (xnn_is_f16_supported_natively), which changes the fp32 fallback rewrite.</summary>
+    Arm64Fp16,
 }
 
 /// <summary>The micro-kernels of one <see cref="XnnF16Tier"/>.</summary>
@@ -42,13 +47,73 @@ internal sealed unsafe class XnnF16Kernels
     private readonly int[] _dwChannelTile = new int[4];
     private readonly nint[] _binary = new nint[8 * 3];
     private readonly nint[] _unary = new nint[(int)XnnF16Native.UnaryOp.Count];
-    private readonly nint _vmulcaddc, _radd, _rsum, _rdsum, _avgpool;
+    private readonly nint _vmulcaddc, _radd, _rsum, _rdsum, _avgpool, _ibilinear, _f16qs8, _qs8f16;
     public readonly int RdsumWidth;
 
     internal XnnF16Kernels(XnnF16Tier tier)
     {
         Tier = tier;
         static nint E(int offset) => XnnF16Native.Entry(offset);
+        if (tier == XnnF16Tier.Arm64Fp16)
+        {
+            // src/configs/*-config.c, XNN_ARCH_ARM64 with xnn_arch_arm_neon_fp16_arith (default uarch case).
+            (Mr, Nr, Kr) = (6, 16, 1);
+            _gemm1 = E(Arm64Offsets.xnn_f16_gemm_minmax_ukernel_1x16__asm_aarch64_neonfp16arith_ld64);
+            _gemmN = E(Arm64Offsets.xnn_f16_gemm_minmax_ukernel_6x16__asm_aarch64_neonfp16arith_cortex_a75);
+            _igemm1 = E(Arm64Offsets.xnn_f16_igemm_minmax_ukernel_1x16__asm_aarch64_neonfp16arith_ld64);
+            _igemmN = E(Arm64Offsets.xnn_f16_igemm_minmax_ukernel_6x16__asm_aarch64_neonfp16arith_cortex_a75);
+            _dw[0] = E(Arm64Offsets.xnn_f16_dwconv_minmax_ukernel_3p16c__neonfp16arith);
+            _dw[1] = E(Arm64Offsets.xnn_f16_dwconv_minmax_ukernel_4p16c__neonfp16arith);
+            _dw[2] = E(Arm64Offsets.xnn_f16_dwconv_minmax_ukernel_9p16c__neonfp16arith);
+            _dw[3] = E(Arm64Offsets.xnn_f16_dwconv_minmax_ukernel_25p8c__neonfp16arith_acc2);
+            _dwChannelTile[0] = _dwChannelTile[1] = _dwChannelTile[2] = 16;
+            _dwChannelTile[3] = 8;
+            _vmulcaddc = E(Arm64Offsets.xnn_f16_vmulcaddc_minmax_ukernel_c8__neonfp16arith_2x);
+            void BA(XnnF16Native.BinaryOp op, int o, int oc, int roc)
+            {
+                _binary[(int)op * 3] = E(o);
+                _binary[(int)op * 3 + 1] = E(oc);
+                _binary[(int)op * 3 + 2] = E(roc);
+            }
+            BA(XnnF16Native.BinaryOp.Add, Arm64Offsets.xnn_f16_vadd_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vaddc_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vaddc_ukernel__neonfp16arith_u16);
+            BA(XnnF16Native.BinaryOp.Sub, Arm64Offsets.xnn_f16_vsub_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vsubc_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vrsubc_ukernel__neonfp16arith_u16);
+            BA(XnnF16Native.BinaryOp.Mul, Arm64Offsets.xnn_f16_vmul_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vmulc_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vmulc_ukernel__neonfp16arith_u16);
+            BA(XnnF16Native.BinaryOp.Div, Arm64Offsets.xnn_f16_vdiv_ukernel__aarch64_neonfp16arith_u8, Arm64Offsets.xnn_f16_vdivc_ukernel__aarch64_neonfp16arith_u8, Arm64Offsets.xnn_f16_vrdivc_ukernel__aarch64_neonfp16arith_u8);
+            BA(XnnF16Native.BinaryOp.Max, Arm64Offsets.xnn_f16_vmax_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vmaxc_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vmaxc_ukernel__neonfp16arith_u16);
+            BA(XnnF16Native.BinaryOp.Min, Arm64Offsets.xnn_f16_vmin_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vminc_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vminc_ukernel__neonfp16arith_u16);
+            BA(XnnF16Native.BinaryOp.Prelu, Arm64Offsets.xnn_f16_vprelu_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vpreluc_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vrpreluc_ukernel__neonfp16arith_u16);
+            BA(XnnF16Native.BinaryOp.SquaredDifference, Arm64Offsets.xnn_f16_vsqrdiff_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vsqrdiffc_ukernel__neonfp16arith_u16, Arm64Offsets.xnn_f16_vsqrdiffc_ukernel__neonfp16arith_u16);
+            void UA(XnnF16Native.UnaryOp op, int off) => _unary[(int)op] = E(off);
+            UA(XnnF16Native.UnaryOp.Abs, Arm64Offsets.xnn_f16_vabs_ukernel__neonfp16arith_u16);
+            UA(XnnF16Native.UnaryOp.ApproxGelu, Arm64Offsets.xnn_f16_vapproxgelu_ukernel__neonfp16arith_rational_6_4_div_u16);
+            UA(XnnF16Native.UnaryOp.Clamp, Arm64Offsets.xnn_f16_vclamp_ukernel__neonfp16arith_u16);
+            UA(XnnF16Native.UnaryOp.Cos, Arm64Offsets.xnn_f16_vcos_ukernel__neonfp16arith_poly_3_u16);
+            UA(XnnF16Native.UnaryOp.Elu, Arm64Offsets.xnn_f16_velu_ukernel__neonfp16arith_rr1_p3_u16);
+            UA(XnnF16Native.UnaryOp.Exp, Arm64Offsets.xnn_f16_vexp_ukernel__neonfp16arith_poly_3_u32);
+            UA(XnnF16Native.UnaryOp.Gelu, Arm64Offsets.xnn_f16_vgelu_ukernel__neonfp16arith_rational_6_4_div_u16);
+            UA(XnnF16Native.UnaryOp.HardSwish, Arm64Offsets.xnn_f16_vhswish_ukernel__neonfp16arith_u16);
+            UA(XnnF16Native.UnaryOp.Log, Arm64Offsets.xnn_f16_vlog_ukernel__neonfp16arith_rational_1_3_div_u16);
+            UA(XnnF16Native.UnaryOp.LeakyRelu, Arm64Offsets.xnn_f16_vlrelu_ukernel__neonfp16arith_u16);
+            UA(XnnF16Native.UnaryOp.Neg, Arm64Offsets.xnn_f16_vneg_ukernel__neonfp16arith_u16);
+            UA(XnnF16Native.UnaryOp.Floor, Arm64Offsets.xnn_f16_vrndd_ukernel__neonfp16arith_u16);
+            UA(XnnF16Native.UnaryOp.Round, Arm64Offsets.xnn_f16_vrndne_ukernel__neonfp16arith_u16);
+            UA(XnnF16Native.UnaryOp.Ceil, Arm64Offsets.xnn_f16_vrndu_ukernel__neonfp16arith_u16);
+            UA(XnnF16Native.UnaryOp.Rsqrt, Arm64Offsets.xnn_f16_vrsqrt_ukernel__neonfp16arith_rsqrt_u16);
+            UA(XnnF16Native.UnaryOp.Sigmoid, Arm64Offsets.xnn_f16_vsigmoid_ukernel__neonfp16arith_rr2_p2_nr1fma_u32);
+            UA(XnnF16Native.UnaryOp.Sin, Arm64Offsets.xnn_f16_vsin_ukernel__neonfp16arith_poly_3_u16);
+            UA(XnnF16Native.UnaryOp.Square, Arm64Offsets.xnn_f16_vsqr_ukernel__neonfp16arith_u16);
+            UA(XnnF16Native.UnaryOp.Sqrt, Arm64Offsets.xnn_f16_vsqrt_ukernel__aarch64_neonfp16arith_sqrt_u8);
+            UA(XnnF16Native.UnaryOp.Tanh, Arm64Offsets.xnn_f16_vtanh_ukernel__neonfp16arith_rational_5_4_div_u32);
+            _radd = E(Arm64Offsets.xnn_f16_raddstoreexpminusmax_ukernel__neonfp16arith_rr2_p2_u32);
+            _rsum = E(Arm64Offsets.xnn_f16_f32acc_rsum_ukernel__neonfp16arith_u32_acc4);
+            _rdsum = E(Arm64Offsets.xnn_f16_f32acc_rdsum_ukernel_7p7x__neonfp16arith_u16);
+            RdsumWidth = 16;
+            _avgpool = E(Arm64Offsets.xnn_f16_avgpool_minmax_ukernel_9p__neonfp16arith_u8);
+            _ibilinear = E(Arm64Offsets.xnn_f16_ibilinear_ukernel__neonfp16arith_u8);
+            _f16qs8 = E(Arm64Offsets.xnn_f16_qs8_vcvt_ukernel__neonfp16arith_u32);
+            _qs8f16 = E(Arm64Offsets.xnn_qs8_f16_vcvt_ukernel__neonfp16arith_u32);
+            return;
+        }
         if (tier == XnnF16Tier.NoF16C)
         {
             _unary[(int)XnnF16Native.UnaryOp.Cos] = E(Offsets.xnn_f16_f32acc_vcos_ukernel__scalar_poly_3_u4);
@@ -194,6 +259,18 @@ internal sealed unsafe class XnnF16Kernels
         k((nuint)mr, (nuint)nc, (nuint)(kc * 2), (nuint)(ks * rows * sizeof(void*)), a, w, c, (nuint)(cmStride * 2), (nuint)(Nr * 2), aOffset, zero, p);
     }
 
+    /// <summary>xnn_get_heuristic_mr_igemm (src/operator-utils.c) over the two tiles the f16 configs have (1 and
+    /// <see cref="Mr"/>): the exact tile when <paramref name="batch"/> is one, else the cheaper of ceil(batch / mr) ·
+    /// (3 (mr + nr) + mr · nr), the larger tile on a tie. On Arm64 the 1-row and 6-row assembly kernels round
+    /// differently, so the choice matters there.</summary>
+    public int HeuristicMr(long batch)
+    {
+        if (batch <= 0) return Mr;
+        if (batch == 1 || batch == Mr) return (int)batch;
+        long Cost(int mr) => (batch + mr - 1) / mr * (3L * (mr + Nr) + (long)mr * Nr);
+        return Cost(Mr) <= Cost(1) ? Mr : 1;
+    }
+
     /// <summary>k padded to <see cref="Kr"/>.</summary>
     public int PaddedK(int k) => (k + Kr - 1) / Kr * Kr;
 
@@ -301,6 +378,42 @@ internal sealed unsafe class XnnF16Kernels
             scaleMinMax);
     }
 
+    // ---- Bilinear resize (Arm64: x86 has no f16 ibilinear_chw, so XNNPACK resizes in fp32 there) ----
+
+    public bool HasIbilinear => _ibilinear != 0;
+
+    /// <summary>xnn_f16_ibilinear_ukernel (output_pixels, channels in bytes, 4 pointers per pixel (each offset by
+    /// <paramref name="inputOffset"/>), weights (alpha_x, alpha_y f16 per pixel), output, output_increment).</summary>
+    public void Ibilinear(int outputPixels, int channels, ushort** input, nuint inputOffset, ushort* weights, ushort* output)
+    {
+        var k = (delegate* unmanaged[SuppressGCTransition]<nuint, nuint, ushort**, nuint, ushort*, ushort*, nuint, void>)_ibilinear;
+        k((nuint)outputPixels, (nuint)(channels * 2), input, inputOffset, weights, output, 0);
+    }
+
+    // ---- Converts (Arm64: neonfp16arith f16 <-> qs8) ----
+
+    public bool HasQs8Converts => _f16qs8 != 0;
+
+    /// <summary>xnn_f16_qs8_vcvt (params: f16 scale = f16(1 / output scale), int16 output zero point).</summary>
+    public void F16ToQs8(long n, ushort* x, sbyte* y, ushort scale16, short zeroPoint)
+    {
+        var k = (delegate* unmanaged[SuppressGCTransition]<nuint, ushort*, sbyte*, ushort*, void>)_f16qs8;
+        ushort* prm = stackalloc ushort[4];
+        prm[0] = scale16;
+        prm[1] = (ushort)zeroPoint;
+        k((nuint)(n * 2), x, y, prm);
+    }
+
+    /// <summary>xnn_qs8_f16_vcvt (params: int16 zero point, f16 scale).</summary>
+    public void Qs8ToF16(long n, sbyte* x, ushort* y, short zeroPoint, ushort scale16)
+    {
+        var k = (delegate* unmanaged[SuppressGCTransition]<nuint, sbyte*, ushort*, ushort*, void>)_qs8f16;
+        ushort* prm = stackalloc ushort[4];
+        prm[0] = (ushort)zeroPoint;
+        prm[1] = scale16;
+        k((nuint)n, x, y, prm);
+    }
+
     // ---- vmulcaddc (1x1 depthwise) ----
 
     public const int VmulcaddcChannelTile = 8;
@@ -362,8 +475,31 @@ internal static unsafe partial class XnnF16Native
 
     private static byte* Map()
     {
-        if (!X86Base.IsSupported || Environment.GetEnvironmentVariable("LITERT_DISABLE_XNN_F16") == "1") return null;
-        return NativeCode.MapExecutable(Code);
+        if (Environment.GetEnvironmentVariable("LITERT_DISABLE_XNN_F16") == "1") return null;
+        if (X86Base.IsSupported) return NativeCode.MapExecutable(Code);
+        if (RuntimeInformation.ProcessArchitecture == Architecture.Arm64 && Arm64HasFp16())
+            return NativeCode.MapExecutable(CodeArm64, Architecture.Arm64);
+        return null;
+    }
+
+    [LibraryImport("libc.so.6", EntryPoint = "getauxval")]
+    private static partial nuint GetAuxVal(nuint type);
+
+    /// <summary>FEAT_FP16 (cpuinfo's arm_fp16_arith, which XNNPACK's xnn_arch_arm_neon_fp16_arith follows): HWCAP_FPHP
+    /// (bit 9) and HWCAP_ASIMDHP (bit 10) of AT_HWCAP.</summary>
+    private static bool Arm64HasFp16()
+    {
+        try
+        {
+            if (!OperatingSystem.IsLinux()) return false;
+            const nuint AtHwcap = 16, FpHp = 1 << 9, AsimdHp = 1 << 10;
+            nuint hw = GetAuxVal(AtHwcap);
+            return (hw & (FpHp | AsimdHp)) == (FpHp | AsimdHp);
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
     }
 
     internal static nint Entry(int offset) => Base == null ? 0 : (nint)(Base + offset);
@@ -396,7 +532,8 @@ internal static unsafe partial class XnnF16Native
 
     private static XnnF16Tier ComputeTier()
     {
-        if (Base == null || !X86Base.IsSupported) return XnnF16Tier.None;
+        if (Base == null) return XnnF16Tier.None;
+        if (!X86Base.IsSupported) return XnnF16Tier.Arm64Fp16;
         if (Simd512.IsSupported)
         {
             if (!XnnHalfUnary.Avx512Fp16) return XnnF16Tier.Avx512Skx;
@@ -416,13 +553,14 @@ internal static unsafe partial class XnnF16Native
         get
         {
             var t = TierOverride ?? DefaultTier;
-            if (t > DefaultTier || (DefaultTier >= XnnF16Tier.Avx512Skx) != (t >= XnnF16Tier.Avx512Skx) && t != XnnF16Tier.None)
+            if ((t == XnnF16Tier.Arm64Fp16) != (DefaultTier == XnnF16Tier.Arm64Fp16) && t != XnnF16Tier.None ||
+                t > DefaultTier || (DefaultTier >= XnnF16Tier.Avx512Skx) != (t >= XnnF16Tier.Avx512Skx) && t != XnnF16Tier.None)
                 throw new InvalidOperationException($"f16 tier {t} is not available here ({DefaultTier}).");
             return t;
         }
     }
 
-    private static readonly XnnF16Kernels?[] s_kernels = new XnnF16Kernels?[6];
+    private static readonly XnnF16Kernels?[] s_kernels = new XnnF16Kernels?[7];
 
     /// <summary>The kernels of <paramref name="tier"/> (null for <see cref="XnnF16Tier.None"/>).</summary>
     public static XnnF16Kernels? Kernels(XnnF16Tier tier)
@@ -433,11 +571,11 @@ internal static unsafe partial class XnnF16Native
 
     // Conversions (tools/f16/f16_glue.c, F16C).
     private static readonly delegate* unmanaged[SuppressGCTransition]<float*, ushort*, nuint, void> s_fromF32 =
-        (delegate* unmanaged[SuppressGCTransition]<float*, ushort*, nuint, void>)Entry(Offsets.litert_f16_from_f32);
+        (delegate* unmanaged[SuppressGCTransition]<float*, ushort*, nuint, void>)Entry(X86Base.IsSupported ? Offsets.litert_f16_from_f32 : Arm64Offsets.litert_f16_from_f32);
     private static readonly delegate* unmanaged[SuppressGCTransition]<ushort*, float*, nuint, void> s_toF32 =
-        (delegate* unmanaged[SuppressGCTransition]<ushort*, float*, nuint, void>)Entry(Offsets.litert_f16_to_f32);
+        (delegate* unmanaged[SuppressGCTransition]<ushort*, float*, nuint, void>)Entry(X86Base.IsSupported ? Offsets.litert_f16_to_f32 : Arm64Offsets.litert_f16_to_f32);
     private static readonly delegate* unmanaged[SuppressGCTransition]<float*, float*, nuint, void> s_round =
-        (delegate* unmanaged[SuppressGCTransition]<float*, float*, nuint, void>)Entry(Offsets.litert_f16_round_f32);
+        (delegate* unmanaged[SuppressGCTransition]<float*, float*, nuint, void>)Entry(X86Base.IsSupported ? Offsets.litert_f16_round_f32 : Arm64Offsets.litert_f16_round_f32);
 
     private static bool HasF16C(XnnF16Tier tier) => tier >= XnnF16Tier.Avx2;
 

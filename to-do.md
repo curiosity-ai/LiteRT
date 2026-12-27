@@ -30,8 +30,6 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
   several channels per group (one GEMM per group); blockwise int4 FULLY_CONNECTED on the AVX2 tier (`PanelC8Avx2`,
   not row-tiled).
 - Arm64 SDOT (`Dp`) tile for GemmInt8 (M; correctness under qemu, speed needs (b)).
-- f16 golden for the neonfp16arith kernels on Arm64 (S-M; qemu's neoverse-n1 has FP16, recording needs the arm64
-  wheel under qemu like the other `output_xnnpack_arm64_*` arrays).
 - rdsum2: squared reductions over non-innermost axes, other mu broadcasts (S-M).
 - XNNPACK FTZ / DAZ coverage of the f16 ops (XnnHalfUnary, HalfOps) (M).
 - The "Open from 2026-12-26 c" checks: ConvQd8's threaded min / max with NaN inputs, qc2w clamp order, f16 ops
@@ -43,7 +41,10 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
   converts the f16 input to qd8, with configs of its own and an fp32 fallback around it that the wheel's output
   (rounded input, fp32 FULLY_CONNECTED output, but not the default kernel's result on the rounded input) does not
   pin down; before 2026-12-27 the port ran them unflagged in fp32, wrongly), an odml composite reading an fp32
-  fallback's output (only some of its nodes would be rewritten), and Arm64 (neonfp16arith kernels) (M each).
+  fallback's output (only some of its nodes would be rewritten) (M each). Arm64 (2026-12-27) checked under qemu only:
+  real-hardware FZ16 / NaN behaviour and the other uarchs' kernel choices (Cortex-A55 / A75 / Exynos GEMMs) are open,
+  see (b). The default mode's FLOAT16 ops on Arm64 (HalfOps, XnnHalfUnary: x86-form emulations, not the neonfp16arith
+  kernels) (M).
   Upstream itself fails on a BATCH_MATMUL with a constant right-hand side, the lowered
   odml.scaled_dot_product_attention (composite or custom op: xnn_define_binary of the f16 query and the fp32 scale)
   and MediaPipe's MaxPoolingWithArgmax2D / MaxUnpooling2D (fp32-only nodes); the port reports those as such.
@@ -51,9 +52,6 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
 - XNNPACK flags the port refuses (S-M each): QS8 / QU8 cleared for models with (u)int8 tensors (needs a per-flag
   split of the default mode's ExactRequantization switch), SLOW_CONSISTENT_ARITHMETIC, DISABLE_SUBGRAPH_RESHAPING,
   DISABLE_DYNAMICALLY_QUANTIZED_OPS.
-- Arm64: XNNPACK also runs FP16 without FORCE_FP16 when the model's "reduced_precision_support" metadata allows FP16
-  inference and accumulation and the CPU has native FP16 arithmetic (xnn_is_f16_native_supported: Arm only); the port
-  does not (S to detect, L to run; check whether any such model is in use).
 - LiteRT-LM engine vs the interpreter's AUTO path (YNNPACK registered too): compare text scores (S-M).
 
 (d) Out of scope / optional / not ours to do:
@@ -579,6 +577,30 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       f16 sigmoid / GELU / multiply micro-kernels of the tier; without F16C the fp32 lowering on the rounded inputs).
       Also fixed: FULLY_CONNECTED and BATCH_MATMUL after an fp32 fallback node stay f16 (kNeedsXF16Inputs on x86: the
       fp32 input is converted back to f16), not fp32 as before; rejected composites keep their decompositions.
+      Arm64 (2026-12-27): `XnnF16Tier.Arm64Fp16` (FEAT_FP16 from AT_HWCAP: FPHP | ASIMDHP) maps XNNPACK's AArch64 f16
+      kernels (`tools/f16/gen_f16_arm64.py`: clang --target=aarch64-linux-gnu, freestanding, -march=armv8.2-a+fp16, the
+      aarch64 assembly 6x16 cortex_a75 / 1x16 ld64 GEMM / IGEMM of the default uarch case (Cortex-A76 class, Neoverse
+      N1 / N2 / V1 / V2), the neonfp16arith dwconv / vmulcaddc / binary / unary / raddstoreexpminusmax / f32acc rsum /
+      rdsum / avgpool / ibilinear / f16 <-> qs8 kernels; 58 entries, `XnnF16Native.Arm64.g.cs`), mapped with
+      __clear_cache like the FPCR thunk. f16 arithmetic is native there, so the fp32 fallback rewrite keeps every
+      covered node in f16: FULLY_CONNECTED / BATCH_MATMUL kTransparent (not kNeedsXF16Inputs), RESIZE_BILINEAR in f16
+      (ibilinear + ibilinear_chw exist; `ResizeF16`: xnn_indirection_init_resize_bilinear2d_hwc_f16's pointers and f16
+      weights). Found on Arm64: the 1-row and 6-row assembly GEMMs round differently, so the tile is chosen like
+      XNNPACK (xnn_get_heuristic_mr_igemm: convolutions on the output size of an image, deconvolution sub-convolutions on
+      the batch size, generic deconvolution on the output size; FULLY_CONNECTED / BATCH_MATMUL 1 row iff M = 1), also
+      on x86 (where the kernels agree); FPCR.FZ16 flushes subnormal f16 operands and tiny products (before rounding)
+      of the rms_norm lowering's managed f16 multiplies (`OdmlComposites.RmsNorm` Fz16; the converts are not
+      flushed). The reduced-precision metadata route: "reduced_precision_support" with FP16 inference and FP16
+      accumulation (`ReducedPrecision`, port of SetMaskFromReducedPrecisionMetadata, its upstream test cases) enables
+      the same f16 plan without FORCE_FP16 where f16 arithmetic is native (Arm64 here), as the delegate's
+      Subgraph::Create does; x86 ignores it. Goldens: every xnn_fp16 case's `output_xnnpack_fp16_arm64_*` recorded
+      with the aarch64 wheel under qemu-aarch64 (QEMU_CPU=neoverse-n1; `make_xnn_fp16_golden.py --arm64`, and
+      `--metadata` / `--arm64-metadata` for `xnn_fp16/reduced_precision`, whose default-flag output there equals the
+      wheel's FORCE_FP16 one); the four upstream refusals fail on the aarch64 wheel too. `XnnFp16Tests` bit for bit
+      under qemu (116 cases + ReducedPrecisionMetadata). qemu caveats: it emulates FEAT_FP16 with softfloat (IEEE
+      results, FZ16 with tininess before rounding, the architected FRECPE / FRSQRTE estimates), which should match
+      hardware, but no real Arm CPU checked this, nor timings; the wheel's choice of kernels follows qemu's reported
+      CPU part (0xd0c, Neoverse N1).
 - [x] FLOAT16 SUB / DIV / RELU in the default mode (2026-12-24, for LiteRT-LM's LiteRtLogitMaskRunner graphs): the
       builtin kernels have no 16-bit path, XNNPACK runs them (f16 -> f32 op -> f16; fused activations clamp with
       maxps / minps). `HalfDispatch.WithXnnHalf`; exact mode keeps the builtin refusal. Golden `xnn_f16/binary_unary`
@@ -2485,7 +2507,9 @@ choices) had never run. They now run under qemu-user on the x86 host.
   T=4 402 / 1685 / 23, 15114 / 123859 / 82, 734 / 71592 / 13, 1913 / 8790 / 24, 1303 / 5557 / 147 (upstream's
   builtin is single-threaded; the batched case runs one small GEMM per batch).
 - [x] int8 / uint8 / int16 RESIZE_BILINEAR (2026-12-27): see Phase 3b, "Quantized RESIZE_BILINEAR".
-- [ ] f16 kernels (neonfp16arith) on Arm64: no golden exercises them.
+- [x] f16 kernels (neonfp16arith) on Arm64 (2026-12-27): FORCE_FP16 and the reduced-precision metadata route, see the
+  FORCE_FP16 entry under Phase 4 ("Arm64"); the default mode's FLOAT16 ops (HalfOps, XnnHalfUnary) still run their
+  managed / x86-form emulations there, checked only where the x86 recordings agree.
 - [x] FTZ on Linux arm64 (2026-12-26 e): `XnnFpu` maps a second thunk there (mrs / msr FPCR, FZ | FZ16, as
   pthreadpool's disable_fpu_denormals), with `__clear_cache` from libgcc_s after mapping (`NativeCode.MapExecutable`
   takes the code's architecture; null elsewhere, then the emulation stays). The default mode's XNNPACK scopes and the

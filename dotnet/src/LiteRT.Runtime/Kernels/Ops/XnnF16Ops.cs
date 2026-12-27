@@ -111,6 +111,9 @@ internal static unsafe partial class XnnF16Ops
             case XnnF16Kind.Swiglu:
                 CompositeF16.Swiglu(c, node, plan, info);
                 break;
+            case XnnF16Kind.ResizeBilinear:
+                ResizeF16.Eval(c, node, plan, info);
+                break;
             default:
                 throw new TfLiteException($"FORCE_FP16: no f16 operator for {info.Kind}.");
         }
@@ -205,9 +208,9 @@ internal static unsafe partial class XnnF16Ops
                 st.DwIndex = taps <= 3 ? 0 : taps <= 4 ? 1 : taps <= 9 ? 2 : 3;
             }
             else st.Path = Path.Igemm;
-            long m = (long)st.N * oh * ow;
-            st.OneRow = m == 1;
-            st.Mr = st.OneRow ? 1 : k.Mr;
+            // convolution-nhwc.c: xnn_get_heuristic_mr_igemm of the output size of one image.
+            st.Mr = k.HeuristicMr((long)oh * ow);
+            st.OneRow = st.Mr == 1;
             st.PackedDone = false;
             if (IsConstantTensor(filter)) Pack(st, plan, node, info.Kind);
             node.Temporaries = [];

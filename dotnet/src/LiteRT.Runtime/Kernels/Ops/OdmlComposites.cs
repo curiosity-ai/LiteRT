@@ -224,6 +224,7 @@ internal static unsafe partial class OdmlComposites
                     Scale = 1.0f / _channels, Half = half,
                     MultiplyInFp32 = (half || ForceFp16NoF16C) && Epsilon <= 2.5e-10f, Fp32Fallback = half && XnnHalfUnary.Fp32Fallback,
                     ForceFp16NoF16C = !half && ForceFp16NoF16C,
+                    Fz16 = half && System.Runtime.Intrinsics.Arm.AdvSimd.Arm64.IsSupported && XnnFpu.Available,
                 };
                 int threads = ctx.EffectiveNumThreads;
                 bool parallel = threads > 1 && _rows >= threads && (long)_rows * _channels >= 1 << 13;
@@ -250,7 +251,20 @@ internal static unsafe partial class OdmlComposites
             public int* WeightRowOffset;
             public int WeightChannelStride, C, Phase;
             public float Eps, Scale;
-            public bool Half, MultiplyInFp32, Fp32Fallback, ForceFp16NoF16C;
+            public bool Half, MultiplyInFp32, Fp32Fallback, ForceFp16NoF16C, Fz16;
+
+            /// <summary>An f16 multiply under FPCR.FZ16: subnormal operands and products tiny before rounding become
+            /// zeros of the product's sign.</summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private static Half MulFz16(Half a, Half b)
+            {
+                float fa = (float)a, fb = (float)b;
+                if (MathF.Abs(fa) < 6.1035156E-05f) fa = MathF.CopySign(0f, fa);
+                if (MathF.Abs(fb) < 6.1035156E-05f) fb = MathF.CopySign(0f, fb);
+                float p = fa * fb; // exact
+                if (MathF.Abs(p) < 6.1035156E-05f) p = MathF.CopySign(0f, p);
+                return (Half)p;
+            }
 
             [MethodImpl(MethodImplOptions.AggressiveOptimization)]
             public readonly void Run(long start, long end)
@@ -328,11 +342,24 @@ internal static unsafe partial class OdmlComposites
                     }
                     if (MultiplyInFp32)
                     {
-                        // norm_f32 = x_f32 · inv_rms, then convert (and the FP16 weight multiply).
+                        // norm_f32 = x_f32 · inv_rms, then convert (and the FP16 weight multiply; the converts are not
+                        // flushed by FZ16, the multiply is).
                         for (int i = 0; i < c; i++)
                         {
                             float norm = x[i] * inv;
-                            o16[i] = w16 == null ? (Half)norm : (Half)((float)(Half)norm * (float)w16[i * ws]);
+                            o16[i] = w16 == null ? (Half)norm : Fz16 ? MulFz16((Half)norm, w16[i * ws]) : (Half)((float)(Half)norm * (float)w16[i * ws]);
+                        }
+                    }
+                    else if (Fz16)
+                    {
+                        // Arm64: FPCR.FZ16 (set with FZ for XNNPACK's operators) flushes subnormal f16 operands and tiny
+                        // f16 products (tininess before rounding) of the f16 multiplies to zero.
+                        Half inv16 = (Half)inv;
+                        Half* xh = X16 + r * c;
+                        for (int i = 0; i < c; i++)
+                        {
+                            Half norm = MulFz16(xh[i], inv16);
+                            o16[i] = w16 == null ? norm : MulFz16(norm, w16[i * ws]);
                         }
                     }
                     else

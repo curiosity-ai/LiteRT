@@ -390,6 +390,9 @@ public sealed unsafe class InterpreterBuilder
             if (_options != null && interpreter.ApplyOptions(_options) != TfLiteStatus.Ok)
                 throw new TfLiteException("Failed to apply the interpreter options.");
             for (int si = 0; si < subgraphs.Length; si++) BuildSubgraph(subgraphs[si], interpreter.Subgraph(si));
+            // The XNNPACK delegate reads the "reduced_precision_support" metadata (Subgraph::GetModelMetadata).
+            if (ReducedPrecision.AllowsFp16(_model.GetMetadata(ReducedPrecision.Key)))
+                for (int si = 0; si < interpreter.SubgraphsSize; si++) interpreter.Subgraph(si).ReducedPrecisionFp16 = true;
             var signatureDefs = ParseSignatureDefs(model);
             if (_specializations != null) ApplySubgraphSpecializations(interpreter, signatureDefs, subgraphs.Length, _specializations);
             interpreter.SetSignatureDefs(signatureDefs);

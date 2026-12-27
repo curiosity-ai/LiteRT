@@ -7,6 +7,8 @@
 //     fp16 the AVX2 qs8_f16 one; the other pairs, and CPUs without them, the reference kernel of
 //     src/reference/unary-elementwise.cc), src/qs8-f16-vcvt/avx2.c.in, src/microparams-init.c
 //     (xnn_init_qs8_f16_cvt_scalar_params: the scale rounded to f16),
+//   src/operators/resize-bilinear-nhwc.c + src/indirection.c (xnn_indirection_init_resize_bilinear2d_hwc_f16: four
+//     pixel pointers and the f16 weights alpha_x, alpha_y per output pixel; Arm64 only: x86 has no f16 ibilinear_chw),
 //   src/operators/deconvolution-nhwc.c (the f16 GEMM config's IGEMM; is_subconv2d: a stride above 1 and neither stride
 //     above the kernel splits the output into stride_h x stride_w sub-convolutions), src/indirection.c
 //     (xnn_indirection_init_subconv2d / xnn_indirection_init_deconv2d), src/packing.cc (xnn_pack_f32_to_f16_deconv_goki_w,
@@ -53,6 +55,13 @@ internal static unsafe partial class XnnF16Ops
             long n = x.NumElements;
             var scratch = info.State as NativeScratch ?? new NativeScratch();
             info.State = scratch;
+            var k = plan.Kernels!;
+            if (y.Type == TfLiteType.Int8 && k.HasQs8Converts)
+            {
+                // Arm64: xnn_f16_qs8_vcvt_ukernel__neonfp16arith (f16 arithmetic).
+                if (n > 0) k.F16ToQs8(n, plan.Half(node.Inputs[0]), (sbyte*)y.Data, XnnF16Native.Half(1.0f / y.Params.Scale), (short)y.Params.ZeroPoint);
+                return;
+            }
             var f = (float*)scratch.Ensure(n * 4 + 64);
             XnnF16Native.ToF32(plan.Tier, plan.Half(node.Inputs[0]), f, n);
             XnnConvert.QuantizeHalf(f, y.Data, n, y.Params.Scale, y.Params.ZeroPoint, y.Type == TfLiteType.UInt8, c.CpuBackendContext);
@@ -70,7 +79,12 @@ internal static unsafe partial class XnnF16Ops
             ushort* o = plan.HalfOut(node.Outputs[0]);
             float scale = x.Params.Scale;
             int zp = x.Params.ZeroPoint;
-            if (x.Type == TfLiteType.Int8 && plan.Tier >= XnnF16Tier.Avx2)
+            if (x.Type == TfLiteType.Int8 && plan.Kernels!.HasQs8Converts)
+            {
+                // Arm64: xnn_qs8_f16_vcvt_ukernel__neonfp16arith.
+                if (n > 0) plan.Kernels.Qs8ToF16(n, (sbyte*)x.Data, o, (short)zp, XnnF16Native.Half(scale));
+            }
+            else if (x.Type == TfLiteType.Int8 && plan.Tier is >= XnnF16Tier.Avx2 and <= XnnF16Tier.AmxFp16)
             {
                 float s16 = (float)BitConverter.UInt16BitsToHalf(XnnF16Native.Half(scale));
                 sbyte* q = (sbyte*)x.Data;
@@ -142,10 +156,12 @@ internal static unsafe partial class XnnF16Ops
             }
             else (st.Sh, st.Sw, st.PadTop, st.PadLeft) = MediaPipeTransposeConvKernel.Geometry(node);
             var k = plan.Kernels!;
-            st.OneRow = (long)st.N * st.OH * st.OW == 1;
-            st.Mr = st.OneRow ? 1 : k.Mr;
             // is_subconv2d (dilation 1).
             bool subconv = Math.Max(st.Sh, st.Sw) > 1 && st.Sw <= st.Kw && st.Sh <= st.Kh;
+            // xnn_get_heuristic_mr_igemm: of the batch size for the sub-convolutions (reshape_subconv2d_path), of the
+            // output size otherwise (reshape_igemm_path).
+            st.Mr = k.HeuristicMr(subconv ? st.N : (long)st.OH * st.OW);
+            st.OneRow = st.Mr == 1;
             int py0 = subconv ? st.Sh : 1, px0 = subconv ? st.Sw : 1;
             var phases = new List<Phase>();
             var kys = new List<int[]>();
@@ -293,6 +309,100 @@ internal static unsafe partial class XnnF16Ops
             if (threads > 1 && rows > 1) ctx.ExecuteRanges((int)Math.Min(threads, rows), rows, ref t);
             else t.Run(0, rows);
             plan.Commit(outT);
+        }
+    }
+
+    // ---------------------------------------------------------------- RESIZE_BILINEAR (Arm64)
+
+    private static class ResizeF16
+    {
+        internal sealed class State : IDisposable
+        {
+            public readonly NativeScratch Ind = new(), W = new();
+            public int Key = -1;
+            public void Dispose()
+            {
+                Ind.Dispose();
+                W.Dispose();
+            }
+        }
+
+        private struct Task : IRangeTask
+        {
+            public XnnF16Kernels K;
+            public ushort* In, Out, W;
+            public nint* Ind;
+            public int InH, InW, C, OutH, OutW;
+
+            public void Run(long start, long end)
+            {
+                for (long r = start; r < end; r++)
+                {
+                    int b = (int)(r / OutH), oy = (int)(r % OutH);
+                    long p0 = (long)oy * OutW;
+                    K.Ibilinear(OutW, C, (ushort**)(Ind + p0 * 4), (nuint)(In + (long)b * InH * InW * C), W + p0 * 2,
+                        Out + ((long)b * OutH + oy) * OutW * C);
+                }
+            }
+        }
+
+        public static void Eval(TfLiteContext c, TfLiteNode node, XnnFp16Plan plan, XnnFp16Plan.NodeInfo info)
+        {
+            var st = info.State as State ?? new State();
+            info.State = st;
+            var p = (TfLiteResizeBilinearParams)node.BuiltinData!;
+            var input = GetInput(c, node, 0);
+            var output = GetOutput(c, node, 0);
+            int n = input.Dims[0], ih = input.Dims[1], iw = input.Dims[2], ch = input.Dims[3], oh = output.Dims[1], ow = output.Dims[2];
+            int key = HashCode.Combine(ih, iw, ch, oh, ow, p.AlignCorners, p.HalfPixelCenters);
+            if (st.Key != key)
+            {
+                // xnn_indirection_init_resize_bilinear2d_hwc_f16 (align_corners, or tensorflow_legacy without half pixel
+                // centers); the pointers are offsets from the batch image.
+                bool legacy = !p.AlignCorners && !p.HalfPixelCenters;
+                int wAdj = p.AlignCorners && ow != 1 ? 1 : 0, hAdj = p.AlignCorners && oh != 1 ? 1 : 0;
+                float ws = (float)(iw - wAdj) / (float)(ow - wAdj), hs = (float)(ih - hAdj) / (float)(oh - hAdj);
+                float ho = 0.5f * hs - 0.5f, wo = 0.5f * ws - 0.5f;
+                var ind = (nint*)st.Ind.Ensure((long)oh * ow * 4 * sizeof(nint) + 64);
+                var w = (ushort*)st.W.Ensure((long)oh * ow * 4 + 64);
+                static float Min(float a, float b) => b < a ? b : a; // math_min_f32
+                static float Max(float a, float b) => b < a ? a : b; // math_max_f32
+                for (int oy = 0; oy < oh; oy++)
+                {
+                    float y = legacy || p.AlignCorners ? Min((float)oy * hs, (float)(ih - 1)) : Min(Max((float)oy * hs + ho, 0.0f), (float)(ih - 1));
+                    int top = (int)y, bottom = Math.Min(top + 1, ih - 1);
+                    float ay = y - (float)top;
+                    for (int ox = 0; ox < ow; ox++)
+                    {
+                        float x = legacy || p.AlignCorners ? Min((float)ox * ws, (float)(iw - 1)) : Min(Max((float)ox * ws + wo, 0.0f), (float)(iw - 1));
+                        int left = (int)x, right = Math.Min(left + 1, iw - 1);
+                        float ax = x - (float)left;
+                        long e = ((long)oy * ow + ox) * 4;
+                        long pix = (long)ch * 2;
+                        ind[e] = (nint)(((long)top * iw + left) * pix);
+                        ind[e + 1] = (nint)(((long)top * iw + right) * pix);
+                        ind[e + 2] = (nint)(((long)bottom * iw + left) * pix);
+                        ind[e + 3] = (nint)(((long)bottom * iw + right) * pix);
+                        w[e / 2] = XnnF16Native.Half(ax);
+                        w[e / 2 + 1] = XnnF16Native.Half(ay);
+                    }
+                }
+                st.Key = key;
+            }
+            var t = new Task
+            {
+                K = plan.Kernels!, In = plan.Half(node.Inputs[0]), Out = plan.HalfOut(node.Outputs[0]), W = (ushort*)st.W.Ptr, Ind = (nint*)st.Ind.Ptr,
+                InH = ih, InW = iw, C = ch, OutH = oh, OutW = ow,
+            };
+            long rows = (long)n * oh;
+            var ctx = c.CpuBackendContext;
+            int threads = ThreadsFor(ctx, rows * ow * ch);
+            if (rows > 0 && ch > 0)
+            {
+                if (threads > 1 && rows > 1) ctx.ExecuteRanges((int)Math.Min(threads, rows), rows, ref t);
+                else t.Run(0, rows);
+            }
+            plan.Commit(node.Outputs[0]);
         }
     }
 

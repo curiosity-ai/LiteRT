@@ -395,13 +395,16 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
     internal static Action ActionOf(XnnF16Kind kind, XnnF16Native.UnaryOp unary, XnnF16Tier tier)
     {
         bool f16c = tier >= XnnF16Tier.Avx2;
+        // AArch64 with FEAT_FP16: xnn_is_f16_supported_natively, every config the port uses is valid.
+        bool native = tier == XnnF16Tier.Arm64Fp16;
         return kind switch
         {
             XnnF16Kind.Copy or XnnF16Kind.Pad => Action.Transparent,
             // f16 rmax / rmin configs exist on every x86 tier (scalar ones without F16C; reduce configs need no tile).
             XnnF16Kind.ReduceMax or XnnF16Kind.ReduceMin => Action.Transparent,
             // static_resize_bilinear_2d needs ibilinear and ibilinear_chw; x86 has no f16 ibilinear_chw.
-            XnnF16Kind.ResizeBilinear => Action.Rewrite,
+            XnnF16Kind.ResizeBilinear => native ? Action.Transparent : Action.Rewrite,
+            XnnF16Kind.FullyConnected or XnnF16Kind.BatchMatMul when native => Action.Transparent,
             XnnF16Kind.Unary => f16c || unary is XnnF16Native.UnaryOp.Abs or XnnF16Native.UnaryOp.Cos or XnnF16Native.UnaryOp.Sin
                 ? Action.Transparent : Action.Rewrite,
             XnnF16Kind.Cast or XnnF16Kind.Quantize or XnnF16Kind.Dequantize => Action.Keep,
@@ -468,7 +471,7 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
     {
         var tier = XnnF16Native.CurrentTier;
         if (tier == XnnF16Tier.None)
-            throw new TfLiteException("XNNPACK's FORCE_FP16 is not reproduced on this machine (needs x86-64 Linux; Arm64 is not covered).");
+            throw new TfLiteException("XNNPACK's FORCE_FP16 is not reproduced on this machine (needs x86-64 Linux, or Arm64 Linux with FEAT_FP16).");
         var plan = new XnnFp16Plan(sg, tier);
         var tensors = sg.TensorsInternal;
         var execPlan = sg.ExecutionPlan;

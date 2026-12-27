@@ -505,10 +505,19 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
     internal void ReplaceRegistrationForFp16(int nodeIndex, TfLiteRegistration registration) =>
         _nodes[nodeIndex] = (_nodes[nodeIndex].node, registration);
 
+    /// <summary>The model's "reduced_precision_support" metadata allows FP16 inference and accumulation (see
+    /// <see cref="ReducedPrecision"/>).</summary>
+    internal bool ReducedPrecisionFp16;
+
+    /// <summary>Whether the XNNPACK delegate runs this subgraph's float32 nodes in f16 (Subgraph::Create's enable_fp16):
+    /// FORCE_FP16, or (xnn_is_f16_native_supported: Arm64 with FEAT_FP16) the model's reduced-precision metadata.</summary>
+    internal bool XnnFp16Enabled =>
+        (_context.CpuBackendContext.XnnPackFlags & XnnPackFlags.ForceFp16) != 0 ||
+        ReducedPrecisionFp16 && Kernels.Internal.Optimized.XnnF16Native.DefaultTier == Kernels.Internal.Optimized.XnnF16Tier.Arm64Fp16;
+
     private TfLiteStatus PrepareOpsAndTensors()
     {
-        if (_fp16Plan == null && (_context.CpuBackendContext.XnnPackFlags & XnnPackFlags.ForceFp16) != 0 &&
-            !_context.CpuBackendContext.ExactRequantization)
+        if (_fp16Plan == null && XnnFp16Enabled && !_context.CpuBackendContext.ExactRequantization)
         {
             try { _fp16Plan = XnnFp16Plan.Build(this); }
             catch (TfLiteException e)

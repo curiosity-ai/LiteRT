@@ -411,7 +411,11 @@ public unsafe class XnnpackTierKernelsTests
             sg.SetInputs(dynamic.ToArray());
             sg.SetOutputs([to]);
             it.SetNumThreads(threads);
-            it.ApplyOptions(new InterpreterOptions { ExactRequantization = false });
+            // XNNPACK's operators, driven directly: a dynamic FULLY_CONNECTED is the delegate's with DYNAMIC_FULLY_CONNECTED.
+            Assert.Equal(TfLiteStatus.Ok, it.ApplyOptions(new InterpreterOptions
+            {
+                ExactRequantization = false, XnnPackFlags = XnnPackFlags.Default | XnnPackFlags.DynamicFullyConnected,
+            }));
             Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
             int di = 0;
             foreach (var t in inputs)
@@ -557,7 +561,12 @@ public unsafe class XnnpackTierKernelsTests
             sg.SetInputs(dynamic.Select(i => t0 + i).ToArray());
             sg.SetOutputs(outs);
             it.SetNumThreads(threads);
-            it.ApplyOptions(new InterpreterOptions { ExactRequantization = false });
+            // The harness drives XNNPACK's operators directly; the dynamic FULLY_CONNECTED ones ("fcdyn") are the
+            // delegate's with DYNAMIC_FULLY_CONNECTED (upstream's default flags leave such nodes to the builtin kernel).
+            Assert.Equal(TfLiteStatus.Ok, it.ApplyOptions(new InterpreterOptions
+            {
+                ExactRequantization = false, XnnPackFlags = XnnPackFlags.Default | XnnPackFlags.DynamicFullyConnected,
+            }));
             Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
             int di = 0;
             foreach (int i in dynamic) inputs[i].Data.CopyTo(it.InputTensor(di++).AsBytes());

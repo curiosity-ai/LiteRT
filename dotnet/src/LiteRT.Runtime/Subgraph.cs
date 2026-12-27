@@ -642,6 +642,11 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
                 _ => null,
             };
             if (act == null) continue;
+            // The delegate takes a float FULLY_CONNECTED with runtime weights or bias only with DYNAMIC_FULLY_CONNECTED.
+            if (preg.BuiltinCode == BuiltinOperator.FullyConnected && pnode.Inputs.Length >= 2 && pnode.Inputs[1] >= 0
+                && _tensors[pnode.Inputs[1]].Type == TfLiteType.Float32
+                && !Kernels.Ops.FullyConnectedKernel.XnnTakesFloat(_tensors[pnode.Inputs[1]],
+                    pnode.Inputs.Length > 2 && pnode.Inputs[2] >= 0 ? _tensors[pnode.Inputs[2]] : null, _context.CpuBackendContext.XnnPackFlags)) continue;
             // The delegate takes convolutions only with static (or quasi-static) filters.
             if (preg.BuiltinCode is BuiltinOperator.Conv2D or BuiltinOperator.DepthwiseConv2D or BuiltinOperator.TransposeConv
                 && (pnode.Inputs.Length < 2 || pnode.Inputs[1] < 0

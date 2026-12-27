@@ -51,6 +51,10 @@ public sealed class CpuBackendContext : IDisposable
     /// <summary>See <see cref="InterpreterOptions.ExactRequantization"/>; read by kernels in Prepare.</summary>
     public bool ExactRequantization { get; set; } = DefaultExactRequantization;
 
+    /// <summary>See <see cref="InterpreterOptions.XnnPackFlags"/>: the XNNPACK delegate flags the default mode follows;
+    /// read by kernels in Prepare.</summary>
+    public XnnPackFlags XnnPackFlags { get; set; } = XnnPackFlags.Default;
+
     public int EffectiveNumThreads => _maxNumThreads <= 0 ? Environment.ProcessorCount : _maxNumThreads;
 
     /// <summary>Port of <c>cpu_backend_threadpool::Execute</c>: runs tasks 0..taskCount-1 using up to

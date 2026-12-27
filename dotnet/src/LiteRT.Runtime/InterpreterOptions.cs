@@ -48,5 +48,14 @@ public sealed class InterpreterOptions
     /// </summary>
     public bool? ExactRequantization { get; set; }
 
+    /// <summary>
+    /// The XNNPACK delegate flags of upstream's default CPU path that the default mode follows (CpuOptions::SetXNNPackFlags);
+    /// null keeps <see cref="XnnPackFlags.Default"/>. <see cref="Interpreter.ApplyOptions"/> refuses values the port does
+    /// not reproduce for the model (<see cref="XnnPackFlagsSupport.Check"/>). With
+    /// <see cref="XnnPackFlags.DynamicFullyConnected"/> a float FULLY_CONNECTED with runtime weights or bias runs
+    /// XNNPACK's arithmetic; without it the builtin kernel's, as upstream's default delegate leaves such nodes to it.
+    /// </summary>
+    public XnnPackFlags? XnnPackFlags { get; set; }
+
     public InterpreterOptions Clone() => (InterpreterOptions)MemberwiseClone();
 }

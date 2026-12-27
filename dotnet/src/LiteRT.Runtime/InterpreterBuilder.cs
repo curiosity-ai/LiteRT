@@ -386,7 +386,9 @@ public sealed unsafe class InterpreterBuilder
                     if (spec.SignatureKey.Length > 0) numAddSpecializations++;
             interpreter.SetNumThreads(_numThreads);
             interpreter.AddSubgraphs(subgraphs.Length + numAddSpecializations);
-            if (_options != null) interpreter.ApplyOptions(_options);
+            interpreter.Model = _model;
+            if (_options != null && interpreter.ApplyOptions(_options) != TfLiteStatus.Ok)
+                throw new TfLiteException("Failed to apply the interpreter options.");
             for (int si = 0; si < subgraphs.Length; si++) BuildSubgraph(subgraphs[si], interpreter.Subgraph(si));
             var signatureDefs = ParseSignatureDefs(model);
             if (_specializations != null) ApplySubgraphSpecializations(interpreter, signatureDefs, subgraphs.Length, _specializations);

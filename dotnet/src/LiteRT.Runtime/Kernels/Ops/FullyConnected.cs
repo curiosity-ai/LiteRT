@@ -15,6 +15,8 @@ public static unsafe class FullyConnectedKernel
         /// <summary>Exact mode, float: scratch of <see cref="EigenGemm"/>.</summary>
         public readonly EigenGemm.Workspace EigenScratch = new();
         public bool PackedIsConstant;
+        /// <summary>Float node the XNNPACK delegate takes (<see cref="XnnTakesFloat"/>); else the builtin kernel runs.</summary>
+        public bool XnnFloat;
         /// <summary>The runtime weights are quasi-static (<see cref="TfLiteTensor.QuasiStatic"/>) and packed.</summary>
         public bool QuasiPacked;
         public nint PackedSource;
@@ -247,11 +249,12 @@ public static unsafe class FullyConnectedKernel
             QuantFullyConnected.Prepare(context, node, input, filter, bias, output, p, data.Quant);
         }
 
+        data.XnnFloat = !context.CpuBackendContext.ExactRequantization && XnnTakesFloat(filter, bias, context.CpuBackendContext.XnnPackFlags);
         // Pack constant weights once (port of the ruy prepacked-weights cache).
         if (input.Type != TfLiteType.Float32 || hybrid) { }
         else if (IsConstantTensor(filter))
         {
-            var xnn = context.CpuBackendContext.ExactRequantization ? XnnGemmKind.None : XnnGemmKind.FullyConnected;
+            var xnn = data.XnnFloat ? XnnGemmKind.FullyConnected : XnnGemmKind.None;
             if (!data.PackedIsConstant || data.PackedSource != (nint)filter.Data || data.Packed.Xnn != xnn)
             {
                 data.Packed.PackRowMajorNK((float*)filter.Data, numUnits, filter.Dims[1], filter.Dims[1], xnn);
@@ -430,9 +433,9 @@ public static unsafe class FullyConnectedKernel
         int n = filter.Dims[0];
         int m = (int)(input.NumElements / k);
         float min, max;
-        if (context.CpuBackendContext.ExactRequantization) CalculateActivationRange(p.Activation, out min, out max);
+        if (!data.XnnFloat) CalculateActivationRange(p.Activation, out min, out max);
         else XnnActivationRange(node, p.Activation, out min, out max);
-        if (context.CpuBackendContext.ExactRequantization)
+        if (!data.XnnFloat)
         {
             // optimized_ops::FullyConnected: cpu_backend_gemm, which x86 builds run on Eigen, then BiasAndClamp (or the
             // clamp alone).
@@ -462,8 +465,21 @@ public static unsafe class FullyConnectedKernel
         // path); exact mode adds the bias after the chain like the builtin kernels.
         Gemm.Run(m, n, k, (float*)input.Data, k, data.Packed, (float*)output.Data, n,
             bias != null ? (float*)bias.Data : null, min, max, context.CpuBackendContext,
-            biasFirst: !context.CpuBackendContext.ExactRequantization);
+            biasFirst: true);
         return TfLiteStatus.Ok;
+    }
+
+    /// <summary>
+    /// Whether the XNNPACK delegate takes a float FULLY_CONNECTED (VisitFullyConnectedNode): a runtime float filter or
+    /// bias only with <see cref="XnnPackFlags.DynamicFullyConnected"/> (which upstream's default flags lack), unless it is
+    /// quasi-static (the output of a DEQUANTIZE / DENSIFY of a constant). Nodes it leaves run the builtin kernel, as
+    /// upstream's do.
+    /// </summary>
+    internal static bool XnnTakesFloat(TfLiteTensor filter, TfLiteTensor? bias, XnnPackFlags flags)
+    {
+        if ((flags & XnnPackFlags.DynamicFullyConnected) != 0) return true;
+        static bool Static(TfLiteTensor t) => IsConstantTensor(t) || t.QuasiStatic;
+        return Static(filter) && (bias == null || Static(bias));
     }
 }
 

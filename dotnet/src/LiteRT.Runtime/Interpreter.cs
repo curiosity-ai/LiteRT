@@ -34,8 +34,14 @@ public sealed class Interpreter : IDisposable
     public TfLiteStatus ApplyOptions(InterpreterOptions? options)
     {
         if (options == null) return TfLiteStatus.Ok;
+        if (options.XnnPackFlags is XnnPackFlags flags && XnnPackFlagsSupport.Check(Model, flags) is string reason)
+        {
+            _errorReporter.Report(reason);
+            return TfLiteStatus.Error;
+        }
         _options = options.Clone();
         if (_options.ExactRequantization is bool exact) _cpuBackendContext.ExactRequantization = exact;
+        if (_options.XnnPackFlags is XnnPackFlags xnnFlags) _cpuBackendContext.XnnPackFlags = xnnFlags;
         foreach (var s in _subgraphs) s.SetOptions(_options);
         return TfLiteStatus.Ok;
     }

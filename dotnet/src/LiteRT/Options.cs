@@ -31,6 +31,24 @@ public sealed class CpuOptions
     /// default CPU path uses (see <c>LiteRT.Runtime.InterpreterOptions.ExactRequantization</c>).
     /// </summary>
     public bool ExactRequantization { get; set; } = LiteRT.Runtime.CpuBackendContext.DefaultExactRequantization;
+
+    private uint? _xnnPackFlags;
+
+    /// <summary>
+    /// Port of <c>CpuOptions::SetXNNPackFlags</c>: the XNNPACK delegate flags (<see cref="LiteRT.Runtime.XnnPackFlags"/>)
+    /// replacing the delegate's defaults (<see cref="LiteRT.Runtime.XnnPackFlags.Default"/>: QS8 | QU8), so add to those
+    /// as LiteRT-LM does. The default mode follows them where the port reproduces them: DYNAMIC_FULLY_CONNECTED (a float
+    /// FULLY_CONNECTED with runtime weights runs XNNPACK's arithmetic instead of the builtin kernel's) and the flags without
+    /// numeric effect. CompiledModel creation fails with <see cref="LiteRtStatus.ErrorUnsupported"/> for the others where
+    /// they matter (FORCE_FP16 with float32 tensors, QS8 / QU8 cleared with such tensors, ...;
+    /// <see cref="LiteRT.Runtime.XnnPackFlagsSupport.Check"/>).
+    /// </summary>
+    public void SetXNNPackFlags(uint flags) => _xnnPackFlags = flags;
+
+    /// <summary>Port of <c>CpuOptions::GetXNNPackFlags</c>: the flags set, 0 when none were.</summary>
+    public uint GetXNNPackFlags() => _xnnPackFlags ?? 0;
+
+    internal uint? XnnPackFlags => _xnnPackFlags;
 }
 
 /// <summary>Port of <c>litert::GpuOptions</c> (the options the port's OpenCL accelerator reads).</summary>

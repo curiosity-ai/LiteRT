@@ -68,6 +68,9 @@ public sealed unsafe class CompiledModel : IDisposable
         // Port of InitializeModel's ReplaceMagicNumbersIfAny: the magic numbers of the environment's configs are
         // replaced in the model's flatbuffer before the interpreter is built from it.
         MagicNumberUtils.ReplaceMagicNumbersIfAny(env, model);
+        // The XNNPACK flags (CpuOptions::SetXNNPackFlags) that the port does not reproduce for this model.
+        if (options.Cpu.XnnPackFlags is uint xnnFlags && XnnPackFlagsSupport.Check(model.FlatBuffer, (XnnPackFlags)xnnFlags) is string unsupported)
+            throw new LiteRtException(LiteRtStatus.ErrorUnsupported, unsupported);
         try
         {
             var resolver = new BuiltinOpResolver();
@@ -79,11 +82,12 @@ public sealed unsafe class CompiledModel : IDisposable
                 .SetNumThreads(options.Cpu.NumThreads);
             if (specializations != null) builder.SetSubgraphSpecializations(specializations.Select(sp => sp.Subgraph));
             _interpreter = builder.Build();
-            _interpreter.ApplyOptions(new InterpreterOptions
+            Check(_interpreter.ApplyOptions(new InterpreterOptions
             {
                 ExactRequantization = options.Cpu.ExactRequantization,
                 DisableDelegateClustering = options.Runtime.DisableDelegateClustering ?? false,
-            });
+                XnnPackFlags = (XnnPackFlags?)options.Cpu.XnnPackFlags,
+            }), "ApplyOptions");
             // compiled_model.cc: with enable_profiling the compiled model creates its profiler (GetOrCreateProfiler, a
             // buffer of 512 * 1024 events), and InitializeRuntime attaches it to the interpreter.
             if (options.Runtime.EnableProfiling == true)

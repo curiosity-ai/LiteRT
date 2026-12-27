@@ -36,7 +36,14 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
 - XNNPACK FTZ / DAZ coverage of the f16 ops (XnnHalfUnary, HalfOps) (M).
 - The "Open from 2026-12-26 c" checks: ConvQd8's threaded min / max with NaN inputs, qc2w clamp order, f16 ops
   against XNNPACK's per-op f16 kernels / fp32 fallback (S-M each).
-- XNNPACK's FORCE_FP16 flag (L: f16 kernels for the whole default-mode op set; LiteRT-LM never sets it).
+- XNNPACK's FORCE_FP16 flag (L: f16 kernels for the whole default-mode op set; LiteRT-LM never sets it). The flag
+  surface is ported (2026-12-27; CompiledModel refuses it with ErrorUnsupported for models with float32 tensors).
+- XNNPACK flags the port refuses (S-M each): QS8 / QU8 cleared for models with (u)int8 tensors (needs a per-flag
+  split of the default mode's ExactRequantization switch), SLOW_CONSISTENT_ARITHMETIC, DISABLE_SUBGRAPH_RESHAPING,
+  DISABLE_DYNAMICALLY_QUANTIZED_OPS.
+- Arm64: XNNPACK also runs FP16 without FORCE_FP16 when the model's "reduced_precision_support" metadata allows FP16
+  inference and accumulation and the CPU has native FP16 arithmetic (xnn_is_f16_native_supported: Arm only); the port
+  does not (S to detect, L to run; check whether any such model is in use).
 - LiteRT-LM engine vs the interpreter's AUTO path (YNNPACK registered too): compare text scores (S-M).
 
 (d) Out of scope / optional / not ours to do:
@@ -488,11 +495,32 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       GELU rational 6/4 with every operation rounded to f16, f16 multiplies). Without AVX2 x86 XNNPACK has no f16
       sigmoid, so silu runs the decomposition there. Goldens `odml_composites/swiglu_fp16_*`
       (`tools/golden/make_odml_swiglu_f16_golden.py`: clamp-range, large and special inputs), bit for bit the wheel's.
+- [x] XNNPACK delegate flags (2026-12-27): `CpuOptions.SetXNNPackFlags` / `GetXNNPackFlags` (0 when unset, as the cc
+      API), `LiteRT.Runtime.XnnPackFlags` (the TFLITE_XNNPACK_DELEGATE_FLAG_* values; `Default` = QS8 | QU8, measured: the
+      wheel's CompiledModel without flags equals flags 0x3 on int8, uint8 and dynamic-FC models, and its interpreter's AUTO
+      path equals it), `InterpreterOptions.XnnPackFlags` -> `CpuBackendContext.XnnPackFlags`. Setting flags replaces the
+      defaults, as upstream's do. Reproduced: DYNAMIC_FULLY_CONNECTED, and the flags without numeric effect
+      (VARIABLE_OPERATORS, TRANSIENT_INDIRECTION_BUFFER, ENABLE_LATEST_OPERATORS (read nowhere by this delegate),
+      ENABLE_SUBGRAPH_RESHAPING); QS8 / QU8 cleared for models without such tensors. Others are refused
+      (`XnnPackFlagsSupport.Check`: CompiledModel ErrorUnsupported, `Interpreter.ApplyOptions` Error) where they matter.
+      Mismatch found and fixed: the default mode ran a float FULLY_CONNECTED with runtime weights or bias as XNNPACK's
+      dynamic FULLY_CONNECTED, but upstream's default flags lack DYNAMIC_FULLY_CONNECTED, so the delegate leaves such
+      nodes to the builtin kernel (9 of 15 values differed, up to 13 ULP, on a 3x64x5 case); now the builtin kernel runs
+      them unless the flag is set (also in the clamp merging: such a producer is not XNNPACK's). LiteRT-LM sets the
+      defaults | DYNAMIC_FULLY_CONNECTED | ENABLE_LATEST_OPERATORS (SetCpuOptions), which its port now does too, so its
+      results do not change. Golden `xnn_flags_dynamic_fc` (`tools/golden/make_xnn_flags_golden.py`: builtin, default
+      CompiledModel, LiteRT-LM's flags), `XnnPackFlagsTests`; XnnpackTierKernelsTests' "fcdyn" harness cases now run with
+      DYNAMIC_FULLY_CONNECTED (the harness drives XNNPACK's operator directly).
 - [ ] XNNPACK's FORCE_FP16 flag (TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16, `CpuOptions::SetXNNPackFlags`): upstream
       then runs every delegated FLOAT32 tensor as FP16 (internal fp16 values, converts at the partition boundary, fp32
       blocklisted weights, XNNPACK's f16 kernels for every op: f16 GEMM / convolution rounding each step to f16, f16
       elementwise, the fp16 composites). Needs those f16 kernels for the whole default-mode op set; LiteRT-LM's CPU
-      executor never sets it (it sets DYNAMIC_FULLY_CONNECTED | ENABLE_LATEST_OPERATORS).
+      executor never sets it (it sets DYNAMIC_FULLY_CONNECTED | ENABLE_LATEST_OPERATORS). Checked 2026-12-27 on this
+      host (Sapphire Rapids, AVX512-FP16): the wheel's CompiledModel with FORCE_FP16 runs FP16 (every float output is
+      FP16-representable; conv / batch matmul / add differ from FP32 by up to 6e-3), it neither rejects nor ignores the
+      flag (XNNPACK needs F16C + AVX for it on x86), so mirroring it means the f16 kernels per tier (AVX512-FP16 native
+      f16 GEMMs on this host (f16_gemm 8x32 avx512fp16 in the pinned XNNPACK), the f16_f32acc avx2 GEMMs on the AVX2
+      tier). Not done; the port refuses the flag.
 - [x] FLOAT16 SUB / DIV / RELU in the default mode (2026-12-24, for LiteRT-LM's LiteRtLogitMaskRunner graphs): the
       builtin kernels have no 16-bit path, XNNPACK runs them (f16 -> f32 op -> f16; fused activations clamp with
       maxps / minps). `HalfDispatch.WithXnnHalf`; exact mode keeps the builtin refusal. Golden `xnn_f16/binary_unary`

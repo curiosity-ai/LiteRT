@@ -2232,10 +2232,19 @@ choices) had never run. They now run under qemu-user on the x86 host.
   122 / 122498 / 167, 1x1024x4096 158 / 67461 / 99, adj_y 64x512x512 17 / 8761 / 21, 8 batches of 128x64x128
   44-53 / 5825 / 63; T=4 9 / 1686 / 6, 53 / 122747 / 50, 12 / 64891 / 12, 15 / 8856 / 12, 15 / 5508 / 20. The real
   LLM in the LiteRT-LM tests has no hybrid BATCH_MATMUL (all its BATCH_MATMULs are float x float).
-- [ ] Exact mode's hybrid BATCH_MATMUL (EvalHybrid) is a scalar loop: 4-100x slower than upstream's builtin kernel
-  (128x1024x1024: 122 ms vs 15 ms). Only exact mode runs it now.
-- [ ] int8 / uint8 / int16 RESIZE_BILINEAR is not implemented (ResizeKernel rejects non-float inputs); upstream's
-  builtin kernel supports them and the XNNPACK delegate takes int8 / uint8 (VisitResizeBilinearNode).
+- [x] Exact mode's hybrid BATCH_MATMUL (2026-12-27; EvalHybrid was a scalar loop, 4-100x slower than upstream's
+  builtin kernel): `EvalHybridGemm` (BatchMatMulHybrid.cs) quantizes the lhs rows as before, packs each rhs batch
+  once when constant and runs Σ w·(q + 128) on GemmInt8 (VNNI / AMX / AVX2 / NEON tiles, threaded); its epilogue
+  subtracts 128 · Σw and performs the reference's float steps per element (total − (float)Σw · offset back to int32,
+  0 + scale · total), so it is bit-exact with EvalHybrid, which stays the reference (`ForceReference`).
+  `SimdTierTests.HybridBatchMatMulGemmMatchesReference` (10 models, random inputs, 1-4 threads); the `xnn_qd8_bmm_*`
+  goldens are now in ExactModeFloatKernelsAreBitExact (their output_0 is the builtin kernel) besides
+  `exact_f32_hybrid_batch_matmul` / `q_batch_matmul_mixed`. Sapphire Rapids (AMX), interleaved min-of-mins, us,
+  upstream builtin / port before / port now: T=1 128x256x96 400 / 1700 / 27, 128x1024x1024 15198 / 123956 / 237,
+  1x1024x4096 727 / 70255 / 119, adj_y 64x512x512 1916 / 10579 / 38, 8 batches of 128x64x128 1235 / 5540 / 158;
+  T=4 402 / 1685 / 23, 15114 / 123859 / 82, 734 / 71592 / 13, 1913 / 8790 / 24, 1303 / 5557 / 147 (upstream's
+  builtin is single-threaded; the batched case runs one small GEMM per batch).
+- [x] int8 / uint8 / int16 RESIZE_BILINEAR (2026-12-27): see Phase 3b, "Quantized RESIZE_BILINEAR".
 - [ ] f16 kernels (neonfp16arith) on Arm64: no golden exercises them.
 - [x] FTZ on Linux arm64 (2026-12-26 e): `XnnFpu` maps a second thunk there (mrs / msr FPCR, FZ | FZ16, as
   pthreadpool's disable_fpu_denormals), with `__clear_cache` from libgcc_s after mapping (`NativeCode.MapExecutable`

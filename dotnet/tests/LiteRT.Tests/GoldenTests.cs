@@ -150,7 +150,9 @@ public class GoldenTests(ITestOutputHelper output)
     }
 
     public static IEnumerable<object[]> ExactF32Cases() =>
-        Cases().Where(c => ((string)c[0]).StartsWith("exact_f32_", StringComparison.Ordinal) || ExactBitExactCases.Contains((string)c[0]));
+        Cases().Where(c => ((string)c[0]).StartsWith("exact_f32_", StringComparison.Ordinal)
+                           || ((string)c[0]).StartsWith("xnn_qd8_bmm_", StringComparison.Ordinal) // the builtin hybrid BATCH_MATMUL
+                           || ExactBitExactCases.Contains((string)c[0]));
 
     /// <summary>
     /// Other goldens whose builtin kernels exact mode reproduces bit for bit: dynamic-range (hybrid) ops, whose inputs

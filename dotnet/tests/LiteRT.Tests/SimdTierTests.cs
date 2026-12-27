@@ -79,6 +79,60 @@ public class SimdTierTests
         for (int o = 0; o < expected.Length; o++) Assert.Equal(expected[o], got[o]);
     }
 
+    /// <summary>Exact mode's hybrid (float x int8) BATCH_MATMUL on the int8 GEMM equals the reference loop bit for bit
+    /// (random finite inputs; per-tensor / per-channel, adj_x / adj_y, broadcast and rhs batches, asymmetric inputs).</summary>
+    [Theory]
+    [InlineData("exact_f32_hybrid_batch_matmul", 1, 1)]
+    [InlineData("exact_f32_hybrid_batch_matmul", 4, 2)]
+    [InlineData("q_batch_matmul_mixed", 2, 3)]
+    [InlineData("xnn_qd8_bmm_pc_adjx_b2_k43_m3_n9", 1, 4)]
+    [InlineData("xnn_qd8_bmm_pc_adjy_b3_m4_k48_n20", 4, 5)]
+    [InlineData("xnn_qd8_bmm_pc_b2_m3_k40_n17_rhsbatch", 2, 6)]
+    [InlineData("xnn_qd8_bmm_pc_lhs_bcast_m4_k32_n12", 1, 7)]
+    [InlineData("xnn_qd8_bmm_pc_m128_k256_n96", 4, 8)]
+    [InlineData("xnn_qd8_bmm_pt_4d_bcast_m3_k32_n8", 2, 9)]
+    [InlineData("xnn_qd8_bmm_pt_adjx_adjy_b2_k36_m6_n10", 1, 10)]
+    public void HybridBatchMatMulGemmMatchesReference(string model, int threads, int seed)
+    {
+        float[] expected, got;
+        try
+        {
+            Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = true;
+            expected = RunExactFloatOutputs(model, threads, seed);
+        }
+        finally { Runtime.Kernels.Ops.BatchMatMulKernel.ForceReference = false; }
+        got = RunExactFloatOutputs(model, threads, seed);
+        Assert.Equal(expected.Length, got.Length);
+        for (int i = 0; i < got.Length; i++) Assert.Equal(BitConverter.SingleToInt32Bits(expected[i]), BitConverter.SingleToInt32Bits(got[i]));
+    }
+
+    /// <summary>Exact mode with random inputs (finite floats of mixed magnitudes, random bytes otherwise); the float
+    /// outputs concatenated.</summary>
+    private static float[] RunExactFloatOutputs(string name, int threads, int seed)
+    {
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(GoldenTests.GoldenDir, name + ".tflite"));
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).SetNumThreads(threads).Build();
+        it.ApplyOptions(new InterpreterOptions { ExactRequantization = true });
+        Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+        var rng = new Random(seed);
+        for (int i = 0; i < it.Inputs.Count; i++)
+        {
+            var t = it.InputTensor(i);
+            if (t.Type != TfLiteType.Float32)
+            {
+                rng.NextBytes(t.AsBytes());
+                continue;
+            }
+            var x = t.AsSpan<float>();
+            for (int j = 0; j < x.Length; j++) x[j] = (float)((rng.NextDouble() * 2 - (j % 3 == 0 ? 0.5 : 1)) * Math.Pow(2, rng.Next(-4, 4)));
+        }
+        Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+        var all = new List<float>();
+        for (int o = 0; o < it.Outputs.Count; o++)
+            if (it.OutputTensor(o).Type == TfLiteType.Float32) all.AddRange(it.OutputTensor(o).AsSpan<float>().ToArray());
+        return all.ToArray();
+    }
+
     /// <summary>Float BATCH_MATMUL with few LHS rows and adj_y (the unpacked small-M path) equals the packed GEMM bit for
     /// bit (same multiply-add chains), with and without broadcast batches.</summary>
     [Theory]

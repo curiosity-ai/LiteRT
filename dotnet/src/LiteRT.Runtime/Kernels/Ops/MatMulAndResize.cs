@@ -351,6 +351,7 @@ public static unsafe partial class BatchMatMulKernel
                 od.HybridScales.Get<float>(rows);
                 od.HybridOffsets.Get<int>(rows);
                 od.HybridRowSums.Get<int>(rhs.NumElements / Math.Max(kk, 1));
+                PrepareHybridGemm(od, rhs, kk, p.AdjY ? rhs.Dims[^2] : rhs.Dims[^1]);
             }
         }
         Ensure(lhs.Dims.Length >= 2 && lhs.Dims.Length <= 5);
@@ -511,7 +512,8 @@ public static unsafe partial class BatchMatMulKernel
         if (data.Hybrid)
         {
             if (data.Qd8 != null) EvalQd8(c, p, data, lhs, rhs, output);
-            else EvalHybrid(p, data, lhs, rhs, output);
+            else if (ForceReference) EvalHybrid(p, data, lhs, rhs, output);
+            else EvalHybridGemm(c, p, data, lhs, rhs, output);
             return TfLiteStatus.Ok;
         }
         if (data.UseGemm && !ForceReference)
@@ -1093,6 +1095,7 @@ public static unsafe partial class BatchMatMulKernel
     }
 
     /// <summary>
+    /// Reference of <see cref="EvalHybridGemm"/>.
     /// Port of batch_matmul.cc EvalHybrid + reference_ops::BatchMatMul (hybrid): each lhs row is quantized with
     /// BatchQuantizeFloats; out[m, n] = sf[m] (· filter scale) · (int)(Σ w[n,k]·q[m,k] − row_sum[n] · offset[m]).
     /// </summary>

@@ -57,7 +57,8 @@ HEADER = """\
 # Per block: acc = wsum - qsum[r][b] + sum vpdpbusd((w + 8) nibbles (u8), q (s8)) = sum (q + 128) * w exactly (the
 # managed vpmaddubsw / vpmaddwd sums), then v = fma(float(acc), scale, v): XNNPACK's qdu8-f32-qb4w avx512vnni steps.
 # The block start is one vpsubd with the qsum broadcast from memory per row; the inner loop takes 4 groups of 8 k values
-# (UNROLL; groups must be a multiple of it: FullyConnectedQb4w takes block sizes that are multiples of 32).
+# (UNROLL; groups must be a multiple of it: FullyConnectedQb4w takes block sizes that are multiples of 32), and
+# prefetches the weight stream 2 KiB ahead (PREFETCH).
 .intel_syntax noprefix
 .text
 """
@@ -259,6 +260,9 @@ def dw_kernel():
 
 # Groups of 8 k values per iteration of vnni_qb4w's inner loop (block sizes are multiples of 32: groups % 4 == 0).
 UNROLL = 4
+# Prefetch distance of vnni_qb4w's weight stream, bytes (A/B in a C harness on Sapphire Rapids, 8 rows: 512 / 896 /
+# 1536 / 2048 / 3072 -> 2048 best, 10-24% faster than none for 4-8 rows at block size 64 / 128, neutral at 64 rows).
+PREFETCH = 2048
 
 # QbArgs offsets (vnni_qb4w_r<R>, FullyConnectedQb4w.cs).
 QB_W, QB_SCALE, QB_WSUM, QB_QSUM, QB_BLOCKS, QB_GROUPS, QB_K, QB_A, QB_V = 0, 8, 16, 24, 32, 40, 48, 56, 64
@@ -296,6 +300,9 @@ def qb4w_kernel(rows):
     for g, (lo, hi) in enumerate(regs):
         o += [f"    vmovdqu8 zmm{lo}, [rsi + {64 * g}]", f"    vpsrlw zmm{hi}, zmm{lo}, 4",
               f"    vpandd zmm{lo}, zmm{lo}, zmm16", f"    vpandd zmm{hi}, zmm{hi}, zmm16"]
+    # Like XNNPACK's -prfm kernels, software prefetch of the weight stream (each panel is read once per row tile, from
+    # L2 / L3): one line per 64 weight bytes, PREFETCH bytes ahead.
+    o += [f"    prefetcht0 [rsi + {PREFETCH + 64 * g}]" for g in range(UNROLL)]
     for g, (lo, hi) in enumerate(regs):
         for r in range(rows):
             o.append(f"    vpdpbusd zmm{r}, zmm{lo}, dword ptr {arow[r].format(f' + {8 * g}' if g else '')}{{1to16}}")

@@ -1225,7 +1225,49 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       XNNPACK min): M=64 2048x2048 bs 32 2359-2457 / 2170-2217 / ~2140; M=8 1024x4096 bs 64 239 / 225 / 197; T=4
       medians M=64 780 / ~535 / 721, M=8 86 / 77 / 83 (this VM's timings drifted by up to 50% during the runs; tried and
       dropped: a 2 KiB weight prefetch in the kernel, no clear gain).
-- [ ] Blockwise int4 FULLY_CONNECTED M=8 at block size 64, T=1: ~14% behind XNNPACK (225 vs 197 us).
+- [x] Blockwise int4 FULLY_CONNECTED M=8 at block size 64, T=1: ~14% behind XNNPACK (225 vs 197 us). Closed
+      2026-12-27 by the weight prefetch below (8 rows 1024x4096 bs 64 T=1: median 172 vs XNNPACK 178 us, min 138 vs 145).
+- [x] `vnni_qb4w_r<R>` weight prefetch (2026-12-27; Sapphire Rapids with AMX / AVX-VNNI / AVX512-VNNI / GFNI). Kernel
+      choice checked in the pinned XNNPACK's gemm-config.c (init_qdu8_f32_qb4w_gemm_config): on this host XNNPACK runs
+      `qd8_f32_qb4w_gemm_minmax_ukernel_8x16c8__avx512vnnigfni_prfm` when built with XNN_ENABLE_AVX512VNNIGFNI, else
+      `..._8x16c8__avx512vnni_prfm` (mr 8, nr 16, kr 8; the same arithmetic, GFNI only unpacks the nibbles), for tiles of
+      2-8 rows and the 1x16c8 kernel for one row; there is no AMX or AVX-VNNI qb4w kernel.
+      Its integer sums equal the port's (u8 activations x 16·nibble vs the port's s8 activations x (w + 8) nibbles, both
+      exact), so the float steps decide bit-exactness and are unchanged. .NET 11 still exposes no 512-bit vpdpbusd
+      (only `AvxVnni` 128 / 256-bit and `AvxVnniInt8` / `AvxVnniInt16`, which this CPU lacks), so the native panels
+      stay. A C harness (`vnni_qb4w_r*` old / new and XNNPACK's kernel built with clang -O2, same data, interleaved,
+      FTZ + DAZ) put the panels at ~0.8-1.0 vpdpbusd per cycle, port-0 bound, with block size 32 already faster than
+      XNNPACK and block sizes 64 / 128 at 8 rows 2-16% behind. Tried there: two accumulators per row (16 chains like
+      XNNPACK: no change), high nibble kept in place (vpandd 0xF0 from memory, `>> 4` per block: 9% slower at block
+      size 32), GFNI unpacking like XNNPACK (vgf2p8affineqb, ~1-2%: not worth a second code path), separate activation
+      broadcasts (worse). What helped: `prefetcht0` of the weight stream like XNNPACK's -prfm kernels (each panel is
+      streamed from L2 / L3 once per row tile), distances 512 / 896 / 1536 / 2048 / 3072 -> 2048 best (new / old
+      0.76-0.90 at 4-8 rows, ~1.0 at 64 rows). (The 2026-12-25 attempt at 2 KiB was judged within that day's noise; the
+      harness separates it.) Same integers: `FullyConnectedQb4wTests`, the `xnn_qb4w_*` / fc_int4_blockwise goldens
+      against `output_xnnpack_0` and the per-tier tests pass unchanged. Interleaved with the wheel's XNNPACK, 7 rounds,
+      tools/LiteRT.BenchmarkModel (one FULLY_CONNECTED, bias, fp16 block scales), median / min us, XNNPACK / before /
+      after:
+      ```
+      T=1  M=4    2048x2048 bs32    227/166    160/153    123/118     T=4    72/63     38/32     38/32
+           M=4    2048x8192 bs128   688/525    608/499    471/380           239/218   160/151   143/116
+           M=4    4096x4096 bs64    778/698    512/463    433/416           291/255   173/154   155/132
+           M=8    1024x4096 bs64    178/145    192/173    172/138            60/53     56/50     61/53
+           M=8    2048x2048 bs32    227/169    201/164    189/148            78/76     61/56     63/56
+           M=8    2048x8192 bs128   679/524    733/607    616/515           248/230   213/192   183/168
+           M=8    4096x4096 bs64    765/685    782/741    624/545           285/278   210/198   197/188
+           M=64   2048x2048 bs32   1867/1494  1662/1374  1590/1210          633/592   505/494   497/428
+           M=64   2048x8192 bs128  5906/3704  5431/4312  4620/4059        1496/1377 1670/1384 1515/1326
+           M=64   4096x4096 bs64   5014/4379  5839/4632  5580/4183        1685/1553 1708/1494 1708/1552
+           M=128  2048x2048 bs32   3707/2805  2707/2590  3146/2432        1112/1082 1093/891  1063/849
+           M=128  2048x8192 bs128 10333/9864 11052/8571 10640/8400        2803/2332 2880/2692 2919/2695
+           M=128  4096x4096 bs64  11577/9474 10965/8505  8936/8192        3073/2914 2915/2884 2865/2856
+           M=1    2048x2048 bs32     90/70      97/83     101/78            17/17     20/18     19/18
+           M=1    2048x8192 bs128   362/304    398/314    383/346          124/117    79/74     81/77
+           M=1    4096x4096 bs64    400/348    434/375    430/340          128/117    95/85     89/84
+      ```
+      (M = 1 runs the managed prefetching kernel, unchanged; this VM's timings move by 10-30% between rounds, so single
+      cells such as M=128 2048x2048 T=1 before / after are noise.) Running decode rows on the native r1 kernel too
+      (NativeMinRows 1) was not faster at T=1 (7 rounds: 101 / 404 / 408 vs 96 / 380 / 415 us median): kept at 2.
 - [x] XNNPACK's dynamically quantized CONV_2D (2026-12-25, `Kernels/Ops/ConvQd8.cs`): float32 input with a constant
       int8 filter (per-tensor or per-channel on dimension 0, zero points 0) and a constant float32 bias runs by default as
       the delegate's qd8 convolution (VisitConv2DNode): one set of qd8 parameters per batch image (num_nonbatch_dims 3),
@@ -1241,9 +1283,14 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
       53 -> 4 us, quantize 34 -> 10 us), and the qd8 epilogues store masked last panels in SIMD. Interleaved vs the
       previous builtin-arithmetic default (T=1): h_resnet50 4.74 vs 5.25 ms (XNNPACK 4.51), h_efficientnet_b0 4.24 vs
       4.27 (4.47), h_mobilenet_v3_small 0.54 vs 0.51 (0.66): per-pixel quantization of the 1x1 layers costs ~35 ns a row
-- [ ] Blockwise int4 FULLY_CONNECTED prefill (M >= 4) at ~1.8-2x XNNPACK: vpmaddubsw + vpaddw per 64 weight bytes and
-      row vs one vpdpbusd (port 0 bound); a native vpdpbusd kernel like VnniInt8 (tools/vnni) would close it. The AVX2
-      tier's c8 kernel (XNNPACK's avx2 layout, one row at a time) is not tuned either
+- [x] Blockwise int4 FULLY_CONNECTED prefill (M >= 4) at ~1.8-2x XNNPACK: vpmaddubsw + vpaddw per 64 weight bytes and
+      row vs one vpdpbusd (port 0 bound); a native vpdpbusd kernel like VnniInt8 (tools/vnni) would close it.
+      Superseded (checked 2026-12-27): the native `vnni_qb4w_r1` .. `r8` panels of 2026-12-25 are that kernel, and with
+      the 2026-12-27 prefetch every M >= 4 shape of the table above is at or below XNNPACK by median at T=1 and T=4
+      (worst: M=64 4096x4096 T=1 1.11x median / 0.96x min, M=128 2048x8192 T=4 1.04x / 1.16x).
+- [ ] Blockwise int4 FULLY_CONNECTED on CPUs without AVX512-VNNI: the AVX2 tier's c8 kernel (XNNPACK's avx2 layout,
+      one row at a time, `PanelC8Avx2`) is not tuned (no row tiling); not measured against XNNPACK's avx2 kernel, which
+      needs a CPU (or a tier-masked XNNPACK build) that picks it.
 - [x] Float FULLY_CONNECTED / CONV_2D GEMM: default = XNNPACK's f32 GEMM / IGEMM order (one FMA chain per output over
       k in order, starting at the bias; im2col's (ky, kx, ic) order is IGEMM's indirection order). Bit-exact against
       `output_xnnpack_0` of the 10 `xnn_f32_*` goldens with FMA (`tools/golden/make_xnn_f32_gemm_golden.py`,

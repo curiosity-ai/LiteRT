@@ -40,7 +40,8 @@
 # Per block: acc = wsum - qsum[r][b] + sum vpdpbusd((w + 8) nibbles (u8), q (s8)) = sum (q + 128) * w exactly (the
 # managed vpmaddubsw / vpmaddwd sums), then v = fma(float(acc), scale, v): XNNPACK's qdu8-f32-qb4w avx512vnni steps.
 # The block start is one vpsubd with the qsum broadcast from memory per row; the inner loop takes 4 groups of 8 k values
-# (UNROLL; groups must be a multiple of it: FullyConnectedQb4w takes block sizes that are multiples of 32).
+# (UNROLL; groups must be a multiple of it: FullyConnectedQb4w takes block sizes that are multiples of 32), and
+# prefetches the weight stream 2 KiB ahead (PREFETCH).
 .intel_syntax noprefix
 .text
 .globl vnni_gemm_r8
@@ -2167,6 +2168,10 @@ vnni_qb4w_r1:
     vpsrlw zmm27, zmm26, 4
     vpandd zmm26, zmm26, zmm16
     vpandd zmm27, zmm27, zmm16
+    prefetcht0 [rsi + 2048]
+    prefetcht0 [rsi + 2112]
+    prefetcht0 [rsi + 2176]
+    prefetcht0 [rsi + 2240]
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm0, zmm22, dword ptr [rdx + 8]{1to16}
@@ -2242,6 +2247,10 @@ vnni_qb4w_r2:
     vpsrlw zmm27, zmm26, 4
     vpandd zmm26, zmm26, zmm16
     vpandd zmm27, zmm27, zmm16
+    prefetcht0 [rsi + 2048]
+    prefetcht0 [rsi + 2112]
+    prefetcht0 [rsi + 2176]
+    prefetcht0 [rsi + 2240]
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2330,6 +2339,10 @@ vnni_qb4w_r3:
     vpsrlw zmm27, zmm26, 4
     vpandd zmm26, zmm26, zmm16
     vpandd zmm27, zmm27, zmm16
+    prefetcht0 [rsi + 2048]
+    prefetcht0 [rsi + 2112]
+    prefetcht0 [rsi + 2176]
+    prefetcht0 [rsi + 2240]
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2431,6 +2444,10 @@ vnni_qb4w_r4:
     vpsrlw zmm27, zmm26, 4
     vpandd zmm26, zmm26, zmm16
     vpandd zmm27, zmm27, zmm16
+    prefetcht0 [rsi + 2048]
+    prefetcht0 [rsi + 2112]
+    prefetcht0 [rsi + 2176]
+    prefetcht0 [rsi + 2240]
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2547,6 +2564,10 @@ vnni_qb4w_r5:
     vpsrlw zmm27, zmm26, 4
     vpandd zmm26, zmm26, zmm16
     vpandd zmm27, zmm27, zmm16
+    prefetcht0 [rsi + 2048]
+    prefetcht0 [rsi + 2112]
+    prefetcht0 [rsi + 2176]
+    prefetcht0 [rsi + 2240]
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2676,6 +2697,10 @@ vnni_qb4w_r6:
     vpsrlw zmm27, zmm26, 4
     vpandd zmm26, zmm26, zmm16
     vpandd zmm27, zmm27, zmm16
+    prefetcht0 [rsi + 2048]
+    prefetcht0 [rsi + 2112]
+    prefetcht0 [rsi + 2176]
+    prefetcht0 [rsi + 2240]
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2818,6 +2843,10 @@ vnni_qb4w_r7:
     vpsrlw zmm27, zmm26, 4
     vpandd zmm26, zmm26, zmm16
     vpandd zmm27, zmm27, zmm16
+    prefetcht0 [rsi + 2048]
+    prefetcht0 [rsi + 2112]
+    prefetcht0 [rsi + 2176]
+    prefetcht0 [rsi + 2240]
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}
@@ -2973,6 +3002,10 @@ vnni_qb4w_r8:
     vpsrlw zmm27, zmm26, 4
     vpandd zmm26, zmm26, zmm16
     vpandd zmm27, zmm27, zmm16
+    prefetcht0 [rsi + 2048]
+    prefetcht0 [rsi + 2112]
+    prefetcht0 [rsi + 2176]
+    prefetcht0 [rsi + 2240]
     vpdpbusd zmm0, zmm17, dword ptr [rdx]{1to16}
     vpdpbusd zmm0, zmm18, dword ptr [rdx + 4]{1to16}
     vpdpbusd zmm1, zmm17, dword ptr [rdx + r8]{1to16}

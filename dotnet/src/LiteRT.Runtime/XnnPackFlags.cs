@@ -48,9 +48,9 @@ public static class XnnPackFlagsSupport
     /// tensors, and <see cref="XnnPackFlags.ForceFp16"/> on x86-64 Linux for models whose float32 XNNPACK nodes are
     /// among the operators XnnFp16Plan covers (the default mode then runs XNNPACK's f16 subgraph; the delegate's
     /// failures on a BATCH_MATMUL with a constant right-hand side, MediaPipe's argmax pooling / unpooling and the
-    /// lowered odml.scaled_dot_product_attention are reported as such). Not reproduced (the delegate then runs other
-    /// kernels than the port's default mode): FORCE_FP16 on Arm64 or for float32 variable nodes, dynamically quantized
-    /// FULLY_CONNECTED / CONV_2D / DEPTHWISE_CONV_2D / TRANSPOSE_CONV / BATCH_MATMUL, an odml composite reading an fp32
+    /// lowered odml.scaled_dot_product_attention are reported as such; Arm64 with FEAT_FP16 too). Not reproduced (the delegate then runs other
+    /// kernels than the port's default mode): FORCE_FP16 (the delegate's failures on a dynamically quantized
+    /// TRANSPOSE_CONV / BATCH_MATMUL are reported as such) with an odml composite or an ASSIGN_VARIABLE reading an fp32
     /// fallback's output (XnnFp16Plan.Build reports what it finds only with the interpreter's tensors); clearing QS8 / QU8 for a model with such tensors (the builtin
     /// kernels for those nodes), SLOW_CONSISTENT_ARITHMETIC, DISABLE_SUBGRAPH_RESHAPING and
     /// DISABLE_DYNAMICALLY_QUANTIZED_OPS.
@@ -113,16 +113,15 @@ public static class XnnPackFlagsSupport
                 foreach (int i in ins) f |= IsF32(i);
                 foreach (int o in outs) f |= IsF32(o);
                 if (!f) continue;
-                bool IsQuantizedConst(int i) => i >= 0 && IsConst(i) && tensors[i].Type is TensorType.Int8 or TensorType.Int4 or TensorType.Int2;
+                bool IsQuantizedConst(int i) => i >= 0 && IsConst(i) && tensors[i].Type == TensorType.Int8;
                 switch (code)
                 {
-                    case BuiltinOperator.VarHandle or BuiltinOperator.ReadVariable or BuiltinOperator.AssignVariable:
-                        return $"XNNPACK's FORCE_FP16 is not reproduced by the port for {BuiltinOperatorNames.Name(code)} nodes with float32 tensors.";
-                    case BuiltinOperator.FullyConnected or BuiltinOperator.Conv2D or BuiltinOperator.DepthwiseConv2D or BuiltinOperator.BatchMatmul
-                        when ins.Length >= 2 && IsF32(ins[0]) && IsQuantizedConst(ins[1]):
+                    case BuiltinOperator.BatchMatmul when ins.Length >= 2 && IsF32(ins[0]) && IsQuantizedConst(ins[1]):
                     case BuiltinOperator.TransposeConv when ins.Length >= 3 && IsF32(ins[2]) && IsQuantizedConst(ins[1]):
-                        return $"XNNPACK's FORCE_FP16 is not reproduced by the port for a dynamically quantized {BuiltinOperatorNames.Name(code)} " +
-                               "(float input, integer weights: XNNPACK's qd8 convert of the f16 input).";
+                        // xnn_define_batch_matrix_multiply / xnn_define_deconvolution_2d take qdint8 x qcint8 with an fp32
+                        // output only: the f16 output fails the delegate's subgraph (checked against the wheel).
+                        return $"XNNPACK's delegate fails with FORCE_FP16 on a dynamically quantized {BuiltinOperatorNames.Name(code)} " +
+                               "(float input, integer weights: no qd8 x qc8w operator with an f16 output); upstream's CompiledModel fails too.";
                     case BuiltinOperator.Custom when codes[(int)op.OpcodeIndex].CustomCode is "MaxPoolingWithArgmax2D" or "MaxUnpooling2D":
                         return "XNNPACK's delegate fails with FORCE_FP16 on MediaPipe's MaxPoolingWithArgmax2D / MaxUnpooling2D (fp32-only " +
                                "argmax pooling / unpooling nodes); upstream's CompiledModel fails too.";

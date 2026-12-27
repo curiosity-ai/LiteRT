@@ -91,7 +91,8 @@ public sealed class XnnPackFlagsTests
     [InlineData("add.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.ForceFp16), true)]
     [InlineData("add.tflite", (uint)XnnPackFlags.ForceFp16, true)]
     [InlineData("transpose_conv.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.ForceFp16), true)]
-    [InlineData("hybrid_fc.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.ForceFp16), false)] // dynamically quantized
+    [InlineData("hybrid_fc.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.ForceFp16), true)] // dynamically quantized (fp32 rewrite)
+    [InlineData("xnn_fp16/dynamic_quant_tconv_refused.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.ForceFp16), false)] // upstream fails
     [InlineData("add.tflite", 0u, true)] // a float model: QS8 / QU8 do not matter
     [InlineData("add.tflite", (uint)(XnnPackFlags.Default | XnnPackFlags.TransientIndirectionBuffer | XnnPackFlags.VariableOperators |
         XnnPackFlags.EnableLatestOperators | XnnPackFlags.EnableSubgraphReshaping), true)]

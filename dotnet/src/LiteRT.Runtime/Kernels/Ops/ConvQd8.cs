@@ -114,9 +114,13 @@ internal static unsafe class ConvQd8
     /// normal scales; a constant float32 bias; float32 output; an activation XNNPACK can clamp to.
     /// </summary>
     public static bool Applies(TfLiteContext c, TfLiteConvParams p, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias,
-        TfLiteTensor output, int groups)
+        TfLiteTensor output, int groups) =>
+        !c.CpuBackendContext.ExactRequantization && Applies(p, input, filter, bias, output, groups);
+
+    /// <summary><see cref="Applies(TfLiteContext, TfLiteConvParams, TfLiteTensor, TfLiteTensor, TfLiteTensor?, TfLiteTensor,
+    /// int)"/> in the default mode.</summary>
+    public static bool Applies(TfLiteConvParams p, TfLiteTensor input, TfLiteTensor filter, TfLiteTensor? bias, TfLiteTensor output, int groups)
     {
-        if (c.CpuBackendContext.ExactRequantization) return false;
         // int4 / int2 filters (unpacked to int8 by PackedDispatch.WrapPackedFilter): the delegate requires int8.
         if (PackedDispatch.UnpackedFilter) return false;
         if (input.Type != TfLiteType.Float32 || filter.Type != TfLiteType.Int8 || output.Type != TfLiteType.Float32) return false;
@@ -211,12 +215,17 @@ internal static unsafe class ConvQd8
         }
         XnnActivationRange(node, p.Activation, out float actMin, out float actMax);
         var ctx = c.CpuBackendContext;
+        // FORCE_FP16 (XnnFp16Plan): the f16 -> qd8 convert of an f16 input, and on AArch64 the qd8-f16-qc8w igemm
+        // (neondotfp16arith: fma(acc · inv_scale, filter_scale, bias) for every mr) when the node runs in f16.
+        var fp16 = node?.Fp16;
+        var cvt = fp16?.Qd8Convert ?? Qd8HalfConvert.None;
+        bool armF16 = fp16 is { Kind: XnnF16Kind.DynamicConv2D, Mode: XnnFp16Mode.Exact } && !X86Base.IsSupported;
         if (d.DwWeights != null)
         {
             fixed (float* fs = d.FilterScales)
                 for (int b = 0; b < batches; b++)
                 {
-                    Qd8.QuantizeImage((float*)input.Data + (long)b * imageSize, imageSize, d.Image, ctx, out int zp, out float inv);
+                    Quantize((float*)input.Data + (long)b * imageSize, imageSize, d.Image, ctx, cvt, out int zp, out float inv);
                     var task = new DepthwiseTask
                     {
                         Image = d.Image, W = d.DwWeights, Cp = d.DwCp, Offset = zp + 128, InH = inH, InW = inW, C = inC,
@@ -226,7 +235,7 @@ internal static unsafe class ConvQd8
                         {
                             Result = (float*)output.Data + (long)b * rows * outC, Ldc = outC, InvScale = inv, Offset = zp + 128,
                             RowSums = d.DwZeroSums, FilterScales = fs, Bias = (float*)bias.Data, ActMin = actMin, ActMax = actMax,
-                            ArmMr4 = Qd8.ArmMr4(rows),
+                            ArmMr4 = Qd8.ArmMr4(rows) && !armF16,
                         },
                     };
                     int tasks = Math.Min(ctx.EffectiveNumThreads, outH);
@@ -239,7 +248,7 @@ internal static unsafe class ConvQd8
         {
             for (int b = 0; b < batches; b++)
             {
-                Qd8.QuantizeImage((float*)input.Data + (long)b * imageSize, imageSize, d.Image, ctx, out int zp, out float inv);
+                Quantize((float*)input.Data + (long)b * imageSize, imageSize, d.Image, ctx, cvt, out int zp, out float inv);
                 for (int g = 0; g < groups; g++)
                 {
                     var w = d.Packed[g];
@@ -249,7 +258,7 @@ internal static unsafe class ConvQd8
                         {
                             Result = (float*)output.Data + (long)b * rows * outC + g * cg, Ldc = outC, InvScale = inv, Offset = zp + 128,
                             RowSums = rs, FilterScales = fs + g * cg, Bias = (float*)bias.Data + g * cg, ActMin = actMin, ActMax = actMax,
-                            ArmMr4 = Qd8.ArmMr4(rows),
+                            ArmMr4 = Qd8.ArmMr4(rows) && !armF16,
                         };
                         // The image holds q + 128; padding taps read zp + 128 (XNNPACK's zero buffer of the zero point).
                         var src = new QuantConv.Im2ColA
@@ -263,6 +272,12 @@ internal static unsafe class ConvQd8
                 }
             }
         }
+    }
+
+    private static void Quantize(float* x, int n, byte* dst, CpuBackendContext ctx, Qd8HalfConvert cvt, out int zp, out float inv)
+    {
+        if (cvt == Qd8HalfConvert.None) Qd8.QuantizeImage(x, n, dst, ctx, out zp, out inv);
+        else Qd8.QuantizeImageHalf(x, n, dst, ctx, cvt, out zp, out inv);
     }
 
     /// <summary>

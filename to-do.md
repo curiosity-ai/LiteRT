@@ -34,20 +34,18 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
 - XNNPACK FTZ / DAZ coverage of the f16 ops (XnnHalfUnary, HalfOps) (M).
 - The "Open from 2026-12-26 c" checks: ConvQd8's threaded min / max with NaN inputs, qc2w clamp order, f16 ops
   against XNNPACK's per-op f16 kernels / fp32 fallback (S-M each).
-- XNNPACK's FORCE_FP16 flag, the rest (2026-12-27 the x86 default mode reproduces it for every delegated builtin op,
-  the odml composites and MediaPipe's deconvolution, see the entry under Phase 4): still refused with ErrorUnsupported
-  are variables (READ_VARIABLE / ASSIGN_VARIABLE / VAR_HANDLE with float32 values) and the dynamically quantized
-  FULLY_CONNECTED / CONV_2D / DEPTHWISE_CONV_2D / TRANSPOSE_CONV / BATCH_MATMUL (float input, integer weights: XNNPACK
-  converts the f16 input to qd8, with configs of its own and an fp32 fallback around it that the wheel's output
-  (rounded input, fp32 FULLY_CONNECTED output, but not the default kernel's result on the rounded input) does not
-  pin down; before 2026-12-27 the port ran them unflagged in fp32, wrongly), an odml composite reading an fp32
-  fallback's output (only some of its nodes would be rewritten) (M each). Arm64 (2026-12-27) checked under qemu only:
+- XNNPACK's FORCE_FP16 flag, the rest (2026-12-27 the default mode reproduces it for every delegated builtin op,
+  the odml composites, MediaPipe's deconvolution, float32 variables and the dynamically quantized FULLY_CONNECTED /
+  CONV_2D, x86 and Arm64, see the entry under Phase 4): still refused with ErrorUnsupported is an odml composite
+  reading an fp32 fallback's output (only some of its nodes would be rewritten) (M). Not reproduced (NaN only): which
+  NaN XNNPACK's f16 rminmax keeps in the dynamically quantized CONV_2D's convert. Arm64 (2026-12-27) checked under qemu only:
   real-hardware FZ16 / NaN behaviour and the other uarchs' kernel choices (Cortex-A55 / A75 / Exynos GEMMs) are open,
   see (b). The default mode's FLOAT16 ops on Arm64 (HalfOps, XnnHalfUnary: x86-form emulations, not the neonfp16arith
   kernels) (M).
   Upstream itself fails on a BATCH_MATMUL with a constant right-hand side, the lowered
-  odml.scaled_dot_product_attention (composite or custom op: xnn_define_binary of the f16 query and the fp32 scale)
-  and MediaPipe's MaxPoolingWithArgmax2D / MaxUnpooling2D (fp32-only nodes); the port reports those as such.
+  odml.scaled_dot_product_attention (composite or custom op: xnn_define_binary of the f16 query and the fp32 scale),
+  MediaPipe's MaxPoolingWithArgmax2D / MaxUnpooling2D (fp32-only nodes) and a dynamically quantized TRANSPOSE_CONV /
+  BATCH_MATMUL (int8 weights: no qd8 operator with an f16 output); the port reports those as such.
   Speed: the GEMM tiling vs XNNPACK's (S-M).
 - XNNPACK flags the port refuses (S-M each): QS8 / QU8 cleared for models with (u)int8 tensors (needs a per-flag
   split of the default mode's ExactRequantization switch), SLOW_CONSISTENT_ARITHMETIC, DISABLE_SUBGRAPH_RESHAPING,
@@ -601,6 +599,34 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       results, FZ16 with tininess before rounding, the architected FRECPE / FRSQRTE estimates), which should match
       hardware, but no real Arm CPU checked this, nor timings; the wheel's choice of kernels follows qemu's reported
       CPU part (0xd0c, Neoverse N1).
+      Added 2026-12-27 (b), dynamically quantized nodes and variables (pinned XNNPACK source, kernel choices checked with
+      gdb breakpoints in the wheel on the amx / avx2 / sse masks; goldens `xnn_fp16/{dynamic_quant_fc,dynamic_quant_conv,
+      dynamic_quant_conv_tiny,variables}` and the refusals `dynamic_quant_{tconv,bmm}_refused`, bit for bit on amx /
+      avx512fp16 / avx512skx / avx2 / avx / sse and Arm64 under qemu, T=1 and T=4, allocation-free):
+      FULLY_CONNECTED with int8 / int4 / blockwise int4 weights (and a 1x1 CONV_2D, which xnn_define_convolution_2d
+      makes one): xnn_subgraph_optimize_packed_lhs inlines the fp16 -> qdint8 convert into the node
+      (XNN_FLAG_INLINE_LHS_PACKING), and cvt_to_fp32.cc then asks for a pf16 GEMM config (KleidiAI SME2 only), so the
+      node is rewritten to fp32 on every CPU here: the fp32 operator (xnn_compute_inline_packed_qp8gemm, f32 rminmax /
+      f32 -> qs8, qd8-f32 GEMMs) on the f16-rounded input and the PACK_TO_FP16-rounded bias (unrounded for the 1x1 CONV_2D:
+      blocklisted), fp32 output for its consumers (`XnnF16Kind.DynamicFullyConnected`, mode F32). On Arm64 the qdint8
+      input is not given the qp8 type (qp8_f16_qc8w is SME2-only and the rewrite does not revisit it), so XNNPACK's own
+      qd8-f32 kernels run, not KleidiAI (`FullyConnectedQd8.Data.Kai` off; the qc4w neondot kernels fuse the epilogue
+      for every mr, `Data.Qc4w`). CONV_2D (`XnnF16Kind.DynamicConv2D`): the convert stays (xnn_compute_f16_qd8_convert:
+      f16 rminmax, xnn_f16_qd8_asymmetric_quantization_params, which rounds the scale to f16 for the f16 -> qs8 kernel
+      but keeps the unrounded inverse for the epilogue; avx512skx_u128 on AVX-512 (a NaN product -> 127), scalar_imagic
+      on AVX2 (a negative NaN, e.g. 0 · inf when the f16 scale overflows for an input range below 255 / 65504, -> -128),
+      Arm64 neonfp16arith: an f16 product, FZ16 on its inputs and the rminmax, vcvtnq NaN -> 0, `Qd8.QuantizeImageHalf`);
+      without F16C xnn_init_f16_to_qs8_cvt_config is NULL, so the convert is rewritten to f32 -> qd8 on the rounded input;
+      after an fp32 fallback it is f32 -> qd8 too. The convolution is the qd8-f16-qc8w igemm where the f16 GEMM config is
+      valid (avx512amx 16x64c4, avx2 3x8c8, neondotfp16arith 4x8c4: the qd8-f32 epilogue (fused on Arm64 for every mr)
+      with f16-rounded bounds, then cvtps2ph; mode Exact, the port's qd8 kernel with its output rounded), qd8-f32 (fp32
+      output) without F16C. DEPTHWISE_CONV_2D with int8 weights has no dynamically quantized path in the delegate (the
+      builtin kernel on the partition's fp32 output). TRANSPOSE_CONV / BATCH_MATMUL with int8 weights: the delegate
+      defines a qd8 node with an f16 output, which xnn_define_deconvolution_2d / xnn_define_batch_matrix_multiply reject
+      (qdint8 -> fp32 only): upstream's CompiledModel fails, the port refuses the flag (XnnPackFlagsSupport.Check).
+      READ_VARIABLE / ASSIGN_VARIABLE of float32 variables (`XnnF16Kind.Variable`): copies of the f16 value (the variable
+      is one f16 XNNPACK value); an ASSIGN_VARIABLE of an fp32 fallback's output rewrites the variable to fp32
+      (kTransparent), and the reads after it copy fp32 values (the AVX / SSE recordings).
 - [x] FLOAT16 SUB / DIV / RELU in the default mode (2026-12-24, for LiteRT-LM's LiteRtLogitMaskRunner graphs): the
       builtin kernels have no 16-bit path, XNNPACK runs them (f16 -> f32 op -> f16; fused activations clamp with
       maxps / minps). `HalfDispatch.WithXnnHalf`; exact mode keeps the builtin refusal. Golden `xnn_f16/binary_unary`

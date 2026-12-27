@@ -595,26 +595,155 @@ def case_reduced_precision():
     return with_metadata(data, "reduced_precision_support", b"fp16accfp16"), inputs
 
 
-def case_hybrid_fc():
-    """Refused by the port (not upstream): a dynamically quantized FULLY_CONNECTED (XNNPACK converts the f16 input to qd8)."""
+def qconst(h, name, shape, r, per_channel, dim=0):
+    """An int8 constant with per-tensor or per-channel (on dim) scales and zero zero points."""
+    n = shape[dim]
+    sc = (r.random(n) * 0.01 + 0.001).astype(np.float32) if per_channel else np.array([0.004], np.float32)
+    return h.const(name, r.integers(-127, 128, shape).astype(np.int8), quant=(sc, np.zeros(len(sc), np.int64), dim if per_channel else 0))
+
+
+def case_dynamic_quant_fc():
+    """Dynamically quantized FULLY_CONNECTEDs (float input, int8 / int4 / blockwise int4 weights). XNNPACK inlines the
+    f16 -> qd8 convert into the node (xnn_subgraph_optimize_packed_lhs), whose f16 config then needs a pf16 GEMM, which
+    x86 lacks: cvt_to_fp32.cc rewrites it to fp32 (the f16 input and the PACK_TO_FP16 bias converted to fp32), so it is
+    the fp32 operator on the rounded input and bias, with an fp32 output its consumers inherit."""
     r = rng(19)
     h = HandModel()
-    x = h.input("x", [4, 32], np.float32)
-    w = h.const("wq", r.integers(-127, 127, (12, 32)).astype(np.int8), quant=(0.01, 0))
-    y = h.tensor("y", [4, 12], np.float32)
-    h.op("FULLY_CONNECTED", [x, w, h.const("bq", r.standard_normal(12).astype(np.float32))], [y], "FullyConnectedOptions", fc_opts())
-    z = h.tensor("z", [4, 12], np.float32)
-    h.op("MUL", [y, y], [z], "MulOptions", fb.MulOptionsT())
-    h.output(z)
-    return h.build(), [r.standard_normal((4, 32)).astype(np.float32)]
+    x = h.input("x", [2, 3, 64], np.float32)
+    xa = h.tensor("xa", [2, 3, 64], np.float32)
+    h.op("ADD", [x, h.const("c", r.standard_normal(64).astype(np.float32))], [xa], "AddOptions", fb.AddOptionsT())
+    y0 = h.tensor("y0", [2, 3, 24], np.float32)
+    h.op("FULLY_CONNECTED", [xa, qconst(h, "w0", (24, 64), r, True), h.const("b0", r.standard_normal(24).astype(np.float32))], [y0],
+         "FullyConnectedOptions", fc_opts(A.RELU, keep=True))
+    z0 = h.tensor("z0", [2, 3, 24], np.float32)
+    h.op("MUL", [y0, y0], [z0], "MulOptions", fb.MulOptionsT())
+    y1 = h.tensor("y1", [6, 20], np.float32)
+    h.op("FULLY_CONNECTED", [xa, h.packed_const("w1", r.integers(-8, 8, (20, 64)), "INT4", quant=(np.array([0.03], np.float32), np.zeros(1, np.int64), 0)),
+         -1], [y1], "FullyConnectedOptions", fc_opts())
+    sc = (r.random((16, 2)) * 0.05 + 0.005).astype(np.float16)
+    y2 = h.tensor("y2", [6, 16], np.float32)
+    h.op("FULLY_CONNECTED", [x, h.packed_const("w2", r.integers(-8, 8, (16, 64)), "INT4", quant=h.blockwise(h.const("s2", sc), block_size=32)),
+         h.const("b2", r.standard_normal(16).astype(np.float32))], [y2], "FullyConnectedOptions", fc_opts())
+    t2 = h.tensor("t2", [6, 16], np.float32)
+    h.op("TANH", [y2], [t2])
+    x1 = h.input("x1", [1, 40], np.float32)
+    y3 = h.tensor("y3", [1, 33], np.float32)
+    h.op("FULLY_CONNECTED", [x1, qconst(h, "w3", (33, 40), r, False), h.const("b3", r.standard_normal(33).astype(np.float32))], [y3],
+         "FullyConnectedOptions", fc_opts(A.RELU6))
+    h.output(z0, y1, t2, y3)
+    return h.build(), [(r.standard_normal((2, 3, 64)) * 2 + 0.3).astype(np.float32), (r.standard_normal((1, 40)) * 3).astype(np.float32)]
 
 
+def qconv(h, x, shape, cout, k, r, stride=1, pad=P.SAME, act=A.NONE, dil=1, groups=1, name="qconv", per_channel=True):
+    n, hh, ww, cin = shape
+    ins = [x, qconst(h, f"{name}_w", (cout, k, k, cin // groups), r, per_channel), h.const(f"{name}_b", r.standard_normal(cout).astype(np.float32))]
+    oshape = [n, out_hw(hh, k, stride, pad, dil), out_hw(ww, k, stride, pad, dil), cout]
+    y = h.tensor(name, oshape, np.float32)
+    h.op("CONV_2D", ins, [y], "Conv2DOptions", conv_opts(stride, pad, act, dil))
+    return y, oshape
+
+
+def case_dynamic_quant_conv():
+    """Dynamically quantized CONV_2D (float input, int8 weights): the delegate's f16 -> qd8 convert (one scale per image:
+    XNNPACK's f16 rminmax, the scale rounded to f16 for the f16 -> qs8 kernel, the unrounded inverse in the epilogue)
+    and the qd8-f16-qc8w igemm (f16 output; fp32 on x86 without F16C, kRewrite); 1x1 convolutions become fully
+    connected nodes (the fp32 rewrite of case_dynamic_quant_fc, bias unrounded: blocklisted); a depthwise int8
+    convolution (no dynamically quantized path in the delegate: the builtin kernel on the partition's fp32 output);
+    a convolution reading an fp32 fallback (RESIZE_BILINEAR): the convert is then f32 -> qd8, the node stays f16."""
+    r = rng(20)
+    h = HandModel()
+    s = [2, 9, 9, 6]
+    x = h.input("x", s, np.float32)
+    c0, s0 = qconv(h, x, s, 10, 3, r, act=A.RELU6, name="c0")
+    m0 = h.tensor("m0", s0, np.float32)
+    h.op("MUL", [c0, h.const("k0", r.standard_normal(10).astype(np.float32))], [m0], "MulOptions", fb.MulOptionsT())
+    c1, _ = qconv(h, x, s, 7, 3, r, stride=2, pad=P.VALID, dil=1, name="c1", per_channel=False)
+    c2, _ = qconv(h, x, s, 8, 3, r, groups=2, act=A.RELU, name="c2")
+    c3, _ = qconv(h, x, s, 12, 1, r, pad=P.VALID, name="c3")
+    c4, _ = qconv(h, x, s, 5, 2, r, dil=2, name="c4")
+    dw = h.tensor("dw", s, np.float32)
+    h.op("DEPTHWISE_CONV_2D", [x, qconst(h, "dw_w", (1, 3, 3, 6), r, True, dim=3), h.const("dw_b", r.standard_normal(6).astype(np.float32))], [dw],
+         "DepthwiseConv2DOptions", dw_opts())
+    rs = h.tensor("rs", [2, 12, 12, 6], np.float32)
+    o = fb.ResizeBilinearOptionsT()
+    o.halfPixelCenters = True
+    h.op("RESIZE_BILINEAR", [x, h.const("size", np.array([12, 12], np.int32))], [rs], "ResizeBilinearOptions", o)
+    c5, _ = qconv(h, rs, [2, 12, 12, 6], 9, 3, r, name="c5")
+    h.output(m0, c1, c2, c3, c4, dw, c5)
+    return h.build(), [(r.standard_normal(s) * 2 + 0.3).astype(np.float32)]
+
+
+def case_dynamic_quant_conv_tiny():
+    """A dynamically quantized CONV_2D whose input range is below 255 / 65504: the f16 quantization scale overflows to
+    infinity (zeros become NaN products; the f16 -> qs8 kernels map those to 127 (avx512skx) or -128 (scalar))."""
+    r = rng(21)
+    h = HandModel()
+    s = [1, 6, 6, 4]
+    x = h.input("x", s, np.float32)
+    c0, _ = qconv(h, x, s, 6, 3, r, name="c0")
+    h.output(c0)
+    xs = (r.random(s) * 0.003).astype(np.float32)
+    xs[0, :2, :, :] = 0
+    return h.build(), [xs]
+
+
+def case_dynamic_quant_tconv():
+    """Refused upstream: a dynamically quantized TRANSPOSE_CONV (xnn_define_deconvolution_2d takes qdint8 -> fp32 only)."""
+    r = rng(22)
+    h = HandModel()
+    x = h.input("x", [1, 4, 4, 6], np.float32)
+    y = h.tensor("y", [1, 8, 8, 5], np.float32)
+    o = fb.TransposeConvOptionsT()
+    o.padding, o.strideH, o.strideW = P.SAME, 2, 2
+    h.op("TRANSPOSE_CONV", [h.const("s", np.array([1, 8, 8, 5], np.int32)), qconst(h, "w", (5, 3, 3, 6), r, True), x,
+         h.const("b", r.standard_normal(5).astype(np.float32))], [y], "TransposeConvOptions", o)
+    h.output(y)
+    return h.build(), [r.standard_normal((1, 4, 4, 6)).astype(np.float32)]
+
+
+def case_dynamic_quant_bmm():
+    """Refused upstream: a dynamically quantized BATCH_MATMUL (batch_matrix_multiply takes qdint8 x qcint8 -> fp32 only)."""
+    r = rng(23)
+    h = HandModel()
+    x = h.input("x", [2, 5, 32], np.float32)
+    y = h.tensor("y", [2, 5, 12], np.float32)
+    h.op("BATCH_MATMUL", [x, qconst(h, "w", (32, 12), r, False)], [y], "BatchMatMulOptions", fb.BatchMatMulOptionsT())
+    h.output(y)
+    return h.build(), [r.standard_normal((2, 5, 32)).astype(np.float32)]
+
+
+def case_variables():
+    """A float32 resource variable (VAR_HANDLE, ASSIGN_VARIABLE, READ_VARIABLE): the delegate defines the variable as an
+    f16 value and the assign / read as copies, so the value read back is the f16 value assigned."""
+    r = rng(24)
+    h = HandModel()
+    x = h.input("x", [2, 8], np.float32)
+    y = h.input("y", [2, 8], np.float32)
+    hv = h._tensor("h", [], np.int32)
+    h.tensors[hv].type = fb.TensorType.RESOURCE
+    o = fb.VarHandleOptionsT()
+    o.sharedName = "v0"
+    h.op("VAR_HANDLE", [], [hv], "VarHandleOptions", o)
+    xm = h.tensor("xm", [2, 8], np.float32)
+    h.op("MUL", [x, h.const("c", r.standard_normal(8).astype(np.float32))], [xm], "MulOptions", fb.MulOptionsT())
+    h.op("ASSIGN_VARIABLE", [hv, xm], [], "AssignVariableOptions", fb.AssignVariableOptionsT())
+    rv = h.tensor("r", [2, 8], np.float32)
+    h.op("READ_VARIABLE", [hv], [rv], "ReadVariableOptions", fb.ReadVariableOptionsT())
+    z = h.tensor("z", [2, 8], np.float32)
+    h.op("ADD", [rv, y], [z], "AddOptions", fb.AddOptionsT())
+    h.output(z, rv)
+    return h.build(), [r.standard_normal((2, 8)).astype(np.float32), r.standard_normal((2, 8)).astype(np.float32)]
+
+
+CASES.update({"dynamic_quant_fc": case_dynamic_quant_fc, "dynamic_quant_conv": case_dynamic_quant_conv,
+              "dynamic_quant_conv_tiny": case_dynamic_quant_conv_tiny, "variables": case_variables})
 # Recorded with the default flags only (the model's metadata selects f16 on Arm64): output_xnnpack_fp16_arm64_<i>.
 METADATA_CASES = {"reduced_precision": case_reduced_precision}
 # Models the port refuses with FORCE_FP16 (the npz holds fp16_port_refused = 1 and no fp16 arrays).
-PORT_REFUSED = {"hybrid_fc_port_refused": case_hybrid_fc}
+PORT_REFUSED = {}
 # Models the wheel's CompiledModel cannot run with FORCE_FP16 (the npz holds fp16_refused = 1 instead of fp16 arrays).
-REFUSED = {"batch_matmul_const_rhs": case_batch_matmul_const_rhs}
+REFUSED = {"batch_matmul_const_rhs": case_batch_matmul_const_rhs, "dynamic_quant_tconv_refused": case_dynamic_quant_tconv,
+           "dynamic_quant_bmm_refused": case_dynamic_quant_bmm}
 
 
 def run_interpreter(path, inputs):
@@ -693,8 +822,9 @@ def copy_case(golden_dir, src):
 
 
 def main():
+    only = tuple(n for n in os.environ.get("XNN_FP16_ONLY", "").split(",") if n)  # record just these cases
     if sys.argv[1] == "--tier":
-        record_tier(sys.argv[2], os.path.join(sys.argv[3], "xnn_fp16"))
+        record_tier(sys.argv[2], os.path.join(sys.argv[3], "xnn_fp16"), only=only)
         return
     if sys.argv[1] == "--metadata":
         # x86: the metadata cases' inputs, builtin and default-flag outputs.
@@ -737,6 +867,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     makers = [(n, m) for n, m in list(CASES.items()) + list(REFUSED.items()) + list(PORT_REFUSED.items())]
     makers += [(n, (lambda src=src: copy_case(sys.argv[1], src))) for n, src in list(COPIES.items()) + list(COPIES_REFUSED.items())]
+    if only:
+        makers = [(n, m) for n, m in makers if n in only]
     for name, make in makers:
         data, inputs = make()
         path = os.path.join(out_dir, f"{name}.tflite")

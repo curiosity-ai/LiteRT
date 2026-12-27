@@ -122,9 +122,9 @@ public sealed class XnnFp16Tests
     }
 
     /// <summary>Upstream's delegate fails under FORCE_FP16 on a BATCH_MATMUL with a constant right-hand side, the lowered
-    /// odml.scaled_dot_product_attention (composite and custom op) and MediaPipe's argmax pooling; the port refuses the
-    /// flag for those models, and for the dynamically quantized FULLY_CONNECTED it does not reproduce (not the metadata
-    /// case, see <see cref="ReducedPrecisionMetadata"/>). The refusal comes
+    /// odml.scaled_dot_product_attention (composite and custom op), MediaPipe's argmax pooling and a dynamically
+    /// quantized TRANSPOSE_CONV / BATCH_MATMUL (no qd8 operator with an f16 output); the port refuses the flag for those
+    /// models (not the metadata case, see <see cref="ReducedPrecisionMetadata"/>). The refusal comes
     /// from the model check or, where it needs the interpreter's tensors, from AllocateTensors.</summary>
     [Theory]
     [MemberData(nameof(RefusedCases))]
@@ -140,7 +140,8 @@ public sealed class XnnFp16Tests
         {
             "batch_matmul_const_rhs" => "BATCH_MATMUL",
             "mp_argmax_refused" => "MaxPoolingWithArgmax2D",
-            "hybrid_fc_port_refused" => "dynamically quantized",
+            "dynamic_quant_tconv_refused" => "dynamically quantized TRANSPOSE_CONV",
+            "dynamic_quant_bmm_refused" => "dynamically quantized BATCH_MATMUL",
             _ => "scaled_dot_product_attention",
         };
         string? why = XnnPackFlagsSupport.Check(model, Fp16Flags);
@@ -192,6 +193,10 @@ public sealed class XnnFp16Tests
     [InlineData("quantize", 1)]
     [InlineData("cast", 1)]
     [InlineData("fallback_consumers", 1)]
+    [InlineData("dynamic_quant_fc", 1)]
+    [InlineData("dynamic_quant_fc", 4)]
+    [InlineData("dynamic_quant_conv", 1)]
+    [InlineData("dynamic_quant_conv", 4)]
     [InlineData("rms_norm_weight_1x64", 1)]
     [InlineData("swiglu_silu", 1)]
     [InlineData("swiglu_gelu_tanh", 4)]

@@ -39,9 +39,10 @@ public sealed class CpuOptions
     /// replacing the delegate's defaults (<see cref="LiteRT.Runtime.XnnPackFlags.Default"/>: QS8 | QU8), so add to those
     /// as LiteRT-LM does. The default mode follows them where the port reproduces them: DYNAMIC_FULLY_CONNECTED (a float
     /// FULLY_CONNECTED with runtime weights runs XNNPACK's arithmetic instead of the builtin kernel's), FORCE_FP16 on
-    /// x86-64 (the float32 operators run XNNPACK's f16 subgraph) and the flags without numeric effect. CompiledModel
-    /// creation fails with <see cref="LiteRtStatus.ErrorUnsupported"/> for the others where they matter (FORCE_FP16 on
-    /// Arm64 or with uncovered float32 operators, QS8 / QU8 cleared with such tensors, ...;
+    /// x86-64 and Arm64 with FEAT_FP16 (the float32 operators run XNNPACK's f16 subgraph) and the flags without numeric
+    /// effect. CompiledModel creation fails with <see cref="LiteRtStatus.ErrorUnsupported"/> for the others where they
+    /// matter (FORCE_FP16 with float32 operators upstream's delegate fails on or the port does not cover, QS8 / QU8
+    /// cleared with such tensors, ...;
     /// <see cref="LiteRT.Runtime.XnnPackFlagsSupport.Check"/>).
     /// </summary>
     public void SetXNNPackFlags(uint flags) => _xnnPackFlags = flags;

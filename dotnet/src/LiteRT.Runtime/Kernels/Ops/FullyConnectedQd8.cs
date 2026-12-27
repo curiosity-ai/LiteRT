@@ -25,6 +25,10 @@ using static LiteRT.Runtime.Kernels.KernelUtil;
 
 namespace LiteRT.Runtime.Kernels.Ops;
 
+/// <summary>Which f16 -> qs8 micro-kernel XNNPACK's fp16 -> qdint8 convert runs (<see cref="Qd8.QuantizeImageHalf"/>);
+/// None: the input is float32 (xnn_compute_f32_qx8_convert).</summary>
+internal enum Qd8HalfConvert : byte { None, Avx512Skx, Scalar, NeonFp16 }
+
 /// <summary>Per-row qd8 activation quantization parameters (xnn_qd8_quantization_params).</summary>
 internal static unsafe class Qd8
 {
@@ -437,6 +441,98 @@ internal static unsafe class Qd8
         ctx.ExecuteRanges(threads, threads, ref qt);
     }
 
+    /// <summary>
+    /// XNNPACK's fp16 -> qdint8 convert of one image under FORCE_FP16 (src/operator-run.c xnn_compute_f16_qx8_convert:
+    /// the f16 rminmax, xnn_f16_qd8_asymmetric_quantization_params, the f16 -> qs8 micro-kernel of the config,
+    /// src/configs/unary-elementwise-config.c init_f16_to_qs8_cvt_config) on <paramref name="x"/>, float32 data holding
+    /// f16 values: the parameters of <see cref="QuantizationParams"/> (min / max of f16 values are exact in float32),
+    /// but the kernel multiplies by the scale rounded to f16 (at least FLT_MIN on x86) while the epilogue keeps the
+    /// unrounded inverse. x86: avx512skx (<see cref="QuantizeWith"/>'s steps: minps sends a NaN product to 127) or
+    /// scalar_imagic (a NaN product with the sign bit set, e.g. 0 · inf when the f16 scale overflows, gives -128);
+    /// AArch64 neonfp16arith: the product rounded to f16 (vmulq_f16), vcvtnq_s16_f16 (NaN -> 0, saturating), the zero
+    /// point added with int16 saturation, vqmovn; XNNPACK runs with FPCR.FZ16, so the f16 rminmax and the multiply read
+    /// subnormal f16 inputs as zero.
+    /// Port note: XNNPACK's f16 rminmax reduction order (which NaN survives) is not reproduced; the float32 one is used.
+    /// </summary>
+    public static void QuantizeImageHalf(float* x, int n, byte* dst, CpuBackendContext ctx, Qd8HalfConvert cvt, out int zeroPoint, out float invScale)
+    {
+        int threads = ctx.EffectiveNumThreads;
+        float mn, mx;
+        if (threads <= 1 || n < 1 << 16)
+        {
+            threads = 1;
+            MinMax(x, n, out mn, out mx);
+        }
+        else
+        {
+            float* mins = stackalloc float[threads];
+            float* maxs = stackalloc float[threads];
+            var mm = new MinMaxTask { X = x, N = n, Chunks = threads, Mins = mins, Maxs = maxs };
+            ctx.ExecuteRanges(threads, threads, ref mm);
+            mn = mins[0]; mx = maxs[0];
+            for (int t = 1; t < threads; t++) { mn = MathF.Min(mn, mins[t]); mx = MathF.Max(mx, maxs[t]); }
+        }
+        if (cvt == Qd8HalfConvert.NeonFp16)
+        {
+            // FPCR.FZ16 (XnnFpu): vminq_f16 / vmaxq_f16 read f16 subnormal operands as zero.
+            mn = FlushHalfSubnormal(mn);
+            mx = FlushHalfSubnormal(mx);
+        }
+        QuantizationParams(mn, mx, out float scale, out zeroPoint, out invScale);
+        float s16 = (float)(Half)scale;
+        if (cvt == Qd8HalfConvert.NeonFp16)
+        {
+            QuantizeNeonFp16(x, n, dst, s16, zeroPoint);
+            return;
+        }
+        float s = MathF.Max(1.17549435E-38f, s16);
+        if (threads == 1) QuantizeWith(x, n, dst, s, zeroPoint);
+        else
+        {
+            var qt = new QuantizeChunksTask { X = x, Dst = dst, N = n, Chunks = threads, Scale = s, Zp = zeroPoint };
+            ctx.ExecuteRanges(threads, threads, ref qt);
+        }
+        if (cvt == Qd8HalfConvert.Scalar && (float.IsInfinity(s) || HasNaN(x, n)))
+            for (int i = 0; i < n; i++)
+            {
+                float v = x[i] * s;
+                if (float.IsNaN(v) && BitConverter.SingleToInt32Bits(v) < 0) dst[i] = 0; // -128 + 128
+            }
+    }
+
+    private static bool HasNaN(float* x, int n)
+    {
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated)
+            for (; i + 8 <= n; i += 8)
+            {
+                var v = Vector256.Load(x + i);
+                if (!Vector256.EqualsAll(v, v)) return true;
+            }
+        for (; i < n; i++) if (float.IsNaN(x[i])) return true;
+        return false;
+    }
+
+    /// <summary>An f16 subnormal (|v| below 2^-14) as a zero of its sign: FPCR.FZ16 on an f16 operand.</summary>
+    private static float FlushHalfSubnormal(float v) => MathF.Abs(v) < 6.10351562e-5f ? MathF.CopySign(0.0f, v) : v;
+
+    private static void QuantizeNeonFp16(float* x, int n, byte* dst, float s16, int zeroPoint)
+    {
+        for (int i = 0; i < n; i++)
+        {
+            // x and s16 are f16 values: their float32 product is exact, so one rounding to f16 is vmulq_f16's, which
+            // reads a subnormal f16 operand as zero (FZ16; 0 · inf is then NaN).
+            float p = (float)(Half)(FlushHalfSubnormal(x[i]) * s16);
+            int q;
+            if (float.IsNaN(p)) q = 0;
+            else if (p >= 32767f) q = 32767;
+            else if (p <= -32768f) q = -32768;
+            else q = (int)MathF.Round(p, MidpointRounding.ToEven);
+            q = Math.Clamp(q + zeroPoint, short.MinValue, short.MaxValue);
+            dst[i] = (byte)(Math.Clamp(q, -128, 127) + 128);
+        }
+    }
+
     private struct MinMaxTask : IRangeTask
     {
         public float* X, Mins, Maxs;
@@ -562,6 +658,10 @@ internal static unsafe class FullyConnectedQd8
         public bool KeepNaN;
         /// <summary>KleidiAI's qp8 arithmetic (<see cref="UsesKai"/>).</summary>
         public bool Kai;
+        /// <summary>int4 weights on XNNPACK's own AArch64 kernels (qd8-f32-qc4w 1x16c4 / 4x16c4 neondot, 6x16 neon
+        /// mlal-lane: C kernels whose epilogue is fused for every mr, unlike <see cref="Qd8.ArmMr4"/>'s assembly
+        /// qc8w kernel). Reached with FORCE_FP16 (<see cref="FullyConnected"/>), where KleidiAI is not used.</summary>
+        public bool Qc4w;
 
         public void Dispose() => Gemm.Dispose();
     }
@@ -594,9 +694,12 @@ internal static unsafe class FullyConnectedQd8
     /// int2 filter with affine (per-tensor or per-channel on dimension 0) quantization and zero zero points; int4
     /// needs an even input size and int2 a multiple of 4.
     /// </summary>
-    public static bool Applies(TfLiteContext context, TfLiteTensor input, TfLiteTensor filter)
+    public static bool Applies(TfLiteContext context, TfLiteTensor input, TfLiteTensor filter) =>
+        !context.CpuBackendContext.ExactRequantization && Applies(input, filter);
+
+    /// <summary><see cref="Applies(TfLiteContext, TfLiteTensor, TfLiteTensor)"/> in the default mode.</summary>
+    public static bool Applies(TfLiteTensor input, TfLiteTensor filter)
     {
-        if (context.CpuBackendContext.ExactRequantization) return false;
         if (input.Type != TfLiteType.Float32 || filter.Type is not (TfLiteType.Int8 or TfLiteType.Int4 or TfLiteType.Int2)) return false;
         if (!IsConstantTensor(filter) || filter.Dims.Length != 2 || filter.Sparsity != null) return false;
         if (filter.Quantization.Type != TfLiteQuantizationType.AffineQuantization && filter.Params.Scale == 0) return false;
@@ -686,7 +789,7 @@ internal static unsafe class FullyConnectedQd8
             {
                 Result = (float*)output.Data, Ldc = units, InvScales = inv, ZeroPoints = zp, RowSums = rs, FilterScales = fs,
                 Bias = bias != null ? (float*)bias.Data : null, ActMin = actMin, ActMax = actMax, KeepNaN = d.KeepNaN,
-                ArmMr4 = d.Kai || Qd8.ArmMr4(rows),
+                ArmMr4 = d.Kai || (Qd8.ArmMr4(rows) && !d.Qc4w),
             };
             GemmInt8.Run(rows, units, d.Gemm.QuantizedInput, w.Kp, w, in epi, c.CpuBackendContext);
         }

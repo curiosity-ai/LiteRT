@@ -134,6 +134,16 @@ internal static unsafe class FullyConnectedQb4w
         blockSize = 0;
         scale = null;
         if (c.CpuBackendContext.ExactRequantization) return false;
+        return Applies(i => i >= 0 && i < c.TensorsSize ? c.GetTensor(i) : null, p, input, filter, bias, output, out blockSize, out scale);
+    }
+
+    /// <summary><see cref="Applies(TfLiteContext, TfLiteFullyConnectedParams, TfLiteTensor, TfLiteTensor, TfLiteTensor?,
+    /// TfLiteTensor, out int, out TfLiteTensor?)"/> in the default mode, with the tensors by index.</summary>
+    public static bool Applies(Func<int, TfLiteTensor?> tensorAt, TfLiteFullyConnectedParams p, TfLiteTensor input, TfLiteTensor filter,
+        TfLiteTensor? bias, TfLiteTensor output, out int blockSize, out TfLiteTensor? scale)
+    {
+        blockSize = 0;
+        scale = null;
         if (input.Type != TfLiteType.Float32 || output.Type != TfLiteType.Float32 || filter.Type != TfLiteType.Int4) return false;
         if (p.Activation is not (TfLiteFusedActivation.None or TfLiteFusedActivation.Relu or TfLiteFusedActivation.ReluN1To1
             or TfLiteFusedActivation.Relu6)) return false;
@@ -165,8 +175,8 @@ internal static unsafe class FullyConnectedQb4w
         if (quantizedDim != 0 || blockSize <= 0 || blockSize % 32 != 0) return false;
         int outCh = filter.Dims[0], inCh = filter.Dims[1];
         if (outCh <= 0 || inCh <= 0 || inCh % blockSize != 0) return false;
-        if (scaleIndex < 0 || scaleIndex >= c.TensorsSize) return false;
-        var s = c.GetTensor(scaleIndex);
+        var s = tensorAt(scaleIndex);
+        if (s == null) return false;
         if (s.Type != TfLiteType.Float16 || !IsConstantTensor(s) || s.Data == null) return false;
         long n = s.NumElements;
         if (n <= 0 || s.Bytes < n * 2) return false;

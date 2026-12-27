@@ -192,7 +192,13 @@ public static unsafe class FullyConnectedKernel
             if (bias != null) EnsureTypesEq(bias.Type, TfLiteType.Float32);
             output.Type = TfLiteType.Float32;
             var int8Filter = PackedInt.IsPacked(filter.Type) ? UnpackedFilter(filter, data) : filter;
-            data.Qd8 = new FullyConnectedQd8.Data { KeepNaN = FullyConnectedQd8.KeepsNaN(filter.Type), Kai = FullyConnectedQd8.UsesKai(filter.Type) };
+            // FORCE_FP16 (XnnFp16Plan): the node's f16 output datatype leaves its qdint8 input unpacked (qp8_f16_qc8w
+            // has SME2 kernels only), and the fp32 rewrite does not revisit that: XNNPACK's own qd8 kernels.
+            bool kai = FullyConnectedQd8.UsesKai(filter.Type) && node.Fp16 is not { Kind: XnnF16Kind.DynamicFullyConnected };
+            data.Qd8 = new FullyConnectedQd8.Data
+            {
+                KeepNaN = FullyConnectedQd8.KeepsNaN(filter.Type), Kai = kai, Qc4w = filter.Type == TfLiteType.Int4,
+            };
             FullyConnectedQd8.Prepare(int8Filter, data.Qd8);
             return context.ResizeTensor(output, OutputShape(p, input, filter, batchSize));
         }

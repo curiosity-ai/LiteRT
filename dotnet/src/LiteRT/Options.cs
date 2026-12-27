@@ -265,8 +265,8 @@ public sealed class RuntimeOptions
 
     /// <summary>Port of <c>SetCompressQuantizationZeroPoints</c>: identical per-channel quantization zero points may be
     /// stored once.</summary>
-    /// <remarks>Port note: a memory optimization the port does not implement (per-channel zero points stay arrays, which
-    /// gives the same results); the value is kept but has no effect.</remarks>
+    /// <remarks>A CompiledModel created with it builds its interpreter with
+    /// <c>InterpreterOptions.CompressQuantizationZeroPoints</c> (compiled_model.cc).</remarks>
     public void SetCompressQuantizationZeroPoints(bool compressZeroPoints) => _compressQuantizationZeroPoints = compressZeroPoints;
 
     /// <summary>Port of <c>GetCompressQuantizationZeroPoints</c>: <see cref="LiteRtStatus.ErrorNotFound"/> when not set.</summary>
@@ -300,6 +300,7 @@ public sealed class RuntimeOptions
     internal IReadOnlyList<string> SelectedSignatureKeys => _selectedSignatureKeys;
 
     internal bool? DisableDelegateClustering => _disableDelegateClustering;
+    internal bool? CompressQuantizationZeroPoints => _compressQuantizationZeroPoints;
 }
 
 /// <summary>Port of <c>litert::Options</c>.</summary>

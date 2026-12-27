@@ -36,8 +36,7 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
 - XNNPACK FTZ / DAZ coverage of the f16 ops (XnnHalfUnary, HalfOps) (M).
 - The "Open from 2026-12-26 c" checks: ConvQd8's threaded min / max with NaN inputs, qc2w clamp order, f16 ops
   against XNNPACK's per-op f16 kernels / fp32 fallback (S-M each).
-- `RuntimeOptions` effects: `CompressQuantizationZeroPoints` (M: every per-channel kernel takes one zero point) and
-  `EnableProfiling` / a CompiledModel profiler (M).
+- `RuntimeOptions` effects: `EnableProfiling` / a CompiledModel profiler (M).
 - XNNPACK's FORCE_FP16 flag (L: f16 kernels for the whole default-mode op set; LiteRT-LM never sets it).
 - LiteRT-LM engine vs the interpreter's AUTO path (YNNPACK registered too): compare text scores (S-M).
 
@@ -444,13 +443,23 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       selection checks on model_magic_test.tflite, interpreter_test.cc's three ModifyGraphWithDelegate active-subgraph
       cases, and litert_compiled_model_shape_specialization_test.cc's NewSignatureMustBeSelected.
       Not ported (no effect in the port): EnableProfiling (no CompiledModel profiler), ErrorReporterMode (errors always go
-      in the exceptions), CompressQuantizationZeroPoints (InterpreterBuilder memory optimization), the SHLO composite
+      in the exceptions), CompressQuantizationZeroPoints (InterpreterBuilder memory optimization; ported 2026-12-27, see
+      below), the SHLO composite
       inlining upstream turns on when runtime options are present (no STABLEHLO_COMPOSITE support), the NPU-only parts
       (model pruning, call-graph closure of dispatch subgraphs, expected dispatch function names).
-- [ ] `RuntimeOptions` effects not ported yet: `CompressQuantizationZeroPoints` (interpreter_builder.cc stores identical
-      per-channel zero points once; needs every per-channel kernel to accept one zero point) and `EnableProfiling`
-      (a CompiledModel profiler / `GetProfiler`). Audit 2026-12-27: still so; `Options.cs` stores and returns both
-      values, nothing reads them.
+- [x] `CompressQuantizationZeroPoints` (2026-12-27): `InterpreterOptions.CompressQuantizationZeroPoints` and the
+      `InterpreterBuilder(model, resolver, reporter, options)` overload (port of `options_experimental`: the builder keeps a
+      copy, ParseQuantization stores a per-channel quantization whose zero points are all identical with one zero point,
+      Build applies the options to the interpreter, again after the delegates when DynamicAllocationForLargeTensors is
+      set); CompiledModel builds with `RuntimeOptions.CompressQuantizationZeroPoints` (false when unset), as
+      compiled_model.cc does. The kernels already broadcast a single zero point where upstream's do (QUANTIZE /
+      DEQUANTIZE per channel, EMBEDDING_LOOKUP, the XNNPACK-path checks, the GPU model builder). Goldens `compress_zp_*`
+      (`tools/golden/make_compress_zero_points_golden.py`: upstream's zero-point counts per tensor and outputs with
+      `experimental_compress_quantization_zero_points` on / off, builtin and AUTO), `CompressQuantizationZeroPointsTests`
+      (also: every golden with identical per-channel zero points gives the same outputs bit for bit compressed, both
+      modes; the CompiledModel switch).
+- [ ] `RuntimeOptions.EnableProfiling` (a CompiledModel profiler / `GetProfiler`): `Options.cs` stores and returns the
+      value, nothing reads it.
 - [x] XNNPACK's native lowering of the `odml.rms_norm` and `odml.swiglu` composites (2026-12-24,
       `Kernels/Ops/OdmlComposites.cs`, port of xnnpack_delegate.cc's VisitRmsNormCompositeNode / VisitSwigluCompositeNode):
       the default mode runs them as XNNPACK does (rsum2 · 1/n + eps, XNNPACK's rsqrt, x · inv_rms · weight with broadcast

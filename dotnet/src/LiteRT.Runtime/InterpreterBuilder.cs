@@ -12,11 +12,22 @@ public sealed unsafe class InterpreterBuilder
     private readonly List<TfLiteRegistration?> _opIndexToRegistration = [];
     private int _numThreads = -1;
 
+    private readonly InterpreterOptions? _options;
+
     public InterpreterBuilder(FlatBufferModel model, IOpResolver resolver, IErrorReporter? errorReporter = null)
     {
         _model = model;
         _resolver = resolver;
         _errorReporter = errorReporter ?? new DefaultErrorReporter { WriteToStderr = true };
+    }
+
+    /// <summary>Port of the constructor with <c>options_experimental</c>: a copy of <paramref name="options"/> shapes
+    /// how the model is read (<see cref="InterpreterOptions.CompressQuantizationZeroPoints"/>) and is applied to the
+    /// interpreter it builds (<c>ApplyOptionsImpl</c>).</summary>
+    public InterpreterBuilder(FlatBufferModel model, IOpResolver resolver, IErrorReporter? errorReporter, InterpreterOptions? options)
+        : this(model, resolver, errorReporter)
+    {
+        _options = options?.Clone();
     }
 
     public InterpreterBuilder SetNumThreads(int numThreads)
@@ -129,13 +140,21 @@ public sealed unsafe class InterpreterBuilder
             throw new TfLiteException($"quantized_dimension must be in range [0, {dims.Length}). Was {qd}.");
         if (scale.Length != 1 && dims.Length > 0 && scale.Length != dims[qd])
             throw new TfLiteException($"num_scales must be 1 for per-layer quantization, or {dims[qd]} for per-axis quantization, but got {scale.Length}.");
+        // If all of the zero points are the same, a single value is stored (guarded by an experimental option for
+        // compatibility with delegates that may assume per-channel zero-point arrays).
+        bool allZeroPointsSame = false;
+        if (_options is { CompressQuantizationZeroPoints: true } && zp.Length > 0)
+        {
+            allZeroPointsSame = true;
+            for (int i = 1; i < zp.Length && allZeroPointsSame; i++) allZeroPointsSame &= zp[i] == zp[0];
+        }
         var affine = new TfLiteAffineQuantization
         {
             Scale = scale.ToArray(),
-            ZeroPoint = new int[zp.Length],
+            ZeroPoint = new int[allZeroPointsSame ? 1 : zp.Length],
             QuantizedDimension = qd,
         };
-        for (int i = 0; i < zp.Length; i++) affine.ZeroPoint[i] = (int)zp[i];
+        for (int i = 0; i < affine.ZeroPoint.Length; i++) affine.ZeroPoint[i] = (int)zp[i];
         result.Type = TfLiteQuantizationType.AffineQuantization;
         result.Params = affine;
         return result;
@@ -367,6 +386,7 @@ public sealed unsafe class InterpreterBuilder
                     if (spec.SignatureKey.Length > 0) numAddSpecializations++;
             interpreter.SetNumThreads(_numThreads);
             interpreter.AddSubgraphs(subgraphs.Length + numAddSpecializations);
+            if (_options != null) interpreter.ApplyOptions(_options);
             for (int si = 0; si < subgraphs.Length; si++) BuildSubgraph(subgraphs[si], interpreter.Subgraph(si));
             var signatureDefs = ParseSignatureDefs(model);
             if (_specializations != null) ApplySubgraphSpecializations(interpreter, signatureDefs, subgraphs.Length, _specializations);
@@ -382,6 +402,8 @@ public sealed unsafe class InterpreterBuilder
                     throw new TfLiteException($"Failed to apply delegates ({ds}).", ds);
                 }
             }
+            // Apply the interpreter options again for dynamic allocation (the tensors exist now).
+            if (_options is { DynamicAllocationForLargeTensors: > 0 }) interpreter.ApplyOptions(_options);
         }
         catch
         {

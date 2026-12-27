@@ -72,7 +72,10 @@ public sealed unsafe class CompiledModel : IDisposable
             var resolver = new BuiltinOpResolver();
             foreach (var k in options.CustomOpKernels)
                 resolver.AddCustom(k.OpName, CustomOpDispatcher.Create(k), k.OpVersion, k.OpVersion);
-            var builder = new InterpreterBuilder(model.FlatBuffer, resolver, _errors).SetNumThreads(options.Cpu.NumThreads);
+            // compiled_model.cc passes the runtime options' compress_quantization_zero_points to the InterpreterBuilder.
+            var builder = new InterpreterBuilder(model.FlatBuffer, resolver, _errors,
+                new InterpreterOptions { CompressQuantizationZeroPoints = options.Runtime.CompressQuantizationZeroPoints ?? false })
+                .SetNumThreads(options.Cpu.NumThreads);
             if (specializations != null) builder.SetSubgraphSpecializations(specializations.Select(sp => sp.Subgraph));
             _interpreter = builder.Build();
             _interpreter.ApplyOptions(new InterpreterOptions

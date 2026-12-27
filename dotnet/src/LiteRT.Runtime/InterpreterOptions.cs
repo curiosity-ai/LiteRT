@@ -33,6 +33,11 @@ public sealed class InterpreterOptions
     /// independent nodes (<c>Subgraph::DisableDelegateClustering</c>).</summary>
     public bool DisableDelegateClustering { get; set; }
 
+    /// <summary>Port of <c>SetCompressQuantizationZeroPoints</c>: the <see cref="InterpreterBuilder"/> stores a
+    /// per-channel quantization whose zero points are all identical with a single zero point (the kernels broadcast it).
+    /// Takes effect only through the builder's options (the tensors are parsed when the interpreter is built).</summary>
+    public bool CompressQuantizationZeroPoints { get; set; }
+
     /// <summary>
     /// Port note (no upstream equivalent): requantize int8 CONV_2D / DEPTHWISE_CONV_2D / FULLY_CONNECTED / ADD / SUB / MUL
     /// outputs with the reference kernels' fixed-point MultiplyByQuantizedMultiplier, bit-exact with

@@ -22,8 +22,10 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
   kernels, i8mm, SVE / SME, KleidiAI); recordings so far use Neoverse-N1 features only.
 
 (c) Can be done here:
-- Performance leads (each M, measured on this VM's noise, see the entries): mobilenet_v2_int8 at T=4 (1.09x median /
-  1.00x min on 2026-12-27; the late 1x1 convolutions scale poorly from T=2 to T=4); AMX int8 GEMM on small N / low K
+- Performance leads (each M, measured on this VM's noise, see the entries; the 2026-12-27 23-model table under
+  "Performance status" has every model at or below 1.01x XNNPACK by median at T=1 and T=4): mobilenet_v2_int8 at T=4
+  (0.98x median there; earlier runs 1.09x; the late 1x1 convolutions scale poorly from T=2 to T=4); FORCE_FP16
+  MobileNetV2 at T=1 (1.04x median after the shadow pool); AMX int8 GEMM on small N / low K
   (~1.5x XNNPACK on those layers); int8 depthwise row build store-bound; static splits on unequal vCPUs (~10% at
   T=4); float GEMM at N = 4096 (row-stride aliasing), K blocking for deep products, the 1024-wide dynamic-range
   FULLY_CONNECTED at T=4; in-model depthwise on mobilenet_v2's large layers (~1.02-1.06x) and grouped qd8 conv with
@@ -46,7 +48,7 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
   odml.scaled_dot_product_attention (composite or custom op: xnn_define_binary of the f16 query and the fp32 scale),
   MediaPipe's MaxPoolingWithArgmax2D / MaxUnpooling2D (fp32-only nodes) and a dynamically quantized TRANSPOSE_CONV /
   BATCH_MATMUL (int8 weights: no qd8 operator with an f16 output); the port reports those as such.
-  Speed: the GEMM tiling vs XNNPACK's (S-M).
+  Speed: MobileNetV2 T=1 1.04x the wheel by median (2026-12-27, after pooling the f16 shadows), T=4 0.95x (S-M).
 - XNNPACK flags the port refuses (S-M each): QS8 / QU8 cleared for models with (u)int8 tensors (needs a per-flag
   split of the default mode's ExactRequantization switch), SLOW_CONSISTENT_ARITHMETIC, DISABLE_SUBGRAPH_RESHAPING,
   DISABLE_DYNAMICALLY_QUANTIZED_OPS.
@@ -2551,6 +2553,49 @@ choices) had never run. They now run under qemu-user on the x86 host.
   Neoverse-N1 features only.
 
 ## Performance status (CPU)
+
+Re-measured 2026-12-27 at adc29a3 (host: 4-core Intel Xeon @ 2.3 GHz, Sapphire Rapids with AVX512-FP16, AMX-INT8 /
+BF16 / FP16, 48 KiB L1d and 2 MiB L2 per core; `lscpu`), 5 interleaved rounds per thread count of XNNPACK (ai-edge-litert
+2.5.0 AUTO) and the port's default mode (`full23.sh` / `summ23.py`, scratch), port / XNNPACK as min-of-mins /
+median-of-medians:
+
+| model | T=1 XNNPACK us | T=1 port us | T=1 ratio | T=4 XNNPACK us | T=4 port us | T=4 ratio |
+|---|---|---|---|---|---|---|
+| f_convnext_tiny | 22096 / 23777 | 12256 / 13623 | 0.55 / 0.57 | 5728 / 6435 | 2659 / 3074 | 0.46 / 0.48 |
+| f_densenet121 | 4363 / 4704 | 3946 / 4339 | 0.90 / 0.92 | 2100 / 2289 | 2063 / 2238 | 0.98 / 0.98 |
+| f_efficientnet_b0 | 2215 / 2306 | 1924 / 2084 | 0.87 / 0.90 | 1124 / 1232 | 997 / 1087 | 0.89 / 0.88 |
+| f_mobilenet_v3_small | 315 / 334 | 309 / 336 | 0.98 / 1.01 | 252 / 278 | 235 / 260 | 0.93 / 0.94 |
+| f_nasnet_mobile | 27155 / 29018 | 19739 / 20255 | 0.73 / 0.70 | 9786 / 10465 | 6957 / 7295 | 0.71 / 0.70 |
+| f_resnet50 | 13669 / 14928 | 9258 / 10345 | 0.68 / 0.69 | 2374 / 2858 | 1975 / 2259 | 0.83 / 0.79 |
+| h_convnext_tiny | 34632 / 37458 | 2485 / 2693 | 0.07 / 0.07 | 9276 / 9900 | 1353 / 1450 | 0.15 / 0.15 |
+| h_densenet121 | 1174 / 1277 | 1164 / 1278 | 0.99 / 1.00 | 1227 / 1394 | 1134 / 1193 | 0.92 / 0.86 |
+| h_efficientnet_b0 | 1970 / 2092 | 1533 / 1638 | 0.78 / 0.78 | 1602 / 1928 | 1172 / 1264 | 0.73 / 0.66 |
+| h_mobilenet_v3_small | 315 / 335 | 257 / 309 | 0.82 / 0.92 | 301 / 493 | 247 / 263 | 0.82 / 0.53 |
+| h_nasnet_mobile | 20720 / 21471 | 15562 / 16639 | 0.75 / 0.77 | 11054 / 11527 | 7661 / 8069 | 0.69 / 0.70 |
+| h_resnet50 | 1695 / 1824 | 1476 / 1572 | 0.87 / 0.86 | 873 / 1010 | 814 / 918 | 0.93 / 0.91 |
+| mobilenet_v2 | 5081 / 5364 | 4834 / 5202 | 0.95 / 0.97 | 1520 / 1694 | 1546 / 1685 | 1.02 / 0.99 |
+| mobilenet_v2_int8 | 2784 / 3045 | 2165 / 2351 | 0.78 / 0.77 | 913 / 1019 | 901 / 1002 | 0.99 / 0.98 |
+| q_convnext_tiny | 38713 / 40153 | 2066 / 2233 | 0.05 / 0.06 | 13480 / 14171 | 1294 / 1446 | 0.10 / 0.10 |
+| q_densenet121 | 1043 / 1082 | 854 / 970 | 0.82 / 0.90 | 1038 / 1209 | 668 / 734 | 0.64 / 0.61 |
+| q_efficientnet_b0 | 994 / 1052 | 765 / 865 | 0.77 / 0.82 | 602 / 681 | 497 / 574 | 0.83 / 0.84 |
+| q_mobilenet_v1_u8 | 9324 / 9967 | 2718 / 2903 | 0.29 / 0.29 | 2481 / 2677 | 1027 / 1175 | 0.41 / 0.44 |
+| q_mobilenet_v3_small | 747 / 830 | 196 / 210 | 0.26 / 0.25 | 1098 / 1316 | 177 / 189 | 0.16 / 0.14 |
+| q_nasnet_mobile | 70586 / 74104 | 8838 / 9152 | 0.13 / 0.12 | 32737 / 33859 | 6147 / 6511 | 0.19 / 0.19 |
+| q_resnet50 | 1562 / 1660 | 1231 / 1290 | 0.79 / 0.78 | 588 / 754 | 553 / 640 | 0.94 / 0.85 |
+| transformer | 6446 / 6759 | 6294 / 6746 | 0.98 / 1.00 | 2158 / 2344 | 2032 / 2194 | 0.94 / 0.94 |
+| transformer_int8 | 10145 / 10522 | 3996 / 4249 | 0.39 / 0.40 | 10270 / 10841 | 3749 / 3936 | 0.37 / 0.36 |
+
+No model is above 1.01x XNNPACK by median at either thread count (mobilenet_v2_int8 at T=4, an open lead before, is
+0.99 / 0.98 here; the highest are f_mobilenet_v3_small T=1 1.01 median and mobilenet_v2 T=4 1.02 min). The one lead
+above 1.05x was FORCE_FP16 MobileNetV2 at T=1 (CompiledModel, flags 7, 7 interleaved rounds against the wheel: 1.06 min /
+1.08 median, T=4 0.97 / 0.96). Kept: the f16 shadows of runtime tensors share one pool planned by lifetime
+(`XnnFp16Plan.PlanPool`, first-fit by size, like XNNPACK's workspace) when the context runs one thread: port A/B over 9
+interleaved rounds T=1 2103 / 2248 -> 2047 / 2159 us (0.97 / 0.96), T=4 unchanged (the pool is not used there: pooling
+at T=4 was 5-6% slower in two 9-round A/Bs, 757 / 858 -> 806 / 912 us, a slot last written by another core's part of an
+earlier node); after it the wheel vs port is T=1 1907 / 2065 vs 2019 / 2163 us (1.05 / 1.04), T=4 771 / 879 vs
+732 / 833 (0.94 / 0.95); the hand inverted-residual CNN T=1 45 / 48 vs 47 / 51 us, T=4 51 / 59 vs 46 / 60. Outputs
+unchanged (hashes on all four tiers, the FORCE_FP16 goldens bit for bit). The remaining T=1 gap is not located: the
+wheel's per-operator f16 times could not be read here (no perf for this kernel; its kernels are local symbols).
 
 Re-measured 2026-12-26 (c) after the depthwise / AVX2 GEMM changes below. Host: 4-core Intel Xeon @ 2.1 GHz
 (Sapphire Rapids: AVX-512 VNNI / BF16 / FP16, AMX-INT8, AVX-VNNI; 48 KiB L1d and 2 MiB L2 per core, 260 MiB L3;

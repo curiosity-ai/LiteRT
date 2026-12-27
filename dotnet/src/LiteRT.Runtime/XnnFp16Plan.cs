@@ -76,9 +76,19 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
     private sealed class Shadow
     {
         public readonly NativeScratch Buf = new();
+        /// <summary>Where the values are: <see cref="Buf"/> or the tensor's slot in the shared pool.</summary>
+        public byte* Ptr;
         public int Epoch;
         public bool Const;
     }
+
+    // Port note: XNNPACK plans its f16 values in one workspace with memory reuse; the shadows of runtime tensors that
+    // f16 nodes read or write share one pool the same way (first-fit by size over their [first, last] f16-node
+    // positions), so the f16 working set stays cache-sized instead of one buffer per tensor (single-threaded, see Slot).
+    private readonly int[] _first, _last;
+    private readonly long[] _slotOffset, _slotSize;
+    private readonly NativeScratch _pool = new();
+    private bool _planned;
 
     private readonly Shadow?[] _shadow;
     /// <summary>Tensors whose float32 data something other than an f16 node reads (or that are graph outputs).</summary>
@@ -101,6 +111,58 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
         _shadow = new Shadow?[_tensors.Count];
         _needF32 = new bool[_tensors.Count];
         _f16Valued = new bool[_tensors.Count];
+        _first = new int[_tensors.Count];
+        _last = new int[_tensors.Count];
+        Array.Fill(_first, -1);
+        _slotOffset = new long[_tensors.Count];
+        _slotSize = new long[_tensors.Count];
+    }
+
+    private static long ShadowBytes(TfLiteTensor t) => (t.NumElements * 2 + 128 + 63) & ~63L;
+
+    /// <summary>Lays out the pool (again when a tensor grew past its slot).</summary>
+    private void PlanPool()
+    {
+        var order = new List<int>();
+        for (int t = 0; t < _first.Length; t++)
+            if (_first[t] >= 0) { _slotSize[t] = ShadowBytes(_tensors[t]); order.Add(t); }
+        order.Sort((a, b) => _slotSize[b] != _slotSize[a] ? _slotSize[b].CompareTo(_slotSize[a]) : a.CompareTo(b));
+        var placed = new List<int>();
+        long total = 0;
+        foreach (int t in order)
+        {
+            // Lowest offset clear of every placed tensor whose lifetime overlaps.
+            var busy = new List<(long Start, long End)>();
+            foreach (int u in placed)
+                if (_first[u] <= _last[t] && _first[t] <= _last[u]) busy.Add((_slotOffset[u], _slotOffset[u] + _slotSize[u]));
+            busy.Sort((a, b) => a.Start.CompareTo(b.Start));
+            long off = 0;
+            foreach (var (st, en) in busy)
+            {
+                if (off + _slotSize[t] <= st) break;
+                off = Math.Max(off, en);
+            }
+            _slotOffset[t] = off;
+            total = Math.Max(total, off + _slotSize[t]);
+            placed.Add(t);
+        }
+        _pool.Dispose();
+        _pool.Ensure(Math.Max(total, 64));
+        _planned = true;
+    }
+
+    /// <summary>The storage of tensor <paramref name="t"/>'s shadow for <paramref name="bytes"/> bytes.</summary>
+    private byte* Slot(int t, Shadow s, long bytes)
+    {
+        // One thread only: with several, a pooled slot was last written by whichever core ran that part of an earlier
+        // node, and writing it from another core costs more than the smaller footprint saves (MobileNetV2 at T=4: 6%
+        // slower, T=1: 4% faster).
+        if (_first[t] >= 0 && _sg.CpuBackendContext.EffectiveNumThreads <= 1)
+        {
+            if (!_planned || bytes > _slotSize[t]) PlanPool();
+            return s.Ptr = _pool.Ptr + _slotOffset[t];
+        }
+        return s.Ptr = s.Buf.Ensure(bytes);
     }
 
     public void BeginInvoke() => _epoch++;
@@ -638,6 +700,20 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
         foreach (int t in sg.Outputs) plan._needF32[t] = true;
         foreach (int t in sg.Variables) plan._needF32[t] = true;
         if (sg.PreserveAllTensors) Array.Fill(plan._needF32, true);
+        // Lifetimes of the pooled shadows: runtime float32 tensors of f16 nodes, over the positions of those nodes.
+        for (int pos = 0; pos < execPlan.Count; pos++)
+        {
+            int ni = execPlan[pos];
+            if (!infos.TryGetValue(ni, out var info) || info.Mode != XnnFp16Mode.F16) continue;
+            var (node, _) = sg.GetNodeAndRegistrationForDelegate(ni);
+            foreach (var list in new[] { node.Inputs, node.Outputs })
+                foreach (int t in list)
+                {
+                    if (t < 0 || tensors[t].Type != TfLiteType.Float32 || KernelUtil.IsConstantTensor(tensors[t]) || tensors[t].QuasiStatic) continue;
+                    if (plan._first[t] < 0) plan._first[t] = pos;
+                    plan._last[t] = pos;
+                }
+        }
         // Swap the registrations.
         foreach (var (ni, info) in infos)
         {
@@ -689,9 +765,9 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
     {
         var tensor = _tensors[t];
         var s = ShadowOf(t);
-        if (s.Const || s.Epoch == _epoch) return (ushort*)s.Buf.Ptr;
+        if (s.Const || s.Epoch == _epoch) return (ushort*)s.Ptr;
         long n = tensor.NumElements;
-        var p = (ushort*)s.Buf.Ensure(n * 2 + 128);
+        var p = (ushort*)Slot(t, s, n * 2 + 128);
         XnnF16Native.FromF32(Tier, (float*)tensor.Data, p, n);
         if (KernelUtil.IsConstantTensor(tensor)) s.Const = true;
         else s.Epoch = _epoch;
@@ -702,7 +778,7 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
     internal ushort* HalfOut(int t)
     {
         var s = ShadowOf(t);
-        return (ushort*)s.Buf.Ensure(_tensors[t].NumElements * 2 + 128);
+        return (ushort*)Slot(t, s, _tensors[t].NumElements * 2 + 128);
     }
 
     /// <summary>Marks output <paramref name="t"/> written (f16) and fills its float32 data if anything reads it.</summary>
@@ -713,7 +789,7 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
         if (_needF32[t])
         {
             var tensor = _tensors[t];
-            XnnF16Native.ToF32(Tier, (ushort*)s.Buf.Ptr, (float*)tensor.Data, tensor.NumElements);
+            XnnF16Native.ToF32(Tier, (ushort*)s.Ptr, (float*)tensor.Data, tensor.NumElements);
         }
     }
 
@@ -798,6 +874,7 @@ internal sealed unsafe class XnnFp16Plan : IDisposable
     public void Dispose()
     {
         foreach (var s in _shadow) s?.Buf.Dispose();
+        _pool.Dispose();
         foreach (var r in _roundedConst.Values) r.Dispose();
         _roundedConst.Clear();
     }

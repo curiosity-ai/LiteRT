@@ -8,8 +8,8 @@
 // The SDPA models (tools/golden/make_odml_sdpa_golden.py) also record output_0: the decomposition (builtin kernels) or,
 // for the custom op, the genai reference kernel (GenAIOpsRegisterer), which ODMLSDPATester compares XNNPACK against.
 // The xnn_f32_odml_* goldens (real decompositions) are compared by GoldenTests.
-// Not ported: ForceFP16WithWeight3D, ForceFP16WithoutWeight2D, ForceFp16SiluAndGeluTanh (the port has no
-// TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16). FP16 swiglu goldens: tools/golden/make_odml_swiglu_f16_golden.py.
+// Not ported: ForceFP16WithWeight3D, ForceFP16WithoutWeight2D, ForceFp16SiluAndGeluTanh (the port refuses
+// TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16 for composite / custom nodes: XnnFp16Plan does not cover them). FP16 swiglu goldens: tools/golden/make_odml_swiglu_f16_golden.py.
 using LiteRT.Runtime;
 using LiteRT.Runtime.Kernels;
 using LiteRT.Runtime.Kernels.Ops;

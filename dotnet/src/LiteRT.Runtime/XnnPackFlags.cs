@@ -44,10 +44,14 @@ public static class XnnPackFlagsSupport
     /// <summary>
     /// Null when the port reproduces upstream's results with <paramref name="flags"/> on <paramref name="model"/>,
     /// else the reason. Reproduced: <see cref="XnnPackFlags.DynamicFullyConnected"/>, the flags without numeric effect,
-    /// and clearing <see cref="XnnPackFlags.Qs8"/> / <see cref="XnnPackFlags.Qu8"/> for a model without (u)int8
-    /// quantized tensors. Not reproduced (the delegate then runs other kernels than the port's default mode):
-    /// FORCE_FP16 for a model with float32 tensors (XNNPACK's f16 kernels), clearing QS8 / QU8 for a model with such
-    /// tensors (the builtin kernels for those nodes), SLOW_CONSISTENT_ARITHMETIC, DISABLE_SUBGRAPH_RESHAPING and
+    /// clearing <see cref="XnnPackFlags.Qs8"/> / <see cref="XnnPackFlags.Qu8"/> for a model without (u)int8 quantized
+    /// tensors, and <see cref="XnnPackFlags.ForceFp16"/> on x86-64 Linux for models whose float32 XNNPACK nodes are
+    /// among the operators XnnFp16Plan covers (the default mode then runs XNNPACK's f16 subgraph; the delegate's
+    /// failure on a BATCH_MATMUL with a constant right-hand side is reported as such). Not reproduced (the delegate
+    /// then runs other kernels than the port's default mode): FORCE_FP16 on Arm64 or for float32 CAST / QUANTIZE /
+    /// DEQUANTIZE (other than of float16 constants) / TRANSPOSE_CONV / variable / STABLEHLO_COMPOSITE / custom
+    /// nodes, or with runtime FULLY_CONNECTED weights; clearing QS8 / QU8 for a model with such tensors (the builtin
+    /// kernels for those nodes), SLOW_CONSISTENT_ARITHMETIC, DISABLE_SUBGRAPH_RESHAPING and
     /// DISABLE_DYNAMICALLY_QUANTIZED_OPS.
     /// </summary>
     public static string? Check(FlatBufferModel? model, XnnPackFlags flags)
@@ -64,14 +68,69 @@ public static class XnnPackFlagsSupport
         foreach (var sg in model.Model.Subgraphs)
             foreach (var t in sg.Tensors)
             {
-                if (fp16 && t.Type == TensorType.Float32)
-                    return "XNNPACK's FORCE_FP16 (FP16 inference of the float32 operators) is not implemented by the port.";
                 bool quantized = !t.Quantization.IsNull && t.Quantization.Scale.Length > 0;
                 if (!qs8 && quantized && t.Type is TensorType.Int8 or TensorType.Int4)
                     return "XNNPACK flags without QS8 (int8 nodes on the builtin kernels) are not implemented by the port.";
                 if (!qu8 && quantized && t.Type == TensorType.Uint8)
                     return "XNNPACK flags without QU8 (uint8 nodes on the builtin kernels) are not implemented by the port.";
             }
+        if (fp16 && CheckForceFp16(model, flags) is string why) return why;
+        return null;
+    }
+
+    /// <summary>FORCE_FP16 (XnnFp16Plan): the machine and the operators with float32 tensors.</summary>
+    private static string? CheckForceFp16(FlatBufferModel model, XnnPackFlags flags)
+    {
+        var m = model.Model;
+        bool anyFloat = false;
+        foreach (var sg in m.Subgraphs)
+            foreach (var t in sg.Tensors)
+                if (t.Type == TensorType.Float32) anyFloat = true;
+        if (!anyFloat) return null;
+        if (Kernels.Internal.Optimized.XnnF16Native.DefaultTier == Kernels.Internal.Optimized.XnnF16Tier.None)
+            return "XNNPACK's FORCE_FP16 (FP16 inference of the float32 operators) is reproduced by the port on x86-64 Linux only.";
+        var codes = m.OperatorCodes;
+        var buffers = m.Buffers;
+        foreach (var sg in m.Subgraphs)
+        {
+            var tensors = sg.Tensors;
+            bool IsF32(int i) => i >= 0 && tensors[i].Type == TensorType.Float32;
+            bool IsConst(int i)
+            {
+                if (i < 0) return false;
+                uint b = tensors[i].Buffer;
+                if (b == 0 || b >= buffers.Length) return false;
+                var buf = buffers[(int)b];
+                return buf.Data.Length > 0 || buf.Offset > 1;
+            }
+            foreach (var op in sg.Operators)
+            {
+                var code = InterpreterBuilder.GetBuiltinCode(codes[(int)op.OpcodeIndex]);
+                var ins = op.Inputs;
+                var outs = op.Outputs;
+                bool f = false;
+                foreach (int i in ins) f |= IsF32(i);
+                foreach (int o in outs) f |= IsF32(o);
+                if (!f) continue;
+                switch (code)
+                {
+                    case BuiltinOperator.Dequantize when ins.Length == 1 && ins[0] >= 0 && tensors[ins[0]].Type == TensorType.Float16 && IsConst(ins[0]):
+                        break;
+                    case BuiltinOperator.Cast or BuiltinOperator.Dequantize or BuiltinOperator.Quantize or BuiltinOperator.TransposeConv or
+                        BuiltinOperator.VarHandle or BuiltinOperator.ReadVariable or BuiltinOperator.AssignVariable or
+                        BuiltinOperator.StablehloComposite or BuiltinOperator.Custom:
+                        return $"XNNPACK's FORCE_FP16 is not reproduced by the port for {BuiltinOperatorNames.Name(code)} nodes with float32 tensors.";
+                    case BuiltinOperator.BatchMatmul when ins.Length == 2 && IsF32(ins[0]) && IsF32(ins[1]) && IsConst(ins[1]):
+                        // Upstream: xnn_define_batch_matrix_multiply rejects the fp16 left-hand side with the FP32 static
+                        // (PACK_TO_FP16) right-hand side, so the delegate, and the CompiledModel, fail.
+                        return "XNNPACK's delegate fails with FORCE_FP16 on a BATCH_MATMUL with a constant float right-hand side " +
+                               "(xnn_define_batch_matrix_multiply: fp16 x fp32 static weights); upstream's CompiledModel fails too.";
+                    case BuiltinOperator.FullyConnected when (flags & XnnPackFlags.DynamicFullyConnected) != 0 && ins.Length >= 2 &&
+                        IsF32(ins[1]) && (!IsConst(ins[1]) || (ins.Length > 2 && ins[2] >= 0 && !IsConst(ins[2]))):
+                        return "XNNPACK's FORCE_FP16 with DYNAMIC_FULLY_CONNECTED on runtime FULLY_CONNECTED weights is not reproduced by the port.";
+                }
+            }
+        }
         return null;
     }
 }

@@ -1,0 +1,194 @@
+// XNNPACK's FORCE_FP16 flag (TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16) in the default mode (XnnFp16Plan, XnnF16Ops,
+// XnnF16Native). Goldens golden/xnn_fp16/* (tools/golden/make_xnn_fp16_golden.py): the wheel's CompiledModel with
+// QS8 | QU8 | FORCE_FP16, recorded per f16 tier (output_xnnpack_fp16_<tier>_<i>; the lower tiers through
+// tools/golden/xnn_arch_mask.gdb, which restricts the wheel's XNNPACK to a subset of this CPU's features).
+using System.Runtime.Intrinsics.X86;
+using LiteRT.Runtime;
+using LiteRT.Runtime.Kernels;
+using LiteRT.Runtime.Kernels.Internal.Optimized;
+using Xunit;
+
+namespace LiteRT.Tests;
+
+public sealed class XnnFp16Tests
+{
+    private const XnnPackFlags Fp16Flags = XnnPackFlags.Default | XnnPackFlags.ForceFp16;
+    private static string Dir => Path.Combine(GoldenTests.GoldenDir, "xnn_fp16");
+
+    public static IEnumerable<object[]> Cases() =>
+        Directory.GetFiles(Path.Combine(GoldenTests.GoldenDir, "xnn_fp16"), "*.tflite").Select(f => Path.GetFileNameWithoutExtension(f))
+            .Where(n => n != "batch_matmul_const_rhs").Order().Select(n => new object[] { n });
+
+    /// <summary>The golden array suffix of an f16 tier on this SIMD tier.</summary>
+    private static string? TierKey(XnnF16Tier tier) => tier switch
+    {
+        XnnF16Tier.AmxFp16 => "amx",
+        XnnF16Tier.Avx512Fp16 => "avx512fp16",
+        XnnF16Tier.Avx512Skx => "avx512skx",
+        XnnF16Tier.Avx2 => "avx2",
+        XnnF16Tier.NoF16C => Avx.IsSupported ? "avx" : "sse",
+        _ => null,
+    };
+
+    /// <summary>This machine's tier and the lower ones its CPU also runs within the same SIMD tier.</summary>
+    public static IEnumerable<object[]> Tiers()
+    {
+        var t = XnnF16Native.DefaultTier;
+        if (t == XnnF16Tier.None) yield break;
+        yield return [t];
+        if (t >= XnnF16Tier.AmxFp16) yield return [XnnF16Tier.Avx512Fp16];
+        if (t >= XnnF16Tier.Avx512Fp16) yield return [XnnF16Tier.Avx512Skx];
+    }
+
+    /// <summary>(case, tier, threads); one placeholder row where FORCE_FP16 is refused (Arm64: xUnit needs a row).</summary>
+    public static IEnumerable<object[]> CaseTiers()
+    {
+        var rows = (from c in Cases() from t in Tiers() from threads in new[] { 1, 4 } select new object[] { c[0], t[0], threads }).ToList();
+        return rows.Count > 0 ? rows : [["-", XnnF16Tier.None, 1]];
+    }
+
+    internal static byte[][] Run(string name, XnnPackFlags? flags, int threads, out Interpreter? interp, bool keep = false)
+    {
+        var io = Npz.Load(Path.Combine(Dir, name + ".npz"));
+        var model = FlatBufferModel.BuildFromFile(Path.Combine(Dir, name + ".tflite"));
+        var it = new InterpreterBuilder(model, new BuiltinOpResolver(), new DefaultErrorReporter(),
+            new InterpreterOptions { ExactRequantization = false, XnnPackFlags = flags }).SetNumThreads(threads).Build();
+        Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
+        for (int i = 0; i < it.Inputs.Count; i++) io[$"input_{i}"].Data.CopyTo(it.InputTensor(i).AsBytes());
+        Assert.Equal(TfLiteStatus.Ok, it.Invoke());
+        var outs = Enumerable.Range(0, it.Outputs.Count).Select(o => it.OutputTensor(o).AsBytes().ToArray()).ToArray();
+        interp = keep ? it : null;
+        if (!keep) { it.Dispose(); model.Dispose(); }
+        return outs;
+    }
+
+    private static int Differences(byte[] a, byte[] b)
+    {
+        var x = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(a);
+        var y = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(b);
+        int d = 0;
+        for (int i = 0; i < x.Length; i++) if (x[i] != y[i]) d++;
+        return d;
+    }
+
+    /// <summary>Every output bit for bit equal to the wheel's FORCE_FP16 output on the tier.</summary>
+    [Theory]
+    [MemberData(nameof(CaseTiers))]
+    public void MatchesTheWheel(string name, XnnF16Tier tier, int threads)
+    {
+        if (tier == XnnF16Tier.None) return;
+        var io = Npz.Load(Path.Combine(Dir, name + ".npz"));
+        string key = TierKey(tier)!;
+        Assert.True(io.ContainsKey($"output_xnnpack_fp16_{key}_0"), $"no {key} recording");
+        XnnF16Native.TierOverride = tier;
+        byte[][] got;
+        try { got = Run(name, Fp16Flags, threads, out _); }
+        finally { XnnF16Native.TierOverride = null; }
+        var bad = new List<string>();
+        for (int o = 0; o < got.Length; o++)
+        {
+            int d = Differences(io[$"output_xnnpack_fp16_{key}_{o}"].Data, got[o]);
+            if (d != 0) bad.Add($"output {o}: {d} of {got[o].Length / 4} values differ");
+        }
+        Assert.True(bad.Count == 0, $"{name} ({key}): " + string.Join("; ", bad));
+    }
+
+    /// <summary>Without FORCE_FP16 the default mode is unchanged (the recorded default-flag outputs).</summary>
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void DefaultFlagsUnchanged(string name)
+    {
+        if (!Avx512F.IsSupported) return; // recorded with the wheel's avx512 f32 kernels
+        var io = Npz.Load(Path.Combine(Dir, name + ".npz"));
+        var got = Run(name, XnnPackFlags.Default, 1, out _);
+        for (int o = 0; o < got.Length; o++)
+            Assert.True(Differences(io[$"output_xnnpack_{o}"].Data, got[o]) == 0, $"{name} output {o}");
+    }
+
+    /// <summary>Upstream's delegate fails on a BATCH_MATMUL with a constant right-hand side under FORCE_FP16; the port
+    /// refuses the flag for such a model.</summary>
+    [Fact]
+    public void ConstantRhsBatchMatMulIsRefusedLikeUpstream()
+    {
+        if (XnnF16Native.DefaultTier == XnnF16Tier.None) return;
+        using var model = FlatBufferModel.BuildFromFile(Path.Combine(Dir, "batch_matmul_const_rhs.tflite"));
+        Assert.Contains("BATCH_MATMUL", XnnPackFlagsSupport.Check(model, Fp16Flags));
+        Assert.Null(XnnPackFlagsSupport.Check(model, XnnPackFlags.Default));
+    }
+
+    /// <summary>Invoke allocates nothing on the FORCE_FP16 path (T=1 and T=4; best of a few rounds, tiered JIT).</summary>
+    [Theory]
+    [InlineData("inverted_residual_cnn", 1)]
+    [InlineData("inverted_residual_cnn", 4)]
+    [InlineData("binary", 1)]
+    [InlineData("unary", 1)]
+    [InlineData("pooling", 1)]
+    [InlineData("reduce", 1)]
+    [InlineData("softmax", 1)]
+    [InlineData("batch_matmul", 1)]
+    [InlineData("shape_ops", 4)]
+    public void InvokeDoesNotAllocate(string name, int threads)
+    {
+        if (XnnF16Native.DefaultTier == XnnF16Tier.None) return;
+        Run(name, Fp16Flags, threads, out var it, keep: true);
+        using (it)
+        {
+            for (int i = 0; i < 50; i++) it!.Invoke();
+            long best = long.MaxValue;
+            for (int round = 0; round < 4 && best > 0; round++)
+            {
+                long a0 = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 10; i++) it!.Invoke();
+                best = Math.Min(best, GC.GetAllocatedBytesForCurrentThread() - a0);
+            }
+            Assert.Equal(0, best);
+        }
+    }
+
+    /// <summary>The CompiledModel API with QS8 | QU8 | FORCE_FP16 (how the goldens were recorded) runs the f16 plan.</summary>
+    [Fact]
+    public void CompiledModelTakesForceFp16()
+    {
+        var tier = XnnF16Native.DefaultTier;
+        if (tier == XnnF16Tier.None) return;
+        const string name = "inverted_residual_cnn";
+        var io = Npz.Load(Path.Combine(Dir, name + ".npz"));
+        using var env = Environment.Create();
+        using var model = Model.CreateFromFile(Path.Combine(Dir, name + ".tflite"));
+        var options = Options.Create();
+        options.Cpu.ExactRequantization = false;
+        options.Cpu.SetXNNPackFlags((uint)Fp16Flags);
+        using var compiled = CompiledModel.Create(env, model, options);
+        var inputs = compiled.CreateInputBuffers();
+        var outputs = compiled.CreateOutputBuffers();
+        for (int i = 0; i < inputs.Length; i++) inputs[i].Write<byte>(io[$"input_{i}"].Data);
+        compiled.Run(inputs, outputs);
+        for (int o = 0; o < outputs.Length; o++)
+        {
+            var want = io[$"output_xnnpack_fp16_{TierKey(tier)}_{o}"].Data;
+            var got = new byte[want.Length];
+            outputs[o].Read<byte>(got);
+            Assert.Equal(want, got);
+        }
+        foreach (var b in inputs) b.Dispose();
+        foreach (var b in outputs) b.Dispose();
+    }
+
+    /// <summary>Which nodes run in f16: on x86 without F16C XNNPACK's fp32 fallback takes nearly every node; with F16C
+    /// every covered node but RESIZE_BILINEAR (no f16 ibilinear on x86) and the data-movement nodes.</summary>
+    [Fact]
+    public void PlanFollowsTheTier()
+    {
+        var tier = XnnF16Native.DefaultTier;
+        if (tier == XnnF16Tier.None) return;
+        Run("resize_bilinear", Fp16Flags, 1, out var r, keep: true);
+        using (r) { var p = r!.Subgraph(0).Fp16Plan!; Assert.Equal(0, p.F16Nodes); Assert.Equal(3, p.F32Nodes); }
+        Run("conv", Fp16Flags, 1, out var c, keep: true);
+        using (c)
+        {
+            var p = c!.Subgraph(0).Fp16Plan!;
+            if (tier == XnnF16Tier.NoF16C) Assert.Equal(0, p.F16Nodes);
+            else Assert.Equal(7, p.F16Nodes);
+        }
+    }
+}

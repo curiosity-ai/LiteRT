@@ -36,8 +36,11 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
 - XNNPACK FTZ / DAZ coverage of the f16 ops (XnnHalfUnary, HalfOps) (M).
 - The "Open from 2026-12-26 c" checks: ConvQd8's threaded min / max with NaN inputs, qc2w clamp order, f16 ops
   against XNNPACK's per-op f16 kernels / fp32 fallback (S-M each).
-- XNNPACK's FORCE_FP16 flag (L: f16 kernels for the whole default-mode op set; LiteRT-LM never sets it). The flag
-  surface is ported (2026-12-27; CompiledModel refuses it with ErrorUnsupported for models with float32 tensors).
+- XNNPACK's FORCE_FP16 flag, the rest (2026-12-27 the x86 default mode reproduces it for every delegated builtin op
+  but those below): float32 TRANSPOSE_CONV, CAST, QUANTIZE, DEQUANTIZE (other than of float16 constants), variables,
+  STABLEHLO_COMPOSITE / custom nodes (the odml composites, MediaPipe ops), FULLY_CONNECTED with runtime weights under
+  DYNAMIC_FULLY_CONNECTED, and Arm64 (neonfp16arith kernels; recording needs the arm64 wheel under qemu): refused with
+  ErrorUnsupported (M each). Speed: the managed f16 AVERAGE_POOL_2D (S), the GEMM tiling vs XNNPACK's (S-M).
 - XNNPACK flags the port refuses (S-M each): QS8 / QU8 cleared for models with (u)int8 tensors (needs a per-flag
   split of the default mode's ExactRequantization switch), SLOW_CONSISTENT_ARITHMETIC, DISABLE_SUBGRAPH_RESHAPING,
   DISABLE_DYNAMICALLY_QUANTIZED_OPS.
@@ -489,7 +492,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       `xnn_f32_odml_*` (real decompositions; bit for bit XNNPACK on AVX-512, `tools/golden/make_odml_composite_golden.py`),
       `OdmlCompositeTests` (odml_rms_norm_test.cc and odml_swiglu_test.cc on upstream's models, outputs of the wheel's
       XNNPACK; FP16 bit for bit). `magic_number_composite.tflite` now matches upstream's CompiledModel output directly.
-      Not ported: FORCE_FP16 (no such delegate flag in the port; its 3 test cases; see below).
+      Not ported: FORCE_FP16 for the composites (the port refuses the flag for them; its 3 test cases; see below).
 - [x] FP16 odml.swiglu (2026-12-25): XNNPACK's f16 subgraph (`XnnHalfUnary`: the AVX2 f16 sigmoid rr1_p2_rcp with
       vrcpps, the f16 / f32-accumulation tanh GELU rational 6/4 (FMA variant on AVX-512, mul + add on AVX), the scalar f16
       GELU rational 6/4 with every operation rounded to f16, f16 multiplies). Without AVX2 x86 XNNPACK has no f16
@@ -511,16 +514,45 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       results do not change. Golden `xnn_flags_dynamic_fc` (`tools/golden/make_xnn_flags_golden.py`: builtin, default
       CompiledModel, LiteRT-LM's flags), `XnnPackFlagsTests`; XnnpackTierKernelsTests' "fcdyn" harness cases now run with
       DYNAMIC_FULLY_CONNECTED (the harness drives XNNPACK's operator directly).
-- [ ] XNNPACK's FORCE_FP16 flag (TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16, `CpuOptions::SetXNNPackFlags`): upstream
-      then runs every delegated FLOAT32 tensor as FP16 (internal fp16 values, converts at the partition boundary, fp32
-      blocklisted weights, XNNPACK's f16 kernels for every op: f16 GEMM / convolution rounding each step to f16, f16
-      elementwise, the fp16 composites). Needs those f16 kernels for the whole default-mode op set; LiteRT-LM's CPU
-      executor never sets it (it sets DYNAMIC_FULLY_CONNECTED | ENABLE_LATEST_OPERATORS). Checked 2026-12-27 on this
-      host (Sapphire Rapids, AVX512-FP16): the wheel's CompiledModel with FORCE_FP16 runs FP16 (every float output is
-      FP16-representable; conv / batch matmul / add differ from FP32 by up to 6e-3), it neither rejects nor ignores the
-      flag (XNNPACK needs F16C + AVX for it on x86), so mirroring it means the f16 kernels per tier (AVX512-FP16 native
-      f16 GEMMs on this host (f16_gemm 8x32 avx512fp16 in the pinned XNNPACK), the f16_f32acc avx2 GEMMs on the AVX2
-      tier). Not done; the port refuses the flag.
+- [x] XNNPACK's FORCE_FP16 flag (2026-12-27; TFLITE_XNNPACK_DELEGATE_FLAG_FORCE_FP16, `CpuOptions::SetXNNPackFlags`,
+      `InterpreterOptions.XnnPackFlags`), default mode on x86-64. What upstream does (pinned delegate + XNNPACK source,
+      checked against the wheel): every FLOAT32 tensor of a delegate partition becomes an XNNPACK fp16 value; external
+      inputs / outputs stay fp32 with convert nodes at the boundary; static weights are defined fp32 with
+      XNN_VALUE_FLAG_PACK_TO_FP16 (rounded to nearest even when packed), except the CONV_2D / DEPTHWISE_CONV_2D /
+      TRANSPOSE_CONV filter and bias (the delegate's fp16 blocklist: fp32 values the f16 operator rounds when it packs,
+      unrounded if the node falls back to fp32). The delegate does not set XNN_FLAG_FORCE_FP16_INFERENCE, so
+      xnn_subgraph_fallback_from_fp16_to_fp32 (src/subgraph/rewrites/cvt_to_fp32.cc) always runs: a node whose f16
+      micro-kernel configs are missing on the CPU (x86 f16 is never "native", so elementwise / pooling configs also need
+      a tile above 1) is rewritten to fp32 with fp32 outputs, transitively for nodes that read them; f32 -> f16 converts
+      stay. RESIZE_BILINEAR is always fp32 on x86 (no f16 ibilinear). Without F16C (the port's AVX / SSE tiers) almost
+      every node runs fp32 on f16-rounded inputs (abs, cos, sin, rmax / rmin have scalar f16 configs). A BATCH_MATMUL
+      with a constant right-hand side fails xnn_define_batch_matrix_multiply (fp16 x fp32 static), which fails the
+      delegate and upstream's CompiledModel: the port refuses the flag for such a model. Micro-kernels per tier (gdb
+      breakpoints in the wheel's libpywrap_litert_common.so): AMX-FP16 CPUs (CPUID.(7,1):EAX[21]; Linux may not list
+      amx_fp16) the avx512amxfp16 16x64c2 / 1x64c2 GEMM / IGEMM (f32 tile accumulation, bias added last), avx512fp16
+      dwconv / binary / unary / softmax; AVX512-FP16: the 8x32 / 1x32 f16-accumulating GEMMs; AVX-512 without FP16:
+      f32acc avx512skx 5x64 GEMMs, fma3 dwconv, f16c binary, avx512f / avx512skx unary and reductions; AVX2: f32acc avx2
+      4x16 GEMMs, fma3 dwconv, f16c binary, avx2 / f16c unary.
+      Port: `XnnFp16Plan` (built per subgraph before the first Prepare: delegate partitions, the fallback rewrite, f16
+      shadows of the f32 arena tensors (written by f16 nodes, converted to f32 only where a non-f16 node, a graph output
+      or a variable reads them), rounding of fp32-fallback inputs), `Kernels/Ops/XnnF16Ops.cs` (CONV_2D: FULLY_CONNECTED
+      for 1x1 / one group / no padding like xnn_define_convolution_2d, vmulcaddc, unipass dwconv 3/4/9/25 taps, IGEMM;
+      FULLY_CONNECTED; BATCH_MATMUL with a runtime right-hand side; the binary ops incl. PRELU and SQUARED_DIFFERENCE;
+      21 unary ops and 1x1 pools as clamps; AVERAGE_POOL_2D (managed emulation of the 9p8x f16c passes and the separable
+      decomposition); MAX_POOL_2D; SOFTMAX; MEAN / SUM / REDUCE_MAX / REDUCE_MIN; PAD; the copy ops), and
+      `XnnF16Native` (XNNPACK's own f16 micro-kernels from the pinned source, `tools/f16/gen_f16.py`, 108 entry points:
+      .NET 11 has no AVX512-FP16 / F16C intrinsics; `LITERT_DISABLE_AMX=1` drops to the avx512fp16 kernels,
+      `LITERT_DISABLE_XNN_F16=1` unmaps them and the flag is then refused). Goldens `xnn_fp16/*` (`tools/golden/make_xnn_fp16_golden.py`: the
+      wheel's CompiledModel with flags 7 per tier, the lower tiers through `tools/golden/xnn_arch_mask.gdb`, which masks
+      XNNPACK's hardware_config.arch_flags natively; qemu is not usable for this: its VCVTPS2PH honours FTZ, VCVTPH2PS
+      DAZ, and RCPPS / RSQRTPS are exact). `XnnFp16Tests`: 12 cases bit for bit on every tier (amx, avx512fp16 and
+      avx512skx on this host via `XnnF16Native.TierOverride`, avx2 / avx / sse on the SIMD tiers), T=1 and T=4,
+      allocation-free invokes; a float MobileNetV2 (repo testdata) also bit for bit the wheel's on amx / avx512fp16 /
+      avx2 / avx / sse. Found along the way (also without the flag): the 1x1 CONV_2D nr2 choice on x86 without AVX
+      (see the sse nr2 notes under XNNPACK FTZ / DAZ).
+      Speed vs the wheel (CompiledModel, FORCE_FP16, Xeon 2.3 GHz with AMX-FP16, 4 cores, min of 7 interleaved rounds):
+      MobileNetV2 T=1 2138 / 2403 us (1.12), T=4 760 / 828 us (1.08); the hand inverted-residual CNN T=1 44 / 53 us,
+      T=4 52 / 48 us. Not covered: see the open items.
 - [x] FLOAT16 SUB / DIV / RELU in the default mode (2026-12-24, for LiteRT-LM's LiteRtLogitMaskRunner graphs): the
       builtin kernels have no 16-bit path, XNNPACK runs them (f16 -> f32 op -> f16; fused activations clamp with
       maxps / minps). `HalfDispatch.WithXnnHalf`; exact mode keeps the builtin refusal. Golden `xnn_f16/binary_unary`

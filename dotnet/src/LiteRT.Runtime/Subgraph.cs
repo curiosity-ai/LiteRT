@@ -493,8 +493,30 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
         return TfLiteStatus.Ok;
     }
 
+    /// <summary>Default mode with XNNPACK's FORCE_FP16 flag: the f16 plan of the delegate's nodes (built before the
+    /// first Prepare).</summary>
+    private XnnFp16Plan? _fp16Plan;
+
+    internal XnnFp16Plan? Fp16Plan => _fp16Plan;
+
+    /// <summary>The partitions the XNNPACK delegate would form from <paramref name="nodes"/> (FORCE_FP16 plan).</summary>
+    internal TfLiteStatus PartitionForFp16(IReadOnlyList<int> nodes, List<NodeSubset> subsets) => PartitionGraph(nodes, subsets);
+
+    internal void ReplaceRegistrationForFp16(int nodeIndex, TfLiteRegistration registration) =>
+        _nodes[nodeIndex] = (_nodes[nodeIndex].node, registration);
+
     private TfLiteStatus PrepareOpsAndTensors()
     {
+        if (_fp16Plan == null && (_context.CpuBackendContext.XnnPackFlags & XnnPackFlags.ForceFp16) != 0 &&
+            !_context.CpuBackendContext.ExactRequantization)
+        {
+            try { _fp16Plan = XnnFp16Plan.Build(this); }
+            catch (TfLiteException e)
+            {
+                ReportError(e.Message);
+                return TfLiteStatus.Error;
+            }
+        }
         int lastPrepared = 0; // upstream initialises last_exec_plan_index_prepared to 0
         var s = PrepareOpsStartingAt(_nextExecutionPlanIndexToPrepare, _executionPlan, ref lastPrepared);
         if (s != TfLiteStatus.Ok) return s;
@@ -709,6 +731,7 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
             return TfLiteStatus.Error;
         }
         _cancelled = false;
+        _fp16Plan?.BeginInvoke();
         try
         {
             for (int planIndex = 0; planIndex < _executionPlan.Count; planIndex++)
@@ -1347,6 +1370,7 @@ public sealed unsafe class Subgraph : IGraphInfo, IDisposable
             t.FreeData();
         }
         _memoryPlanner?.Dispose();
+        _fp16Plan?.Dispose();
     }
 }
 

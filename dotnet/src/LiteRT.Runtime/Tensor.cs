@@ -228,4 +228,6 @@ public sealed class TfLiteNode
     /// (Subgraph.FuseXnnClamps), and whether this invocation applied them (KernelUtil.XnnActivationRange).</summary>
     internal bool XnnFusedClamp, XnnFusedApplied;
     internal float XnnFusedMin, XnnFusedMax;
+    /// <summary>Default mode with XNNPACK's FORCE_FP16: how this node runs (XnnFp16Plan), null otherwise.</summary>
+    internal XnnFp16Plan.NodeInfo? Fp16;
 }

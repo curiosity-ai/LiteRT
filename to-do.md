@@ -38,7 +38,6 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
   against XNNPACK's per-op f16 kernels / fp32 fallback (S-M each).
 - `RuntimeOptions` effects: `CompressQuantizationZeroPoints` (M: every per-channel kernel takes one zero point) and
   `EnableProfiling` / a CompiledModel profiler (M).
-- Public `Model.Metadata(key)` (litert_model.h) on top of `FlatBufferModel.GetMetadata` (S).
 - XNNPACK's FORCE_FP16 flag (L: f16 kernels for the whole default-mode op set; LiteRT-LM never sets it).
 - LiteRT-LM engine vs the interpreter's AUTO path (YNNPACK registered too): compare text scores (S-M).
 
@@ -1229,9 +1228,17 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
 
 - [ ] NPU / vendor dispatch API (likely out of scope; evaluate)
 - [ ] Tensor API (`tensor/`) graph-building port (optional)
-- [ ] Model metadata / signature tooling. Audit 2026-12-27: the runtime reads metadata
-      (`FlatBufferModel.GetMetadata(name)`) and signatures (`SignatureRunner`, `Model` / `Signature`); the public
-      `Model` has no port of litert_model.h's `Metadata(key)` yet, and there is no tooling beyond that.
+- [x] Model metadata (2026-12-27): `Model.Metadata(key)` (litert_model.h; NotFound "Metadata key not found"),
+      `TryGetMetadata`, `MetadataKeys` (sorted bytewise like the Python API's `metadata_keys`) and `AddMetadata`
+      (LiteRtAddModelMetadata / PushMetadata: a copy, AlreadyExists for a present key). Loading follows model_load.cc:
+      every entry's buffer (appended data when `offset != 0`, else inline) under its name ("" without one), the first of
+      a repeated name kept, a buffer index out of range refuses the model (InvalidArgument), an appended range outside it
+      InvalidFlatbuffer; keys end at their first NUL (upstream passes `c_str()`). `Model.Create*` now report verifier
+      failures as `LiteRtException(ErrorInvalidFlatbuffer)` like upstream (was `InvalidDataException`). Golden
+      `tests/golden/metadata` (`tools/golden/make_metadata_golden.py`: hand-built models plus converter-made goldens, what
+      the wheel's `litert_model` reports), `ModelMetadataTests` (also litert_model_test.cc's GetMetadata / AddMetadata*
+      and model_test.cc's MetadataDNE). Port note: loaded values are views of the model's memory (upstream copies them).
+- [ ] Signature tooling beyond the runtime (`SignatureRunner`, `Model` / `Signature` are ported); none planned.
 - [x] Models stored in a byte range of a larger file (`FlatBufferModel.BuildFromFile(path, offset, length)`,
       `Model.CreateFromFile(path, offset, length)`): port of `BuildFromAllocation(MMAPAllocation(path, offset, length))`,
       used by the LiteRT-LM port (curiosity-ai/LiteRT-LM) for the sections of a `.litertlm` file

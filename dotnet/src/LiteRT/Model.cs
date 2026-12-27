@@ -1,4 +1,8 @@
-// Port of litert/cc/litert_model.h (Model / Signature / Tensor metadata).
+// Port of litert/cc/litert_model.h (Model / Signature / Tensor metadata); model metadata: litert/c/litert_model.cc
+// (LiteRtGetModelMetadata / LiteRtAddModelMetadata), litert/core/model/model.h (FindMetadata / PushMetadata),
+// model_load.cc (the metadata entries of the flatbuffer) and litert/python/litert_model (MetadataKeys).
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using LiteRT.Runtime;
 using Fb = LiteRT.Schema.Tflite;
 
@@ -70,6 +74,97 @@ public sealed class Model : IDisposable
             foreach (int t in sg.Outputs) outs.Add((sg.Tensors[t].Name ?? $"output_{t}", t));
             _signatures.Add(new Signature(DefaultSignatureKey, 0, ins, outs));
         }
+        UnpackMetadata(fb);
+    }
+
+    // model_load.cc: every metadata entry's buffer (ReadBuffer: appended data when offset != 0, else the inline data)
+    // is pushed under its name ("" without one); PushMetadata refuses a key that is already there, so the first entry
+    // of a repeated name wins. A buffer index out of range (GetTflBuffer: InvalidArgument) or an appended range outside
+    // the model (InvalidFlatbuffer) refuses the model. Port note: upstream copies each value into a buffer the model
+    // owns; here a loaded value is a view of the model's memory, which lives as long as the model.
+    private unsafe void UnpackMetadata(FlatBufferModel fb)
+    {
+        var m = fb.Model;
+        var md = m.Metadata;
+        var buffers = m.Buffers;
+        for (int i = 0; i < md.Length; i++)
+        {
+            var entry = md[i];
+            string name = entry.Name ?? "";
+            uint id = entry.Buffer;
+            if (id >= (uint)buffers.Length)
+                throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, "Buffer index out of range");
+            var b = buffers[(int)id];
+            MetadataValue value;
+            if (b.Offset != 0)
+            {
+                ulong offset = b.Offset, size = b.Size;
+                if (offset > (ulong)fb.Length || size > (ulong)fb.Length - offset)
+                    throw new LiteRtException(LiteRtStatus.ErrorInvalidFlatbuffer,
+                        $"flatbuffer model has invalid external buffer range: offset {offset}, size {size}, allocation size {fb.Length}");
+                value = new MetadataValue(null, (long)offset, checked((int)size));
+            }
+            else
+            {
+                var data = b.Data;
+                value = data.IsEmpty ? default
+                    : new MetadataValue(null, (long)((byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(data)) - fb.BasePointer), data.Length);
+            }
+            _metadata.TryAdd(name, value);
+        }
+    }
+
+    /// <summary>A metadata value: bytes the model owns (<see cref="AddMetadata"/>) or a range of the
+    /// model's flatbuffer.</summary>
+    private readonly record struct MetadataValue(byte[]? Owned, long Offset, int Length);
+
+    private readonly Dictionary<string, MetadataValue> _metadata = new(StringComparer.Ordinal);
+
+    // Upstream passes the key's c_str(), so a key ends at its first NUL.
+    private static string CKey(string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        int nul = key.IndexOf('\0');
+        return nul < 0 ? key : key[..nul];
+    }
+
+    /// <summary>
+    /// Port of <c>Model::Metadata(metadata_key)</c>: the metadata buffer stored under <paramref name="key"/> (a view
+    /// valid while the model lives). Throws <see cref="LiteRtException"/> with <see cref="LiteRtStatus.ErrorNotFound"/>
+    /// ("Metadata key not found") when there is none.
+    /// </summary>
+    public ReadOnlySpan<byte> Metadata(string key) =>
+        TryGetMetadata(key, out var value) ? value : throw new LiteRtException(LiteRtStatus.ErrorNotFound, "Metadata key not found");
+
+    /// <summary>Like <see cref="Metadata"/>, without the exception: false when the key has no metadata.</summary>
+    public unsafe bool TryGetMetadata(string key, out ReadOnlySpan<byte> value)
+    {
+        if (!_metadata.TryGetValue(CKey(key), out var v)) { value = default; return false; }
+        value = v.Owned ?? (v.Length == 0 ? default : new ReadOnlySpan<byte>(FlatBuffer.BasePointer + v.Offset, v.Length));
+        return true;
+    }
+
+    /// <summary>The metadata keys, sorted bytewise as upstream's Python <c>Model.metadata_keys()</c> sorts them
+    /// (<c>std::sort</c> over the keys' UTF-8 bytes).</summary>
+    public IReadOnlyList<string> MetadataKeys
+    {
+        get
+        {
+            var keys = _metadata.Keys.ToArray();
+            Array.Sort(keys, static (a, b) => System.Text.Encoding.UTF8.GetBytes(a).AsSpan().SequenceCompareTo(System.Text.Encoding.UTF8.GetBytes(b)));
+            return keys;
+        }
+    }
+
+    /// <summary>
+    /// Port of <c>LiteRtAddModelMetadata</c> (<c>LiteRtModelT::PushMetadata</c>): stores a copy of
+    /// <paramref name="value"/> under <paramref name="key"/>. Throws <see cref="LiteRtException"/> with
+    /// <see cref="LiteRtStatus.ErrorAlreadyExists"/> when the key is already there.
+    /// </summary>
+    public void AddMetadata(string key, ReadOnlySpan<byte> value)
+    {
+        if (!_metadata.TryAdd(CKey(key), new MetadataValue(value.ToArray(), 0, value.Length)))
+            throw new LiteRtException(LiteRtStatus.ErrorAlreadyExists, $"Metadata '{CKey(key)}' already exists");
     }
 
     /// <summary>
@@ -112,15 +207,27 @@ public sealed class Model : IDisposable
     public const string DefaultSignatureKey = "<placeholder signature>";
 
     public static Model CreateFromFile(string path) =>
-        new(FlatBufferModel.VerifyAndBuildFromFile(path)) { Directory = Path.GetDirectoryName(Path.GetFullPath(path)) };
+        new(Verified(() => FlatBufferModel.VerifyAndBuildFromFile(path))) { Directory = Path.GetDirectoryName(Path.GetFullPath(path)) };
+
+    // Upstream's loader reports a buffer that fails the flatbuffer verifier, or an appended buffer range outside the
+    // model, as kLiteRtStatusErrorInvalidFlatbuffer (flatbuffer_tools.cc CreateFromBuffer, model_load.cc ReadBuffer).
+    private static FlatBufferModel Verified(Func<FlatBufferModel> build)
+    {
+        try { return build(); }
+        catch (InvalidDataException e) { throw new LiteRtException(LiteRtStatus.ErrorInvalidFlatbuffer, e.Message); }
+    }
 
     /// <summary>Directory of the model file (upstream <c>model_directory_</c>): relative external weight paths resolve against it.</summary>
     public string? Directory { get; private init; }
     /// <summary>A model stored in the byte range [offset, offset + length) of a file (e.g. a .litertlm section).</summary>
     public static Model CreateFromFile(string path, long offset, long length) =>
-        new(FlatBufferModel.VerifyAndBuildFromFile(path, offset, length)) { Directory = Path.GetDirectoryName(Path.GetFullPath(path)) };
+        new(Verified(() => FlatBufferModel.VerifyAndBuildFromFile(path, offset, length))) { Directory = Path.GetDirectoryName(Path.GetFullPath(path)) };
 
-    public static Model CreateFromBuffer(ReadOnlySpan<byte> buffer) => new(FlatBufferModel.VerifyAndBuildFromBuffer(buffer));
+    public static Model CreateFromBuffer(ReadOnlySpan<byte> buffer)
+    {
+        try { return new(FlatBufferModel.VerifyAndBuildFromBuffer(buffer)); }
+        catch (InvalidDataException e) { throw new LiteRtException(LiteRtStatus.ErrorInvalidFlatbuffer, e.Message); }
+    }
 
     public IReadOnlyList<Signature> Signatures => _signatures;
     public int NumSignatures => _signatures.Count;

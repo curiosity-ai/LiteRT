@@ -117,9 +117,10 @@ public class GpuPrecisionTests(ITestOutputHelper output)
 
     /// <summary>
     /// Every float golden model in the half precisions against the CPU kernels (float32) on the same half-rounded
-    /// inputs: max |gpu - cpu| / max(1, max |cpu|) per output within 1e-2 (F32_F16: upstream's half-precision eps for
-    /// O(1) values in its elementwise / reduce / resize tests) or 2e-2 (F16, whose sums accumulate in half: upstream's
-    /// FullyConnectedExtraLarge allows 39 on 2481, 1.6e-2). Two GPU runs must agree bit for bit.
+    /// inputs (models with inputs beyond the half range are left out): max |gpu - cpu| / max(1, max |cpu|) per output
+    /// within 1e-2 (F32_F16: upstream's half-precision eps for O(1) values in its elementwise / reduce / resize tests)
+    /// or 2e-2 (F16, whose sums accumulate in half: upstream's FullyConnectedExtraLarge allows 39 on 2481, 1.6e-2).
+    /// Two GPU runs must agree bit for bit.
     /// </summary>
     [Theory, PrecisionData(CalculationsPrecision.F32_F16), PrecisionData(CalculationsPrecision.F16)]
     public void FloatGoldenModelsMatchTheCpuInHalfPrecision(CalculationsPrecision p)
@@ -257,9 +258,10 @@ internal static class Fp16Golden
     private static (int Delegated, float[]?[] Outputs)? Gpu(FlatBufferModel model, Dictionary<string, NpyArray> io, CalculationsPrecision p)
     {
         using var gpu = new GpuDelegate(Options(p));
-        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).Build();
+        var errors = new DefaultErrorReporter();
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver(), errors).Build();
         var status = it.ModifyGraphWithDelegate(gpu);
-        Assert.NotEqual(TfLiteStatus.DelegateError, status); // a kernel that fails to build
+        GpuDelegateTests.AssertNoBuildFailure(errors);
         if (status != TfLiteStatus.Ok || gpu.DelegatedNodes.Count == 0) return null;
         Assert.Equal(p, gpu.Precision);
         Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
@@ -279,6 +281,11 @@ internal static class Fp16Golden
         dir ??= GoldenTests.GoldenDir;
         using var model = FlatBufferModel.BuildFromFile(Path.Combine(dir, name + ".tflite"));
         var io = Npz.Load(Path.Combine(dir, name + ".npz"));
+        // Inputs beyond the half range become infinities on the GPU, where the CPU reference may stay finite (it is
+        // fed the rounded input too, but e.g. XNNPACK's AVX2 log of +inf is finite): such models are not compared.
+        foreach (var (k, a) in io)
+            if (k.StartsWith("input_", StringComparison.Ordinal) && a.Kind == 'f' && a.ElementSize == 4 && a.AsFloat().Any(v => float.IsFinite(v) && MathF.Abs(v) > 65504))
+                return new Result(0, 0, 0, 0, []);
         var first = Gpu(model, io, p);
         if (first is not { } g) return new Result(0, 0, 0, 0, []);
         var second = Gpu(model, io, p)!.Value;

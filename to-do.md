@@ -1410,11 +1410,11 @@ Correctness work that can be validated here (pocl):
       with eps 2.45e-3 / 1.38 / 39 (F32_F16 lands exactly on upstream's 1.38), convolution_transposed, pooling,
       softmax, reduce, resize, quantize_and_dequantize, 30 elementwise cases, cumsum, plus large-integer GATHER / CAST)
       in each precision with upstream's eps; `GpuPrecisionTests.FloatGoldenModelsMatchTheCpuInHalfPrecision`: the
-      341 golden models of GpuDelegateTests.FloatGoldens with delegated nodes, in F32_F16 / F16 against the CPU kernels on the same half-rounded inputs (values
-      beyond the half range not compared), scaled error max |gpu - cpu| / max(1, max |cpu|) within 1e-2 / 2e-2 (worst
+      341 golden models of GpuDelegateTests.FloatGoldens with delegated nodes, in F32_F16 / F16 against the CPU kernels on the same half-rounded inputs (models
+      with inputs beyond the half range left out, output values beyond it not compared), scaled error max |gpu - cpu| / max(1, max |cpu|) within 1e-2 / 2e-2 (worst
       2.4e-3 / 1.0e-2; median 3e-5), two GPU runs bit for bit equal; `GpuAcceleratorPrecisionTests` (CompiledModel,
-      F32 fallback on pocl). The golden runners now fail on kTfLiteDelegateError (a delegate kernel that failed to
-      build was counted as "not delegated", which hid an OpenCL compile error during this work). Remaining hardware-only: real-GPU numerics (driver half math, FMA contraction, denormal
+      F32 fallback on pocl). The golden runners now fail when a delegate kernel's OpenCL program fails to build (it
+      was counted as "not delegated", which hid a compile error during this work); refusals still count as such. Remaining hardware-only: real-GPU numerics (driver half math, FMA contraction, denormal
       flushing), the vendor kernel variants, fp16 speed.
 
 Needs a real GPU (CPU timings say nothing about GPU speed):

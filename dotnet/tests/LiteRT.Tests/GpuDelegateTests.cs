@@ -24,13 +24,14 @@ public class GpuDelegateTests(ITestOutputHelper output)
         dir ??= GoldenTests.GoldenDir;
         using var model = FlatBufferModel.BuildFromFile(Path.Combine(dir, name + ".tflite"));
         using var gpu = new GpuDelegate(new GpuDelegateOptions { AllowNonGpuDevices = true, MaxDelegatedPartitions = maxPartitions });
-        using var it = new InterpreterBuilder(model, new BuiltinOpResolver()).Build();
+        var errors = new DefaultErrorReporter();
+        using var it = new InterpreterBuilder(model, new BuiltinOpResolver(), errors).Build();
         // Graphs with dynamic tensors reject a static-shape delegate (ApplicationError) and stay on the CPU.
         totalNodes = it.PrimarySubgraph.ExecutionPlan.Count;
         var status = it.ModifyGraphWithDelegate(gpu);
         details = string.Join("; ", gpu.RejectedNodes.Values.Distinct().Take(3));
-        // A delegate kernel that fails to build (e.g. an OpenCL compile error) is a failure, not a refusal.
-        Assert.NotEqual(TfLiteStatus.DelegateError, status);
+        // A kernel that fails to build (an OpenCL compile error) is a failure, not a refusal.
+        AssertNoBuildFailure(errors);
         if (status != TfLiteStatus.Ok || gpu.DelegatedNodes.Count == 0) return 0;
         plan?.AddRange(it.PrimarySubgraph.ExecutionPlan.Select(n => it.PrimarySubgraph.NodeAndRegistration(n).registration.BuiltinCode));
         Assert.Equal(TfLiteStatus.Ok, it.AllocateTensors());
@@ -57,6 +58,14 @@ public class GpuDelegateTests(ITestOutputHelper output)
                     $"{name} output {o}[{k}]: {actual[k]} vs {expected[k]}"); // == : infinities
         }
         return gpu.DelegatedNodes.Count;
+    }
+
+    /// <summary>A delegate that refuses a graph (e.g. a per-channel quantized runtime tensor) fails its Prepare like
+    /// upstream; one whose OpenCL program fails to build must fail the test instead of counting as "not delegated".</summary>
+    internal static void AssertNoBuildFailure(DefaultErrorReporter errors)
+    {
+        var failure = errors.Messages.FirstOrDefault(m => m.Contains("Failed to build program", StringComparison.Ordinal));
+        Assert.True(failure == null, failure);
     }
 
     [Fact]

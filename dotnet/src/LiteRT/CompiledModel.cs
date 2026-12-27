@@ -26,6 +26,7 @@ public sealed unsafe class CompiledModel : IDisposable
     private readonly ExternalWeightLoader? _externalWeights;
 
     private readonly LiteRT.Gpu.GpuDelegate? _gpu;
+    private readonly Profiler? _profiler;
     private readonly Environment _env;
     // Tensors bound to OpenCL tensor buffers through GPU-delegate buffer handles: tensor index -> cl_mem.
     private readonly Dictionary<int, nint> _deviceBound = [];
@@ -83,6 +84,13 @@ public sealed unsafe class CompiledModel : IDisposable
                 ExactRequantization = options.Cpu.ExactRequantization,
                 DisableDelegateClustering = options.Runtime.DisableDelegateClustering ?? false,
             });
+            // compiled_model.cc: with enable_profiling the compiled model creates its profiler (GetOrCreateProfiler, a
+            // buffer of 512 * 1024 events), and InitializeRuntime attaches it to the interpreter.
+            if (options.Runtime.EnableProfiling == true)
+            {
+                _profiler = new Profiler(512 * 1024, this);
+                _interpreter.SetProfiler(_profiler);
+            }
             try
             {
                 // InitializeRuntime: the active subgraphs, once the interpreter is built.
@@ -301,6 +309,11 @@ public sealed unsafe class CompiledModel : IDisposable
     }
 
     public Model Model => _model;
+
+    /// <summary>Port of <c>CompiledModel::GetProfiler</c> (<c>LiteRtCompiledModelGetProfiler</c>): the profiler the
+    /// compiled model owns, attached to its interpreter; null unless it was created with
+    /// <c>RuntimeOptions.SetEnableProfiling(true)</c> (upstream hands out a null handle then).</summary>
+    public Profiler? GetProfiler() => _profiler;
 
     /// <summary>The underlying interpreter (advanced use).</summary>
     public Interpreter Interpreter => _interpreter;
@@ -547,6 +560,14 @@ public sealed unsafe class CompiledModel : IDisposable
     private void RunCore(int signatureIndex, IReadOnlyList<TensorBuffer> inputs, IReadOnlyList<TensorBuffer> outputs, bool async)
     {
         var r = Runner(signatureIndex);
+        // LiteRtCompiledModelT::Run's profiler events: buffer registration, then (after the invoke) the buffer sync.
+        var profiler = _profiler;
+        uint eventHandle = uint.MaxValue;
+        if (profiler is { IsProfiling: true })
+        {
+            profiler.SetCurrentEventSource(ProfiledEventSource.LiteRt);
+            eventHandle = profiler.BeginEvent("LiteRT::Run[buffer registration]", LiteRT.Runtime.Profiling.ProfileEventType.Default, 0, 0);
+        }
         if (inputs.Count != r.InputCount)
             throw new LiteRtException(LiteRtStatus.ErrorInvalidArgument, $"Expected {r.InputCount} inputs, got {inputs.Count}.");
         if (outputs.Count != r.OutputCount)
@@ -577,6 +598,11 @@ public sealed unsafe class CompiledModel : IDisposable
             anyDeviceOutput |= BindDevice(r, r.OutputTensorIndex(i), outputs[i], isInput: false);
         }
         r.AllowBufferHandleOutput = anyDeviceOutput;
+        if (profiler is { IsProfiling: true } && eventHandle != uint.MaxValue)
+        {
+            profiler.SetCurrentEventSource(ProfiledEventSource.LiteRt);
+            profiler.EndEvent(eventHandle);
+        }
         if (rebound) Check(r.AllocateTensors(), "AllocateTensors");
         if (_staging.Count > 0)
             foreach (var key in _staging.Keys.ToList())
@@ -598,7 +624,20 @@ public sealed unsafe class CompiledModel : IDisposable
             }
             if (t.Bytes > 0 && t.Data != inputs[i].Pointer) Buffer.MemoryCopy(inputs[i].Pointer, t.Data, t.Bytes, t.Bytes);
         }
-        Check(r.Invoke(), "Invoke");
+        profiler?.TriggerHook(ProfilerHookType.RuntimeStart);
+        try
+        {
+            Check(r.Invoke(), "Invoke");
+        }
+        finally
+        {
+            profiler?.TriggerHook(ProfilerHookType.RuntimeStop);
+        }
+        if (profiler is { IsProfiling: true })
+        {
+            profiler.SetCurrentEventSource(ProfiledEventSource.LiteRt);
+            eventHandle = profiler.BeginEvent("LiteRT::Run[Buffer sync]", LiteRT.Runtime.Profiling.ProfileEventType.Default, 0, 0);
+        }
         for (int i = 0; i < outputs.Count; i++)
         {
             var t = r.OutputTensor(i);
@@ -615,6 +654,11 @@ public sealed unsafe class CompiledModel : IDisposable
         if (!async)
             for (int i = 0; i < outputs.Count; i++)
                 if (outputs[i].HasEvent) outputs[i].GetEvent().Wait();
+        if (profiler is { IsProfiling: true } && eventHandle != uint.MaxValue)
+        {
+            profiler.SetCurrentEventSource(ProfiledEventSource.LiteRt);
+            profiler.EndEvent(eventHandle);
+        }
         LastInferenceDurationNanoseconds = (long)(Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds * 1e6);
     }
 
@@ -875,6 +919,7 @@ public sealed unsafe class CompiledModel : IDisposable
 
     public void Dispose()
     {
+        _profiler?.TriggerHook(ProfilerHookType.StopAndProcess);
         _interpreter.Dispose();
         _gpu?.Dispose();
         _externalWeights?.Dispose();

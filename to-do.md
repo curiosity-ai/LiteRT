@@ -36,7 +36,6 @@ markers and were not part of this audit. Sizes are rough: S = hours, M = a day o
 - XNNPACK FTZ / DAZ coverage of the f16 ops (XnnHalfUnary, HalfOps) (M).
 - The "Open from 2026-12-26 c" checks: ConvQd8's threaded min / max with NaN inputs, qc2w clamp order, f16 ops
   against XNNPACK's per-op f16 kernels / fp32 fallback (S-M each).
-- `RuntimeOptions` effects: `EnableProfiling` / a CompiledModel profiler (M).
 - XNNPACK's FORCE_FP16 flag (L: f16 kernels for the whole default-mode op set; LiteRT-LM never sets it).
 - LiteRT-LM engine vs the interpreter's AUTO path (YNNPACK registered too): compare text scores (S-M).
 
@@ -442,7 +441,7 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       entries instead of the TOML), litert_compiled_model_test.cc's CpuRuntimeSignatureSelectionStillExecutes, the
       selection checks on model_magic_test.tflite, interpreter_test.cc's three ModifyGraphWithDelegate active-subgraph
       cases, and litert_compiled_model_shape_specialization_test.cc's NewSignatureMustBeSelected.
-      Not ported (no effect in the port): EnableProfiling (no CompiledModel profiler), ErrorReporterMode (errors always go
+      Not ported (no effect in the port): EnableProfiling (ported 2026-12-27, see below), ErrorReporterMode (errors always go
       in the exceptions), CompressQuantizationZeroPoints (InterpreterBuilder memory optimization; ported 2026-12-27, see
       below), the SHLO composite
       inlining upstream turns on when runtime options are present (no STABLEHLO_COMPOSITE support), the NPU-only parts
@@ -458,8 +457,21 @@ model coverage (MobileNet/ResNet/Transformers/LLM first).
       `experimental_compress_quantization_zero_points` on / off, builtin and AUTO), `CompressQuantizationZeroPointsTests`
       (also: every golden with identical per-channel zero points gives the same outputs bit for bit compressed, both
       modes; the CompiledModel switch).
-- [ ] `RuntimeOptions.EnableProfiling` (a CompiledModel profiler / `GetProfiler`): `Options.cs` stores and returns the
-      value, nothing reads it.
+- [x] `RuntimeOptions.EnableProfiling` (2026-12-27): `LiteRT.Profiler` (port of LiteRtProfilerT / litert::Profiler with
+      litert_profiler.cc's checks: a ProfileBuffer recording while profiling, handle 0 when not, per-handle event
+      sources with upstream's lookup by position, delegate operator events as TFLITE_DELEGATE, Start / Stop / Reset as
+      upstream's incl. Reset leaving the buffer disabled, hooks) and its summary (port of LiteRtProfileSummarizer: run
+      order, top by computation time, summary by node type, delegate statistics, timings, printf layouts);
+      `ProfiledEventData`, `ProfilerEventType`, `ProfiledEventSource`, `ProfilerHookType`. A CompiledModel created with
+      EnableProfiling owns one (512 Ki events) attached to its interpreter (`GetProfiler`, null otherwise); Run records
+      "LiteRT::Run[buffer registration]" and "LiteRT::Run[Buffer sync]" and fires the RuntimeStart / RuntimeStop hooks
+      around the invoke, Dispose StopAndProcess. Operator tags are now upstream's GetTFLiteOpName (the schema names,
+      "CONV_2D", via the generated `BuiltinOperatorNames`; a DELEGATE node's custom name), also in error messages and
+      BenchmarkModel's op profile. `LiteRtProfilerTests`: profiler_test.cc, profiler_summarizer_test.cc,
+      litert_profiler_test.cc and compiled_model_test.cc's WithProfiler / output-shapes cases. Port notes: no memory
+      usage in the events (zeros), no profiling_string (no port kernel has one); the CPU path has no XNNPACK delegate
+      node, so the default mode reports one OPERATOR_INVOKE_EVENT per node where upstream reports the delegate's node
+      and its DELEGATE_PROFILED_OPERATOR_INVOKE_EVENTs.
 - [x] XNNPACK's native lowering of the `odml.rms_norm` and `odml.swiglu` composites (2026-12-24,
       `Kernels/Ops/OdmlComposites.cs`, port of xnnpack_delegate.cc's VisitRmsNormCompositeNode / VisitSwigluCompositeNode):
       the default mode runs them as XNNPACK does (rsum2 · 1/n + eps, XNNPACK's rsqrt, x · inv_rms · weight with broadcast

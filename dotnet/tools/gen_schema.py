@@ -141,6 +141,24 @@ def gen(enums, unions, tables, order):
                 w(f'    {enum_member(n)} = {v},')
             w('}')
             w('')
+            if name == 'BuiltinOperator':
+                # Port of EnumNamesBuiltinOperator / EnumNameBuiltinOperator (the schema's names, e.g. "CONV_2D").
+                w(f'public static class {name}Names')
+                w('{')
+                hi = max(int(v) for _, v, _ in vals)
+                names = [''] * (hi + 1)
+                for n, v, _ in vals:
+                    names[int(v)] = n
+                w('    private static readonly string[] s_names =')
+                w('    [')
+                for i in range(0, len(names), 8):
+                    w('        ' + ' '.join(f'"{x}",' for x in names[i:i + 8]))
+                w('    ];')
+                w('')
+                w(f'    /// <summary>Port of <c>EnumName{name}</c>: the schema name of <paramref name="value"/>, "" when out of range.</summary>')
+                w(f'    public static string Name({name} value) => (uint)value < (uint)s_names.Length ? s_names[(int)value] : "";')
+                w('}')
+                w('')
         elif kind == 'union':
             members = unions[name]
             w(f'public enum {name}Type : byte')

@@ -248,8 +248,8 @@ public sealed class RuntimeOptions
     private static LiteRtException NotFound() => new(LiteRtStatus.ErrorNotFound, "Not found");
 
     /// <summary>Port of <c>SetEnableProfiling</c>.</summary>
-    /// <remarks>Port note: the port's CompiledModel has no profiler (upstream's GetOrCreateProfiler); the value is
-    /// kept but has no effect. The interpreter's <c>Interpreter.SetProfiler</c> profiles ops.</remarks>
+    /// <remarks>A CompiledModel created with it owns a <see cref="Profiler"/> (upstream's GetOrCreateProfiler, 512 Ki
+    /// events) attached to its interpreter: <see cref="CompiledModel.GetProfiler"/>.</remarks>
     public void SetEnableProfiling(bool enableProfiling) => _enableProfiling = enableProfiling;
 
     /// <summary>Port of <c>GetEnableProfiling</c>: <see cref="LiteRtStatus.ErrorNotFound"/> when not set.</summary>
@@ -301,6 +301,7 @@ public sealed class RuntimeOptions
 
     internal bool? DisableDelegateClustering => _disableDelegateClustering;
     internal bool? CompressQuantizationZeroPoints => _compressQuantizationZeroPoints;
+    internal bool? EnableProfiling => _enableProfiling;
 }
 
 /// <summary>Port of <c>litert::Options</c>.</summary>

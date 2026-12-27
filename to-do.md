@@ -1545,6 +1545,11 @@ Needs a real GPU (pocl has no fp16, and CPU timings say nothing about GPU speed)
         minps(max) then maxps(min). The port ran its 4x8 order there: 2899 / 23556 FC outputs and 230 / 11592 conv
         outputs differed on normal data on the SSE tier. Now `Gemm.XnnC4` (scalar, through XnnDenormals) for those
         shapes, and the sse gemm / igemm clamp order (min then max) elsewhere on that tier.
+        2026-12-27: a 1x1 CONV_2D with one group, unit stride and no padding (more than 2 input + output channels) is
+        XNNPACK's FULLY_CONNECTED (xnn_define_convolution_2d), so it takes FULLY_CONNECTED's xnn_use_nr2 choice, not
+        the convolution's (`Conv.XnnKind`): a Keras-applications float model of the extra check set and its hybrid
+        variant had 593 and 724 of 1056 outputs off the wheel's on the SSE tier (gdb arch mask), now 0; every other
+        hashed model unchanged on every tier.
       * The XNNPACK delegate's activation range is [-inf, +inf] without an activation and [0, +inf] for RELU
         (ConvertActivationToOutputRange); the port clamped to ±FLT_MAX, turning inf outputs into FLT_MAX (DIV with
         RELU: 216 / 162 outputs of the cases). Default mode: `CalculateActivationRange(act, xnn: true, ...)` for FC, conv,

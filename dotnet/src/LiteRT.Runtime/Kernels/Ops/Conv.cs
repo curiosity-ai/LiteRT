@@ -106,6 +106,16 @@ public static unsafe class ConvKernel
         return true;
     }
 
+    /// <summary>
+    /// The XNNPACK operator a default-mode float CONV_2D runs as: xnn_define_convolution_2d (src/subgraph/
+    /// convolution-2d.c) defines a FULLY_CONNECTED node for a 1x1 kernel with one group, unit stride and no padding
+    /// (TF SAME pads nothing there) when the group has more than 2 input + output channels; its GEMM then follows
+    /// fully-connected-nc.c's micro-kernel choice (xnn_use_nr2 on x86 without AVX), not the convolution's.
+    /// </summary>
+    private static XnnGemmKind XnnKind(TfLiteTensor filter, TfLiteConvParams p, int groups) =>
+        groups == 1 && filter.Dims[1] == 1 && filter.Dims[2] == 1 && p.StrideHeight == 1 && p.StrideWidth == 1 &&
+        filter.Dims[3] + filter.Dims[0] > 2 ? XnnGemmKind.FullyConnected : XnnGemmKind.Convolution;
+
     public static TfLiteRegistration Register() => new()
     {
         Init = (c, n, b) => new OpData(),
@@ -253,7 +263,7 @@ public static unsafe class ConvKernel
             for (int g = 0; g < data.Groups; g++) data.Packed[g] = new PackedMatrix();
             data.PackedSource = 0;
         }
-        var xnn = context.CpuBackendContext.ExactRequantization ? XnnGemmKind.None : XnnGemmKind.Convolution;
+        var xnn = context.CpuBackendContext.ExactRequantization ? XnnGemmKind.None : XnnKind(filter, p, data.Groups);
         if (IsConstantTensor(filter) && (data.PackedSource != (nint)filter.Data || data.Packed[0].Xnn != xnn))
         {
             for (int g = 0; g < data.Groups; g++)
@@ -327,7 +337,7 @@ public static unsafe class ConvKernel
         int kg = fh * fw * fc;
         if (data.PackedSource == 0)
             for (int g = 0; g < groups; g++)
-                data.Packed[g].PackRowMajorNK((float*)filter.Data + (long)g * cg * kg, cg, kg, kg, XnnGemmKind.Convolution, fc);
+                data.Packed[g].PackRowMajorNK((float*)filter.Data + (long)g * cg * kg, cg, kg, kg, XnnKind(filter, p, groups), fc);
 
         XnnActivationRange(node, p.Activation, out float min, out float max);
         float* inData = (float*)input.Data;
